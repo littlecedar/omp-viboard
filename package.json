@@ -1,0 +1,46 @@
+{
+  "name": "omp-viboard",
+  "version": "0.1.0",
+  "description": "Threaded, non-blocking question board with HTML forms for omp vibe mode",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "files": ["src", "README.md", "LICENSE"],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "check": "bun run typecheck && bun test"
+  },
+  "omp": {
+    "extensions": ["./src/extension.ts"],
+    "settings": {
+      "draftSaveDelayMs": {
+        "type": "number",
+        "default": 800,
+        "min": 0,
+        "max": 10000,
+        "step": 100,
+        "description": "Milliseconds of typing pause before a reply draft is saved (0 saves on every keystroke)."
+      },
+      "promptNudgeGap": {
+        "type": "number",
+        "default": 0,
+        "min": 0,
+        "max": 50,
+        "step": 1,
+        "description": "Quiet turns between viboard reminders (0 reminds every turn; 2 reminds on turns 1, 4, 7 and so on)."
+      },
+      "mouse": {
+        "type": "boolean",
+        "default": true,
+        "description": "Enable mouse wheel and click in the viboard page; turn off to keep the terminal's native text selection."
+      }
+    }
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-coding-agent": "18.18.6",
+    "@oh-my-pi/pi-tui": "18.18.6",
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.9.0"
+  }
+}
