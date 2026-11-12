@@ -8,7 +8,6 @@ import type {
   Theme,
 } from "@oh-my-pi/pi-tui";
 import {
-  Editor,
   Ellipsis,
   Markdown,
   ScrollView,
@@ -24,24 +23,34 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from "@oh-my-pi/pi-tui";
+import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
+import { setMagicKeywords } from "@oh-my-pi/pi-tui/prompt/magic-keywords";
+import type { VimMode } from "@oh-my-pi/pi-tui/vim";
 import { HtmlFormDialog } from "@oh-my-pi/pi-tui/html-form/dialog";
 import { parseHtmlForm } from "@oh-my-pi/pi-tui/html-form/parse";
 import {
+  activeFormMessage,
+  formHtml,
+  formatFormInput,
   lastMessage,
-  latestFormMessage,
+  messageText,
   normalizeMessage,
   orderedOpenThreads,
+  REVIEW_REQUEST,
   sanitizeText,
   type BoardState,
   type ConversationSize,
   type Message,
   type Thread,
 } from "./state";
+import { composerAutocomplete, DEFAULT_COMPOSER_SETTINGS, type ComposerSettings, type ComposerStatus } from "./composer";
 import type { StreamSnapshot } from "./stream";
 
 export type PaneFocus = "threads" | "conversation" | "input" | "form";
 export type BoardViewResult = { kind: "close" };
 export type StyleFn = (color: "accent" | "muted" | "dim" | "border" | "error" | "warning", text: string) => string;
+
+const REVIEW_ACTION = "[ctrl-r review & close]";
 
 export interface BoardViewHost {
   readonly terminal: { readonly rows: number; readonly columns: number };
@@ -57,6 +66,9 @@ export interface BoardViewDeps {
   saveDraft(threadId: string, text: string): void;
   sendReply(threadId: string, text: string): Promise<{ ok: true } | { ok: false; error: string }>;
   sendForm(threadId: string, data: Record<string, unknown>): Promise<{ ok: true } | { ok: false; error: string }>;
+  cwd: string;
+  composer?: ComposerSettings;
+  status?: () => ComposerStatus;
   done(result: BoardViewResult): void;
   initialThreadId?: string;
   initialFocus?: PaneFocus;
@@ -106,7 +118,9 @@ export function summaryText(thread: Thread): string {
       .join(", ");
     return `${label}: answers: ${answers}`;
   }
-  return `${label}: ${collapse(sanitizeText(message.text))}`;
+  const body = collapse(sanitizeText(messageText(message)));
+  const form = formHtml(message) ? " [form]" : "";
+  return `${label}: ${body || "[form]"}${body ? form : ""}`;
 }
 
 /** Exactly three rows per card: title + time, then two summary rows. */
@@ -164,15 +178,18 @@ export function conversationLines(
         for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 4))) lines.push(`    ${wrapped}`);
       }
     } else {
-      const mark = `${thread.id}:${index}`;
-      let markdown = marks.get(mark);
-      if (!markdown) {
-        markdown = new Markdown(sanitizeText(message.text), 0, 0, markdownTheme);
-        marks.set(mark, markdown);
+      const body = messageText(message);
+      if (body) {
+        const mark = `${thread.id}:${index}`;
+        let markdown = marks.get(mark);
+        if (!markdown) {
+          markdown = new Markdown(sanitizeText(body), 0, 0, markdownTheme);
+          marks.set(mark, markdown);
+        }
+        for (const line of markdown.render(bodyWidth)) lines.push(`  ${line}`);
       }
-      for (const line of markdown.render(bodyWidth)) lines.push(`  ${line}`);
     }
-    if (message.author === "director" && message.html) lines.push(style("muted", "  [form]"));
+    if (message.author === "director" && formHtml(message)) lines.push(style("muted", "  [form]"));
     if (index < thread.messages.length - 1) lines.push("");
   });
   return lines;
@@ -187,7 +204,8 @@ function streamLines(
 ): string[] {
   const lines: string[] = [];
   if (!snapshot.active && snapshot.blocks.length === 0) {
-    lines.push(style("muted", " no output yet"));
+    if (!snapshot.turn) lines.push(style("muted", " no output yet"));
+    else lines.push("", style("muted", snapshot.turn));
     return lines;
   }
   const live = new Set<number>();
@@ -205,6 +223,7 @@ function streamLines(
     lines.push("");
   }
   for (const id of [...marks.keys()]) if (!live.has(id)) marks.delete(id);
+  if (snapshot.turn) lines.push("", style("muted", snapshot.turn));
   return lines;
 }
 
@@ -250,14 +269,71 @@ class Pane implements Component, HeightConstrainedComponent, MouseRoutable {
   }
 }
 
+/** One-cell border around the fullscreen board; the border rows carry status and footer. */
+class BoardFrame implements Component, HeightConstrainedComponent, MouseRoutable {
+  #height = 1;
+
+  constructor(
+    private readonly content: Component &
+      MouseRoutable & {
+        setHeight?: (height: number | undefined) => void;
+        invalidate?: () => void;
+        dispose?: () => void;
+      },
+    private readonly top: (width: number) => string,
+    private readonly bottom: (width: number) => string,
+    private readonly style: StyleFn,
+  ) {}
+
+  setHeight(height: number | undefined): void {
+    if (height === undefined) return;
+    this.#height = Math.max(2, Math.floor(height));
+    this.content.setHeight?.(this.#height - 2);
+  }
+
+  render(width: number): readonly string[] {
+    const total = Math.max(3, width);
+    const inner = total - 2;
+    const topText = truncateToWidth(`─ ${this.top(inner)} `, inner);
+    const lines = [
+      this.style("border", `╭${topText}${"─".repeat(Math.max(0, inner - visibleWidth(topText)))}╮`),
+    ];
+    const body = this.content.render(inner);
+    for (let row = 0; row < this.#height - 2; row += 1) {
+      const line = truncateToWidth(body[row] ?? "", inner);
+      const pad = " ".repeat(Math.max(0, inner - visibleWidth(line)));
+      lines.push(`${this.style("border", "│")}${line}${pad}${this.style("border", "│")}`);
+    }
+    const bottomText = truncateToWidth(`─ ${this.bottom(inner)} `, inner);
+    lines.push(
+      this.style("border", `╰${bottomText}${"─".repeat(Math.max(0, inner - visibleWidth(bottomText)))}╯`),
+    );
+    return lines;
+  }
+
+  routeMouse(event: SgrMouseEvent, line: number, col: number): void {
+    if (line <= 0 || line >= this.#height - 1 || col <= 0) return;
+    this.content.routeMouse(event, line - 1, col - 1);
+  }
+
+  invalidate(): void {
+    this.content.invalidate?.();
+  }
+
+  dispose(): void {
+    this.content.dispose?.();
+  }
+}
+
 /** Fullscreen four-pane board: threads, stream, conversation, input. */
 export class BoardView implements Component {
   readonly #deps: BoardViewDeps;
   readonly #style: StyleFn;
   readonly #saveDelayMs: number;
   readonly #markdownTheme: MarkdownTheme;
-  readonly #editor: Editor;
-  readonly #root: Stack;
+  readonly #settings: ComposerSettings;
+  readonly #editor: CustomEditor;
+  readonly #root: BoardFrame;
   readonly #threadsView: ScrollView;
   readonly #conversationView: ScrollView;
   readonly #streamView: ScrollView;
@@ -284,28 +360,45 @@ export class BoardView implements Component {
   #formThreadId: string | undefined;
   #formMessage: Message | undefined;
   #formVisible = false;
-  #formLayout = false;
-  #formLayoutRows = 0;
+  #streamBodyHeight = 0;
+  #vimMode: VimMode = "insert";
 
   constructor(deps: BoardViewDeps) {
     this.#deps = deps;
     this.#style = (color, text) => deps.theme.fg(color, text);
     this.#saveDelayMs = Math.max(0, Math.floor(deps.saveDelayMs ?? 800));
     this.#markdownTheme = deps.markdownTheme ?? getMarkdownTheme();
+    this.#settings = deps.composer ?? DEFAULT_COMPOSER_SETTINGS;
     this.#selected = deps.initialThreadId;
     this.#focus = deps.initialFocus ?? "threads";
-    this.#editor = new Editor(deps.editorTheme ?? getEditorTheme());
-    this.#editor.setBorderStyle("borderless");
-    this.#editor.setPaddingX(1);
-    this.#editor.setPromptGutter("> ");
+    this.#editor = new CustomEditor(deps.editorTheme ?? getEditorTheme());
+    this.#editor.setBorderVisible(false);
+    this.#editor.setPromptGutter(undefined);
+    this.#editor.setPaddingX(0);
+    this.#editor.setAutocompleteMaxVisible(this.#settings.autocompleteMaxVisible);
+    this.#editor.setSpellingFeatures(this.#settings.spelling);
+    this.#editor.setImeSafeCursorLayout(this.#settings.imeSafeCursor);
+    this.#editor.setVimMode(this.#settings.vimMode);
+    this.#editor.setAutocompleteProvider(composerAutocomplete(this.#settings, deps.cwd));
+    this.#editor.magicKeywordsEnabled = () => this.#settings.magicKeywords.length > 0;
+    setMagicKeywords(this.#settings.magicKeywords);
+    this.#editor.onLargePaste = text => {
+      this.#editor.insertTextAttachment(text);
+      return true;
+    };
+    this.#editor.onVimModeChange = mode => {
+      this.#vimMode = mode;
+      this.#deps.host.requestRender();
+    };
     this.#editor.placeholder = () => "Reply to this thread";
     this.#editor.focused = this.#focus === "input";
     this.#editor.onSubmit = text => {
+      this.#editor.clearDraft(text);
       void this.#send(text);
     };
-    this.#editor.onChange = text => {
+    this.#editor.onChange = () => {
       if (this.#loadingDraft) return;
-      this.#dirtyText = text;
+      this.#dirtyText = this.#editor.getExpandedText();
       this.#scheduleDraftSave();
     };
     this.#loadText(this.#selected === undefined ? "" : (deps.drafts().get(this.#selected) ?? ""));
@@ -338,11 +431,21 @@ export class BoardView implements Component {
       onMouse: (event, line) => this.#threadsMouse(event, line),
     });
     const stream = new Pane({
-      title: () => `Stream · ${this.#deps.stream().active ? "streaming" : "idle"}`,
-      focused: () => false,
+      title: () => this.#streamTitle(),
+      focused: () => this.#focus === "form",
       style: this.#style,
-      body: (width, height) => this.#renderStream(width, height),
-      onMouse: event => this.#scrollMouse(this.#streamView, event),
+      body: (width, height) => {
+        this.#streamBodyHeight = height;
+        return this.#formVisible && this.#form ? this.#form.render(width) : this.#renderStream(width, height);
+      },
+      onMouse: event => {
+        if (this.#formVisible && this.#form && event.leftClick) {
+          this.#focus = "form";
+          this.#deps.host.requestRender();
+          return true;
+        }
+        return this.#scrollMouse(this.#streamView, event);
+      },
     });
     this.#conversationPane = new Pane({
       title: () => {
@@ -355,17 +458,17 @@ export class BoardView implements Component {
       onMouse: event => this.#conversationMouse(event),
     });
     this.#inputPane = new Pane({
-      title: () => (this.#formVisible && this.#form ? "Input · form" : "Input"),
-      focused: () => this.#focus === "input" || this.#focus === "form",
+      title: () => this.#inputTitle(),
+      focused: () => this.#focus === "input",
       style: this.#style,
       body: (width, height) => {
-        if (this.#formVisible && this.#form) return this.#form.render(width);
-        this.#editor.setMaxHeight(height);
-        return this.#editor.render(width);
+        const chips = this.#composerChipLines(width);
+        this.#editor.setMaxHeight(Math.max(1, height - chips.length));
+        return [...chips, ...this.#editor.render(width)];
       },
       onMouse: event => {
         if (!event.leftClick || !this.#thread()) return false;
-        this.#focus = this.#formVisible && this.#form ? "form" : "input";
+        this.#focus = "input";
         this.#deps.host.requestRender();
         return true;
       },
@@ -373,9 +476,9 @@ export class BoardView implements Component {
 
     const left = new Stack({
       children: [
-        { content: threads, grow: 1 },
+        { content: threads, grow: 3 },
         { content: this.#rule, height: 1 },
-        { content: stream, grow: 1 },
+        { content: stream, grow: 7 },
       ],
     });
     this.#right = new Stack({
@@ -385,7 +488,6 @@ export class BoardView implements Component {
         { content: this.#inputPane, grow: 3 },
       ],
     });
-    this.#formLayoutRows = this.#deps.host.terminal.rows;
     const split = new SplitPane({
       left,
       right: this.#right,
@@ -393,12 +495,12 @@ export class BoardView implements Component {
       rightMinWidth: 24,
       divider: () => this.#style("border", "│"),
     });
-    this.#root = new Stack({
-      children: [
-        { content: split, grow: 1 },
-        { content: (width: number) => [this.#footerLine(width)], height: 1 },
-      ],
-    });
+    this.#root = new BoardFrame(
+      split,
+      width => this.#frameStatus(width),
+      width => this.#footerLine(width),
+      this.#style,
+    );
   }
 
   get selectedThreadId(): string | undefined {
@@ -423,12 +525,13 @@ export class BoardView implements Component {
     this.#cancelSave();
     this.#form?.dispose();
     this.#form = undefined;
+    // The registry is process-global and the host composer shares it.
+    setMagicKeywords(DEFAULT_COMPOSER_SETTINGS.magicKeywords);
   }
 
   render(width: number): readonly string[] {
     this.#resolveSelection();
     this.#syncForm();
-    this.#syncFormLayout();
     this.#editor.focused = this.#focus === "input";
     if (this.#form) this.#form.focused = this.#focus === "form";
     this.#root.setHeight(Math.max(1, Math.floor(this.#deps.host.terminal.rows)));
@@ -438,10 +541,23 @@ export class BoardView implements Component {
   handleInput(data: string): void {
     if (data.startsWith("\x1b[<")) {
       routeSgrMouseInput(data, event => {
+        if (this.#reviewClick(event)) {
+          this.#requestReview();
+          return true;
+        }
         this.#root.routeMouse(event, event.row, event.col);
         this.#deps.host.requestRender();
         return true;
       });
+      return;
+    }
+    if (
+      this.#focus === "input" &&
+      matchesKey(data, "escape") &&
+      (this.#editor.isShowingAutocomplete() || (this.#editor.vimEnabled && this.#editor.vimConsumesEscape()))
+    ) {
+      this.#editor.handleInput(data);
+      this.#deps.host.requestRender();
       return;
     }
     if (matchesKey(data, "escape")) {
@@ -459,10 +575,22 @@ export class BoardView implements Component {
       this.#deps.done({ kind: "close" });
       return;
     }
+    if (matchesKey(data, "ctrl+f")) {
+      this.#cueForm();
+      return;
+    }
+    if (matchesKey(data, "ctrl+r")) {
+      this.#requestReview();
+      return;
+    }
     if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
       if (this.#focus === "form") {
         this.#form?.handleInput(data);
         this.#deps.host.requestRender();
+        return;
+      }
+      if (this.#focus === "input" && matchesKey(data, "tab") && this.#editor.getText().trim().length > 0) {
+        this.#editor.handleInput(data);
         return;
       }
       const order = this.#focusOrder();
@@ -471,7 +599,6 @@ export class BoardView implements Component {
       const next = order[(at + step + order.length) % order.length]!;
       this.#focus = next;
       if (next === "form") this.#formVisible = true;
-      if (next === "input") this.#formVisible = false;
       this.#deps.host.requestRender();
       return;
     }
@@ -601,6 +728,7 @@ export class BoardView implements Component {
 
   #loadText(text: string): void {
     this.#loadingDraft = true;
+    this.#editor.clearDraft();
     this.#editor.setText(text);
     this.#loadingDraft = false;
     this.#dirtyText = undefined;
@@ -642,10 +770,20 @@ export class BoardView implements Component {
       this.#deps.host.requestRender();
       return;
     }
+    const thread = this.#selected === undefined ? undefined : this.#thread();
+    const body = thread && activeFormMessage(thread) ? formatFormInput(normalized.text) : normalized.text;
+    const appended = normalizeMessage(body);
+    if (!appended.ok) {
+      this.#loadText(normalized.text);
+      this.#deps.saveDraft(threadId, normalized.text);
+      this.#notice = appended.error;
+      this.#deps.host.requestRender();
+      return;
+    }
     this.#sending = true;
     this.#notice = undefined;
     this.#deps.host.requestRender();
-    const result = await this.#deps.sendReply(threadId, normalized.text);
+    const result = await this.#deps.sendReply(threadId, appended.text);
     this.#sending = false;
     if (result.ok) {
       this.#dirtyText = undefined;
@@ -662,12 +800,10 @@ export class BoardView implements Component {
 
   #syncForm(): void {
     const thread = this.#thread();
-    const message = thread ? latestFormMessage(thread) : undefined;
+    const message = thread ? activeFormMessage(thread) : undefined;
     if (!thread || !message) {
-      if (this.#form) {
-        this.#form.dispose();
-        this.#form = undefined;
-      }
+      this.#form?.dispose();
+      this.#form = undefined;
       this.#formThreadId = undefined;
       this.#formMessage = undefined;
       this.#formVisible = false;
@@ -678,42 +814,47 @@ export class BoardView implements Component {
     this.#form?.dispose();
     this.#formThreadId = thread.id;
     this.#formMessage = message;
-    ensureThemeSync();
-    this.#form = new HtmlFormDialog(parseHtmlForm(message.html!), {
-      title: "Form",
-      tui: this.#deps.host,
-      onSubmit: data => {
-        void this.#submitForm(data);
-      },
-      onCancel: () => {
-        this.#leaveForm();
-        this.#deps.host.requestRender();
-      },
-    });
-    this.#formVisible = true;
-    if (this.#focus === "input") this.#focus = "form";
-  }
-
-  #syncFormLayout(): void {
-    const rows = Math.max(1, Math.floor(this.#deps.host.terminal.rows));
-    const form = this.#formVisible && this.#form !== undefined;
-    if (form === this.#formLayout && rows === this.#formLayoutRows) return;
-    this.#formLayout = form;
-    this.#formLayoutRows = rows;
-    if (form) {
-      const inputHeight = Math.max(1, Math.min(rows - 1, Math.floor(rows * 0.7) + 1));
-      this.#right.setChildren([
-        { content: this.#conversationPane, grow: 1 },
-        { content: this.#rule, height: 1 },
-        { content: this.#inputPane, height: inputHeight },
-      ]);
-    } else {
-      this.#right.setChildren([
-        { content: this.#conversationPane, grow: 7 },
-        { content: this.#rule, height: 1 },
-        { content: this.#inputPane, grow: 3 },
-      ]);
+    const html = formHtml(message);
+    if (!html) {
+      this.#form = undefined;
+      this.#formVisible = false;
+      if (this.#focus === "form") this.#focus = "input";
+      return;
     }
+    ensureThemeSync();
+    const owner = this;
+    const formHost = {
+      terminal: {
+        get rows() {
+          return Math.max(1, owner.#streamBodyHeight || owner.#deps.host.terminal.rows);
+        },
+      },
+      requestRender: () => this.#deps.host.requestRender(),
+    };
+    let dialog: HtmlFormDialog;
+    try {
+      dialog = new HtmlFormDialog(parseHtmlForm(html), {
+        title: "Form",
+        tui: formHost,
+        onSubmit: data => {
+          void this.#submitForm(data);
+        },
+        onCancel: () => {
+          this.#leaveForm();
+          this.#deps.host.requestRender();
+        },
+      });
+    } catch {
+      this.#form = undefined;
+      this.#formVisible = false;
+      if (this.#focus === "form") this.#focus = "input";
+      this.#notice = "viboard: the agent sent a form that could not be read; ask it to resend the form.";
+      return;
+    }
+    this.#form = dialog;
+    this.#formVisible = true;
+    // Auto-open must not steal focus from an operator already typing a reply.
+    if (this.#focus !== "input" && this.#focus !== "form") this.#focus = "form";
   }
 
   async #submitForm(data: Record<string, unknown>): Promise<void> {
@@ -832,10 +973,101 @@ export class BoardView implements Component {
     this.#deps.onConversationSizeChange?.(this.#conversationSize);
   }
 
+  #frameStatus(width: number): string {
+    const snapshot = this.#deps.stream();
+    const status = this.#deps.status?.();
+    const thread = this.#thread();
+    const state = this.#formVisible && this.#form ? "● ask form" : snapshot.active ? "● streaming" : "○ idle";
+    const text = [
+      "viboard",
+      thread ? `${thread.id} ${collapse(sanitizeText(thread.title))}` : "no thread",
+      `${this.#threads().length} open`,
+      state,
+      status?.model,
+      status?.contextPercent === undefined ? undefined : `${Math.round(status.contextPercent)}% ctx`,
+    ]
+      .filter((part): part is string => part !== undefined)
+      .join(" · ");
+    return truncateToWidth(text, Math.max(1, width));
+  }
+
+  #streamTitle(): string {
+    if (this.#formVisible && this.#form) return "Stream · ask form";
+    const snapshot = this.#deps.stream();
+    const rate = snapshot.rate === undefined ? "" : ` · ${snapshot.rate.toFixed(1)} tok/s`;
+    return `Stream · ${snapshot.active ? "streaming" : "idle"}${rate}`;
+  }
+
+  #inputTitle(): string {
+    const label = VIM_LABELS[this.#vimMode];
+    const mode =
+      !this.#settings.vimMode || this.#settings.vimModeDisplay === "none"
+        ? undefined
+        : this.#settings.vimModeDisplay === "icon"
+          ? label[0]
+          : label;
+    return mode === undefined ? "Input" : `Input · ${mode}`;
+  }
+
+  #composerChipLines(width: number): string[] {
+    const chips = this.#editor.composerChips();
+    if (chips.length === 0) return [];
+    const labels = chips.map(chip =>
+      chip.kind === "paste"
+        ? `${chip.text.label} ${chip.text.lineCount > 1 ? `${chip.text.lineCount} lines` : `${chip.text.charCount} chars`}`
+        : `${chip.kind} ${chip.n}`,
+    );
+    return [truncateToWidth(this.#style("muted", `staged: ${labels.join(" · ")}`), Math.max(1, width))];
+  }
+
+  /** Ctrl-F: focus the selected thread's active form, else the newest open thread that has one. */
+  #cueForm(): void {
+    const current = this.#thread();
+    const target =
+      current && activeFormMessage(current) ? current : this.#threads().find(thread => activeFormMessage(thread));
+    if (!target) {
+      this.#notice = "viboard: no active form in the open threads.";
+      this.#deps.host.requestRender();
+      return;
+    }
+    if (target.id !== this.#selected) this.#select(target.id);
+    this.#notice = undefined;
+    this.#formVisible = true;
+    this.#focus = "form";
+    this.#deps.host.requestRender();
+  }
+
+  /** Ctrl-R / the footer action: ask the director to review this thread and close it if settled. */
+  #requestReview(): void {
+    const threadId = this.#selected;
+    if (threadId === undefined || this.#sending) return;
+    void this.#sendReview(threadId);
+  }
+
+  async #sendReview(threadId: string): Promise<void> {
+    this.#sending = true;
+    this.#notice = undefined;
+    this.#deps.host.requestRender();
+    const result = await this.#deps.sendReply(threadId, REVIEW_REQUEST);
+    this.#sending = false;
+    if (!result.ok) this.#notice = result.error;
+    this.#deps.host.requestRender();
+  }
+
+  #reviewClick(event: SgrMouseEvent): boolean {
+    if (!event.leftClick || this.#selected === undefined || this.#sending || this.#notice !== undefined) return false;
+    if (event.row !== this.#deps.host.terminal.rows - 1) return false;
+    // The bottom frame line is `╰─ <footer>`; REVIEW_ACTION starts at column 4 (1-based).
+    return event.col >= 3 && event.col <= 2 + visibleWidth(REVIEW_ACTION);
+  }
+
   #footerLine(width: number): string {
     if (this.#notice !== undefined) return truncateToWidth(this.#style("error", this.#notice), Math.max(1, width));
     if (this.#sending) return truncateToWidth(this.#style("muted", "sending…"), Math.max(1, width));
-    const form = this.#form && this.#focus !== "form" ? " · tab form" : "";
+    const form =
+      this.#focus !== "form" && this.#threads().some(thread => activeFormMessage(thread) !== undefined)
+        ? " · ctrl-f ask form"
+        : "";
     const hints =
       this.#focus === "threads"
         ? "↑/↓ select · enter or type to reply · tab pane · esc close"
@@ -844,6 +1076,15 @@ export class BoardView implements Component {
           : this.#focus === "form"
             ? "↑/↓ move · tab fields · space pick · enter submit · esc back"
             : "enter send · shift+enter newline · esc leave";
-    return truncateToWidth(this.#style("dim", hints + form), Math.max(1, width));
+    const action = this.#selected === undefined ? "" : `${this.#style("accent", REVIEW_ACTION)} `;
+    return truncateToWidth(`${action}${this.#style("dim", hints + form)}`, Math.max(1, width));
   }
 }
+
+const VIM_LABELS: Record<VimMode, string> = {
+  insert: "INSERT",
+  normal: "NORMAL",
+  visual: "VISUAL",
+  "visual-line": "V-LINE",
+  replace: "REPLACE",
+};

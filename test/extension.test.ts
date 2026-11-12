@@ -3,7 +3,8 @@ import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@oh-my-
 import type { Theme } from "@oh-my-pi/pi-tui";
 import viboardExtension, { VIBOARD_PROMPT, VIBOARD_PROMPT_MARKER } from "../src/extension";
 import type { BoardView, BoardViewResult } from "../src/board-view";
-import { DRAFT_TYPE, EVENT_TYPE } from "../src/state";
+import { DEFAULT_COMPOSER_SETTINGS } from "../src/composer";
+import { DRAFT_TYPE, EVENT_TYPE, REVIEW_REQUEST } from "../src/state";
 
 interface ViboardParams {
   action: string;
@@ -232,7 +233,10 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
 function setup(options: FakeCtxOptions = {}) {
   const pi = fakePi();
   const fake = fakeCtx(pi, options);
-  viboardExtension(pi.api, { settings: options.settings ?? (async () => ({})) });
+  viboardExtension(pi.api, {
+    settings: options.settings ?? (async () => ({})),
+    composer: async () => DEFAULT_COMPOSER_SETTINGS,
+  });
   const tool = pi.tools[0];
   const command = pi.commands.get("viboard")!;
   return { pi, fake, tool, command };
@@ -273,6 +277,7 @@ describe("registration", () => {
     expect(tool.loadMode).toBe("essential");
     expect(tool.approval).toBe("read");
     expect(tool.description).toContain("plain, human language for a non-expert");
+    expect(tool.description).toContain("Ask forms open automatically over the stream pane");
     expect(command).toBeDefined();
   });
 });
@@ -361,11 +366,51 @@ describe("tool actions", () => {
     }, undefined, undefined, fake.ctx);
     expect(ok.content[0].text).toContain("Opened viboard thread t1");
     expect(stored(pi, 0).html).toBe("<form><input name=a></form>");
+    const oversized = await tool.execute(
+      "3",
+      { action: "open", title: "Too long", text: "x".repeat(20_001), html: "<form><input name=a></form>" },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(oversized.details.error).toContain("too long");
+    expect(pi.entries).toHaveLength(1);
     for (const html of ["<div>x</div>", "<form><input></form>", "x".repeat(20001)]) {
       const bad = await tool.execute("2", { action: "open", title: "Bad", text: "x", html }, undefined, undefined, fake.ctx);
       expect(bad.content[0].text).toContain("viboard:");
       expect(pi.entries).toHaveLength(1);
     }
+  });
+
+  test("open and post accept a form with empty text", async () => {
+    const { pi, tool, fake } = setup();
+    const opened = await tool.execute(
+      "1",
+      { action: "open", title: "Form only", html: "<form><input name=a></form>" },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(opened.details.id).toBe("t1");
+    expect(stored(pi, 0)).toMatchObject({ kind: "open", text: "", html: "<form><input name=a></form>" });
+    const posted = await tool.execute(
+      "2",
+      { action: "post", html: "<form><input name=b></form>" },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(posted.details.id).toBe("t1");
+    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "", html: "<form><input name=b></form>" });
+  });
+
+  test("post without a thread requires a single open thread", async () => {
+    const { tool, fake } = setup();
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    await tool.execute("2", { action: "open", title: "Two", text: "second" }, undefined, undefined, fake.ctx);
+    const result = await tool.execute("3", { action: "post", text: "third" }, undefined, undefined, fake.ctx);
+    expect(result.content[0].text).toContain("No viboard thread (missing thread)");
+    expect(result.details.error).toBe("unknown thread");
   });
 
   test("post, list, read, and close work on an open thread", async () => {
@@ -584,6 +629,66 @@ describe("command", () => {
     await command.handler("Fresh topic", fake.ctx);
     expect(pi.sent).toEqual([{ text: "[viboard thread t1] Fresh topic\n\nhello", options: { deliverAs: "aside" } }]);
     expect(stored(pi, 1)).toMatchObject({ kind: "reply", id: "t1", text: "hello" });
+  });
+
+  test("ctrl-r sends the review request end to end", async () => {
+    const { pi, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          view.handleInput("\x12");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          return undefined;
+        },
+      ],
+    });
+    await command.handler("Fresh topic", fake.ctx);
+    expect(pi.sent).toEqual([
+      { text: `[viboard thread t1] Fresh topic\n\n${REVIEW_REQUEST}`, options: { deliverAs: "aside" } },
+    ]);
+  });
+
+  test("stream turn summary reaches the board and clears on next start", async () => {
+    let text = "";
+    const { pi, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          const start = pi.handlers.get("agent_start")!;
+          const end = pi.handlers.get("message_end")!;
+          const finish = pi.handlers.get("agent_end")!;
+          await start({}, fake.ctx);
+          await end(
+            {
+              message: {
+                role: "assistant",
+                usage: {
+                  input: 10,
+                  output: 20,
+                  cacheWrite: 0,
+                  cacheRead: 0,
+                  cost: { total: 0 },
+                  reasoningTokens: 0,
+                },
+                stopReason: "stop",
+                completedAt: Date.now() + 1_000,
+              },
+            },
+            fake.ctx,
+          );
+          text = view.render(120).join("\n");
+          await finish({}, fake.ctx);
+          text += view.render(120).join("\n");
+          await start({}, fake.ctx);
+          text += view.render(120).join("\n");
+          return undefined;
+        },
+      ],
+    });
+    await command.handler("Fresh topic", fake.ctx);
+    expect(text).toContain("30 tok");
+    expect(text).toContain("this turn");
+    const afterReset = text.slice(text.lastIndexOf("Stream ·"));
+    expect(afterReset).not.toContain("this turn");
   });
 
   test("mounts one fullscreen page and closes on back", async () => {
@@ -829,6 +934,8 @@ describe("prompt", () => {
     expect(VIBOARD_PROMPT).toContain(VIBOARD_PROMPT_MARKER);
     expect(VIBOARD_PROMPT).toContain("do not wait or poll");
     expect(VIBOARD_PROMPT).toContain("plain, human language for a non-expert");
+    expect(VIBOARD_PROMPT).toContain("Ask forms open automatically over the stream pane");
+    expect(VIBOARD_PROMPT).toContain("update the form with `post` plus `html`");
   });
 
   test("skips outside vibe mode and for subagents", async () => {

@@ -11,10 +11,12 @@ function toolCallSummary(args: { action?: string; title?: string; thread?: strin
 }
 
 import { BoardView, type BoardViewResult, type PaneFocus } from "./board-view";
+import { DEFAULT_COMPOSER_SETTINGS, readComposerSettings, type ComposerSettings } from "./composer";
 import { DEFAULT_KNOBS, loadRawSettings, readKnobs, type ViboardKnobs } from "./settings";
 import {
   DRAFT_TYPE,
   EVENT_TYPE,
+  activeFormMessage,
   applyEvent,
   buildCloseEvent,
   buildCreateEvent,
@@ -32,7 +34,6 @@ import {
   formatReplyMessage,
   formatWidgetLines,
   sanitizeText,
-  latestFormMessage,
   normalizeHtml,
   normalizeMessage,
   normalizeTitle,
@@ -44,6 +45,7 @@ import {
   type BoardState,
 } from "./state";
 import { StreamFeed } from "./stream";
+import { formatTurnUsage, TurnUsageTally } from "@oh-my-pi/pi-tui/overlays/usage-row";
 
 const TOOL_NAME = "viboard";
 const WIDGET_KEY = "omp-viboard";
@@ -53,13 +55,14 @@ export const VIBOARD_PROMPT_MARKER = "`viboard` is active this turn";
 export const VIBOARD_PROMPT = `<system-reminder>
 Vibe mode: ${VIBOARD_PROMPT_MARKER}. It gives threaded, non-blocking conversations with the operator; each thread is one topic and several refine in parallel while you keep working.
 
-Open a thread with \`viboard\` \`open\` when a decision, preference, or missing fact genuinely changes the work, and keep unrelated questions in separate threads. Never ask what the repo, tools, or a quick read can answer. After \`open\`, keep working; do not wait or poll — operator replies arrive as user messages. Continue the same thread with \`post\`, end it with \`close\`, and use \`list\`/\`read\` to reorient after compaction. A message may carry one short HTML form for structured choices.
+Open a new \`viboard\` thread with \`open\` for each topic or issue as soon as it arises — a decision, preference, or missing fact that genuinely changes the work — so the operator can answer each one asynchronously; never bundle unrelated questions in one thread. Never ask what the repo, tools, or a quick read can answer. After \`open\`, keep working; do not wait or poll — operator replies arrive as user messages. Continue the same topic with \`post\`, and close a thread with \`close\` as soon as its question is answered or the discussion is settled; do not leave answered or moot threads open. When the operator asks you to review a thread, close it if it is settled, otherwise post the remaining question and keep it open. Ask forms open automatically over the stream pane; the operator answers them there. If the operator types a normal reply while a form is open, consider the new input and update the form with \`post\` plus \`html\` when it changes a question or option; otherwise use it as the reply. Use \`list\`/\`read\` to reorient after compaction. A message may carry one short HTML form for structured choices.
 
 Write every thread message in plain, human language for a non-expert: short sentences, no internal jargon, file paths, symbol names, or tool chatter unless the choice needs them. State the question, the options, and what you will do with the answer.
 </system-reminder>`;
 
 export interface ViboardExtensionOptions {
   settings?: (cwd: string) => Promise<Record<string, unknown>>;
+  composer?: (cwd: string) => Promise<ComposerSettings>;
 }
 
 interface ViboardDetails {
@@ -80,6 +83,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let lastFocus: PaneFocus = "threads";
   let turnCount = 0;
   let lastVibe: boolean | undefined;
+  const turnTally = new TurnUsageTally();
+  let turnStartedAt: number | undefined;
+  let turnOutputTokens: number | undefined;
   const z = pi.zod;
 
   const rawSettings = options.settings ?? loadRawSettings;
@@ -89,6 +95,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     } catch (error) {
       pi.logger.warn(`viboard: could not read plugin settings: ${messageOf(error)}`);
       return DEFAULT_KNOBS;
+    }
+  };
+  const composerFor = async (ctx: ExtensionContext): Promise<ComposerSettings> => {
+    try {
+      return await (options.composer ?? readComposerSettings)(ctx.cwd);
+    } catch (error) {
+      pi.logger.warn(`viboard: could not read composer settings: ${messageOf(error)}`);
+      return DEFAULT_COMPOSER_SETTINGS;
     }
   };
   const bump = (): void => {
@@ -190,7 +204,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   ): Promise<{ ok: true } | { ok: false; error: string }> => {
     const thread = board.threads.get(threadId);
     if (!thread || thread.status !== "open") return { ok: false, error: `viboard: thread ${threadId} is closed.` };
-    if (!latestFormMessage(thread)) return { ok: false, error: "viboard: this thread has no form." };
+    if (!activeFormMessage(thread)) return { ok: false, error: "viboard: this thread has no active form." };
     const data = sanitizeFormData(incoming);
     if (Object.keys(data).length === 0) return { ok: false, error: "viboard: form has no named answers; thread kept open." };
     const normalized = normalizeMessage(formatFormAnswer(data));
@@ -219,7 +233,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       .describe("open: start a thread; post: add a follow-up; list: show open threads; read: full transcript; close: end a thread"),
     title: z.string().optional().describe("One-line topic for open (max 120 characters)"),
     thread: z.string().optional().describe("Thread id for post/read/close, e.g. t1"),
-    text: z.string().optional().describe("Your message for open/post (max 20000 characters)"),
+    text: z.string().optional().describe("Your message for open/post (max 20000 characters); may be empty when html carries the question"),
     html: z.string().optional().describe("Optional one <form> for open/post (max 20000 characters)"),
   });
 
@@ -228,13 +242,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     label: "Vibe Board",
     description: `Run threaded, non-blocking conversations with the operator. Each thread is one topic; open one per topic so several lines of refinement accrue independently. \`open\` starts a thread and returns immediately; \`post\` adds your follow-up to the same thread; the operator replies when free and each reply arrives as a user message. Never wait, poll, or repeat a question; keep working meanwhile. Use \`list\` to reorient after compaction and \`read\` for a thread's full transcript. \`close\` ends a resolved thread.
 
-A message may carry one HTML form (\`html\`), the same grammar the ask tool uses: named radio/checkbox groups, <select>, text inputs, and <textarea>; checked/selected/value preselect; no <button>, <script>, or <style>. Radio and checkbox groups get a free-text "Other" row automatically. The latest form renders directly in the board's input pane; the operator answers it there, or presses Escape to leave the form and send a normal text reply (Enter sends). Keep forms short. Example: <form><p>Storage for the migration?</p><label><input type="radio" name="store" value="sqlite" checked> SQLite</label> <label><input type="radio" name="store" value="redis"> Redis</label></form>
+A message may carry one HTML form (\`html\`), the same grammar the ask tool uses: named radio/checkbox groups, <select>, text inputs, and <textarea>; checked/selected/value preselect; no <button>, <script>, or <style>. Radio and checkbox groups get a free-text "Other" row automatically. The latest form renders automatically over the board's stream pane; the operator answers it there. Open one thread per topic or issue so the operator can answer each asynchronously; never bundle unrelated questions. Close a thread with \`close\` as soon as its question is answered or the discussion is settled, and leave no answered or moot threads open. When the operator asks you to review a thread, close it if settled; otherwise post the remaining question. Ask forms open automatically over the stream pane; if the operator types a normal reply while one is open, consider it and update the form with \`post\` plus \`html\` when it changes a question. Keep forms short. Example: <form><p>Storage for the migration?</p><label><input type="radio" name="store" value="sqlite" checked> SQLite</label> <label><input type="radio" name="store" value="redis"> Redis</label></form>
 
 Write every thread message in plain, human language for a non-expert: short sentences, no internal jargon, file paths, symbol names, or tool chatter unless the choice needs them; state the question, the options, and what happens next.
 
 Actions:
 - open: title + text (+ optional html); starts thread tN with your first message.
-- post: thread + text (+ optional html); adds your follow-up to an open thread.
+- post: thread + text (+ optional html); thread may be omitted when exactly one thread is open; text may be empty when html carries the question.
 - list: open threads with id, title, message count, and last message.
 - read: thread; full transcript, with [form] markers.
 - close: thread; removes it from the operator's board.`,
@@ -279,15 +293,16 @@ Actions:
         if (!title.ok) {
           return textResult(title.error, { action: "open", error: title.error, open: openThreads(board).length });
         }
-        const text = normalizeMessage(params.text);
-        if (!text.ok) {
-          return textResult(text.error, { action: "open", error: text.error, open: openThreads(board).length });
-        }
         const html = normalizeHtml(params.html);
         if (!html.ok) {
           return textResult(html.error, { action: "open", error: html.error, open: openThreads(board).length });
         }
-        const event = buildOpenEvent(board, title.text, text.text, html.html, Date.now());
+        const text = normalizeMessage(params.text);
+        const formOnly = html.html !== undefined && (params.text ?? "").trim() === "";
+        if (!text.ok && !formOnly) {
+          return textResult(text.error, { action: "open", error: text.error, open: openThreads(board).length });
+        }
+        const event = buildOpenEvent(board, title.text, text.ok ? text.text : "", html.html, Date.now());
         try {
           pi.appendEntry(EVENT_TYPE, event);
         } catch (error) {
@@ -308,7 +323,9 @@ Actions:
       }
 
       if (params.action === "post") {
-        const threadId = (params.thread ?? "").trim();
+        const requested = (params.thread ?? "").trim();
+        const open = openThreads(board);
+        const threadId = requested || (open.length === 1 ? open[0]!.id : "");
         const thread = board.threads.get(threadId);
         if (!thread) {
           return textResult(
@@ -324,15 +341,16 @@ Actions:
             open: openThreads(board).length,
           });
         }
-        const text = normalizeMessage(params.text);
-        if (!text.ok) {
-          return textResult(text.error, { action: "post", id: threadId, error: text.error, open: openThreads(board).length });
-        }
         const html = normalizeHtml(params.html);
         if (!html.ok) {
           return textResult(html.error, { action: "post", id: threadId, error: html.error, open: openThreads(board).length });
         }
-        const event = buildPostEvent(threadId, text.text, html.html, Date.now());
+        const text = normalizeMessage(params.text);
+        const formOnly = html.html !== undefined && (params.text ?? "").trim() === "";
+        if (!text.ok && !formOnly) {
+          return textResult(text.error, { action: "post", id: threadId, error: text.error, open: openThreads(board).length });
+        }
+        const event = buildPostEvent(threadId, text.ok ? text.text : "", html.html, Date.now());
         try {
           pi.appendEntry(EVENT_TYPE, event);
         } catch (error) {
@@ -479,6 +497,7 @@ Actions:
       }
 
       const knobs = await knobsFor(ctx);
+      const composer = await composerFor(ctx);
       await ctx.ui.custom<BoardViewResult | undefined>(
         (tui, theme, _keybindings, done) => {
           let view!: BoardView;
@@ -491,6 +510,12 @@ Actions:
             saveDraft: persistDraft,
             sendReply: (id, text) => sendReplyToThread(ctx, id, text),
             sendForm: (id, data) => sendFormToThread(ctx, id, data),
+            cwd: ctx.cwd,
+            composer,
+            status: () => ({
+              model: ctx.model?.name ?? ctx.model?.id,
+              contextPercent: ctx.getContextUsage?.()?.percent,
+            }),
             done: outcome => {
               lastSelectedId = view.selectedThreadId;
               lastFocus = view.focus;
@@ -527,14 +552,25 @@ Actions:
     board = rebuildBoard(ctx.sessionManager.getBranch());
     drafts = rebuildDrafts(ctx.sessionManager.getBranch());
     feed.clear();
+    turnTally.reset();
+    turnStartedAt = undefined;
+    turnOutputTokens = undefined;
     turnCount = 0;
     refreshWidget(ctx);
     await syncTool(ctx);
   };
 
   pi.on("agent_start", () => {
-    feed.begin(Date.now());
+    const now = Date.now();
+    turnStartedAt = now;
+    turnOutputTokens = undefined;
+    turnTally.reset();
+    feed.begin(now);
     bump();
+  });
+
+  pi.on("message_start", event => {
+    if (event.message.role === "assistant") feed.generationBegin(Date.now());
   });
 
   pi.on("message_update", event => {
@@ -559,12 +595,27 @@ Actions:
       case "thinking_end":
         changed = feed.finishBlock("thinking", update.content);
         break;
+      case "toolcall_delta":
+        changed = feed.generationDelta(update.delta);
+        break;
     }
     if (changed) bump();
   });
 
+  pi.on("message_end", event => {
+    if (event.message.role !== "assistant") return;
+    turnOutputTokens = (turnOutputTokens ?? 0) + event.message.usage.output;
+    const summary = turnTally.add(event.message, turnStartedAt);
+    if (summary) feed.setTurnSummary(formatTurnUsage(summary).text);
+    feed.generationEnd(Date.now(), event.message.usage.output);
+    bump();
+  });
+
   pi.on("agent_end", () => {
-    feed.end(Date.now());
+    feed.end(Date.now(), turnOutputTokens);
+    turnTally.reset();
+    turnStartedAt = undefined;
+    turnOutputTokens = undefined;
     bump();
   });
 

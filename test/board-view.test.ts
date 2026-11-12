@@ -16,8 +16,12 @@ import {
   buildPostEvent,
   buildReplyEvent,
   createBoard,
+  formatFormInput,
+  REVIEW_REQUEST,
   type BoardState,
 } from "../src/state";
+import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings, type ComposerStatus } from "../src/composer";
+import type { StreamSnapshot } from "../src/stream";
 
 const identityMarkdown: MarkdownTheme = {
   heading: text => text,
@@ -74,6 +78,9 @@ interface HarnessOptions {
   saveDelayMs?: number;
   sendReply?: (id: string, text: string) => Promise<{ ok: true } | { ok: false; error: string }>;
   sendForm?: (id: string, data: Record<string, unknown>) => Promise<{ ok: true } | { ok: false; error: string }>;
+  stream?: () => StreamSnapshot;
+  composer?: ComposerSettings;
+  status?: () => ComposerStatus;
 }
 
 interface Harness {
@@ -105,7 +112,7 @@ function harness(options: HarnessOptions): Harness {
     theme: identityTheme,
     board: () => options.board,
     drafts: () => options.drafts ?? new Map(),
-    stream: () => ({ blocks: [], active: false, updatedAt: undefined }),
+    stream: options.stream ?? (() => ({ blocks: [], active: false, updatedAt: undefined })),
     saveDraft: (id, text) => saved.push([id, text]),
     sendReply: (id, text) => {
       sent.push([id, text]);
@@ -115,6 +122,9 @@ function harness(options: HarnessOptions): Harness {
       sentForms.push([id, data]);
       return options.sendForm ? options.sendForm(id, data) : Promise.resolve({ ok: true } as const);
     },
+    cwd: process.cwd(),
+    composer: options.composer ?? DEFAULT_COMPOSER_SETTINGS,
+    status: options.status,
     done: result => results.push(result),
     initialThreadId: options.initialThreadId,
     initialFocus: options.initialFocus,
@@ -125,25 +135,73 @@ function harness(options: HarnessOptions): Harness {
   return { view: new BoardView(deps), host, results, saved, sent, sentForms, sizes, renders: () => renders };
 }
 
+function plain(line: string): string {
+  return line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+}
+
+function inner(lines: readonly string[]): string[] {
+  return lines.slice(1, -1);
+}
+
+function dividerColumn(lines: readonly string[]): number {
+  return plain(lines[1]!).indexOf("│", 1);
+}
+
+function rightText(lines: readonly string[]): string {
+  const divider = dividerColumn(lines);
+  return inner(lines)
+    .map(line => plain(line).slice(divider + 1, -1))
+    .join("\n");
+}
+
+function leftText(lines: readonly string[]): string {
+  const divider = dividerColumn(lines);
+  return inner(lines)
+    .map(line => plain(line).slice(1, divider))
+    .join("\n");
+}
+
+function tabToForm(view: BoardView): void {
+  for (let step = 0; step < 4 && view.focus !== "form"; step += 1) view.handleInput("\t");
+  expect(view.focus).toBe("form");
+}
+
 describe("board view", () => {
-  test("renders exactly the terminal height with the 40/60 split", () => {
+  test("renders exactly the terminal height with the fullscreen frame and 40/60 split", () => {
     const board = createBoard();
     open(board, "One", "first", 1_000);
     const h = harness({ board });
     const lines = h.view.render(120);
     expect(lines).toHaveLength(40);
-    expect(lines[0]![48]).toBe("│");
-    expect(lines[0]!.slice(49)).toContain("t1 · One");
-    expect(lines[0]).toContain("Threads · 1 open");
+    expect(lines[0]!.startsWith("╭")).toBe(true);
+    expect(lines[0]).toContain("viboard");
+    expect(lines.at(-1)!.startsWith("╰")).toBe(true);
+    const divider = dividerColumn(lines);
+    expect(divider).toBeGreaterThan(0);
+    expect(rightText(lines)).toContain("t1 · One");
+    expect(leftText(lines)).toContain("Threads · 1 open");
+    for (const line of inner(lines)) {
+      expect(line.startsWith("│")).toBe(true);
+      expect(line.endsWith("│")).toBe(true);
+      expect(visibleWidth(line)).toBe(120);
+    }
   });
 
-  test("column rules sit at the 40/60 boundaries", () => {
+  test("the left column splits the inner height 30/70", () => {
     const board = createBoard();
     open(board, "One", "first", 1_000);
     const lines = harness({ board }).view.render(120);
-    expect(lines[19]!.slice(0, 48)).toBe("─".repeat(48));
-    expect(lines[19]![48]).toBe("│");
-    expect(lines[27]!.slice(49, 120)).toBe("─".repeat(71));
+    const body = inner(lines);
+    const divider = dividerColumn(lines);
+    const rule = body.findIndex(line => /^─+$/.test(line.slice(1, divider).trim()));
+    expect(rule).toBeGreaterThan(0);
+    expect(rule / body.length).toBeGreaterThanOrEqual(0.25);
+    expect(rule / body.length).toBeLessThanOrEqual(0.35);
+    const rightRule = body.findIndex(line => {
+      const content = line.slice(divider + 1, -1);
+      return /^─+$/.test(content);
+    });
+    expect(rightRule).toBeGreaterThan(rule);
   });
 
   test("reports the conversation markdown body size and notifies only on change", () => {
@@ -152,15 +210,15 @@ describe("board view", () => {
     const h = harness({ board });
     expect(h.view.conversationSize).toBeUndefined();
     h.view.render(120);
-    expect(h.view.conversationSize).toEqual({ width: 68, height: 26 });
-    expect(h.sizes).toEqual([{ width: 68, height: 26 }]);
+    expect(h.view.conversationSize).toEqual({ width: 67, height: 25 });
+    expect(h.sizes).toEqual([{ width: 67, height: 25 }]);
     h.view.render(120);
     expect(h.sizes).toHaveLength(1);
     h.view.render(60);
-    expect(h.view.conversationSize).toEqual({ width: 32, height: 26 });
+    expect(h.view.conversationSize).toEqual({ width: 30, height: 25 });
     expect(h.sizes).toEqual([
-      { width: 68, height: 26 },
-      { width: 32, height: 26 },
+      { width: 67, height: 25 },
+      { width: 30, height: 25 },
     ]);
   });
 
@@ -177,7 +235,7 @@ describe("board view", () => {
       30,
     );
     const lines = harness({ board }).view.render(120);
-    const conversation = lines.map(line => line.slice(49)).join("\n");
+    const conversation = rightText(lines);
     expect(conversation).not.toContain("…");
     expect(conversation.match(/z/g)).toHaveLength(long.length);
     for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(120);
@@ -213,16 +271,18 @@ describe("board view", () => {
     expect(h.view.render(120).join("\n")).toContain("draft one");
   });
 
-  test("the selected thread's form renders inline in the input pane", () => {
+  test("the selected thread's form renders over the stream pane, not the input pane", () => {
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, FORM_HTML);
     const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
     const lines = h.view.render(120);
-    const input = lines.map(line => line.slice(49)).join("\n");
-    expect(h.view.focus).toBe("form");
-    expect(input).toContain("Which database?");
-    expect(input).toContain("SQLite");
-    expect(input).toContain("Postgres");
+    const full = lines.join("\n");
+    const input = rightText(lines);
+    expect(h.view.focus).toBe("input");
+    expect(full).toContain("Which database?");
+    expect(full).toContain("SQLite");
+    expect(full).toContain("Postgres");
+    expect(input).not.toContain("SQLite");
     expect(lines).toHaveLength(40);
   });
 
@@ -231,6 +291,7 @@ describe("board view", () => {
     const t1 = open(board, "One", "Which?", 10, FORM_HTML);
     const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
     h.view.render(120);
+    tabToForm(h.view);
     h.view.handleInput("\x1b[B");
     h.view.handleInput("\r");
     h.view.handleInput("\r");
@@ -241,7 +302,7 @@ describe("board view", () => {
     expect(h.view.focus).toBe("input");
     const after = h.view.render(120);
     expect(after).toHaveLength(40);
-    expect(after.map(line => line.slice(49)).join("\n")).not.toContain("SQLite");
+    expect(leftText(after)).not.toContain("SQLite");
   });
 
   test("escape leaves the inline form for the text input without closing the board", () => {
@@ -249,14 +310,14 @@ describe("board view", () => {
     const t1 = open(board, "One", "Which?", 10, FORM_HTML);
     const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
     h.view.render(120);
-    h.view.handleInput("\x1b[B");
+    tabToForm(h.view);
     h.view.handleInput(" ");
     h.view.handleInput("\x1b");
     expect(h.view.focus).toBe("input");
     expect(h.results).toHaveLength(0);
     h.view.handleInput("hi");
     h.view.handleInput("\r");
-    expect(h.sent).toEqual([[t1, "hi"]]);
+    expect(h.sent).toEqual([[t1, formatFormInput("hi")]]);
   });
 
   test("a failed inline submit keeps the form usable and shows the error", async () => {
@@ -275,6 +336,7 @@ describe("board view", () => {
       },
     });
     h.view.render(120);
+    tabToForm(h.view);
     h.view.handleInput("\x1b[B");
     h.view.handleInput("\r");
     h.view.handleInput("\r");
@@ -284,7 +346,7 @@ describe("board view", () => {
     expect(h.sentForms).toEqual([[t1, { db: "postgres" }]]);
     const failed = h.view.render(120);
     expect(failed.join("\n")).toContain("boom");
-    expect(failed.map(line => line.slice(49)).join("\n")).toContain("Postgres");
+    expect(failed.join("\n")).toContain("Postgres");
     h.view.handleInput("\r");
     await Promise.resolve();
     await Promise.resolve();
@@ -303,6 +365,129 @@ describe("board view", () => {
     h.view.handleInput("hi");
     h.view.handleInput("\r");
     expect(h.sent).toEqual([[t1, "hi"]]);
+  });
+
+  test("a form inside message text renders over the stream pane and not as markup", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", `Pick one:\n\n${FORM_HTML}`, 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
+    const lines = h.view.render(120);
+    const full = lines.join("\n");
+    expect(h.view.focus).toBe("input");
+    expect(full).toContain("Which database?");
+    expect(full).toContain("SQLite");
+    expect(full).toContain("Postgres");
+    expect(rightText(lines)).not.toContain("Postgres");
+    expect(full).not.toContain("<form>");
+    expect(leftText(lines)).toContain("[form]");
+  });
+
+  test("auto-open focuses the form when the operator was in threads", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "threads" });
+    const lines = h.view.render(120);
+    expect(h.view.focus).toBe("form");
+    expect(leftText(lines)).toContain("Stream · ask form");
+  });
+
+  test("thread switch hides the old form and paints the new active form", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
+    const t2 = open(board, "Two", "plain", 11);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "threads" });
+    expect(h.view.render(120).join("\n")).toContain("Which database?");
+    h.view.handleInput("\x1b");
+    h.view.handleInput("\x1b");
+    h.view.handleInput("\x1b[A");
+    const plain = h.view.render(120).join("\n");
+    expect(h.view.selectedThreadId).toBe(t2);
+    expect(plain).not.toContain("Which database?");
+    expect(plain).not.toContain("Stream · ask form");
+    h.view.handleInput("\x1b[<0;4;7M");
+    const back = h.view.render(120).join("\n");
+    expect(h.view.selectedThreadId).toBe(t1);
+    expect(back).toContain("Which database?");
+    expect(back).toContain("Stream · ask form");
+  });
+
+  test("answered forms are never painted", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
+    applyEvent(board, buildReplyEvent(t1, "answered", 20, { db: "sqlite" }));
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
+    const lines = h.view.render(120);
+    const full = lines.join("\n");
+    expect(h.view.focus).toBe("input");
+    expect(full).not.toContain("Which database?");
+    expect(full).not.toContain("Postgres");
+    expect(full).not.toContain("Stream · ask form");
+  });
+
+  test("typing while a form is active appends the form note and keeps the form", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
+    h.view.render(120);
+    h.view.handleInput("use sqlite instead");
+    h.view.handleInput("\r");
+    expect(h.sent).toEqual([[t1, formatFormInput("use sqlite instead")]]);
+    expect(h.view.render(120).join("\n")).toContain("Which database?");
+  });
+
+  test("ctrl-f cues the newest active-form thread", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "plain", 10);
+    const t2 = open(board, "Two", "Which?", 11, FORM_HTML);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "threads" });
+    h.view.render(120);
+    h.view.handleInput("\x06");
+    expect(h.view.selectedThreadId).toBe(t2);
+    expect(h.view.focus).toBe("form");
+  });
+
+  test("ctrl-f with no active forms shows a notice", () => {
+    const board = createBoard();
+    open(board, "One", "plain", 10);
+    const h = harness({ board, initialFocus: "threads" });
+    h.view.render(120);
+    h.view.handleInput("\x06");
+    expect(h.view.render(120).join("\n")).toContain("no active form in the open threads");
+  });
+
+  test("ctrl-r records and sends the review request", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "threads" });
+    h.view.render(120);
+    h.view.handleInput("\x12");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(h.sent).toEqual([[t1, REVIEW_REQUEST]]);
+  });
+
+  test("submitted replies enter the editor history", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", saveDelayMs: 0 });
+    h.view.render(120);
+    h.view.handleInput("hello");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    h.view.handleInput("\x1b[A");
+    expect(rightText(h.view.render(120))).toContain("hello");
+  });
+
+  test("clicking the framed footer action requests review", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "threads" });
+    h.view.render(120);
+    h.view.handleInput("\x1b[<0;4;40M");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(h.sent).toEqual([[t1, REVIEW_REQUEST]]);
+    h.view.handleInput("\x1b[<0;30;40M");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(h.sent).toHaveLength(1);
   });
 
   test("a created thread shows the operator turn and focuses the input for the first reply", () => {
@@ -335,6 +520,108 @@ describe("board view", () => {
     expect(h.view.focus).toBe("conversation");
     h.view.handleInput("\x1b[Z");
     expect(h.view.focus).toBe("threads");
+  });
+
+  test("tab cycles while input is empty and reaches the editor when it has text", () => {
+    const board = createBoard();
+    create(board, "Fresh", 10);
+    const h = harness({ board, initialFocus: "input" });
+    h.view.render(120);
+    h.view.handleInput("\t");
+    expect(h.view.focus).toBe("threads");
+    h.view.handleInput("\t");
+    h.view.handleInput("\t");
+    expect(h.view.focus).toBe("input");
+    h.view.handleInput("reply");
+    h.view.handleInput("\t");
+    expect(h.view.focus).toBe("input");
+    h.view.handleInput("\x1b[Z");
+    expect(h.view.focus).toBe("conversation");
+  });
+
+  test("input title shows vim mode and the frame shows model and context", () => {
+    const board = createBoard();
+    create(board, "Fresh", 10);
+    const h = harness({
+      board,
+      initialFocus: "input",
+      composer: { ...DEFAULT_COMPOSER_SETTINGS, vimMode: true, vimModeDisplay: "text" },
+      status: () => ({ model: "demo-model", contextPercent: 42 }),
+    });
+    const lines = h.view.render(120);
+    expect(rightText(lines)).toContain("Input · INSERT");
+    expect(lines[0]).toContain("demo-model · 42% ctx");
+    expect(rightText(lines)).not.toContain("demo-model");
+  });
+
+  test("orch plus Tab completes a magic keyword in the editor", async () => {
+    const board = createBoard();
+    create(board, "Fresh", 10);
+    const h = harness({ board, initialFocus: "input" });
+    h.view.render(120);
+    h.view.handleInput("orch");
+    h.view.handleInput("\t");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    h.view.render(120);
+    h.view.handleInput("\t");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(rightText(h.view.render(120))).toContain("orchestrate");
+  });
+
+  test("large paste renders a staged chip on the input pane", () => {
+    const board = createBoard();
+    create(board, "Fresh", 10);
+    const h = harness({ board, initialFocus: "input" });
+    h.view.render(120);
+    const paste = `\x1b[200~${Array.from({ length: 12 }, (_, index) => `line ${index}`).join("\n")}\x1b[201~`;
+    h.view.handleInput(paste);
+    const full = h.view.render(120).join("\n");
+    expect(full).toContain("staged:");
+    expect(full).toContain("12 lines");
+    expect(full).not.toContain("line 11");
+  });
+
+  test("a staged paste saves its expanded text as the draft", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const h = harness({ board, initialThreadId: id, initialFocus: "input", saveDelayMs: 0 });
+    h.view.render(120);
+    const paste = `\x1b[200~${Array.from({ length: 12 }, (_, index) => `line ${index}`).join("\n")}\x1b[201~`;
+    h.view.handleInput(paste);
+    expect(h.saved.at(-1)?.[0]).toBe(id);
+    expect(h.saved.at(-1)?.[1]).toContain("line 11");
+  });
+
+  test("stream pane renders the live rate and turn summary", () => {
+    const board = createBoard();
+    create(board, "Fresh", 10);
+    const h = harness({
+      board,
+      initialFocus: "input",
+      stream: () => ({
+        active: false,
+        updatedAt: 1,
+        blocks: [{ id: 1, kind: "text", text: "done" }],
+        rate: 42.5,
+        turn: "1.0s · 30 tok this turn",
+      }),
+    });
+    const full = h.view.render(120).join("\n");
+    expect(full).toContain("Stream · idle · 42.5 tok/s");
+    expect(full).toContain("1.0s · 30 tok this turn");
+  });
+
+  test("input pane has no editor border", () => {
+    const board = createBoard();
+    create(board, "Fresh", 10);
+    const h = harness({ board, initialFocus: "input" });
+    const input = rightText(h.view.render(120));
+    expect(input).toContain("Input");
+    for (const line of input.split("\n")) {
+      expect(line.trimStart().startsWith("╭")).toBe(false);
+      expect(line.trimStart().startsWith("│")).toBe(false);
+      expect(line.trimStart().startsWith("╰")).toBe(false);
+    }
   });
 
   test("escape closes from a pane, returns focus from the input", () => {
@@ -371,10 +658,10 @@ describe("board view", () => {
     for (let index = 0; index < 40; index++) post(board, id, `line ${index}`, 11 + index);
     const h = harness({ board });
     const before = h.view.render(120);
-    const conversationBefore = before.map(line => line.slice(49)).join("\n");
+    const conversationBefore = rightText(before);
     h.view.handleInput("\x1b[<64;81;6M");
     const after = h.view.render(120);
-    expect(after.map(line => line.slice(49)).join("\n")).not.toBe(conversationBefore);
+    expect(rightText(after)).not.toBe(conversationBefore);
   });
 
   test("markdown renders, labels stay human, and answers replace raw JSON", () => {

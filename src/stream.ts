@@ -1,3 +1,5 @@
+import { TokenRateMeter } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
+
 export const MAX_STREAM_BLOCKS = 24;
 export const MAX_STREAM_BLOCK_CHARS = 8_000;
 export const MAX_STREAM_CHARS = 24_000;
@@ -14,6 +16,10 @@ export interface StreamSnapshot {
   blocks: readonly StreamBlock[];
   active: boolean;
   updatedAt: number | undefined;
+  /** Last live tok/s reading; undefined until the meter has enough evidence. */
+  rate?: number;
+  /** Finished turn line, cleared when the next turn begins. */
+  turn?: string;
 }
 
 const ELLIPSIS = "…";
@@ -25,15 +31,38 @@ function clipTail(text: string): string {
 }
 
 export class StreamFeed {
+  readonly #meter: TokenRateMeter;
+  #turn: string | undefined;
   #blocks: StreamBlock[] = [];
   #nextId = 1;
   #active = false;
   #updatedAt: number | undefined;
 
-  begin(at: number): void {
+  // shortcut: approximate live count (4 chars/token); the turn summary uses provider usage.
+  constructor(countTokens: (text: string) => number = text => Math.ceil(text.length / 4)) {
+    this.#meter = new TokenRateMeter(countTokens);
+  }
+
+  generationBegin(at: number = Date.now()): void {
+    this.#meter.begin(at);
+  }
+
+  generationDelta(text: string, at: number = Date.now()): boolean {
+    if (text === "") return false;
+    this.#meter.push(text, at);
+    return true;
+  }
+
+  generationEnd(at: number = Date.now(), outputTokens?: number): void {
+    this.#meter.end(outputTokens, at);
+  }
+
+  begin(at: number = Date.now()): void {
     this.#blocks = [];
     this.#active = true;
     this.#updatedAt = at;
+    this.generationBegin(at);
+    this.#turn = undefined;
   }
 
   startBlock(kind: StreamKind): boolean {
@@ -43,11 +72,12 @@ export class StreamFeed {
     return true;
   }
 
-  delta(kind: StreamKind, text: string): boolean {
+  delta(kind: StreamKind, text: string, at: number = Date.now()): boolean {
     if (text === "") return false;
     const trailing = this.#blocks.at(-1);
     if (trailing && trailing.kind === kind) trailing.text = clipTail(trailing.text + text);
     else this.#blocks.push({ id: this.#nextId++, kind, text: clipTail(text) });
+    this.generationDelta(text, at);
     this.#trim();
     return true;
   }
@@ -66,22 +96,31 @@ export class StreamFeed {
     return true;
   }
 
-  end(at: number): void {
+  end(at: number = Date.now(), outputTokens?: number): void {
     this.#active = false;
     this.#updatedAt = at;
+    this.generationEnd(at, outputTokens);
+  }
+
+  setTurnSummary(text: string): void {
+    this.#turn = text;
   }
 
   clear(): void {
     this.#blocks = [];
     this.#active = false;
     this.#updatedAt = undefined;
+    this.#meter.reset();
+    this.#turn = undefined;
   }
 
-  snapshot(): StreamSnapshot {
+  snapshot(now: number = Date.now()): StreamSnapshot {
     return {
       blocks: this.#blocks.map(block => ({ ...block })),
       active: this.#active,
       updatedAt: this.#updatedAt,
+      rate: this.#meter.rate(now) ?? undefined,
+      turn: this.#turn,
     };
   }
 

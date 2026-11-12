@@ -5,6 +5,7 @@ import {
   MAX_HTML,
   MAX_MESSAGE,
   MAX_TITLE,
+  activeFormMessage,
   applyEvent,
   buildCloseEvent,
   buildCreateEvent,
@@ -15,16 +16,19 @@ import {
   createBoard,
   formatCloseResult,
   formatFormAnswer,
+  formatFormInput,
   formatList,
   formatOpenResult,
   formatPostResult,
   formatReadThread,
   formatReplyMessage,
   formatWidgetLines,
+  formHtml,
   hasForm,
   lastAuthor,
   lastMessage,
   latestFormMessage,
+  messageText,
   normalizeHtml,
   normalizeMessage,
   normalizeTitle,
@@ -34,6 +38,7 @@ import {
   parseEvent,
   rebuildBoard,
   rebuildDrafts,
+  REVIEW_REQUEST,
   sanitizeFormData,
   sanitizeText,
   type BoardState,
@@ -146,6 +151,53 @@ describe("events", () => {
     expect(latestFormMessage(thread)!.at).toBe(20);
     applyEvent(state, buildPostEvent("t1", "third", "<form><input name=b></form>", 40));
     expect(latestFormMessage(thread)!.at).toBe(40);
+  });
+
+  test("text-embedded forms are discovered and stripped", () => {
+    const state = createBoard();
+    const html = '<form><p>Pick</p><label><input type="radio" name="db" value="sqlite"> SQLite</label></form>';
+    open(state, "One", `Please pick:\n\n${html}`, 10);
+    const thread = state.threads.get("t1")!;
+    expect(latestFormMessage(thread)!.at).toBe(10);
+    expect(activeFormMessage(thread)!.at).toBe(10);
+    expect(formHtml(thread.messages[0]!)).toBe(html);
+    expect(messageText(thread.messages[0]!)).toBe("Please pick:");
+    expect(formatReadThread(thread)).toBe('Thread t1 "One" (open, 1 message):\n[1] director: Please pick: [form]');
+    applyEvent(state, buildPostEvent("t1", html, undefined, 20));
+    expect(messageText(lastMessage(thread))).toBe("");
+    expect(formatReadThread(thread)).toContain("[2] director: [form]");
+    expect(formatList(state)).toContain('last: director · "[form]"');
+    expect(formatWidgetLines(state)).toContain(" t1 * [form] One");
+  });
+
+  test("a form answer deactivates the form", () => {
+    const state = createBoard();
+    const html = '<form><input type="radio" name="db" value="sqlite"></form>';
+    open(state, "One", "Which?", 10, html);
+    const thread = state.threads.get("t1")!;
+    applyEvent(state, buildReplyEvent("t1", "answered", 20, { db: "sqlite" }));
+    expect(latestFormMessage(thread)!.at).toBe(10);
+    expect(activeFormMessage(thread)).toBeUndefined();
+    applyEvent(state, buildPostEvent("t1", "replacement", html, 30));
+    expect(activeFormMessage(thread)!.at).toBe(30);
+    applyEvent(state, buildReplyEvent("t1", "comment", 40));
+    expect(activeFormMessage(thread)!.at).toBe(30);
+  });
+
+  test("invalid embedded forms stay visible as text", () => {
+    const state = createBoard();
+    open(state, "One", "Before <form><input></form> after", 10);
+    const message = state.threads.get("t1")!.messages[0]!;
+    expect(formHtml(message)).toBeUndefined();
+    expect(messageText(message)).toBe("Before <form><input></form> after");
+  });
+
+  test("form input helper and review request are exact enough", () => {
+    const body = formatFormInput("use sqlite");
+    expect(body).toContain("use sqlite");
+    expect(body).toContain("update the form");
+    expect(body).toContain("`viboard` `post`");
+    expect(REVIEW_REQUEST).toContain("close it if you agree it can be closed");
   });
 
   test("replay of open, post, reply, close reconstructs state", () => {

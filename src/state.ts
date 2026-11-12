@@ -269,13 +269,59 @@ export function lastAuthor(thread: Thread): Author {
   return lastMessage(thread).author;
 }
 
+const FORM_BLOCK = /<form\b[\s\S]*?<\/form>/i;
+const FORM_BLOCKS = /<form\b[\s\S]*?<\/form>/gi;
+
+/** A director message's form: its `html` field, else the first named <form> block in its text. */
+export function formHtml(message: Message): string | undefined {
+  if (message.author !== "director") return undefined;
+  if (message.html) return message.html;
+  const match = message.text.match(FORM_BLOCK);
+  if (!match) return undefined;
+  const html = match[0];
+  if (html.length > MAX_HTML || !/\bname\s*=/i.test(html)) return undefined;
+  return html;
+}
+
+/** The message body with any embedded form markup removed; empty when the form was the whole message. */
+export function messageText(message: Message): string {
+  if (message.author !== "director") return message.text;
+  if (!formHtml(message)) return message.text;
+  return message.text.replace(FORM_BLOCKS, "").trim();
+}
+
 export function latestFormMessage(thread: Thread): Message | undefined {
   for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
-    const message = thread.messages[i];
-    if (message.author === "director" && message.html) return message;
+    const message = thread.messages[i]!;
+    if (message.author === "director" && formHtml(message)) return message;
   }
   return undefined;
 }
+
+/** Latest director form that has no operator form answer after it. */
+export function activeFormMessage(thread: Thread): Message | undefined {
+  for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
+    const message = thread.messages[i]!;
+    if (message.author !== "director" || !formHtml(message)) continue;
+    for (let j = i + 1; j < thread.messages.length; j += 1) {
+      const later = thread.messages[j]!;
+      if (later.author === "operator" && later.data && Object.keys(later.data).length > 0) return undefined;
+    }
+    return message;
+  }
+  return undefined;
+}
+
+export const FORM_INPUT_NOTE =
+  "The operator typed this while the ask form is still open. Consider it; if it changes any asked question or option, update the form with `viboard` `post` and `html`; otherwise treat it as the reply.";
+
+/** A normal Input-pane reply with the form-open instruction appended. */
+export function formatFormInput(text: string): string {
+  return `${text}\n\n${FORM_INPUT_NOTE}`;
+}
+
+export const REVIEW_REQUEST =
+  "Please review this thread and close it if you agree it can be closed. If something is still open, post the remaining question and keep it open.";
 
 export function hasForm(thread: Thread): boolean {
   return latestFormMessage(thread) !== undefined;
@@ -286,7 +332,8 @@ export function formatWidgetLines(state: BoardState): string[] | undefined {
   if (threads.length === 0) return undefined;
   const lines = [`viboard · ${threads.length} thread${threads.length === 1 ? "" : "s"} · /viboard to open`];
   for (const thread of threads.slice(0, MAX_WIDGET_THREADS)) {
-    lines.push(` ${thread.id}${lastAuthor(thread) === "director" ? " *" : "  "} ${thread.title}`);
+    const form = latestFormMessage(thread) ? "[form] " : "";
+    lines.push(` ${thread.id}${lastAuthor(thread) === "director" ? " *" : "  "} ${form}${thread.title}`);
   }
   if (threads.length > MAX_WIDGET_THREADS) lines.push(` +${threads.length - MAX_WIDGET_THREADS} more · /viboard`);
   return lines;
@@ -302,7 +349,8 @@ export function formatList(state: BoardState): string {
   const lines = [`Open viboard threads (${threads.length}):`];
   for (const thread of threads) {
     const count = thread.messages.length;
-    const snippet = shorten(lastMessage(thread).text.replace(/\s+/g, " ").trim(), 160);
+    const body = messageText(lastMessage(thread)).replace(/\s+/g, " ").trim();
+    const snippet = shorten(body || "[form]", 160);
     lines.push(`- ${thread.id} "${thread.title}" · ${count} message${count === 1 ? "" : "s"} · last: ${lastAuthor(thread)} · "${snippet}"`);
   }
   return lines.join("\n");
@@ -312,7 +360,8 @@ export function formatReadThread(thread: Thread): string {
   const count = thread.messages.length;
   const lines = [`Thread ${thread.id} "${thread.title}" (${thread.status}, ${count} message${count === 1 ? "" : "s"}):`];
   thread.messages.forEach((message, index) => {
-    lines.push(`[${index + 1}] ${message.author}: ${message.text}${message.html ? " [form]" : ""}`);
+    const body = messageText(message);
+    lines.push(`[${index + 1}] ${message.author}:${body ? ` ${body}` : ""}${formHtml(message) ? " [form]" : ""}`);
   });
   return lines.join("\n");
 }

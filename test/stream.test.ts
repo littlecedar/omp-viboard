@@ -111,6 +111,23 @@ describe("stream feed", () => {
     expect(cleared.updatedAt).toBeUndefined();
   });
 
+  test("rate meter emits only after enough evidence and resets", () => {
+    const feed = new StreamFeed(text => text.length);
+    feed.begin(0);
+    feed.delta("text", "x".repeat(400), 5_000);
+    expect(feed.snapshot(6_000).rate).toBeGreaterThan(0);
+    feed.clear();
+    expect(feed.snapshot(6_000).rate).toBeUndefined();
+  });
+
+  test("turn summary survives snapshots and clears on begin", () => {
+    const feed = new StreamFeed();
+    feed.setTurnSummary("1.0s · 30 tok this turn");
+    expect(feed.snapshot().turn).toBe("1.0s · 30 tok this turn");
+    feed.begin(10);
+    expect(feed.snapshot(10).turn).toBeUndefined();
+  });
+
   test("end stops the feed without clearing blocks", () => {
     const feed = new StreamFeed();
     feed.begin(5);

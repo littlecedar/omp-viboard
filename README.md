@@ -28,20 +28,22 @@ Enter vibe mode (`/vibe`, or `/vibe <prompt>`). The director calls the `viboard`
 - `list` and `read` reorient after compaction.
 - `close` ends a resolved thread.
 
-`/viboard [topic]` enters vibe mode when needed and opens the fullscreen board. With a topic it starts a new thread titled `[topic]`, records that turn as the thread's first operator message, and opens the board on it with the cursor in the input pane; without a topic it reopens the board where you left off, prompting for a topic only while no thread is open. The pane above the editor lists open threads; `*` marks the thread whose last message is the director's. Board panes:
+`/viboard [topic]` enters vibe mode when needed and opens the fullscreen board. With a topic it starts a new thread titled `[topic]`, records that turn as the thread's first operator message, and opens the board on it with the cursor in the input pane; without a topic it reopens the board where you left off, prompting for a topic only while no thread is open. The Threads pane lists open threads; `*` marks the thread whose last message is the director's. Board panes:
 
 | Pane | Shows |
 | --- | --- |
 | Threads (top left) | open threads, one card each; the selected card is marked `▸` |
-| Stream (bottom left) | the agent's live answer and thinking |
+| Stream (bottom left) | the agent's live answer, thinking, turn summary, and active ask form |
 | Conversation (top right) | the selected thread as markdown, labelled `Agent` / `You` |
-| Input (bottom right) | your reply, or the selected thread's latest form; drafts are saved in the session |
+| Input (bottom right) | your reply, using omp's composer editor; drafts are saved in the session |
 
-The split is 40/60: threads and stream on the left, conversation and input on the right. `open` and `post` results report the conversation's character width and visible rows; keep tables and code inside that width, and prefer lists when a table would be wider.
+A fullscreen frame surrounds the board. The top border shows the selected thread, open count, streaming/ask-form pip, model, and context; the bottom border shows key hints and the clickable `[ctrl-r review & close]` action. The left column splits 30% threads / 70% stream; the right column holds conversation and input. `open` and `post` results report the conversation's character width and visible rows; keep tables and code inside that width, and prefer lists when a table would be wider.
 
 | Key | Action |
 | --- | --- |
-| Tab / Shift+Tab | Move focus between threads, conversation, input, and the thread's form |
+| Tab / Shift+Tab | Move focus between threads, conversation, input, and active form; with text in Input, Tab reaches the composer's completion |
+| Ctrl-F | Focus selected thread's active ask form, or newest open thread with one |
+| Ctrl-R | Ask director to review selected thread and close it if settled |
 | Up/Down (also `k`/`j`) | Select a card, or scroll the conversation; move between form fields |
 | PgUp/PgDn | Page the conversation from any focus except the input |
 | Home/End | Jump to the start or end of the conversation |
@@ -52,20 +54,28 @@ The board stays mounted while replies and the director stream update in place; o
 
 Replies are delivered as user messages (`aside`: at the next step boundary while the director works, or a new turn when idle).
 
+Input uses omp's composer editing: undo/redo, kill ring, multiline editing, large-paste chips, history, spelling, Vim mode, `@file`/path completion, magic-keyword completion, and magic-keyword highlighting. There is no editor border; the pane title shows the Vim mode and staged attachments sit on the pane frame. Slash commands, `/skill:` mentions, `^` model mentions, and queue shorthand are intentionally absent. Composer settings are read once when the board opens; changes apply on the next open.
+
+The Stream pane title shows the live `tok/s` reading, and its body ends with the turn summary (`12.4s · 19K tok · $0.02 this turn`). The summary clears when the next turn starts. An active ask form paints over the Stream pane and replaces its title with `Stream · ask form`.
+
 No board key is a tmux `C-b` or byobu `C-a` prefix chord, so Tab, arrows, PgUp/PgDn and Esc reach ViBoard directly. Wheel support needs `set -g mouse on`; the keyboard covers every pane without it.
 
 ## Forms
 
-A director message may carry one `<form>`, using the same grammar as the `ask` tool: named radio/checkbox groups, `<select>`, text inputs, and `<textarea>`; `checked`/`selected`/`value` preselect; no buttons, scripts, or styles. Radio and checkbox groups get a free-text "Other" row automatically.
+A director message may carry one `<form>`, using the same grammar as the `ask` tool: named radio/checkbox groups, `<select>`, text inputs, and `<textarea>`; `checked`/`selected`/`value` preselect; no buttons, scripts, or styles. Radio and checkbox groups get a free-text "Other" row automatically. A form may also arrive inside the message text; the first named `<form>…</form>` is extracted and the surrounding text stays readable.
 
-The selected thread's latest director form renders directly in the input pane, replacing the editor. Tab to the pane, fill the form with the usual form keys (Space toggles or opens a dropdown, arrows move between fields), and confirm on its Submit row. The submitted data is delivered as `User answers:` JSON and shown as key/value rows in the conversation; the board stays mounted. Esc leaves the form for the ordinary input pane. Threads without a form keep the text editor, and a text reply can still be posted there.
+The selected thread's latest active director form opens automatically over the Stream pane, never in the Input pane. Switching threads hides the previous thread's form and paints the newly selected thread's active form. Answered forms are never painted again. A form is active until an operator message with form answers follows it. Tab reaches the form from the panes, or press Ctrl-F; fill it with the usual form keys (Space toggles or opens a dropdown, arrows move between fields), and confirm on its Submit row. The submitted data is delivered as `User answers:` JSON and shown as key/value rows in the conversation; the board stays mounted. Esc leaves the form and returns to Input.
+
+Typing and submitting in Input while a form is active sends a normal reply with a note asking the director to revise the form when the input changes a question; the form stays open until answered or replaced. A form-only `open` or `post` may carry empty text when the form itself is the question.
 
 ## Limits
 
 - Top-level TUI only. Subagents cannot open threads; the director relays their questions.
 - Title ≤120 characters, message ≤20000 characters, form ≤20000 characters.
-- Only the latest director form in a thread is rendered; older forms are not selectable. Post a new form to make it current.
-- No operator-side close and no timeout: the director closes resolved threads.
+- Only the latest active director form in a thread is rendered; older or answered forms are not painted. Post a new form to make it current.
+- The operator can request a review; closing stays the director's decision. No timeout.
+- Tall forms use their own pagination and are clipped in the 70% Stream pane; keep forms short.
+- Large-paste chips are live-only across thread switches: the draft keeps the expanded text. Images, predictions, and prompt execution are out of scope.
 - The pane shows at most four threads plus `+N more`; the board lists every open thread.
 - Threads and reply drafts persist in the session branch through resume and branch switches.
 
