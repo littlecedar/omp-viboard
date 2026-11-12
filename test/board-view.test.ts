@@ -20,7 +20,8 @@ import {
   REVIEW_REQUEST,
   type BoardState,
 } from "../src/state";
-import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings, type ComposerStatus } from "../src/composer";
+import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "../src/composer";
+import type { BoardStatusFacts, StatusSettings } from "../src/status";
 import type { StreamSnapshot } from "../src/stream";
 
 const identityMarkdown: MarkdownTheme = {
@@ -40,8 +41,39 @@ const identityMarkdown: MarkdownTheme = {
   underline: text => text,
 };
 
-// Only fg is exercised; the fake theme keeps rendered rows free of ANSI.
-const identityTheme = { fg: (_color: string, text: string) => text } as unknown as Theme;
+// Only fg, symbol, and icon are exercised; the fake theme keeps rendered rows free of ANSI.
+const GLYPHS: Record<string, string> = {
+  "boxRound.topLeft": "╭",
+  "boxRound.topRight": "╮",
+  "boxRound.bottomLeft": "╰",
+  "boxRound.bottomRight": "╯",
+  "boxRound.horizontal": "─",
+  "boxRound.vertical": "│",
+  "boxSharp.teeDown": "┬",
+  "boxSharp.teeUp": "┴",
+  "boxSharp.teeLeft": "┤",
+  "boxSharp.teeRight": "├",
+};
+const ICONS = {
+  model: "⬢",
+  folder: "📁",
+  branch: "⑂",
+  context: "◫",
+  tokens: "🪙",
+  throughput: "⚡",
+  cost: "💲",
+  time: "⏱",
+  input: "⤵",
+  output: "⤴",
+  cache: "cache",
+  git: "git",
+  session: "🆔",
+};
+const identityTheme = {
+  fg: (_color: string, text: string) => text,
+  symbol: (key: string) => GLYPHS[key] ?? "",
+  icon: ICONS,
+} as unknown as Theme;
 // HtmlFormDialog draws with pi-tui's global theme; the board supplies only its own panes.
 ensureThemeSync();
 
@@ -80,7 +112,10 @@ interface HarnessOptions {
   sendForm?: (id: string, data: Record<string, unknown>) => Promise<{ ok: true } | { ok: false; error: string }>;
   stream?: () => StreamSnapshot;
   composer?: ComposerSettings;
-  status?: () => ComposerStatus;
+  status?: () => BoardStatusFacts;
+  statusSettings?: StatusSettings;
+  cwd?: string;
+  theme?: Theme;
 }
 
 interface Harness {
@@ -109,7 +144,7 @@ function harness(options: HarnessOptions): Harness {
   };
   const deps: BoardViewDeps = {
     host,
-    theme: identityTheme,
+    theme: options.theme ?? identityTheme,
     board: () => options.board,
     drafts: () => options.drafts ?? new Map(),
     stream: options.stream ?? (() => ({ blocks: [], active: false, updatedAt: undefined })),
@@ -122,9 +157,10 @@ function harness(options: HarnessOptions): Harness {
       sentForms.push([id, data]);
       return options.sendForm ? options.sendForm(id, data) : Promise.resolve({ ok: true } as const);
     },
-    cwd: process.cwd(),
+    cwd: options.cwd ?? "/tmp/viboard",
     composer: options.composer ?? DEFAULT_COMPOSER_SETTINGS,
     status: options.status,
+    statusSettings: options.statusSettings,
     done: result => results.push(result),
     initialThreadId: options.initialThreadId,
     initialFocus: options.initialFocus,
@@ -144,7 +180,9 @@ function inner(lines: readonly string[]): string[] {
 }
 
 function dividerColumn(lines: readonly string[]): number {
-  return plain(lines[1]!).indexOf("│", 1);
+  const text = plain(lines[1]!);
+  const unicode = text.indexOf("│", 1);
+  return unicode >= 0 ? unicode : text.indexOf("|", 1);
 }
 
 function rightText(lines: readonly string[]): string {
@@ -175,7 +213,9 @@ describe("board view", () => {
     expect(lines).toHaveLength(40);
     expect(lines[0]!.startsWith("╭")).toBe(true);
     expect(lines[0]).toContain("viboard");
+    expect(lines[0]).toContain("┬");
     expect(lines.at(-1)!.startsWith("╰")).toBe(true);
+    expect(lines.at(-1)).toContain("┴");
     const divider = dividerColumn(lines);
     expect(divider).toBeGreaterThan(0);
     expect(rightText(lines)).toContain("t1 · One");
@@ -193,15 +233,34 @@ describe("board view", () => {
     const lines = harness({ board }).view.render(120);
     const body = inner(lines);
     const divider = dividerColumn(lines);
-    const rule = body.findIndex(line => /^─+$/.test(line.slice(1, divider).trim()));
-    expect(rule).toBeGreaterThan(0);
-    expect(rule / body.length).toBeGreaterThanOrEqual(0.25);
-    expect(rule / body.length).toBeLessThanOrEqual(0.35);
-    const rightRule = body.findIndex(line => {
-      const content = line.slice(divider + 1, -1);
-      return /^─+$/.test(content);
-    });
-    expect(rightRule).toBeGreaterThan(rule);
+    const streamRow = body.findIndex(line => plain(line).slice(1, divider).includes("○ idle"));
+    expect(streamRow).toBeGreaterThan(0);
+    expect(streamRow / body.length).toBeGreaterThanOrEqual(0.25);
+    expect(streamRow / body.length).toBeLessThanOrEqual(0.35);
+    const inputRow = body.findIndex(line => plain(line).slice(divider + 1, -1).includes("/tmp/viboard"));
+    expect(inputRow).toBeGreaterThan(streamRow);
+    expect(plain(body[streamRow]!)).toContain("┤");
+    expect(plain(body[inputRow]!)).toContain("├");
+  });
+
+  test("ascii symbol preset patches plain junctions", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const ascii = {
+      fg: (_color: string, text: string) => text,
+      symbol: (key: string) => (key.includes("horizontal") ? "-" : key.includes("vertical") ? "|" : "+"),
+      icon: ICONS,
+    } as unknown as Theme;
+    const lines = harness({ board, theme: ascii }).view.render(120);
+    const body = inner(lines);
+    const divider = dividerColumn(lines);
+    const streamRow = body.findIndex(line => plain(line).slice(1, divider).includes("○ idle"));
+    const inputRow = body.findIndex(line => plain(line).slice(divider + 1, -1).includes("/tmp/viboard"));
+    expect(lines[0]).toContain("+");
+    expect(lines.at(-1)).toContain("+");
+    expect(plain(body[streamRow]!)[divider]).toBe("+");
+    expect(plain(body[inputRow]!)[divider]).toBe("+");
+    expect(lines.join("\n")).not.toMatch(/[┬┴├┤]/);
   });
 
   test("reports the conversation markdown body size and notifies only on change", () => {
@@ -539,19 +598,27 @@ describe("board view", () => {
     expect(h.view.focus).toBe("conversation");
   });
 
-  test("input title shows vim mode and the frame shows model and context", () => {
+  test("input title shows vim mode and the stream strip shows model and context", () => {
     const board = createBoard();
     create(board, "Fresh", 10);
     const h = harness({
       board,
       initialFocus: "input",
       composer: { ...DEFAULT_COMPOSER_SETTINGS, vimMode: true, vimModeDisplay: "text" },
-      status: () => ({ model: "demo-model", contextPercent: 42 }),
+      status: () => ({
+        cwd: "/tmp/viboard",
+        model: "demo-model",
+        contextPercent: 42,
+        contextWindow: 200_000,
+        contextTokens: 84_000,
+      }),
     });
     const lines = h.view.render(120);
     expect(rightText(lines)).toContain("Input · INSERT");
-    expect(lines[0]).toContain("demo-model · 42% ctx");
+    expect(leftText(lines)).toContain("demo-model");
+    expect(leftText(lines)).toContain("42.0%/200K");
     expect(rightText(lines)).not.toContain("demo-model");
+    expect(lines[0]).not.toContain("demo-model");
   });
 
   test("orch plus Tab completes a magic keyword in the editor", async () => {
@@ -607,7 +674,9 @@ describe("board view", () => {
       }),
     });
     const full = h.view.render(120).join("\n");
-    expect(full).toContain("Stream · idle · 42.5 tok/s");
+    expect(full).toContain("Stream · 42.5 tok/s");
+    expect(full).not.toContain("⚡ 42.5 tok/s");
+    expect(full).not.toContain("Stream · idle");
     expect(full).toContain("1.0s · 30 tok this turn");
   });
 

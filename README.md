@@ -37,7 +37,7 @@ Enter vibe mode (`/vibe`, or `/vibe <prompt>`). The director calls the `viboard`
 | Conversation (top right) | the selected thread as markdown, labelled `Agent` / `You` |
 | Input (bottom right) | your reply, using omp's composer editor; drafts are saved in the session |
 
-A fullscreen frame surrounds the board. The top border shows the selected thread, open count, streaming/ask-form pip, model, and context; the bottom border shows key hints and the clickable `[ctrl-r review & close]` action. The left column splits 30% threads / 70% stream; the right column holds conversation and input. `open` and `post` results report the conversation's character width and visible rows; keep tables and code inside that width, and prefer lists when a table would be wider.
+A fullscreen frame surrounds the board. The top border shows `viboard · N open`; a one-row status strip above Stream shows the run state, model, and context, and a strip above Input shows the working directory, git branch with dirty counts, and session cost. Both strips use the theme's status-line colors and the symbol preset's box glyphs, and the frame joins the column divider with T-junctions. The bottom border shows key hints and the clickable `[ctrl-r review & close]` action. The left column splits 30% threads / 70% stream; the right column holds conversation and input. `open` and `post` results report the conversation's character width and visible rows; keep tables and code inside that width, and prefer lists when a table would be wider.
 
 | Key | Action |
 | --- | --- |
@@ -56,7 +56,7 @@ Replies are delivered as user messages (`aside`: at the next step boundary while
 
 Input uses omp's composer editing: undo/redo, kill ring, multiline editing, large-paste chips, history, spelling, Vim mode, `@file`/path completion, magic-keyword completion, and magic-keyword highlighting. There is no editor border; the pane title shows the Vim mode and staged attachments sit on the pane frame. Slash commands, `/skill:` mentions, `^` model mentions, and queue shorthand are intentionally absent. Composer settings are read once when the board opens; changes apply on the next open.
 
-The Stream pane title shows the live `tok/s` reading, and its body ends with the turn summary (`12.4s · 19K tok · $0.02 this turn`). The summary clears when the next turn starts. An active ask form paints over the Stream pane and replaces its title with `Stream · ask form`.
+The Stream pane title carries the live `tok/s` reading (`Stream · 42.5 tok/s`, or `Stream` before a rate exists). Its body ends with the turn summary (`12.4s · 19K tok · $0.02 this turn`); the summary clears when the next turn starts. An active ask form paints over the Stream pane and replaces its title with `Stream · ask form`.
 
 No board key is a tmux `C-b` or byobu `C-a` prefix chord, so Tab, arrows, PgUp/PgDn and Esc reach ViBoard directly. Wheel support needs `set -g mouse on`; the keyboard covers every pane without it.
 
@@ -90,6 +90,8 @@ Three knobs live in the plugin runtime config and are editable in `/settings` �
 | `mouse` | on | Wheel and click in the board; off keeps the terminal's native text selection |
 
 From the shell: `omp plugin config set omp-viboard promptNudgeGap 2`, `omp plugin config get omp-viboard mouse`. New values apply on the next board open; `promptNudgeGap` applies on the next turn.
+
+Indicators enabled in omp's status-line settings that the board can source — token totals, cache reads/writes, active time, and the session name — are appended to the matching strip; unsupported indicators are skipped.
 
 ## Development
 

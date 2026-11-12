@@ -19,6 +19,7 @@ import {
   matchesKey,
   replaceTabs,
   routeSgrMouseInput,
+  sliceWithWidth,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
@@ -43,12 +44,22 @@ import {
   type Message,
   type Thread,
 } from "./state";
-import { composerAutocomplete, DEFAULT_COMPOSER_SETTINGS, type ComposerSettings, type ComposerStatus } from "./composer";
+import { composerAutocomplete, DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "./composer";
+import {
+  DEFAULT_STATUS_SETTINGS,
+  inputStatusText,
+  statusStripLine,
+  streamStatusText,
+  type BoardStatusFacts,
+  type StatusSettings,
+  type StyleFn,
+} from "./status";
 import type { StreamSnapshot } from "./stream";
+
+export type { StyleFn };
 
 export type PaneFocus = "threads" | "conversation" | "input" | "form";
 export type BoardViewResult = { kind: "close" };
-export type StyleFn = (color: "accent" | "muted" | "dim" | "border" | "error" | "warning", text: string) => string;
 
 const REVIEW_ACTION = "[ctrl-r review & close]";
 
@@ -68,7 +79,8 @@ export interface BoardViewDeps {
   sendForm(threadId: string, data: Record<string, unknown>): Promise<{ ok: true } | { ok: false; error: string }>;
   cwd: string;
   composer?: ComposerSettings;
-  status?: () => ComposerStatus;
+  status?: () => BoardStatusFacts;
+  statusSettings?: StatusSettings;
   done(result: BoardViewResult): void;
   initialThreadId?: string;
   initialFocus?: PaneFocus;
@@ -84,6 +96,14 @@ function pad2(value: number): string {
 
 function collapse(text: string): string {
   return text.replace(/\s+/g, " ").trim();
+}
+
+function replaceCell(line: string, col: number, text: string): string {
+  const width = visibleWidth(line);
+  if (col <= 0 || col >= width) return line;
+  const before = truncateToWidth(line, col, null);
+  const rest = sliceWithWidth(line, col + 1, width - col - 1, true).text;
+  return `${before}${text}${rest}`;
 }
 
 function formatValue(value: unknown): string {
@@ -269,6 +289,28 @@ class Pane implements Component, HeightConstrainedComponent, MouseRoutable {
   }
 }
 
+/** One-row labelled rule above a pane. */
+class StatusStrip implements Component {
+  constructor(private readonly line: (width: number) => string) {}
+
+  render(width: number): readonly string[] {
+    return [this.line(Math.max(1, width))];
+  }
+}
+
+interface FrameGlyphs {
+  topLeft: string;
+  topRight: string;
+  bottomLeft: string;
+  bottomRight: string;
+  horizontal: string;
+  vertical: string;
+  teeDown: string;
+  teeUp: string;
+  teeLeft: string;
+  teeRight: string;
+}
+
 /** One-cell border around the fullscreen board; the border rows carry status and footer. */
 class BoardFrame implements Component, HeightConstrainedComponent, MouseRoutable {
   #height = 1;
@@ -282,6 +324,7 @@ class BoardFrame implements Component, HeightConstrainedComponent, MouseRoutable
       },
     private readonly top: (width: number) => string,
     private readonly bottom: (width: number) => string,
+    private readonly glyphs: FrameGlyphs,
     private readonly style: StyleFn,
   ) {}
 
@@ -294,19 +337,28 @@ class BoardFrame implements Component, HeightConstrainedComponent, MouseRoutable
   render(width: number): readonly string[] {
     const total = Math.max(3, width);
     const inner = total - 2;
-    const topText = truncateToWidth(`─ ${this.top(inner)} `, inner);
+    const glyphs = this.glyphs;
+    const topText = truncateToWidth(`${glyphs.horizontal} ${this.top(inner)} `, inner);
     const lines = [
-      this.style("border", `╭${topText}${"─".repeat(Math.max(0, inner - visibleWidth(topText)))}╮`),
+      this.style(
+        "borderMuted",
+        `${glyphs.topLeft}${topText}${glyphs.horizontal.repeat(Math.max(0, inner - visibleWidth(topText)))}${glyphs.topRight}`,
+      ),
     ];
     const body = this.content.render(inner);
     for (let row = 0; row < this.#height - 2; row += 1) {
       const line = truncateToWidth(body[row] ?? "", inner);
       const pad = " ".repeat(Math.max(0, inner - visibleWidth(line)));
-      lines.push(`${this.style("border", "│")}${line}${pad}${this.style("border", "│")}`);
+      lines.push(
+        `${this.style("borderMuted", glyphs.vertical)}${line}${pad}${this.style("borderMuted", glyphs.vertical)}`,
+      );
     }
-    const bottomText = truncateToWidth(`─ ${this.bottom(inner)} `, inner);
+    const bottomText = truncateToWidth(`${glyphs.horizontal} ${this.bottom(inner)} `, inner);
     lines.push(
-      this.style("border", `╰${bottomText}${"─".repeat(Math.max(0, inner - visibleWidth(bottomText)))}╯`),
+      this.style(
+        "borderMuted",
+        `${glyphs.bottomLeft}${bottomText}${glyphs.horizontal.repeat(Math.max(0, inner - visibleWidth(bottomText)))}${glyphs.bottomRight}`,
+      ),
     );
     return lines;
   }
@@ -338,7 +390,10 @@ export class BoardView implements Component {
   readonly #conversationView: ScrollView;
   readonly #streamView: ScrollView;
   readonly #right: Stack;
-  readonly #rule: (width: number) => string[];
+  readonly #left: Stack;
+  readonly #split: SplitPane;
+  readonly #statusSettings: StatusSettings;
+  readonly #glyphs: FrameGlyphs;
   readonly #conversationPane: Pane;
   readonly #inputPane: Pane;
 
@@ -369,6 +424,20 @@ export class BoardView implements Component {
     this.#saveDelayMs = Math.max(0, Math.floor(deps.saveDelayMs ?? 800));
     this.#markdownTheme = deps.markdownTheme ?? getMarkdownTheme();
     this.#settings = deps.composer ?? DEFAULT_COMPOSER_SETTINGS;
+    this.#statusSettings = deps.statusSettings ?? DEFAULT_STATUS_SETTINGS;
+    const symbol = (key: Parameters<Theme["symbol"]>[0]): string => deps.theme.symbol(key);
+    this.#glyphs = {
+      topLeft: symbol("boxRound.topLeft"),
+      topRight: symbol("boxRound.topRight"),
+      bottomLeft: symbol("boxRound.bottomLeft"),
+      bottomRight: symbol("boxRound.bottomRight"),
+      horizontal: symbol("boxRound.horizontal"),
+      vertical: symbol("boxRound.vertical"),
+      teeDown: symbol("boxSharp.teeDown"),
+      teeUp: symbol("boxSharp.teeUp"),
+      teeLeft: symbol("boxSharp.teeLeft"),
+      teeRight: symbol("boxSharp.teeRight"),
+    };
     this.#selected = deps.initialThreadId;
     this.#focus = deps.initialFocus ?? "threads";
     this.#editor = new CustomEditor(deps.editorTheme ?? getEditorTheme());
@@ -419,7 +488,6 @@ export class BoardView implements Component {
       ellipsis: Ellipsis.Omit,
     });
 
-    this.#rule = (width: number) => [this.#style("border", "─".repeat(Math.max(0, width)))];
     const threads = new Pane({
       title: () => {
         const count = this.#threads().length;
@@ -474,31 +542,34 @@ export class BoardView implements Component {
       },
     });
 
-    const left = new Stack({
+    const leftStrip = new StatusStrip(width => this.#streamStrip(width));
+    const rightStrip = new StatusStrip(width => this.#inputStrip(width));
+    this.#left = new Stack({
       children: [
         { content: threads, grow: 3 },
-        { content: this.#rule, height: 1 },
+        { content: leftStrip, height: 1 },
         { content: stream, grow: 7 },
       ],
     });
     this.#right = new Stack({
       children: [
         { content: this.#conversationPane, grow: 7 },
-        { content: this.#rule, height: 1 },
+        { content: rightStrip, height: 1 },
         { content: this.#inputPane, grow: 3 },
       ],
     });
-    const split = new SplitPane({
-      left,
+    this.#split = new SplitPane({
+      left: this.#left,
       right: this.#right,
       leftSize: { ratio: 0.4, min: 24 },
       rightMinWidth: 24,
-      divider: () => this.#style("border", "│"),
+      divider: () => this.#style("borderMuted", this.#glyphs.vertical),
     });
     this.#root = new BoardFrame(
-      split,
+      this.#split,
       width => this.#frameStatus(width),
       width => this.#footerLine(width),
+      this.#glyphs,
       this.#style,
     );
   }
@@ -535,7 +606,8 @@ export class BoardView implements Component {
     this.#editor.focused = this.#focus === "input";
     if (this.#form) this.#form.focused = this.#focus === "form";
     this.#root.setHeight(Math.max(1, Math.floor(this.#deps.host.terminal.rows)));
-    return this.#root.render(Math.max(1, width));
+    const safeWidth = Math.max(1, width);
+    return this.#patchJunctions([...this.#root.render(safeWidth)], safeWidth);
   }
 
   handleInput(data: string): void {
@@ -973,29 +1045,56 @@ export class BoardView implements Component {
     this.#deps.onConversationSizeChange?.(this.#conversationSize);
   }
 
-  #frameStatus(width: number): string {
+  #streamStrip(width: number): string {
     const snapshot = this.#deps.stream();
-    const status = this.#deps.status?.();
-    const thread = this.#thread();
-    const state = this.#formVisible && this.#form ? "● ask form" : snapshot.active ? "● streaming" : "○ idle";
-    const text = [
-      "viboard",
-      thread ? `${thread.id} ${collapse(sanitizeText(thread.title))}` : "no thread",
-      `${this.#threads().length} open`,
-      state,
-      status?.model,
-      status?.contextPercent === undefined ? undefined : `${Math.round(status.contextPercent)}% ctx`,
-    ]
-      .filter((part): part is string => part !== undefined)
-      .join(" · ");
-    return truncateToWidth(text, Math.max(1, width));
+    const text = streamStatusText({
+      facts: this.#deps.status?.() ?? { cwd: this.#deps.cwd },
+      settings: this.#statusSettings,
+      streaming: snapshot.active,
+      form: this.#formVisible && this.#form !== undefined,
+      theme: this.#deps.theme,
+      style: this.#style,
+    });
+    return statusStripLine(text, width, this.#style, this.#glyphs.horizontal);
+  }
+
+  #inputStrip(width: number): string {
+    const text = inputStatusText({
+      facts: this.#deps.status?.() ?? { cwd: this.#deps.cwd },
+      settings: this.#statusSettings,
+      streaming: false,
+      form: false,
+      theme: this.#deps.theme,
+      style: this.#style,
+    });
+    return statusStripLine(text, width, this.#style, this.#glyphs.horizontal);
+  }
+
+  #patchJunctions(lines: string[], width: number): string[] {
+    const geometry = this.#split.measure(Math.max(1, width - 2));
+    if (geometry.mode !== "split" || geometry.dividerCol === undefined) return lines;
+    const col = geometry.dividerCol + 1;
+    const patch = (row: number, glyph: string): void => {
+      if (row < 0 || row >= lines.length) return;
+      lines[row] = replaceCell(lines[row]!, col, this.#style("borderAccent", glyph));
+    };
+    patch(0, this.#glyphs.teeDown);
+    patch(lines.length - 1, this.#glyphs.teeUp);
+    const leftRow = this.#left.childRect(1)?.row;
+    if (leftRow !== undefined) patch(leftRow + 1, this.#glyphs.teeLeft);
+    const rightRow = this.#right.childRect(1)?.row;
+    if (rightRow !== undefined) patch(rightRow + 1, this.#glyphs.teeRight);
+    return lines;
+  }
+
+  #frameStatus(width: number): string {
+    return truncateToWidth(`viboard · ${this.#threads().length} open`, Math.max(1, width));
   }
 
   #streamTitle(): string {
     if (this.#formVisible && this.#form) return "Stream · ask form";
-    const snapshot = this.#deps.stream();
-    const rate = snapshot.rate === undefined ? "" : ` · ${snapshot.rate.toFixed(1)} tok/s`;
-    return `Stream · ${snapshot.active ? "streaming" : "idle"}${rate}`;
+    const rate = this.#deps.stream().rate;
+    return rate === undefined ? "Stream" : `Stream · ${rate.toFixed(1)} tok/s`;
   }
 
   #inputTitle(): string {

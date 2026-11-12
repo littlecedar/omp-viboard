@@ -4,6 +4,7 @@ import type { Theme } from "@oh-my-pi/pi-tui";
 import viboardExtension, { VIBOARD_PROMPT, VIBOARD_PROMPT_MARKER } from "../src/extension";
 import type { BoardView, BoardViewResult } from "../src/board-view";
 import { DEFAULT_COMPOSER_SETTINGS } from "../src/composer";
+import { DEFAULT_STATUS_SETTINGS, type BoardUsage } from "../src/status";
 import { DRAFT_TYPE, EVENT_TYPE, REVIEW_REQUEST } from "../src/state";
 
 interface ViboardParams {
@@ -62,6 +63,8 @@ interface FakePi {
   sent: Array<{ text: string; options?: unknown }>;
   active: string[];
   setActiveCalls: string[][];
+  execCalls: Array<{ command: string; args: string[]; cwd?: string }>;
+  exec?: (command: string, args: string[]) => Promise<{ stdout: string; stderr: string; code: number; killed: boolean }>;
   logger: { warn: string[]; debug: string[] };
   appendError?: Error;
   sendError?: Error;
@@ -78,6 +81,7 @@ function fakePi(): FakePi {
     sent: [],
     active: ["read", "todo", "vibe_spawn"],
     setActiveCalls: [],
+    execCalls: [],
     logger: { warn: [], debug: [] },
     api: {} as ExtensionAPI,
   };
@@ -91,6 +95,11 @@ function fakePi(): FakePi {
     zod: zodStub,
     setLabel: () => {},
     getActiveTools: () => [...fake.active],
+    exec: async (command: string, args: string[], options?: { cwd?: string }) => {
+      fake.execCalls.push({ command, args, cwd: options?.cwd });
+      if (fake.exec) return fake.exec(command, args);
+      return { stdout: "", stderr: "", code: 1, killed: false };
+    },
     setActiveTools: async (names: string[]) => {
       fake.active = [...names];
       fake.setActiveCalls.push([...names]);
@@ -114,7 +123,38 @@ function fakePi(): FakePi {
   return fake;
 }
 
-const identityTheme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as unknown as Theme;
+const GLYPHS: Record<string, string> = {
+  "boxRound.topLeft": "╭",
+  "boxRound.topRight": "╮",
+  "boxRound.bottomLeft": "╰",
+  "boxRound.bottomRight": "╯",
+  "boxRound.horizontal": "─",
+  "boxRound.vertical": "│",
+  "boxSharp.teeDown": "┬",
+  "boxSharp.teeUp": "┴",
+  "boxSharp.teeLeft": "┤",
+  "boxSharp.teeRight": "├",
+};
+const ICONS = {
+  model: "⬢",
+  folder: "📁",
+  branch: "⑂",
+  context: "◫",
+  tokens: "🪙",
+  throughput: "⚡",
+  cost: "💲",
+  time: "⏱",
+  input: "⤵",
+  output: "⤴",
+  cache: "cache",
+  git: "git",
+};
+const identityTheme = {
+  fg: (_color: string, text: string) => text,
+  bold: (text: string) => text,
+  symbol: (key: string) => GLYPHS[key] ?? "",
+  icon: ICONS,
+} as unknown as Theme;
 const fakeKeybindings = { matches: () => false };
 
 interface Driven {
@@ -133,6 +173,10 @@ interface FakeCtxOptions {
   inputs?: Array<string | undefined>;
   modeSetFailure?: { code: "busy" | "conflict" | "disabled" | "invalid_request"; message: string };
   settings?: (cwd: string) => Promise<Record<string, unknown>>;
+  usage?: BoardUsage;
+  sessionName?: string;
+  contextUsage?: { tokens: number; contextWindow: number; percent: number };
+  subscription?: boolean;
 }
 
 interface CustomOptions {
@@ -150,6 +194,20 @@ interface FakeCtx {
   actions: CustomAction[];
   modeSetCalls: Array<{ mode: string; action: string }>;
 }
+
+const ZERO_USAGE: BoardUsage = {
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  orchestrationInput: 0,
+  orchestrationOutput: 0,
+  orchestrationCacheRead: 0,
+  premiumRequests: 0,
+  cost: 0,
+  subagentCost: 0,
+};
 
 function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
   const actions = [...(options.actions ?? [])];
@@ -223,7 +281,11 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
     },
     sessionManager: {
       getBranch: () => pi.entries.map(entry => ({ type: "custom", customType: entry.customType, data: entry.data })),
+      getUsageStatistics: () => options.usage ?? ZERO_USAGE,
+      getSessionName: () => options.sessionName,
     },
+    getContextUsage: () => options.contextUsage,
+    modelRegistry: { isUsingSubscription: () => options.subscription ?? false },
     ui,
   } as unknown as ExtensionContext;
   result.ctx = ctx;
@@ -236,6 +298,7 @@ function setup(options: FakeCtxOptions = {}) {
   viboardExtension(pi.api, {
     settings: options.settings ?? (async () => ({})),
     composer: async () => DEFAULT_COMPOSER_SETTINGS,
+    statusSettings: async () => DEFAULT_STATUS_SETTINGS,
   });
   const tool = pi.tools[0];
   const command = pi.commands.get("viboard")!;
@@ -919,6 +982,31 @@ describe("command", () => {
     const draft = pi.entries.find(entry => entry.customType === DRAFT_TYPE);
     expect(draft).toBeDefined();
     expect(draft!.data).toMatchObject({ v: 1, id: "t2", text: "half a thought" });
+  });
+
+  test("git facts reach the input strip and refresh after a turn", async () => {
+    let text = "";
+    const { pi, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          text = view.render(120).join("\n");
+          return undefined;
+        },
+      ],
+    });
+    pi.exec = async (_command, args) =>
+      args.includes("--abbrev-ref")
+        ? { stdout: "main\n", stderr: "", code: 0, killed: false }
+        : { stdout: " M a.ts\n?? b.ts\n", stderr: "", code: 0, killed: false };
+    await command.handler("Fresh topic", fake.ctx);
+    expect(text).toContain("⑂ main");
+    expect(text).toContain("*1");
+    expect(text).toContain("?1");
+    const calls = pi.execCalls.length;
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(pi.execCalls.length).toBe(calls + 2);
   });
 });
 

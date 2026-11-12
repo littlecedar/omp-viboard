@@ -12,6 +12,13 @@ function toolCallSummary(args: { action?: string; title?: string; thread?: strin
 
 import { BoardView, type BoardViewResult, type PaneFocus } from "./board-view";
 import { DEFAULT_COMPOSER_SETTINGS, readComposerSettings, type ComposerSettings } from "./composer";
+import {
+  DEFAULT_STATUS_SETTINGS,
+  readStatusSettings,
+  type BoardGit,
+  type BoardStatusFacts,
+  type StatusSettings,
+} from "./status";
 import { DEFAULT_KNOBS, loadRawSettings, readKnobs, type ViboardKnobs } from "./settings";
 import {
   DRAFT_TYPE,
@@ -63,6 +70,7 @@ Write every thread message in plain, human language for a non-expert: short sent
 export interface ViboardExtensionOptions {
   settings?: (cwd: string) => Promise<Record<string, unknown>>;
   composer?: (cwd: string) => Promise<ComposerSettings>;
+  statusSettings?: (cwd: string) => Promise<StatusSettings>;
 }
 
 interface ViboardDetails {
@@ -86,6 +94,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const turnTally = new TurnUsageTally();
   let turnStartedAt: number | undefined;
   let turnOutputTokens: number | undefined;
+  let statusSettings: StatusSettings = DEFAULT_STATUS_SETTINGS;
+  let activeMs = 0;
+  let activeSince: number | undefined;
+  let gitFacts: BoardGit | null = null;
+  let gitInFlight = false;
+  let gitPending = false;
+  let gitGeneration = 0;
   const z = pi.zod;
 
   const rawSettings = options.settings ?? loadRawSettings;
@@ -104,6 +119,83 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       pi.logger.warn(`viboard: could not read composer settings: ${messageOf(error)}`);
       return DEFAULT_COMPOSER_SETTINGS;
     }
+  };
+  const readGitSummary = async (cwd: string): Promise<BoardGit | null> => {
+    try {
+      const [head, status] = await Promise.all([
+        pi.exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, timeout: 2_000 }),
+        pi.exec("git", ["status", "--porcelain"], { cwd, timeout: 2_000 }),
+      ]);
+      if (head.code !== 0 || status.code !== 0) return null;
+      let staged = 0;
+      let unstaged = 0;
+      let untracked = 0;
+      for (const line of status.stdout.split("\n")) {
+        if (line.length < 2) continue;
+        const x = line[0]!;
+        const y = line[1]!;
+        if (x === "?" && y === "?") {
+          untracked += 1;
+          continue;
+        }
+        if (x !== " ") staged += 1;
+        if (y !== " ") unstaged += 1;
+      }
+      const branch = head.stdout.trim();
+      return { branch: branch === "" || branch === "HEAD" ? null : branch, staged, unstaged, untracked };
+    } catch {
+      return null;
+    }
+  };
+  const statusSettingsFor = async (ctx: ExtensionContext): Promise<StatusSettings> => {
+    try {
+      return await (options.statusSettings ?? readStatusSettings)(ctx.cwd);
+    } catch (error) {
+      pi.logger.warn(`viboard: could not read status settings: ${messageOf(error)}`);
+      return DEFAULT_STATUS_SETTINGS;
+    }
+  };
+  const refreshGit = async (ctx: ExtensionContext): Promise<void> => {
+    if (ctx.agent.kind !== "main" || !statusSettings.git.enabled) {
+      gitFacts = null;
+      return;
+    }
+    if (gitInFlight) {
+      gitPending = true;
+      return;
+    }
+    gitInFlight = true;
+    const generation = ++gitGeneration;
+    try {
+      const summary = await readGitSummary(ctx.cwd);
+      if (generation === gitGeneration) {
+        gitFacts = summary;
+        openView?.invalidate();
+      }
+    } finally {
+      gitInFlight = false;
+      if (gitPending) {
+        gitPending = false;
+        void refreshGit(ctx);
+      }
+    }
+  };
+  const statusFacts = (ctx: ExtensionContext): BoardStatusFacts => {
+    const usage = ctx.sessionManager.getUsageStatistics();
+    const context = ctx.getContextUsage?.();
+    const model = ctx.model;
+    return {
+      cwd: ctx.cwd,
+      model: model?.name ?? model?.id,
+      contextPercent: context?.percent,
+      contextTokens: context?.tokens,
+      contextWindow: context?.contextWindow,
+      usage,
+      activeMs: activeMs + (activeSince === undefined ? 0 : Date.now() - activeSince),
+      sessionName: ctx.sessionManager.getSessionName(),
+      git: gitFacts,
+      subscription: model ? ctx.modelRegistry.isUsingSubscription(model) : false,
+    };
   };
   const bump = (): void => {
     openView?.invalidate();
@@ -498,6 +590,8 @@ Actions:
 
       const knobs = await knobsFor(ctx);
       const composer = await composerFor(ctx);
+      statusSettings = await statusSettingsFor(ctx);
+      void refreshGit(ctx);
       await ctx.ui.custom<BoardViewResult | undefined>(
         (tui, theme, _keybindings, done) => {
           let view!: BoardView;
@@ -512,10 +606,8 @@ Actions:
             sendForm: (id, data) => sendFormToThread(ctx, id, data),
             cwd: ctx.cwd,
             composer,
-            status: () => ({
-              model: ctx.model?.name ?? ctx.model?.id,
-              contextPercent: ctx.getContextUsage?.()?.percent,
-            }),
+            statusSettings,
+            status: () => statusFacts(ctx),
             done: outcome => {
               lastSelectedId = view.selectedThreadId;
               lastFocus = view.focus;
@@ -556,13 +648,18 @@ Actions:
     turnStartedAt = undefined;
     turnOutputTokens = undefined;
     turnCount = 0;
+    activeMs = 0;
+    activeSince = undefined;
+    gitFacts = null;
     refreshWidget(ctx);
     await syncTool(ctx);
+    void refreshGit(ctx);
   };
 
   pi.on("agent_start", () => {
     const now = Date.now();
     turnStartedAt = now;
+    activeSince ??= now;
     turnOutputTokens = undefined;
     turnTally.reset();
     feed.begin(now);
@@ -611,12 +708,17 @@ Actions:
     bump();
   });
 
-  pi.on("agent_end", () => {
+  pi.on("agent_end", (_event, ctx) => {
+    if (activeSince !== undefined) {
+      activeMs += Date.now() - activeSince;
+      activeSince = undefined;
+    }
     feed.end(Date.now(), turnOutputTokens);
     turnTally.reset();
     turnStartedAt = undefined;
     turnOutputTokens = undefined;
     bump();
+    void refreshGit(ctx);
   });
 
   pi.on("session_start", async (_event, ctx) => {

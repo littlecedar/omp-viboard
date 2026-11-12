@@ -29,11 +29,6 @@ export interface ComposerSettings {
   magicKeywords: readonly MagicKeywordSpec[];
 }
 
-export interface ComposerStatus {
-  model?: string;
-  contextPercent?: number;
-}
-
 export const DEFAULT_COMPOSER_SETTINGS: ComposerSettings = {
   autocompleteMaxVisible: 10,
   vimMode: false,
