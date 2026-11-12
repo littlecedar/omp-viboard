@@ -115,7 +115,7 @@ the only gate, so run it before yielding a code change.
 | --- | --- |
 | `src/extension.ts` | Entry (`export default viboardExtension(pi, options)`), `viboard` tool, `/viboard` command, session replay, widget, prompt nudge and one-shot acknowledgment reminder. Test seams: `ViboardExtensionOptions.settings`, `.composer`, and `.statusSettings` |
 | `src/state.ts` | Pure domain: events, `applyEvent`, `parseEvent`, `rebuildBoard`/`rebuildDrafts`, form detection (`formHtml`, `activeFormMessage`), limits, text formatters. Imports nothing |
-| `src/board-view.ts` | Fullscreen four-pane component: `BoardFrame`, `Pane`, `StatusStrip`, `SplitPane`, focus/key/mouse model, composer editor, ask form over stream pane |
+| `src/board-view.ts` | Fullscreen four-pane component: `BoardFrame`, `Pane`, `StatusStrip`, `SplitPane`, focus/key/mouse model, composer editor, ask form over stream pane. Focusable (`focused`, `setUseTerminalCursor`) so TUI forwards hardware-cursor mode; the software-cursor fallback adds one cell before ghost text |
 | `src/status.ts` | Status-strip settings (`StatusSettings`, `DEFAULT_STATUS_SETTINGS`, `readStatusSettings`) and pure segment formatters for the Stream and Input strips |
 | `src/stream.ts` | `StreamFeed` block buffer plus `TokenRateMeter` delegation (`rate`, turn summary) |
 | `src/settings.ts` | `PLUGIN_NAME`, `DEFAULT_KNOBS`, `readKnobs` clamping |
@@ -147,7 +147,7 @@ the last terminal row, columns 3..2+`[ctrl-r review & close]`.
 ## Testing & QA
 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` only in `test/board-view.test.ts`).
-  7 files, 157 tests, 906 `expect()` calls, 0 failures on `main` at `e131736` plus the status strips
+  7 files, 159 tests, 910 `expect()` calls, 0 failures on `main` at `e131736` plus the status strips
   and acknowledgment reminder changes, measured 2026-11-12. No `bunfig.toml`, no
   preload, no snapshots, no `beforeEach`; each test builds its own state.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts`. Add new behavior tests to the matching file;

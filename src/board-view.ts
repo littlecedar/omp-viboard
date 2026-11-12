@@ -379,6 +379,9 @@ class BoardFrame implements Component, HeightConstrainedComponent, MouseRoutable
 
 /** Fullscreen four-pane board: threads, stream, conversation, input. */
 export class BoardView implements Component {
+  /** Set by TUI focus changes; the board routes focus internally. */
+  focused = false;
+
   readonly #deps: BoardViewDeps;
   readonly #style: StyleFn;
   readonly #saveDelayMs: number;
@@ -404,6 +407,7 @@ export class BoardView implements Component {
   #saveTimer: Timer | undefined;
   #dirtyText: string | undefined;
   #loadingDraft = false;
+  #useTerminalCursor = false;
   #conversationHeight = 1;
   #conversationSize: ConversationSize | undefined;
   #pendingScroll: "bottom" | number | undefined;
@@ -582,6 +586,13 @@ export class BoardView implements Component {
     return this.#focus;
   }
 
+  /** Keep the composer and any form dialog on TUI's hardware-cursor preference. */
+  setUseTerminalCursor(useTerminalCursor: boolean): void {
+    this.#useTerminalCursor = useTerminalCursor;
+    this.#editor.setUseTerminalCursor(useTerminalCursor);
+    this.#form?.setUseTerminalCursor(useTerminalCursor);
+  }
+
   /** Markdown body width and visible row count of the last conversation render. */
   get conversationSize(): ConversationSize | undefined {
     return this.#conversationSize;
@@ -603,8 +614,8 @@ export class BoardView implements Component {
   render(width: number): readonly string[] {
     this.#resolveSelection();
     this.#syncForm();
-    this.#editor.focused = this.#focus === "input";
-    if (this.#form) this.#form.focused = this.#focus === "form";
+    this.#editor.focused = this.focused && this.#focus === "input";
+    if (this.#form) this.#form.focused = this.focused && this.#focus === "form";
     this.#root.setHeight(Math.max(1, Math.floor(this.#deps.host.terminal.rows)));
     const safeWidth = Math.max(1, width);
     return this.#patchJunctions([...this.#root.render(safeWidth)], safeWidth);
@@ -925,6 +936,7 @@ export class BoardView implements Component {
     }
     this.#form = dialog;
     this.#formVisible = true;
+    dialog.setUseTerminalCursor(this.#useTerminalCursor);
     // Auto-open must not steal focus from an operator already typing a reply.
     if (this.#focus !== "input" && this.#focus !== "form") this.#focus = "form";
   }

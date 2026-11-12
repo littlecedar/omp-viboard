@@ -258,6 +258,7 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
         },
       };
       const view = (await factory(tui, identityTheme, fakeKeybindings, value => resolve(value))) as BoardView;
+      view.focused = true;
       resolve(await next({ view, done: value => resolve(value) }));
       return promise;
     },

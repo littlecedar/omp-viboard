@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from "bun:test";
 import type { MarkdownTheme, Theme } from "@oh-my-pi/pi-tui";
-import { ensureThemeSync, visibleWidth } from "@oh-my-pi/pi-tui";
+import { ensureThemeSync, isFocusable, visibleWidth } from "@oh-my-pi/pi-tui";
+import { setWordPredictionHost } from "@oh-my-pi/pi-tui/prompt/word-completion";
 import {
   BoardView,
   cardIndexAt,
@@ -168,7 +169,9 @@ function harness(options: HarnessOptions): Harness {
     markdownTheme: identityMarkdown,
     onConversationSizeChange: size => sizes.push(size),
   };
-  return { view: new BoardView(deps), host, results, saved, sent, sentForms, sizes, renders: () => renders };
+  const view = new BoardView(deps);
+  view.focused = true;
+  return { view, host, results, saved, sent, sentForms, sizes, renders: () => renders };
 }
 
 function plain(line: string): string {
@@ -678,6 +681,38 @@ describe("board view", () => {
     expect(full).not.toContain("⚡ 42.5 tok/s");
     expect(full).not.toContain("Stream · idle");
     expect(full).toContain("1.0s · 30 tok this turn");
+  });
+
+  test("a blurred board emits no cursor marker", () => {
+    const board = createBoard();
+    create(board, "Fresh", 10);
+    const h = harness({ board, initialFocus: "input" });
+    h.view.focused = false;
+    expect(h.view.render(120).join("\n")).not.toContain("\x1b_pi:c\x07");
+    h.view.focused = true;
+    expect(h.view.render(120).join("\n")).toContain("\x1b_pi:c\x07");
+  });
+
+  test("input pane puts ghost text at the hardware cursor without an extra cell", async () => {
+    setWordPredictionHost(() => ({
+      complete: async (_before, prefix) => (prefix === "he" ? "llo" : null),
+      feedback: () => {},
+    }));
+    try {
+      const board = createBoard();
+      create(board, "Fresh", 10);
+      const h = harness({ board, initialFocus: "input" });
+      expect(isFocusable(h.view)).toBe(true);
+      h.view.setUseTerminalCursor(true);
+      h.view.render(120);
+      h.view.handleInput("he");
+      h.view.render(120);
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      const input = rightText(h.view.render(120)).replace(/\x1b_pi:c\x07/g, "");
+      expect(input).toContain("hello");
+    } finally {
+      setWordPredictionHost(undefined);
+    }
   });
 
   test("input pane has no editor border", () => {
