@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
 import type { Theme } from "@oh-my-pi/pi-tui";
-import viboardExtension, { VIBOARD_PROMPT, VIBOARD_PROMPT_MARKER } from "../src/extension";
+import viboardExtension, { VIBOARD_ACK_PROMPT_MARKER, VIBOARD_PROMPT, VIBOARD_PROMPT_MARKER } from "../src/extension";
 import type { BoardView, BoardViewResult } from "../src/board-view";
 import { DEFAULT_COMPOSER_SETTINGS } from "../src/composer";
 import { DEFAULT_STATUS_SETTINGS, type BoardUsage } from "../src/status";
@@ -1093,5 +1093,81 @@ describe("prompt", () => {
       fakeCtx(pi).ctx,
     );
     expect(result).toBeUndefined();
+  });
+
+  test("a pending operator reply appends one ack reminder", async () => {
+    const { pi, tool, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          view.handleInput("ack me");
+          view.handleInput("\r");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          return undefined;
+        },
+      ],
+    });
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    await command.handler("", fake.ctx);
+    expect(pi.sent.map(message => message.text)).toEqual(["[viboard thread t1] One\n\nack me"]);
+    const run = async (systemPrompt: string[]) =>
+      (await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt }, fake.ctx)) as {
+        systemPrompt: string[];
+      };
+    const result = await run([]);
+    expect(result.systemPrompt).toHaveLength(2);
+    expect(result.systemPrompt[0]).toBe(VIBOARD_PROMPT);
+    expect(result.systemPrompt[1]).toContain(VIBOARD_ACK_PROMPT_MARKER);
+    expect(result.systemPrompt[1]).toContain("t1");
+    expect(result.systemPrompt[1]).toContain("brief acknowledgment");
+    expect(await run([])).toEqual({ systemPrompt: [VIBOARD_PROMPT] });
+  });
+
+  test("a pending form answer appends the ack reminder", async () => {
+    const { pi, tool, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          await submitFormFromBoard(view, "Storage for the migration?");
+          return undefined;
+        },
+      ],
+    });
+    await tool.execute("1", {
+      action: "open",
+      title: "Migration storage",
+      text: "Which?",
+      html: "<form><p>Storage for the migration?</p><label><input type=\"text\" name=\"store\" value=\"redis\"> Store name</label></form>",
+    }, undefined, undefined, fake.ctx);
+    await command.handler("Fresh topic", fake.ctx);
+    const result = (await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, fake.ctx)) as {
+      systemPrompt: string[];
+    };
+    expect(result.systemPrompt).toHaveLength(2);
+    expect(result.systemPrompt[1]).toContain(VIBOARD_ACK_PROMPT_MARKER);
+    expect(result.systemPrompt[1]).toContain("t1");
+  });
+
+  test("the ack reminder ignores the regular prompt marker", async () => {
+    const { pi, tool, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          view.handleInput("ack me");
+          view.handleInput("\r");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          return undefined;
+        },
+      ],
+    });
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    await command.handler("", fake.ctx);
+    const result = (await pi.handlers.get("before_agent_start")!(
+      { ...startEvent, systemPrompt: [VIBOARD_PROMPT] },
+      fake.ctx,
+    )) as { systemPrompt: string[] };
+    expect(result.systemPrompt).toHaveLength(2);
+    expect(result.systemPrompt[0]).toBe(VIBOARD_PROMPT);
+    expect(result.systemPrompt[1]).toContain(VIBOARD_ACK_PROMPT_MARKER);
+    expect(result.systemPrompt[1]).toContain("t1");
   });
 });

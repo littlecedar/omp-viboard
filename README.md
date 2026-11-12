@@ -52,7 +52,7 @@ A fullscreen frame surrounds the board. The top border shows `viboard · N open`
 
 The board stays mounted while replies and the director stream update in place; only Esc closes it. Typing any character while a list pane has focus moves straight into the input. Wheel and click work in the board when the terminal reports mouse events.
 
-Replies are delivered as user messages (`aside`: at the next step boundary while the director works, or a new turn when idle).
+Replies are delivered as user messages (`aside`: at the next step boundary while the director works, or a new turn when idle). A reply or form answer also arms a one-shot reminder on the director's next turn: post a brief acknowledgment in that thread if it seems appropriate, otherwise keep working.
 
 Input uses omp's composer editing: undo/redo, kill ring, multiline editing, large-paste chips, history, spelling, Vim mode, `@file`/path completion, magic-keyword completion, and magic-keyword highlighting. There is no editor border; the pane title shows the Vim mode and staged attachments sit on the pane frame. Slash commands, `/skill:` mentions, `^` model mentions, and queue shorthand are intentionally absent. Composer settings are read once when the board opens; changes apply on the next open.
 

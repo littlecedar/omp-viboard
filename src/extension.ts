@@ -67,6 +67,12 @@ Open a new \`viboard\` thread with \`open\` for each topic or issue as soon as i
 Write every thread message in plain, human language for a non-expert: short sentences, no internal jargon, file paths, symbol names, or tool chatter unless the choice needs them. State the question, the options, and what you will do with the answer.
 </system-reminder>`;
 
+export const VIBOARD_ACK_PROMPT_MARKER = "The operator messaged viboard";
+
+function threadAckPrompt(threadId: string): string {
+  return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} thread ${threadId}. If a brief acknowledgment in that thread seems appropriate, post one with the \`viboard\` tool; otherwise keep working.\n</system-reminder>`;
+}
+
 export interface ViboardExtensionOptions {
   settings?: (cwd: string) => Promise<Record<string, unknown>>;
   composer?: (cwd: string) => Promise<ComposerSettings>;
@@ -90,6 +96,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let lastSelectedId: string | undefined;
   let lastFocus: PaneFocus = "threads";
   let turnCount = 0;
+  let pendingAckThreadId: string | undefined;
   let lastVibe: boolean | undefined;
   const turnTally = new TurnUsageTally();
   let turnStartedAt: number | undefined;
@@ -281,6 +288,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       pi.logger.warn("viboard: reply could not be saved; it may be missing after resume.");
     }
     applyEvent(board, event);
+    pendingAckThreadId = threadId;
     refreshWidget(ctx);
     bump();
     void pi.sendUserMessage(message, { deliverAs: "aside" }).catch((error: unknown) => {
@@ -311,6 +319,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       ctx.ui.notify("viboard: form answer could not be saved; it may be missing after resume.", "warning");
     }
     applyEvent(board, event);
+    pendingAckThreadId = threadId;
     refreshWidget(ctx);
     bump();
     void pi.sendUserMessage(message, { deliverAs: "aside" }).catch((error: unknown) => {
@@ -648,6 +657,7 @@ Actions:
     turnStartedAt = undefined;
     turnOutputTokens = undefined;
     turnCount = 0;
+    pendingAckThreadId = undefined;
     activeMs = 0;
     activeSince = undefined;
     gitFacts = null;
@@ -735,7 +745,10 @@ Actions:
   });
   pi.on("mode_changed", async (_event, ctx) => {
     await syncTool(ctx);
-    if (!vibeActive(ctx)) turnCount = 0;
+    if (!vibeActive(ctx)) {
+      turnCount = 0;
+      pendingAckThreadId = undefined;
+    }
   });
   pi.on("before_agent_start", async (event, ctx) => {
     await syncTool(ctx);
@@ -743,8 +756,14 @@ Actions:
     const knobs = await knobsFor(ctx);
     const remind = turnCount % (knobs.promptNudgeGap + 1) === 0;
     turnCount += 1;
-    if (!remind) return;
-    if (event.systemPrompt.some(block => block.includes(VIBOARD_PROMPT_MARKER))) return;
-    return { systemPrompt: [...event.systemPrompt, VIBOARD_PROMPT] };
+    const ackThreadId = pendingAckThreadId;
+    pendingAckThreadId = undefined;
+    const additions: string[] = [];
+    if (remind && !event.systemPrompt.some(block => block.includes(VIBOARD_PROMPT_MARKER))) {
+      additions.push(VIBOARD_PROMPT);
+    }
+    if (ackThreadId !== undefined) additions.push(threadAckPrompt(ackThreadId));
+    if (additions.length === 0) return;
+    return { systemPrompt: [...event.systemPrompt, ...additions] };
   });
 }

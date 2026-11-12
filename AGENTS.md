@@ -32,10 +32,12 @@ flowchart LR
 - Tool actions validate, then `appendEntry`, then `applyEvent`, then refresh the widget; an
   `appendEntry` throw leaves state untouched and returns an error. Reply and form-answer events apply
   even when the append fails (warning only), so a resumed session can drop a reply that was delivered.
-- Lifecycle wiring (`src/extension.ts:659-750`): `agent_start`, `message_start`, `message_update`,
+- Lifecycle wiring (`src/extension.ts:669-768`): `agent_start`, `message_start`, `message_update`,
   `message_end`, `agent_end`, `session_start`, `session_switch`, `session_branch`, `session_tree`,
   `mode_changed`, `before_agent_start`. Stream blocks come from `message_update` deltas; the turn
-  summary comes from `message_end` usage; `agent_end` closes the block list.
+  summary comes from `message_end` usage; `agent_end` closes the block list. The first
+  `before_agent_start` after an operator reply or form answer appends a one-shot acknowledgment
+  reminder carrying that thread id, independent of the `promptNudgeGap` cadence.
 - Guards, in this order: subagent, then no UI, then not TUI mode, then vibe not active. The board
   belongs to the top-level session only.
 - `StreamFeed` is an in-memory tail (24 blocks, 8 000 chars per block, 24 000 total, newest kept).
@@ -111,7 +113,7 @@ the only gate, so run it before yielding a code change.
 
 | File | Role |
 | --- | --- |
-| `src/extension.ts` | Entry (`export default viboardExtension(pi, options)`), `viboard` tool, `/viboard` command, session replay, widget, prompt nudge. Test seams: `ViboardExtensionOptions.settings`, `.composer`, and `.statusSettings` |
+| `src/extension.ts` | Entry (`export default viboardExtension(pi, options)`), `viboard` tool, `/viboard` command, session replay, widget, prompt nudge and one-shot acknowledgment reminder. Test seams: `ViboardExtensionOptions.settings`, `.composer`, and `.statusSettings` |
 | `src/state.ts` | Pure domain: events, `applyEvent`, `parseEvent`, `rebuildBoard`/`rebuildDrafts`, form detection (`formHtml`, `activeFormMessage`), limits, text formatters. Imports nothing |
 | `src/board-view.ts` | Fullscreen four-pane component: `BoardFrame`, `Pane`, `StatusStrip`, `SplitPane`, focus/key/mouse model, composer editor, ask form over stream pane |
 | `src/status.ts` | Status-strip settings (`StatusSettings`, `DEFAULT_STATUS_SETTINGS`, `readStatusSettings`) and pure segment formatters for the Stream and Input strips |
@@ -145,8 +147,8 @@ the last terminal row, columns 3..2+`[ctrl-r review & close]`.
 ## Testing & QA
 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` only in `test/board-view.test.ts`).
-  7 files, 154 tests, 889 `expect()` calls, 0 failures on `main` at `e131736` plus the status strips
-  change, measured 2026-11-11. No `bunfig.toml`, no
+  7 files, 157 tests, 906 `expect()` calls, 0 failures on `main` at `e131736` plus the status strips
+  and acknowledgment reminder changes, measured 2026-11-12. No `bunfig.toml`, no
   preload, no snapshots, no `beforeEach`; each test builds its own state.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts`. Add new behavior tests to the matching file;
 `test/status.test.ts` covers strip settings resolution and formatting.
