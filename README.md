@@ -162,7 +162,7 @@ glow:
   enabled: true
 ```
 
-Missing or malformed values fall back to the defaults shown above, unknown keys are ignored, and `glow.cells: 0` or `glow.enabled: false` turns the junction fade off. Style is read on session load, so edits apply after a new session or omp restart.
+Malformed values fall back to the defaults shown above, values outside the listed ranges are clamped into them, unknown keys are ignored, and `glow.cells: 0` or `glow.enabled: false` turns the junction fade off. Style is read on session load, so edits apply after a new session or omp restart.
 
 ## Development
 
