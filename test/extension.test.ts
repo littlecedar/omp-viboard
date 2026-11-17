@@ -2594,6 +2594,53 @@ describe("session rename", () => {
     ]);
   });
 
+  test("card-format labels from the host's status card are rejected, not written", async () => {
+    const replies = [
+      "\u{f030c} KEY: Fix missing ctrl-u hint in status bar",
+      "\u{f0318} COMMIT: Commit chrome and spend work",
+      "Fix the missing ctrl-u hint",
+    ];
+    let asked = 0;
+    const { pi, fake } = setup({
+      settings: async () => ({ sessionRenameSeconds: 1 }),
+      ephemeral: async () => ({ replyText: replies[asked++]! }),
+    });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    for (let turn = 0; turn < 3; turn += 1) {
+      vi.advanceTimersByTime(1_000);
+      await assistantTurn(pi, fake);
+    }
+    // The two card labels never land; the third, an ordinary name, does.
+    expect(asked).toBe(3);
+    expect(pi.sessionRenames).toEqual(["Fix the missing ctrl-u hint"]);
+    expect(pi.logger.debug.filter(message => message.includes("is a card-format label"))).toEqual([
+      'ViBoard: session title "KEY: Fix missing ctrl-u hint in status bar" is a card-format label, not a name; not written (1 in a row).',
+      'ViBoard: session title "COMMIT: Commit chrome and spend work" is a card-format label, not a name; not written (2 in a row).',
+    ]);
+  });
+
+  test("a leading card glyph is stripped from an otherwise good title", async () => {
+    const { pi, fake } = setup({
+      settings: async () => ({ sessionRenameSeconds: 1 }),
+      ephemeral: async () => ({ replyText: "\u{f030c} Fix ctrl-u hint" }),
+    });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Fix ctrl-u hint"]);
+  });
+
+  test("an all-caps name without a colon is still a name", async () => {
+    const { pi, fake } = setup({
+      settings: async () => ({ sessionRenameSeconds: 1 }),
+      ephemeral: async () => ({ replyText: "HTTP CACHE HIT" }),
+    });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["HTTP CACHE HIT"]);
+  });
+
   test("a name the operator set is overwritten while ViBoard is active", async () => {
     const { pi, fake } = setup({
       sessionName: "Hand-picked name",

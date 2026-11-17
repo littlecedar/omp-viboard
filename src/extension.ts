@@ -300,12 +300,21 @@ function titleKey(title: string): string {
 /** The name rides the status line, so the first reply line is trimmed to this many characters. */
 const MAX_SESSION_TITLE = 80;
 
-/** First non-empty reply line, stripped of quotes, markdown markers, and a trailing period. */
+/**
+ * First non-empty reply line with everything before its first letter or digit dropped, then trailing
+ * quotes, markdown markers, and a period trimmed. A name starts with a word: the model leads its
+ * reply with card glyphs (Nerd Font Private Use Area), emoji, quotes, or markdown, and none of those
+ * are part of a title.
+ */
 function sessionTitleFrom(reply: string): string | undefined {
   const line = reply.split("\n").map(entry => entry.trim()).find(entry => entry !== "") ?? "";
-  const title = line.replace(/^["'`#*\s]+/, "").replace(/["'`*.\s]+$/, "").replace(/\s+/g, " ");
+  const body = line.replace(/^[^\p{L}\p{N}]+/u, "");
+  const title = body.replace(/["'`*.\s]+$/, "").replace(/\s+/g, " ");
   return title === "" ? undefined : title.slice(0, MAX_SESSION_TITLE).trim();
 }
+
+/** The host's status-card prefix the model imitates: one ALL-CAPS label (up to 15 chars) plus a colon. */
+const CARD_TITLE_LABEL = /^[A-Z][A-Z0-9 _-]{1,14}:(\s|$)/;
 
 /** One side-turn ask per IRC mirror names the worker's thread from its first briefing. */
 export function ircTitlePrompt(briefing: string): string {
@@ -1863,6 +1872,14 @@ Worker spend lands on the card named by the brief's first words: start every bri
       const title = sessionTitleFrom(replyText);
       if (title === undefined) return false;
       renameFailureLogged = false;
+      if (CARD_TITLE_LABEL.test(title)) {
+        // `KEY: …` / `COMMIT: …` is the host's status-card shape, not a session name.
+        renameRejections += 1;
+        pi.logger.debug(
+          `ViBoard: session title "${title}" is a card-format label, not a name; not written (${renameRejections} in a row).`,
+        );
+        return false;
+      }
       if (
         (currentTitle !== undefined && titleKey(title) === titleKey(currentTitle)) ||
         usedTitles.some(existing => titleKey(existing) === titleKey(title))

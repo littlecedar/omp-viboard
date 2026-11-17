@@ -87,7 +87,11 @@ flowchart LR
   `usedTitles` (seeded from `getSessionName()` in `reload`, capped at 40) plus `titleKey` (case and
   spacing folded) is the echo test: a candidate equal to the live name or to any earlier one is
   rejected — nothing written, `renameRejections` ++, a `pi.logger.debug` with the streak length, and
-  the interval is **not** restarted, so the next boundary asks again with the wider window. After the
+  the interval is **not** restarted, so the next boundary asks again with the wider window. A name must
+  start with a letter or digit: `sessionTitleFrom` drops everything before it (PUA card glyphs, emoji,
+  quotes, markdown), and `CARD_TITLE_LABEL` (`/^[A-Z][A-Z0-9 _-]{1,14}:(\s|$)/`) rejects the host's
+  status-card shape (`KEY: …`, `COMMIT: …`) as malformed, with its own debug streak line, so those
+  never land in `usedTitles` as renames. After the
   write the name is read back and the interval restarts only when the read name matches the candidate.
   `setSessionName` reaches the host as source `user`, which permanently mutes the host's own
   auto-titler for that session while the plugin is active — intended, and why the read-back exists.
