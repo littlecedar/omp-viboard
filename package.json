@@ -5,7 +5,7 @@
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
-  "files": ["src", "README.md", "LICENSE"],
+  "files": ["src", "skills", "README.md", "LICENSE"],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test",
@@ -14,13 +14,13 @@
   "omp": {
     "extensions": ["./src/extension.ts"],
     "settings": {
-      "draftSaveDelayMs": {
+      "draftSaveDelaySeconds": {
         "type": "number",
-        "default": 800,
+        "default": 0.8,
         "min": 0,
-        "max": 10000,
-        "step": 100,
-        "description": "Milliseconds of typing pause before a reply draft is saved (0 saves on every keystroke)."
+        "max": 10,
+        "step": 0.1,
+        "description": "Reply draft delay — seconds of typing pause before a reply draft is saved (0 saves on every keystroke)."
       },
       "promptNudgeGap": {
         "type": "number",
@@ -28,18 +28,110 @@
         "min": 0,
         "max": 50,
         "step": 1,
-        "description": "Quiet turns between viboard reminders (0 reminds every turn; 2 reminds on turns 1, 4, 7 and so on)."
+        "description": "ViBoard reminder gap — quiet turns between ViBoard reminders (0 reminds every turn; 2 reminds on turns 1, 4, 7 and so on)."
+      },
+      "sessionRenameSeconds": {
+        "type": "number",
+        "default": 300,
+        "min": 0,
+        "max": 86400,
+        "step": 30,
+        "description": "Session rename interval — seconds since the last rename before the next turn boundary renames the session from the conversation so far (0 never renames)."
+      },
+      "ircMirrorIdleSeconds": {
+        "type": "number",
+        "default": 300,
+        "min": 0,
+        "max": 86400,
+        "step": 30,
+        "description": "IRC mirror idle — seconds a yielded worker's IRC card stays before ViBoard drops it (0 keeps every mirror)."
+      },
+      "threadSort": {
+        "type": "enum",
+        "values": [
+          "created",
+          "activity"
+        ],
+        "default": "created",
+        "description": "Thread order — created lists each kind group oldest first; activity lists the most recently active first."
+      },
+      "initialReplyDeadlineSeconds": {
+        "type": "number",
+        "default": 30,
+        "min": 0,
+        "max": 3600,
+        "step": 5,
+        "description": "Initial reply deadline — seconds to wait for the agent's first response to a new thread message before reminding it (0 turns it off)."
+      },
+      "successiveReplyDeadlineSeconds": {
+        "type": "number",
+        "default": 300,
+        "min": 0,
+        "max": 86400,
+        "step": 30,
+        "description": "Successive reply deadline — seconds between later agent replies in the same turn before reminding it again (0 turns it off)."
+      },
+      "hardUpdateDeadlineSeconds": {
+        "type": "number",
+        "default": 600,
+        "min": 0,
+        "max": 86400,
+        "step": 30,
+        "description": "Hard update deadline — seconds a thread may go without any reminder before a nudge fires even when its deadline mode is turn, which only speaks at a turn start (0 turns it off)."
+      },
+      "initialReplyDeadlineMode": {
+        "type": "enum",
+        "values": [
+          "nudge",
+          "turn"
+        ],
+        "default": "nudge",
+        "description": "Initial reply deadline delivery — nudge injects the reminder into the running turn; turn attaches it at the next turn boundary."
+      },
+      "successiveReplyDeadlineMode": {
+        "type": "enum",
+        "values": [
+          "nudge",
+          "turn"
+        ],
+        "default": "turn",
+        "description": "Successive reply deadline delivery — nudge injects the reminder into the running turn; turn attaches it at the next turn boundary."
       },
       "mouse": {
         "type": "boolean",
         "default": true,
-        "description": "Enable mouse wheel and click in the viboard page; turn off to keep the terminal's native text selection."
+        "description": "Mouse support — enable mouse wheel and click in the ViBoard page; turn off to keep the terminal's native text selection."
+      },
+      "leftColumnPercent": {
+        "type": "number",
+        "default": 40,
+        "min": 20,
+        "max": 80,
+        "step": 1,
+        "description": "Left column width — starting width of the left column as a percentage of the board (20-80)."
+      },
+      "threadsPercent": {
+        "type": "number",
+        "default": 70,
+        "min": 20,
+        "max": 80,
+        "step": 1,
+        "description": "Threads pane height — starting share of the left column used by Threads; Stream takes the rest (20-80)."
+      },
+      "conversationPercent": {
+        "type": "number",
+        "default": 70,
+        "min": 20,
+        "max": 80,
+        "step": 1,
+        "description": "Conversation pane height — starting share of the right column used by Conversation; Input takes the rest (20-80)."
       }
     }
   },
   "devDependencies": {
-    "@oh-my-pi/pi-coding-agent": "18.18.6",
-    "@oh-my-pi/pi-tui": "18.18.6",
+    "@oh-my-pi/pi-coding-agent": "18.20.0",
+    "@oh-my-pi/pi-tui": "18.20.0",
+    "@oh-my-pi/pi-utils": "18.20.0",
     "@types/bun": "^1.3.0",
     "typescript": "^5.9.0"
   }

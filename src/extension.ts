@@ -1,6 +1,37 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { Text, type Component } from "@oh-my-pi/pi-tui";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { isAgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { getSessionCompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
+import { Text, ensureThemeSync, getThemeEpoch, theme, type Component } from "@oh-my-pi/pi-tui";
+import { getRunningSubagentBadgeAgentIds } from "@oh-my-pi/pi-tui/overlays/running-subagent-badge";
+import { thinkingLevelWord } from "@oh-my-pi/pi-tui/status-line/segments";
+import {
+  TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+  type SubagentLifecyclePayload,
+} from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import type { NativeToolView } from "@oh-my-pi/pi-tui/tools/renderer";
+import { normalizePlanTitle, planFileUrlForSlug } from "@oh-my-pi/pi-coding-agent/plan-mode/approved-plan";
+import { readPlanFile } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
+import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
+import { invalidate, readFile } from "@oh-my-pi/pi-coding-agent/capability/fs";
+import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { applyPlanRole, readAgentNames, readPlanRoles } from "./host";
+import {
+  PLAN_PROMPT_MARKER,
+  formatDecisionReply,
+  formatPlanPrompt,
+  matchPlanMarker,
+  planChoiceHtml,
+  planDraftingGate,
+  planStageNote,
+  planSubagentPrompt,
+} from "./plan";
+
+/** Plan stage rides every thread result, so a stale drafting or review assumption is visible. */
+function withPlanStage(thread: Thread | undefined, text: string): string {
+  const note = planStageNote(thread);
+  return note === undefined ? text : `${text} ${note}`;
+}
 
 function toolCallSummary(args: { action?: string; title?: string; thread?: string; html?: string }): string {
   const target = args.thread ?? args.title;
@@ -10,7 +41,7 @@ function toolCallSummary(args: { action?: string; title?: string; thread?: strin
   return `${summary}${args.html === undefined ? "" : " [form]"}`;
 }
 
-import { BoardView, type BoardViewResult, type PaneFocus } from "./board-view";
+import { BoardView, type BoardViewDeps, type BoardViewResult, type PaneFocus } from "./board-view";
 import { DEFAULT_COMPOSER_SETTINGS, readComposerSettings, type ComposerSettings } from "./composer";
 import {
   DEFAULT_STATUS_SETTINGS,
@@ -19,27 +50,37 @@ import {
   type BoardStatusFacts,
   type StatusSettings,
 } from "./status";
-import { DEFAULT_KNOBS, loadRawSettings, readKnobs, type ViboardKnobs } from "./settings";
+import { DEFAULT_KNOBS, loadRawSettings, readKnobs, type DeadlineMode, type ViboardKnobs } from "./settings";
+import { DEFAULT_STYLE_SETTINGS, parseStyleYaml, styleFilePaths, styleFrom, type StyleSettings } from "./style";
 import {
   DRAFT_TYPE,
   EVENT_TYPE,
+  MAX_MESSAGE,
+  MAX_SLUG,
   activeFormMessage,
   applyEvent,
   buildCloseEvent,
+  buildCostEvent,
   buildCreateEvent,
   buildDraftEvent,
   buildOpenEvent,
   buildPostEvent,
+  buildProposeEvent,
   buildReplyEvent,
   createBoard,
+  allocateThreadId,
   formatCloseResult,
   formatFormAnswer,
   formatList,
   formatOpenResult,
+  formatPlanOpenResult,
   formatPostResult,
+  formatProposeResult,
   formatReadThread,
   formatReplyMessage,
   formatWidgetLines,
+  isPlanDecision,
+  lastMessage,
   sanitizeText,
   normalizeHtml,
   normalizeMessage,
@@ -50,8 +91,15 @@ import {
   rebuildDrafts,
   sanitizeFormData,
   type BoardState,
+  type PlanDecision,
+  type PlanMeta,
+  type Thread,
+  type ThreadKind,
+  type Validation,
 } from "./state";
-import { StreamFeed } from "./stream";
+import { StreamFeed, toolDetail, toolSummary } from "./stream";
+import { IrcThreads, MAX_IRC_TITLE, type IrcSession } from "./irc";
+import { brandWord } from "./brand";
 import { formatTurnUsage, TurnUsageTally } from "@oh-my-pi/pi-tui/overlays/usage-row";
 
 const TOOL_NAME = "viboard";
@@ -62,21 +110,223 @@ export const VIBOARD_PROMPT_MARKER = "`viboard` is active this turn";
 export const VIBOARD_PROMPT = `<system-reminder>
 Vibe mode: ${VIBOARD_PROMPT_MARKER}. It gives threaded, non-blocking conversations with the operator; each thread is one topic and several refine in parallel while you keep working.
 
-Open a new \`viboard\` thread with \`open\` for each topic or issue as soon as it arises — a decision, preference, or missing fact that genuinely changes the work — so the operator can answer each one asynchronously; never bundle unrelated questions in one thread. Never ask what the repo, tools, or a quick read can answer. After \`open\`, keep working; do not wait or poll — operator replies arrive as user messages. Continue the same topic with \`post\`, and close a thread with \`close\` as soon as its question is answered or the discussion is settled; do not leave answered or moot threads open. When the operator asks you to review a thread, close it if it is settled, otherwise post the remaining question and keep it open. Ask forms open automatically over the stream pane; the operator answers them there. If the operator types a normal reply while a form is open, consider the new input and update the form with \`post\` plus \`html\` when it changes a question or option; otherwise use it as the reply. Use \`list\`/\`read\` to reorient after compaction. A message may carry one short HTML form for structured choices.
+Open a new \`viboard\` thread with \`open\` for each topic or issue as soon as it arises — a decision, preference, or missing fact that genuinely changes the work — so the operator can answer each one asynchronously; never bundle unrelated questions in one thread. Never ask the operator what a worker can quickly establish. When the operator asks for a plan, open a planning thread with action \`plan\` and follow the plan-thread protocol instead. After \`open\`, keep working; do not wait or poll — operator replies arrive as user messages. Continue the same topic with \`post\`, and close a thread with \`close\` as soon as its question is answered or the discussion is settled; do not leave answered or moot threads open. When the operator asks you to review a thread, close it if it is settled, otherwise post the remaining question and keep it open. Ask forms open automatically over the stream pane; the operator answers them there. If the operator types a normal reply while a form is open, consider the new input and update the form with \`post\` plus \`html\` when it changes a question or option; otherwise use it as the reply. Use \`list\`/\`read\` to reorient after compaction. A message may carry one short HTML form for structured choices.
+
+Check the open threads with \`list\` or \`read\` before posting. Put status and questions in the thread that owns the topic; never report another thread's work here. Open a new thread for a separate topic worth tracking, and keep only trivial or cross-cutting notes in a general thread.
 
 Write every thread message in plain, human language for a non-expert: short sentences, no internal jargon, file paths, symbol names, or tool chatter unless the choice needs them. State the question, the options, and what you will do with the answer.
 </system-reminder>`;
 
-export const VIBOARD_ACK_PROMPT_MARKER = "The operator messaged viboard";
+export const VIBOARD_ACK_PROMPT_MARKER = "The operator messaged ViBoard";
+
+/** The host's vibe-mode prompt enumerates a closed toolset, so the director otherwise reasons about what exists. */
+export const VIBE_TOOLSET_NOTE_MARKER = "Vibe toolset note:";
+
+/**
+ * The tools that exist in vibe mode. Fixed rather than enumerated so the context rewrite and the note are
+ * byte-identical on every request and keep the provider prompt cache valid; a host that changes its vibe
+ * toolset needs this list updated.
+ */
+export const VIBE_TOOLSET_TOOLS = [
+  "viboard",
+  "read",
+  "todo",
+  "vibe_spawn",
+  "vibe_send",
+  "vibe_wait",
+  "vibe_kill",
+  "vibe_list",
+] as const;
+
+/** One authoritative list; a director that reasons about whether a tool exists wastes the turn. */
+export const VIBE_TOOLSET_NOTE = `<system-reminder>\n${VIBE_TOOLSET_NOTE_MARKER} the tools available in vibe mode are ${VIBE_TOOLSET_TOOLS.join(", ")}. That list is authoritative; do not reason about whether a tool exists.\n</system-reminder>`;
+
+/** The host's own vibe directive (`vibe-mode-active.md`); its toolset sentence predates this tool. */
+export const VIBE_CONTEXT_MESSAGE_TYPE = "vibe-mode-context";
+
+/** Replace the host's stale toolset sentence with the fixed vibe list, so the bytes never vary. */
+export function rewriteVibeToolset(content: string): string | undefined {
+  const sentence = /^Toolset: [^\n]*$/m;
+  if (!sentence.test(content)) return undefined;
+  const list = VIBE_TOOLSET_TOOLS.map(name => `\`${name}\``).join(", ");
+  return content.replace(
+    sentence,
+    `Toolset: ${list}. That list is authoritative; do not reason about whether a tool exists.`,
+  );
+}
+
+export const VIBE_DELEGATE_NOTE_MARKER = "Vibe delegation:";
+
+/** Vibe's toolset has no `task`, so the director's only work tool is `read`; point work at workers. */
+export const VIBE_DELEGATE_NOTE = `<system-reminder>
+${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool, so every read tempts you to do a worker's job. Delegate investigation to \`vibe_spawn\`: anything needing more than a couple of reads, any multi-file or "how does X work" question, any audit, and all implementation belongs to a worker briefed with files, constraints, and what to report back. Keep the judgment: what to ask the operator, which worker, reading results, deciding. Read to verify a claim or answer a fact you already almost have; never page through files to answer a question a worker could. Open every brief with the board thread it serves, \`[ViBoard thread <id>]\` (a plan research brief may carry \`[ViBoard plan <id> <slug>]\` instead): that marker is what puts the worker's spend on the card, and an unmarked brief lands only in the Oversight total.
+</system-reminder>`;
+
+export const VIBOARD_IRC_STEER_MARKER = "ViBoard IRC steer:";
+
+/** A steer note goes to the director only; the worker sees the director's relay. */
+export function ircSteerPrompt(threadId: string, runId: string, text: string): string {
+  return `<system-reminder>\n${VIBOARD_IRC_STEER_MARKER} the operator wrote in IRC thread ${sanitizeText(threadId)} (worker session ${sanitizeText(runId)}) — "${sanitizeText(text)}". Relay it to that worker with vibe_send unless it conflicts with the brief or the run is over; the worker sees your relay, not this note.\n</system-reminder>`;
+}
+
+export const VIBE_DEADLINE_MARKER = "Vibe deadline:";
+
+export interface DeadlineItem {
+  id: string;
+  title: string;
+  waitingMs: number;
+}
+/** `30s` under a minute, whole minutes above it. */
+export function deadlineClock(ms: number): string {
+  return ms < 60_000 ? `${Math.floor(ms / 1000)}s` : `${Math.floor(ms / 60_000)}m`;
+}
+/** One reminder naming every thread the agent has left waiting. */
+export function deadlinePrompt(overdue: readonly DeadlineItem[]): string {
+  const list = overdue
+    .map(thread => `${thread.id} "${sanitizeText(thread.title)}" (waiting ${deadlineClock(thread.waitingMs)})`)
+    .join(", ");
+  const one = overdue.length === 1;
+  return `<system-reminder>\n${VIBE_DEADLINE_MARKER} ${list} ${one ? "has" : "have"} not been updated by the agent for the time shown. Post an update now ${one ? "in that thread" : "in each thread"} with \`viboard\` \`post\` (or \`viboard\` \`close\` if it is settled); this reminder repeats until ${one ? "the thread has" : "each thread has"} an agent update.\n</system-reminder>`;
+}
+/** Two deadlines per operator message, each with its own delivery mode, plus a hard backstop. */
+export interface DeadlineConfig {
+  initialMs: number;
+  successiveMs: number;
+  hardMs: number;
+  initialMode: DeadlineMode;
+  successiveMode: DeadlineMode;
+}
+export function deadlineConfigFor(knobs: ViboardKnobs): DeadlineConfig {
+  return {
+    initialMs: knobs.initialReplyDeadlineSeconds * 1_000,
+    successiveMs: knobs.successiveReplyDeadlineSeconds * 1_000,
+    hardMs: knobs.hardUpdateDeadlineSeconds * 1_000,
+    initialMode: knobs.initialReplyDeadlineMode,
+    successiveMode: knobs.successiveReplyDeadlineMode,
+  };
+}
+
+export const VIBOARD_UPDATE_MARKER = "ViBoard update request:";
+
+/** The operator-visible row a `ctrl-u` request leaves in the thread, exactly like a review request. */
+export const UPDATE_REQUEST_ROW = "Requested a status update for this thread.";
+
+/** `ctrl-u`: one aside asking the director for a short status update on a thread the operator watches. */
+export function updateRequestPrompt(thread: { id: string; title: string }): string {
+  return `<system-reminder>\n${VIBOARD_UPDATE_MARKER} thread ${sanitizeText(thread.id)} "${sanitizeText(thread.title)}". Post a short status update now with \`viboard\` \`post\` (or \`viboard\` \`close\` if it is settled).\n</system-reminder>`;
+}
 
 function threadAckPrompt(threadId: string): string {
   return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} thread ${threadId}. If a brief acknowledgment in that thread seems appropriate, post one with the \`viboard\` tool; otherwise keep working.\n</system-reminder>`;
+}
+
+/** Side-turn ask: the host keeps its title generator private, so the session names itself from its own history. */
+export const SESSION_TITLE_PROMPT =
+  "Rename this session: reply with a title of 3-6 words naming what the work here has actually been about. Reply with the title alone, no quotes and no trailing period.";
+
+/** The name rides the status line, so the first reply line is trimmed to this many characters. */
+const MAX_SESSION_TITLE = 80;
+
+/** First non-empty reply line, stripped of quotes, markdown markers, and a trailing period. */
+function sessionTitleFrom(reply: string): string | undefined {
+  const line = reply.split("\n").map(entry => entry.trim()).find(entry => entry !== "") ?? "";
+  const title = line.replace(/^["'`#*\s]+/, "").replace(/["'`*.\s]+$/, "").replace(/\s+/g, " ");
+  return title === "" ? undefined : title.slice(0, MAX_SESSION_TITLE).trim();
+}
+
+/** One side-turn ask per IRC mirror names the worker's thread from its first briefing. */
+export function ircTitlePrompt(briefing: string): string {
+  return `Name this subagent thread: reply with a title of 3-6 words naming what the worker's briefing is about. Reply with the title alone, no quotes and no trailing period.\n\nBriefing:\n${briefing}`;
+}
+
+function ircTitleFrom(reply: string): string | undefined {
+  const line = reply.split("\n").map(entry => entry.trim()).find(entry => entry !== "") ?? "";
+  const title = line.replace(/^["'`#*\s]+/, "").replace(/["'`*.\s]+$/, "").replace(/\s+/g, " ");
+  return title === "" ? undefined : title.slice(0, MAX_IRC_TITLE).trim();
+}
+
+/**
+ * Whether the main session reports an advisor configured. The registry handle is not an extension
+ * contract, so a missing ref, a parked session, a handle without the method, or a throw all mean
+ * "no icon" — silently, because this runs on every strip render.
+ */
+export function advisorConfigured(
+  getRef: (id: string) => {
+    session: { getAdvisorStatusOverview?: () => { configured: boolean } | undefined } | null;
+  } | undefined = id => AgentRegistry.global().get(id),
+): boolean {
+  try {
+    return getRef(MAIN_AGENT_ID)?.session?.getAdvisorStatusOverview?.()?.configured === true;
+  } catch {
+    return false;
+  }
+}
+
+type CompactionFacts = Pick<BoardStatusFacts, "compactionPercent" | "speculationPercent">;
+type BoundarySession = {
+  readonly settings: Parameters<typeof getSessionCompactionBoundaries>[0];
+  readonly model: Parameters<typeof getSessionCompactionBoundaries>[2];
+};
+
+/**
+ * Host auto-compaction boundaries for the Input reading. This is the host's own chain
+ * (`resolveModelCompactionSettings` → threshold → speculation lead → `computeCompactionBoundaries`)
+ * over the live main session, so a settings edit shows up on the next render. The registry handle
+ * is not an extension contract: a missing ref, a session without compaction, or a throw all mean
+ * no markers, silently, because this runs on every Input render.
+ */
+export function compactionBoundaryFacts(
+  contextWindow: number | undefined,
+  getRef: (id: string) => { session: BoundarySession | null } | undefined = id => {
+    const session = AgentRegistry.global().get(id)?.session;
+    return session && isAgentViewSession(session) ? { session } : undefined;
+  },
+): CompactionFacts {
+  if (contextWindow === undefined || contextWindow <= 0) return {};
+  try {
+    const session = getRef(MAIN_AGENT_ID)?.session;
+    if (!session) return {};
+    const boundaries = getSessionCompactionBoundaries(session.settings, contextWindow, session.model);
+    if (!boundaries) return {};
+    return boundaries.speculationPercent === null
+      ? { compactionPercent: boundaries.thresholdPercent }
+      : {
+          compactionPercent: boundaries.thresholdPercent,
+          speculationPercent: boundaries.speculationPercent,
+        };
+  } catch {
+    return {};
+  }
+}
+
+/** The host's streamed tool intent, normalized exactly as its working row does (`normalizeIntent`). */
+function activityFromIntent(intent: unknown): string | undefined {
+  if (typeof intent !== "string") return undefined;
+  const text = intent
+    .trim()
+    .replace(/\s*\.+$/, "")
+    .trim();
+  return text === "" ? undefined : text;
 }
 
 export interface ViboardExtensionOptions {
   settings?: (cwd: string) => Promise<Record<string, unknown>>;
   composer?: (cwd: string) => Promise<ComposerSettings>;
   statusSettings?: (cwd: string) => Promise<StatusSettings>;
+  style?: (ctx: ExtensionContext) => Promise<StyleSettings>;
+  subagents?: () => number;
+  /** Whether advisors are configured; default probes the main session's registry handle. */
+  advisor?: () => boolean;
+  /** Working text override; the default shows the host's streamed tool intent, then `Working…`. */
+  activity?: () => string | undefined;
+  roles?: (ctx: ExtensionContext) => Promise<ResolvedRoleModel[] | undefined>;
+  applyRole?: (ctx: ExtensionContext, role: string) => Promise<boolean>;
+  agents?: (ctx: ExtensionContext) => Promise<string[]>;
+  /** Live subagent session for an IRC thread; default resolves the registry handle. */
+  ircSession?: (id: string) => IrcSession | null;
+  /** Observes the dependency object handed to the board view (a test seam, like `settings`). */
+  boardDeps?: (deps: BoardViewDeps) => void;
+  compact?: (ctx: ExtensionContext) => Promise<void>;
 }
 
 interface ViboardDetails {
@@ -87,21 +337,28 @@ interface ViboardDetails {
 }
 
 export default function viboardExtension(pi: ExtensionAPI, options: ViboardExtensionOptions = {}): void {
-  pi.setLabel("Vibe Board");
+  pi.setLabel("ViBoard");
   let board: BoardState = createBoard();
   let drafts = new Map<string, string>();
   let feed = new StreamFeed();
+  const toolBlocks = new Map<string, number>();
   let openView: BoardView | undefined;
   let lastConversationSize: { width: number; height: number } | undefined;
   let lastSelectedId: string | undefined;
   let lastFocus: PaneFocus = "threads";
   let turnCount = 0;
+  let lastRenamedAt = Date.now();
+  let renameFailureLogged = false;
+  let renameInFlight = false;
   let pendingAckThreadId: string | undefined;
+  // The agents option seam stays (a future host may expose `task` again); no prompt names them.
+  let planAgents: string[] = [];
   let lastVibe: boolean | undefined;
   const turnTally = new TurnUsageTally();
   let turnStartedAt: number | undefined;
   let turnOutputTokens: number | undefined;
   let statusSettings: StatusSettings = DEFAULT_STATUS_SETTINGS;
+  let styleSettings: StyleSettings = DEFAULT_STYLE_SETTINGS;
   let activeMs = 0;
   let activeSince: number | undefined;
   let gitFacts: BoardGit | null = null;
@@ -115,7 +372,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     try {
       return readKnobs(await rawSettings(ctx.cwd));
     } catch (error) {
-      pi.logger.warn(`viboard: could not read plugin settings: ${messageOf(error)}`);
+      pi.logger.warn(`ViBoard: could not read plugin settings: ${messageOf(error)}`);
       return DEFAULT_KNOBS;
     }
   };
@@ -123,7 +380,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     try {
       return await (options.composer ?? readComposerSettings)(ctx.cwd);
     } catch (error) {
-      pi.logger.warn(`viboard: could not read composer settings: ${messageOf(error)}`);
+      pi.logger.warn(`ViBoard: could not read composer settings: ${messageOf(error)}`);
       return DEFAULT_COMPOSER_SETTINGS;
     }
   };
@@ -158,8 +415,29 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     try {
       return await (options.statusSettings ?? readStatusSettings)(ctx.cwd);
     } catch (error) {
-      pi.logger.warn(`viboard: could not read status settings: ${messageOf(error)}`);
+      pi.logger.warn(`ViBoard: could not read status settings: ${messageOf(error)}`);
       return DEFAULT_STATUS_SETTINGS;
+    }
+  };
+  const readStyleSettings = async (ctx: ExtensionContext): Promise<StyleSettings> => {
+    const paths = styleFilePaths(ctx.cwd);
+    try {
+      for (const path of [paths.project, paths.user]) {
+        invalidate(path);
+        const text = await readFile(path);
+        if (text !== null) return styleFrom(parseStyleYaml(text));
+      }
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not read style settings: ${messageOf(error)}`);
+    }
+    return DEFAULT_STYLE_SETTINGS;
+  };
+  const styleFor = async (ctx: ExtensionContext): Promise<StyleSettings> => {
+    try {
+      return await (options.style ?? readStyleSettings)(ctx);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not read style settings: ${messageOf(error)}`);
+      return DEFAULT_STYLE_SETTINGS;
     }
   };
   const refreshGit = async (ctx: ExtensionContext): Promise<void> => {
@@ -187,28 +465,480 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
     }
   };
+  const advisorFor = options.advisor ?? ((): boolean => advisorConfigured());
+  const activityFor = options.activity ?? ((): string | undefined => workingIntent);
+  /** A throwing or blank source must never break a render: both mean "no sentence". */
+  const activityNow = (): string | undefined => {
+    try {
+      const text = activityFor()?.trim();
+      return text === undefined || text === "" ? undefined : text;
+    } catch {
+      return undefined;
+    }
+  };
   const statusFacts = (ctx: ExtensionContext): BoardStatusFacts => {
     const usage = ctx.sessionManager.getUsageStatistics();
     const context = ctx.getContextUsage?.();
     const model = ctx.model;
+    const level = pi.getThinkingLevel?.();
+    // Host's own word, including its capability gate and `off` default. The extension API exposes the
+    // session's concrete level only — no `isAutoThinking` or resolver — so auto mode reads as that level
+    // here; the status strip still renders the host `⟳ auto` form if facts ever carry `auto`.
+    const thinkingLevel = thinkingLevelWord({
+      state: { model, thinkingLevel: level, messages: [] },
+      isAutoThinking: false,
+      autoResolvedThinkingLevel: () => undefined,
+    });
     return {
       cwd: ctx.cwd,
       model: model?.name ?? model?.id,
-      contextPercent: context?.percent,
-      contextTokens: context?.tokens,
-      contextWindow: context?.contextWindow,
+      thinkingLevel,
+contextPercent: context?.percent,
+    contextTokens: context?.tokens,
+    contextWindow: context?.contextWindow,
+    ...compactionBoundaryFacts(context?.contextWindow),
       usage,
       activeMs: activeMs + (activeSince === undefined ? 0 : Date.now() - activeSince),
       sessionName: ctx.sessionManager.getSessionName(),
       git: gitFacts,
       subscription: model ? ctx.modelRegistry.isUsingSubscription(model) : false,
+      subagents: subagentCount(),
+      advisor: advisorFor(),
+      // The host's live intent sentence while a turn streams; its default label when there is none.
+      working: feed.active ? (activityNow() ?? "Working…") : undefined,
     };
   };
   const bump = (): void => {
     openView?.invalidate();
   };
-
+  // Reply deadlines: one host timer for the earliest nudge, one anchor per thread.
+  let deadlineTimer: Timer | undefined;
+  let deadlineCtx: ExtensionContext | undefined;
+  let mainTurnActive = false;
+  /** The host's last streamed tool intent, i.e. the sentence its own working row shows. */
+  let workingIntent: string | undefined;
+  let deadlineConfig = deadlineConfigFor(DEFAULT_KNOBS);
+  /** One anchor per thread; `nextAt` is the normal reminder, `hardAt` the no-delivery backstop. */
+  interface DeadlineState {
+    anchorAt: number;
+    nextAt: number;
+    hardAt: number;
+    reminded: boolean;
+  }
+  const deadlineState = new Map<string, DeadlineState>();
+  interface DeadlineWait {
+    thread: Thread;
+    state: DeadlineState;
+    mode: DeadlineMode;
+  }
+  /** Both clocks restart from a reminder that reached the director: normal cadence and hard backstop. */
+  const restartDeadlines = (state: DeadlineState, now: number): void => {
+    state.reminded = true;
+    state.nextAt =
+      deadlineConfig.successiveMs > 0 ? now + deadlineConfig.successiveMs : Number.POSITIVE_INFINITY;
+    state.hardAt = deadlineConfig.hardMs > 0 ? now + deadlineConfig.hardMs : Number.POSITIVE_INFINITY;
+  };
+  /** Open ask/plan threads the director owes an update, with anchors refreshed from the board. */
+  const deadlineWaits = (config: DeadlineConfig): DeadlineWait[] => {
+    const waits: DeadlineWait[] = [];
+    const seen = new Set<string>();
+for (const thread of orderedOpenThreads(board)) {
+if (thread.kind === "irc" || activeFormMessage(thread) !== undefined) continue;
+// The opening message is the thread's own (title for `create`, director's question for `open`);
+// only a later operator reply means someone waits on the agent.
+if (!thread.messages.some((message, index) => index > 0 && message.author === "operator")) continue;
+const last = lastMessage(thread);
+      // A director post settles the thread unless its turn is still running.
+      if (last.author === "director" && !mainTurnActive) continue;
+      let state = deadlineState.get(thread.id);
+      if (state?.anchorAt !== last.at) {
+        const ms = last.author === "operator" && config.initialMs > 0 ? config.initialMs : config.successiveMs;
+        state = {
+          anchorAt: last.at,
+          nextAt: ms > 0 ? last.at + ms : Number.POSITIVE_INFINITY,
+          // The backstop counts from the last thing said in the thread, like the normal deadline.
+          hardAt: config.hardMs > 0 ? last.at + config.hardMs : Number.POSITIVE_INFINITY,
+          reminded: false,
+        };
+        deadlineState.set(thread.id, state);
+      }
+      seen.add(thread.id);
+      const initial = last.author === "operator" && config.initialMs > 0 && !state.reminded;
+      waits.push({ thread, state, mode: initial ? config.initialMode : config.successiveMode });
+    }
+    for (const id of deadlineState.keys()) if (!seen.has(id)) deadlineState.delete(id);
+    return waits;
+  };
+  const fireDeadlines = (): void => {
+    deadlineTimer = undefined;
+    const now = Date.now();
+    // One list for both kinds: a thread due on its own nudge and on the hard backstop gets one reminder.
+    const due = deadlineWaits(deadlineConfig).filter(
+      wait => (wait.mode === "nudge" && wait.state.nextAt <= now) || wait.state.hardAt <= now,
+    );
+    if (due.length === 0) {
+      armDeadlines();
+      return;
+    }
+    const items = due.map(({ thread, state }) => ({
+      id: thread.id,
+      title: thread.title,
+      waitingMs: now - state.anchorAt,
+    }));
+    for (const { state } of due) restartDeadlines(state, now);
+    void pi.sendUserMessage(deadlinePrompt(items), { deliverAs: "aside" }).catch((error: unknown) => {
+      pi.logger.warn(`ViBoard: could not send the deadline reminder: ${messageOf(error)}`);
+    });
+    armDeadlines();
+  };
+  /** Recompute anchors and schedule the earliest reminder a nudge can deliver (turn-mode deadlines
+   * need no timer of their own, but the hard backstop still does). */
+  const armDeadlines = (config?: DeadlineConfig): void => {
+    if (config) deadlineConfig = config;
+    if (deadlineTimer !== undefined && deadlineCtx !== undefined) deadlineCtx.clearTimer(deadlineTimer);
+    deadlineTimer = undefined;
+    if (deadlineCtx === undefined) return;
+    const now = Date.now();
+    let next: number | undefined;
+    for (const wait of deadlineWaits(deadlineConfig)) {
+      // A turn-mode successive deadline speaks at the boundary; only the hard backstop arms a timer.
+      const at = Math.min(wait.mode === "nudge" ? wait.state.nextAt : Number.POSITIVE_INFINITY, wait.state.hardAt);
+      if (!Number.isFinite(at)) continue;
+      if (next === undefined || at < next) next = at;
+    }
+    if (next === undefined) return;
+    deadlineTimer = deadlineCtx.setTimeout(fireDeadlines, Math.max(0, next - now));
+  };
+  /** Read the knobs, then recompute; every board or turn change goes through here. */
+  const reloadDeadlines = async (ctx: ExtensionContext): Promise<void> => {
+    if (ctx.agent.kind !== "main") return;
+    const knobs = await knobsFor(ctx);
+    deadlineCtx = ctx;
+    ircCtx = ctx;
+    ircIdleMs = knobs.ircMirrorIdleSeconds * 1_000;
+    armDeadlines(deadlineConfigFor(knobs));
+    // Arm only when idle: a busy board must not keep postponing the sweep it already has.
+    if (ircTimer === undefined || ircIdleMs <= 0) armIrcSweep();
+  };
+  let ircNameFailureLogged = false;
+  const nameIrcThread = async (thread: Thread, briefing: string): Promise<string | undefined> => {
+    const sideTurn = ircCtx?.runEphemeralTurn;
+    if (!sideTurn) return undefined;
+    try {
+      const { replyText } = await sideTurn({ promptText: ircTitlePrompt(briefing) });
+      const title = ircTitleFrom(replyText);
+      if (title !== undefined) ircNameFailureLogged = false;
+      return title;
+    } catch (error) {
+      if (!ircNameFailureLogged) {
+        ircNameFailureLogged = true;
+        pi.logger.warn(
+          `ViBoard: could not name IRC thread ${thread.id}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      return undefined;
+    }
+  };
   const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+  const irc = new IrcThreads({
+    nextId: () => allocateThreadId(board),
+    name: nameIrcThread,
+    changed: bump,
+  });
+  /** Milliseconds until this thread's next reminder, normal or hard whichever is sooner; absent without one. */
+  const updateCountdown = (threadId: string): number | undefined => {
+    const wait = deadlineWaits(deadlineConfig).find(entry => entry.thread.id === threadId);
+    if (wait === undefined) return undefined;
+    const next = Math.min(wait.state.nextAt, wait.state.hardAt);
+    return Number.isFinite(next) ? Math.max(0, next - Date.now()) : undefined;
+  };
+  /**
+   * `ctrl-u`: the same operator row and aside a review request gets, asking for a short update. The
+   * stage stays put and nothing else is written to the thread; both deadline clocks restart as after
+   * a nudge, anchored on the new row so the next reminder is the successive one, not a fresh initial.
+   */
+  const requestUpdate = (threadId: string): void => {
+    const thread = orderedOpenThreads(board).find(entry => entry.id === threadId && entry.kind !== "irc");
+    if (thread === undefined) return;
+    const at = Date.now();
+    const event = buildReplyEvent(thread.id, UPDATE_REQUEST_ROW, at);
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      pi.logger.warn(
+        `ViBoard: update request could not be saved (${messageOf(error)}); it may be missing after resume.`,
+      );
+    }
+    applyEvent(board, event);
+    void pi.sendUserMessage(updateRequestPrompt(thread), { deliverAs: "aside" }).catch((error: unknown) => {
+      pi.logger.warn(`ViBoard: could not ask for an update: ${messageOf(error)}`);
+    });
+    const state = deadlineState.get(thread.id) ?? {
+      anchorAt: at,
+      nextAt: Number.POSITIVE_INFINITY,
+      hardAt: Number.POSITIVE_INFINITY,
+      reminded: false,
+    };
+    // The appended row is the new anchor; without this the next read sees a fresh operator message
+    // and arms the initial deadline again.
+    state.anchorAt = at;
+    restartDeadlines(state, at);
+    deadlineState.set(thread.id, state);
+    armDeadlines();
+    bump();
+  };
+  const ircSessionFor =
+    options.ircSession ??
+    ((id: string): IrcSession | null => AgentRegistry.global().get(id)?.session ?? null);
+
+  /** What a mirror's own handle can answer about its model and context; every read guarded. */
+  interface MirrorReading {
+    model?: string;
+    percent?: number;
+    tokens?: number;
+    contextWindow?: number;
+  }
+  const finite = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  const readMirror = (handle: unknown): MirrorReading => {
+    try {
+      if (typeof handle !== "object" || handle === null) return {};
+      const model = Reflect.get(handle, "model") as { name?: unknown; id?: unknown } | undefined;
+      const named = model?.name ?? model?.id;
+      let context: { percent?: unknown; tokens?: unknown; contextWindow?: unknown } | undefined;
+      const read = Reflect.get(handle, "getContextUsage");
+      if (typeof read === "function") context = Reflect.apply(read, handle, []) as typeof context;
+      return {
+        model: typeof named === "string" && named !== "" ? named : undefined,
+        percent: finite(context?.percent),
+        tokens: finite(context?.tokens),
+        contextWindow: finite(context?.contextWindow),
+      };
+    } catch {
+      // A parked or replaced worker's handle throws on every read; the caller falls back to nothing.
+      return {};
+    }
+  };
+  /**
+   * The selected mirror's own model and context reading over the session's other facts. Only the
+   * mirror's model and context fields change; name, git, spend, and the rest stay the session's own.
+   * A non-mirror thread, a pruned mirror, or a handle that throws all read as `undefined`.
+   */
+  const mirrorFacts = (threadId: string, ctx: ExtensionContext): BoardStatusFacts | undefined => {
+    if (!irc.has(threadId)) return undefined;
+    const runId = irc.runId(threadId);
+    if (runId === undefined) return undefined;
+    let handle: unknown;
+    try {
+      handle = ircSessionFor(runId);
+    } catch {
+      return undefined;
+    }
+    if (handle === null || handle === undefined) return undefined;
+    const reading = readMirror(handle);
+    return {
+      ...statusFacts(ctx),
+      model: reading.model,
+      contextPercent: reading.percent,
+      contextTokens: reading.tokens,
+      contextWindow: reading.contextWindow,
+      ...compactionBoundaryFacts(reading.contextWindow),
+    };
+  };
+
+  /**
+   * Card spend. No host payload carries cost: the lifecycle frames have no usage at any status and
+   * a `vibe_spawn` leaves no `task` result behind, so a run's number is read from its own session's
+   * usage index through the registry handle. That handle is not an extension contract, so every
+   * read is guarded and a missing, parked, or throwing handle simply reads as no number.
+   */
+  /** Run id → the board thread its brief named; `null` when the brief named none, or the branch switched since. */
+  const runThread = new Map<string, string | null>();
+  /** Run id → spend already folded into `board.costs`, so a later turn of that run adds only its delta. */
+  const foldedCost = new Map<string, number>();
+  /** Run id → last full spend read for it; keeps the total once the registry drops the run. */
+  const runCost = new Map<string, number>();
+  /** Tool call id → the brief that spawned it, from `tool_execution_start` until its result names the run. */
+  const spawnBriefs = new Map<string, string>();
+
+  /** Ask and plan briefs open with this, the way plan research briefs carry `[ViBoard plan tN slug]`. */
+  const THREAD_MARKER = /\[ViBoard thread (t\d+)\]/;
+
+  const textField = (value: unknown, key: string): string | undefined => {
+    if (typeof value !== "object" || value === null) return undefined;
+    const text = Reflect.get(value, key);
+    return typeof text === "string" && text !== "" ? text : undefined;
+  };
+
+  const readRunCost = (id: string): number | undefined => {
+    try {
+      const cost = AgentRegistry.global().get(id)?.session?.sessionManager.getUsageStatistics().cost;
+      return typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  /** The thread a brief serves: its own marker, else the plan marker the plan hook already parses. */
+  const briefThread = (brief: string): string | null => {
+    const id = matchPlanMarker(brief)?.threadId ?? THREAD_MARKER.exec(brief)?.[1];
+    return id !== undefined && board.threads.has(id) ? id : null;
+  };
+
+  /** The brief a spawn tool call carries: `vibe_spawn`'s prompt, or a `task` item's task. */
+  const spawnBrief = (toolName: string, args: unknown): string | undefined => {
+    if (toolName === "vibe_spawn") return textField(args, "prompt");
+    if (toolName !== "task") return undefined;
+    const single = textField(args, "task");
+    if (single !== undefined) return single;
+    const tasks = typeof args === "object" && args !== null ? Reflect.get(args, "tasks") : undefined;
+    return Array.isArray(tasks) ? textField(tasks[0], "task") : undefined;
+  };
+
+  /** The run a spawn result names: `vibe_spawn` reports `details.spawned.id`, `task` its first result. */
+  const spawnRunId = (result: unknown): string | undefined => {
+    if (typeof result !== "object" || result === null) return undefined;
+    const details = Reflect.get(result, "details");
+    if (typeof details !== "object" || details === null) return undefined;
+    const spawned = textField(Reflect.get(details, "spawned"), "id");
+    if (spawned !== undefined) return spawned;
+    const results = Reflect.get(details, "results");
+    return Array.isArray(results) ? textField(results[0], "id") : undefined;
+  };
+
+  /**
+   * Fold a run's spend into its card. A run whose brief carried no marker — or a thread this board
+   * does not own, which is every thread of a worker instance — folds nothing and is counted only in
+   * the Oversight total. Deltas keep a multi-turn run from billing its earlier turns twice.
+   */
+  const foldRun = (id: string): void => {
+    const total = readRunCost(id) ?? runCost.get(id);
+    if (total === undefined) return;
+    runCost.set(id, total);
+    const threadId = runThread.get(id);
+    if (threadId === undefined || threadId === null || !board.threads.has(threadId)) return;
+    const delta = total - (foldedCost.get(id) ?? 0);
+    if (!(delta > 0)) return;
+    const event = buildCostEvent(threadId, id, delta, Date.now());
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+      foldedCost.set(id, total);
+      applyEvent(board, event);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not save the spend of run ${id}: ${messageOf(error)}`);
+    }
+  };
+
+  /**
+   * A card's spend. Settled sums live on the board; a run still in flight adds its own tail, so the
+   * number moves while a worker works. Oversight instead carries the session's own spend plus every
+   * run this session saw start, attributed or not — the one place an unmarked brief is counted. The
+   * Stream strip shows the session's own spend only, so it reads lower than Oversight by design. An
+   * IRC card shows its own run whatever board thread that work served.
+   */
+  const cardCost = (id: string, ctx: ExtensionContext): number | undefined => {
+    const mirror = irc.runId(id);
+    if (mirror !== undefined) return readRunCost(mirror) ?? runCost.get(mirror);
+    const oversight = board.threads.get(id)?.kind === "oversight";
+    let total = oversight ? 0 : (board.costs.get(id) ?? 0);
+    for (const [runId, threadId] of runThread) {
+      const cost = readRunCost(runId) ?? runCost.get(runId) ?? 0;
+      if (oversight) total += cost;
+      else if (threadId === id) total += Math.max(0, cost - (foldedCost.get(runId) ?? 0));
+    }
+    if (oversight) {
+      const usage = ctx.sessionManager.getUsageStatistics();
+      total += Math.max(0, usage.cost - usage.subagentCost);
+    }
+    return total > 0 ? total : undefined;
+  };
+
+  // Lifecycle only: the per-token channel would mirror the whole stream into a card.
+  pi.events.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
+    // Host bus payload for this channel; the registry types it for its own listeners.
+    const payload = data as SubagentLifecyclePayload;
+    if (typeof payload?.id !== "string") return;
+    // Every turn of one run settles, so a settle frame is not the worker's end; removal from the
+    // registry (release or kill) is. The mirror keeps its history across turns.
+    if (payload.status !== "started") {
+      // The settle frame is emitted before the host parks or disposes the session, so its usage
+      // index is still complete here; that is the last moment this run's spend is readable.
+      foldRun(payload.id);
+      bump();
+      return;
+    }
+    // The registry's display name is the worker's own name (`pane-spacer`) for vibe spawns; an
+    // ordinary task spawn carries its agent type there, which the title dedupes.
+    const name = AgentRegistry.global().get(payload.id)?.displayName;
+    if (irc.start({ id: payload.id, agent: payload.agent, name }, ircSessionFor(payload.id))) {
+      armIrcSweep();
+      bump();
+    }
+  });
+
+  const subagentCount =
+    options.subagents ?? (() => getRunningSubagentBadgeAgentIds(AgentRegistry.global()).length);
+  AgentRegistry.global().onChange(event => {
+    if (event.type === "removed") {
+      // A killed run may never emit a settle frame; this is its last readable moment.
+      foldRun(event.ref.id);
+      irc.finish(event.ref.id);
+      // The last mirror gone leaves nothing to expire.
+      armIrcSweep();
+    }
+    bump();
+  });
+
+  /** Vibe's director has no write tool, so `propose` stores the plan it composed in `text`. */
+  const writePlanFile = async (
+    ctx: ExtensionContext,
+    url: string,
+    body: string,
+  ): Promise<{ ok: true } | { ok: false; error: string }> => {
+    if (!ctx.localProtocolOptions) {
+      return { ok: false, error: "ViBoard: this host cannot store plan files; the plan was not saved." };
+    }
+    let target: string;
+    try {
+      target = resolveLocalUrlToPath(url, ctx.localProtocolOptions);
+    } catch (error) {
+      return { ok: false, error: `ViBoard: could not resolve ${url} (${messageOf(error)}); not proposed.` };
+    }
+    // Positional args keep the composed markdown out of the shell program.
+    const script = 'mkdir -p -- "$(dirname -- "$1")" && printf %s "$2" > "$1"';
+    try {
+      const result = await pi.exec("bash", ["-c", script, "_", target, body], { cwd: ctx.cwd, timeout: 5_000 });
+      if (result.code !== 0) {
+        return { ok: false, error: `ViBoard: could not write the plan file (${result.stderr.trim() || `exit ${result.code}`}); not proposed.` };
+      }
+    } catch (error) {
+      return { ok: false, error: `ViBoard: could not write the plan file (${messageOf(error)}); not proposed.` };
+    }
+    return { ok: true };
+  };
+
+  const rolesFor = options.roles ?? ((ctx: ExtensionContext) => readPlanRoles(ctx.cwd, ctx.agent.id));
+  const applyRoleFor =
+    options.applyRole ?? ((ctx: ExtensionContext, role: string) => applyPlanRole(ctx.cwd, ctx.agent.id, role));
+  const agentsFor = options.agents ?? ((ctx: ExtensionContext) => readAgentNames(ctx.cwd, ctx.agent.id));
+  const compactFor =
+    options.compact ??
+    (async (ctx: ExtensionContext) => {
+      await ctx.compact();
+    });
+
+  const planSlugFor = (raw: string): Validation => {
+    try {
+      const title = normalizePlanTitle(raw).title;
+      // Same contract as /plan: a trailing "-plan" never doubles into "-plan-plan".
+      const slug = title.replace(/-plan$/i, "") || title;
+      if (slug.length > MAX_SLUG) return { ok: false, error: "ViBoard: plan slug is too long (64 characters max)." };
+      return { ok: true, text: slug };
+    } catch (error) {
+      return { ok: false, error: `ViBoard: ${messageOf(error)}` };
+    }
+  };
 
   const usableSize = (size: { width: number; height: number } | undefined) =>
     size && Number.isFinite(size.width) && Number.isFinite(size.height) && size.width >= 1 && size.height >= 1
@@ -232,10 +962,59 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const refreshWidget = (ctx: ExtensionContext): void => {
     if (ctx.agent.kind !== "main" || !ctx.hasUI) return;
     try {
-      ctx.ui.setWidget(WIDGET_KEY, formatWidgetLines(board), { placement: "aboveEditor" });
+      const lines = formatWidgetLines(board);
+      if (lines) {
+        ensureThemeSync();
+        lines[0] = `${brandWord(theme, "ViBoard", styleSettings.brand)}${lines[0]!.slice("ViBoard".length)}`;
+      }
+      ctx.ui.setWidget(WIDGET_KEY, lines, { placement: "aboveEditor" });
     } catch (error) {
-      pi.logger.warn(`viboard: widget update failed: ${messageOf(error)}`);
+      pi.logger.warn(`ViBoard: widget update failed: ${messageOf(error)}`);
     }
+  };
+
+  // IRC mirrors expire in the background: a quiet board must still drop a yielded worker's card.
+  let ircTimer: Timer | undefined;
+  let ircCtx: ExtensionContext | undefined;
+  let ircIdleMs = DEFAULT_KNOBS.ircMirrorIdleSeconds * 1_000;
+
+  // The footer shimmer animates on our own ticks: the board repaints only on host events otherwise.
+  // 15 fps cap (host's loader runs 30 fps); every tick is a whole-board render.
+  const SHIMMER_REPAINT_MS = 66;
+  let shimmerTimer: Timer | undefined;
+  let shimmerCtx: ExtensionContext | undefined;
+  /** One timer while a turn streams and the board is open; cleared the moment either stops. */
+  const armShimmer = (ctx: ExtensionContext): void => {
+    shimmerCtx = ctx;
+    if (shimmerTimer !== undefined) ctx.clearTimer(shimmerTimer);
+    shimmerTimer = undefined;
+    if (openView === undefined || !feed.active) return;
+    const tick = (): void => {
+      shimmerTimer = undefined;
+      if (openView === undefined || !feed.active) return;
+      openView.invalidate();
+      armShimmer(ctx);
+    };
+    shimmerTimer = ctx.setTimeout(tick, SHIMMER_REPAINT_MS);
+  };
+
+  /** Drop expired mirrors, repaint them away, then keep sweeping while any mirror remains. */
+  const fireIrcSweep = (): void => {
+    ircTimer = undefined;
+    // A run the registry still reports running keeps its card: a parked stamp alone must not drop it.
+    const running = new Set(getRunningSubagentBadgeAgentIds(AgentRegistry.global()));
+    if (irc.prune(Date.now(), ircIdleMs, id => running.has(id))) {
+      bump();
+      if (ircCtx !== undefined) refreshWidget(ircCtx);
+    }
+    armIrcSweep();
+  };
+  /** A fifth of the idle window: a parked card goes within 1.2x of it, floored at 1s and capped at 60s. */
+  const armIrcSweep = (): void => {
+    if (ircTimer !== undefined && ircCtx !== undefined) ircCtx.clearTimer(ircTimer);
+    ircTimer = undefined;
+    if (ircCtx === undefined || ircIdleMs <= 0 || irc.threads().length === 0) return;
+    ircTimer = ircCtx.setTimeout(fireIrcSweep, Math.min(60_000, Math.max(1_000, ircIdleMs / 5)));
   };
 
   const syncTool = async (ctx: ExtensionContext): Promise<void> => {
@@ -252,13 +1031,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       try {
         await pi.setActiveTools(vibe ? [...active, TOOL_NAME] : active.filter(name => name !== TOOL_NAME));
       } catch (error) {
-        pi.logger.warn(`viboard: could not ${vibe ? "activate" : "deactivate"} tool: ${messageOf(error)}`);
+        pi.logger.warn(`ViBoard: could not ${vibe ? "activate" : "deactivate"} tool: ${messageOf(error)}`);
         return;
       }
     }
     if (lastVibe !== vibe) {
       lastVibe = vibe;
-      pi.logger.debug(`viboard: tool ${vibe ? "active" : "inactive"}`);
+      pi.logger.debug(`ViBoard: tool ${vibe ? "active" : "inactive"}`);
     }
   };
 
@@ -269,7 +1048,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     try {
       pi.appendEntry(DRAFT_TYPE, buildDraftEvent(threadId, text, Date.now()));
     } catch (error) {
-      pi.logger.warn(`viboard: could not save the draft: ${messageOf(error)}`);
+      pi.logger.warn(`ViBoard: could not save the draft: ${messageOf(error)}`);
     }
   };
 
@@ -279,20 +1058,41 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     text: string,
   ): Promise<{ ok: true } | { ok: false; error: string }> => {
     const thread = board.threads.get(threadId);
-    if (!thread || thread.status !== "open") return { ok: false, error: `viboard: thread ${threadId} is closed.` };
+    if (!thread || thread.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed.` };
     const message = formatReplyMessage(thread, text);
     const event = buildReplyEvent(threadId, text, Date.now());
     try {
       pi.appendEntry(EVENT_TYPE, event);
     } catch {
-      pi.logger.warn("viboard: reply could not be saved; it may be missing after resume.");
+      pi.logger.warn("ViBoard: reply could not be saved; it may be missing after resume.");
     }
     applyEvent(board, event);
+    void reloadDeadlines(ctx);
     pendingAckThreadId = threadId;
     refreshWidget(ctx);
     bump();
     void pi.sendUserMessage(message, { deliverAs: "aside" }).catch((error: unknown) => {
-      ctx.ui.notify(`viboard: reply saved locally but could not be delivered (${messageOf(error)}).`, "error");
+      ctx.ui.notify(`ViBoard: reply saved locally but could not be delivered (${messageOf(error)}).`, "error");
+    });
+    return { ok: true };
+  };
+
+  /** Operator steering on an IRC mirror: append the row, then hand the note to the director alone. */
+  const sendIrcSteer = (
+    ctx: ExtensionContext,
+    threadId: string,
+    text: string,
+  ): { ok: true } | { ok: false; error: string } => {
+    if (!irc.has(threadId)) return { ok: false, error: `ViBoard: IRC thread ${threadId} is gone; nothing was sent.` };
+    const normalized = normalizeMessage(text);
+    if (!normalized.ok) return { ok: false, error: normalized.error };
+    if (!irc.steer(threadId, normalized.text)) {
+      return { ok: false, error: `ViBoard: IRC thread ${threadId} is gone; nothing was sent.` };
+    }
+    bump();
+    const workerId = irc.runId(threadId) ?? threadId;
+    void pi.sendUserMessage(ircSteerPrompt(threadId, workerId, normalized.text), { deliverAs: "aside" }).catch((error: unknown) => {
+      ctx.ui.notify(`ViBoard: steer note shown locally but could not be delivered (${messageOf(error)}).`, "error");
     });
     return { ok: true };
   };
@@ -303,47 +1103,93 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     incoming: Record<string, unknown>,
   ): Promise<{ ok: true } | { ok: false; error: string }> => {
     const thread = board.threads.get(threadId);
-    if (!thread || thread.status !== "open") return { ok: false, error: `viboard: thread ${threadId} is closed.` };
-    if (!activeFormMessage(thread)) return { ok: false, error: "viboard: this thread has no active form." };
+    if (!thread || thread.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed.` };
+    const active = activeFormMessage(thread);
+    if (!active) return { ok: false, error: "ViBoard: this thread has no active form." };
     const data = sanitizeFormData(incoming);
-    if (Object.keys(data).length === 0) return { ok: false, error: "viboard: form has no named answers; thread kept open." };
-    const normalized = normalizeMessage(formatFormAnswer(data));
+    if (Object.keys(data).length === 0) return { ok: false, error: "ViBoard: form has no named answers; thread kept open." };
+    const isChoice = active.choice === "plan";
+    const decision = isChoice ? String(data.decision ?? "").trim() : "";
+    if (isChoice && !isPlanDecision(decision)) {
+      return { ok: false, error: "ViBoard: pick execute, compact, refine, or save." };
+    }
+    const feedback = typeof data.feedback === "string" ? data.feedback.trim() : "";
+    if (decision === "refine" && feedback === "") {
+      return { ok: false, error: "ViBoard: refine needs feedback; add a note or pick another option." };
+    }
+    const role = isChoice ? String(data.role ?? "").trim() : "";
+    const normalized = normalizeMessage(
+      isChoice && thread.planPath ? formatDecisionReply(thread.planPath, decision as PlanDecision, feedback) : formatFormAnswer(data),
+    );
     if (!normalized.ok) return { ok: false, error: normalized.error };
+    if (decision === "compact") {
+      try {
+        await compactFor(ctx);
+      } catch (error) {
+        ctx.ui.notify(`ViBoard: compaction failed (${messageOf(error)}); the plan runs with the current context.`, "warning");
+      }
+    }
+    if ((decision === "execute" || decision === "compact") && role !== "") {
+      let applied = false;
+      try {
+        applied = await applyRoleFor(ctx, role);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not apply role ${role}: ${messageOf(error)}`);
+      }
+      if (!applied) {
+        ctx.ui.notify(`ViBoard: role "${role}" is no longer available; the plan runs on the current model.`, "warning");
+      }
+    }
     const latest = board.threads.get(threadId);
-    if (!latest || latest.status !== "open") return { ok: false, error: `viboard: thread ${threadId} is closed.` };
+    if (!latest || latest.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed.` };
     const message = formatReplyMessage(latest, normalized.text);
     const event = buildReplyEvent(threadId, normalized.text, Date.now(), data);
     try {
       pi.appendEntry(EVENT_TYPE, event);
     } catch {
-      ctx.ui.notify("viboard: form answer could not be saved; it may be missing after resume.", "warning");
+      ctx.ui.notify("ViBoard: form answer could not be saved; it may be missing after resume.", "warning");
     }
     applyEvent(board, event);
-    pendingAckThreadId = threadId;
+    void reloadDeadlines(ctx);
+    if (!isChoice) pendingAckThreadId = threadId;
+    if (decision === "save") {
+      const close = buildCloseEvent(threadId, Date.now());
+      try {
+        pi.appendEntry(EVENT_TYPE, close);
+        applyEvent(board, close);
+        void reloadDeadlines(ctx);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not close plan thread ${threadId}: ${messageOf(error)}`);
+        ctx.ui.notify("ViBoard: the decision was saved but the thread could not be closed.", "warning");
+      }
+    }
     refreshWidget(ctx);
     bump();
     void pi.sendUserMessage(message, { deliverAs: "aside" }).catch((error: unknown) => {
-      ctx.ui.notify(`viboard: form answer saved locally but could not be delivered (${messageOf(error)}).`, "error");
+      ctx.ui.notify(`ViBoard: form answer saved locally but could not be delivered (${messageOf(error)}).`, "error");
     });
     return { ok: true };
   };
 
   const parameters = z.object({
     action: z
-      .enum(["open", "post", "list", "read", "close"])
-      .describe("open: start a thread; post: add a follow-up; list: show open threads; read: full transcript; close: end a thread"),
-    title: z.string().optional().describe("One-line topic for open (max 120 characters)"),
-    thread: z.string().optional().describe("Thread id for post/read/close, e.g. t1"),
-    text: z.string().optional().describe("Your message for open/post (max 20000 characters); may be empty when html carries the question"),
+      .enum(["open", "post", "list", "read", "close", "plan", "propose"])
+      .describe(
+        "open: start a thread; post: add a follow-up; list: show open threads; read: full transcript; close: end a thread; plan: start a planning thread; propose: post the plan file for the operator's decision",
+      ),
+    title: z.string().optional().describe("One-line topic for open/plan (max 120 characters)"),
+    thread: z.string().optional().describe("Thread id for post/read/close/propose, e.g. t1"),
+    slug: z.string().optional().describe("Plan slug for plan (letters, numbers, underscores, hyphens; max 64)"),
+    text: z.string().optional().describe("Your message for open/post; the full plan markdown for propose; the plan brief for plan (max 20000 characters; may be empty when html carries the question)"),
     html: z.string().optional().describe("Optional one <form> for open/post (max 20000 characters)"),
   });
 
   pi.registerTool<typeof parameters, ViboardDetails>({
     name: TOOL_NAME,
-    label: "Vibe Board",
+    label: "ViBoard",
     description: `Run threaded, non-blocking conversations with the operator. Each thread is one topic; open one per topic so several lines of refinement accrue independently. \`open\` starts a thread and returns immediately; \`post\` adds your follow-up to the same thread; the operator replies when free and each reply arrives as a user message. Never wait, poll, or repeat a question; keep working meanwhile. Use \`list\` to reorient after compaction and \`read\` for a thread's full transcript. \`close\` ends a resolved thread.
 
-A message may carry one HTML form (\`html\`), the same grammar the ask tool uses: named radio/checkbox groups, <select>, text inputs, and <textarea>; checked/selected/value preselect; no <button>, <script>, or <style>. Radio and checkbox groups get a free-text "Other" row automatically. The latest form renders automatically over the board's stream pane; the operator answers it there. Open one thread per topic or issue so the operator can answer each asynchronously; never bundle unrelated questions. Close a thread with \`close\` as soon as its question is answered or the discussion is settled, and leave no answered or moot threads open. When the operator asks you to review a thread, close it if settled; otherwise post the remaining question. Ask forms open automatically over the stream pane; if the operator types a normal reply while one is open, consider it and update the form with \`post\` plus \`html\` when it changes a question. Keep forms short. Example: <form><p>Storage for the migration?</p><label><input type="radio" name="store" value="sqlite" checked> SQLite</label> <label><input type="radio" name="store" value="redis"> Redis</label></form>
+A message may carry one HTML form (\`html\`), the same grammar the ask tool uses: named radio/checkbox groups, <select>, text inputs, and <textarea>; checked/selected/value preselect; no <button>, <script>, or <style>. Radio and checkbox groups get a free-text "Other" row automatically. The latest form renders automatically over the board's stream pane; the operator answers it there. Open one thread per topic or issue so the operator can answer each asynchronously; never bundle unrelated questions. Put status and questions in the thread that owns the topic, and open a new thread for a separate topic worth tracking. Close a thread with \`close\` as soon as its question is answered or the discussion is settled, and leave no answered or moot threads open. When the operator asks you to review a thread, close it if settled; otherwise post the remaining question. Ask forms open automatically over the stream pane; if the operator types a normal reply while one is open, consider it and update the form with \`post\` plus \`html\` when it changes a question. Keep forms short. Example: <form><p>Storage for the migration?</p><label><input type="radio" name="store" value="sqlite" checked> SQLite</label> <label><input type="radio" name="store" value="redis"> Redis</label></form>
 
 Write every thread message in plain, human language for a non-expert: short sentences, no internal jargon, file paths, symbol names, or tool chatter unless the choice needs them; state the question, the options, and what happens next.
 
@@ -352,16 +1198,22 @@ Actions:
 - post: thread + text (+ optional html); thread may be omitted when exactly one thread is open; text may be empty when html carries the question.
 - list: open threads with id, title, message count, and last message.
 - read: thread; full transcript, with [form] markers.
-- close: thread; removes it from the operator's board.`,
+- close: thread; removes it from the operator's board.
+- plan: title + text (+ optional slug); starts a planning thread whose plan file is local://<slug>-plan.md.
+- propose: thread + the full plan markdown in text; ViBoard writes local://<slug>-plan.md and posts it with the execute/compact/refine/save choice form. Without text it posts the file as it stands.
+
+Planning threads: the worker drafting the plan is read-only and answers only about the plan; other threads, workers, and changes continue normally, that worker is never steered into unrelated work, and nothing is implemented before the operator approves. Brief vibe workers for exploration and for drafting the plan itself — once the scope and the operator's preferences are known, a \`good\` vibe worker drafts it (research, exact files and symbols, ordered steps, Verification, Assumptions, no repo edits) while you keep working; verify its critical claims, then call propose with its markdown in text. On refine, update the brief and re-propose the revised markdown. The operator's decision arrives as a reply, and a plan thread cannot close before it: propose it and let the operator choose Save to close it unexecuted, or ask the operator to abandon the plan.
+
+Worker spend lands on the card named by the brief's first words: start every brief with \`[ViBoard thread <id>]\` (for example \`[ViBoard thread t2] Fix the pane gap …\`) naming the thread that worker serves, and a plan research brief may instead carry the plan marker \`[ViBoard plan <id> <slug>]\`. Cards show what their own workers cost, and the Oversight total carries everything else; a brief with no marker is counted only in Oversight, never on a thread card.`,
     renderCall(args, _options, theme): Component {
       return new Text(
-        `${theme.fg("toolTitle", theme.bold("Vibe Board"))} ${theme.fg("muted", toolCallSummary(args))}`,
+        `${theme.fg("toolTitle", theme.bold("ViBoard"))} ${theme.fg("muted", toolCallSummary(args))}`,
         0,
         0,
       );
     },
     describeCall(args): NativeToolView {
-      return { tool: { title: "Vibe Board", target: toolCallSummary(args) }, inline: true };
+      return { tool: { title: "ViBoard", target: toolCallSummary(args) }, inline: true };
     },
     parameters,
 
@@ -371,10 +1223,10 @@ Actions:
     defaultInactive: true,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       if (ctx.agent.kind !== "main") {
-        return textResult("viboard is available only to the top-level session.", { action: params.action, error: "subagent" });
+        return textResult("ViBoard is available only to the top-level session.", { action: params.action, error: "subagent" });
       }
       if (!ctx.hasUI) {
-        return textResult("viboard needs the interactive TUI.", { action: params.action, error: "no ui" });
+        return textResult("ViBoard needs the interactive TUI.", { action: params.action, error: "no ui" });
       }
       let vibe = false;
       try {
@@ -383,7 +1235,7 @@ Actions:
         vibe = false;
       }
       if (!vibe) {
-        return textResult("viboard is available only in vibe mode. Put open questions in your final answer instead.", {
+        return textResult("ViBoard is available only in vibe mode. Put open questions in your final answer instead.", {
           action: params.action,
           error: "not vibe",
         });
@@ -407,16 +1259,17 @@ Actions:
         try {
           pi.appendEntry(EVENT_TYPE, event);
         } catch (error) {
-          return textResult(`viboard: could not save the thread (${messageOf(error)}); not opened.`, {
+          return textResult(`ViBoard: could not save the thread (${messageOf(error)}); not opened.`, {
             action: "open",
             error: "append failed",
             open: openThreads(board).length,
           });
         }
         applyEvent(board, event);
+        void reloadDeadlines(ctx);
         refreshWidget(ctx);
         bump();
-        return textResult(formatOpenResult(event.id, openThreads(board).length, conversationSize()), {
+        return textResult(withPlanStage(board.threads.get(event.id), formatOpenResult(event.id, openThreads(board).length, conversationSize())), {
           action: "open",
           id: event.id,
           open: openThreads(board).length,
@@ -430,7 +1283,7 @@ Actions:
         const thread = board.threads.get(threadId);
         if (!thread) {
           return textResult(
-            `No viboard thread ${threadId || "(missing thread)"}. Open: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`,
+            `No ViBoard thread ${threadId || "(missing thread)"}. Open: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`,
             { action: "post", error: "unknown thread", open: openThreads(board).length },
           );
         }
@@ -455,7 +1308,7 @@ Actions:
         try {
           pi.appendEntry(EVENT_TYPE, event);
         } catch (error) {
-          return textResult(`viboard: could not save the post (${messageOf(error)}); thread unchanged.`, {
+          return textResult(`ViBoard: could not save the post (${messageOf(error)}); thread unchanged.`, {
             action: "post",
             id: threadId,
             error: "append failed",
@@ -463,17 +1316,181 @@ Actions:
           });
         }
         applyEvent(board, event);
+        void reloadDeadlines(ctx);
         refreshWidget(ctx);
         bump();
-        return textResult(formatPostResult(threadId, conversationSize()), {
+        return textResult(withPlanStage(thread, formatPostResult(threadId, conversationSize())), {
           action: "post",
           id: threadId,
           open: openThreads(board).length,
         });
       }
 
+      if (params.action === "plan") {
+        const title = normalizeTitle(params.title);
+        if (!title.ok) {
+          return textResult(title.error, { action: "plan", error: title.error, open: openThreads(board).length });
+        }
+        const text = normalizeMessage(params.text);
+        if (!text.ok) {
+          return textResult("ViBoard: plan needs a brief in text (what to plan).", {
+            action: "plan",
+            error: "missing brief",
+            open: openThreads(board).length,
+          });
+        }
+        const slug = planSlugFor(params.slug?.trim() || title.text);
+        if (!slug.ok) {
+          return textResult(slug.error, { action: "plan", error: slug.error, open: openThreads(board).length });
+        }
+        const path = planFileUrlForSlug(slug.text);
+        const existing = openThreads(board).find(thread => thread.planPath === path);
+        if (existing) {
+          return textResult(`ViBoard: plan thread ${existing.id} already uses ${path}; pick a different slug.`, {
+            action: "plan",
+            id: existing.id,
+            error: "duplicate plan",
+            open: openThreads(board).length,
+          });
+        }
+        const event = buildOpenEvent(board, title.text, text.text, undefined, Date.now(), { path });
+        try {
+          pi.appendEntry(EVENT_TYPE, event);
+        } catch (error) {
+          return textResult(`ViBoard: could not save the plan thread (${messageOf(error)}); not opened.`, {
+            action: "plan",
+            error: "append failed",
+            open: openThreads(board).length,
+          });
+        }
+        applyEvent(board, event);
+        void reloadDeadlines(ctx);
+        refreshWidget(ctx);
+        bump();
+        try {
+          planAgents = await agentsFor(ctx);
+        } catch (error) {
+          pi.logger.warn(`ViBoard: could not read the agent roster: ${messageOf(error)}`);
+        }
+        return textResult(withPlanStage(board.threads.get(event.id), formatPlanOpenResult(event.id, path, openThreads(board).length, conversationSize())), {
+          action: "plan",
+          id: event.id,
+          open: openThreads(board).length,
+        });
+      }
+
+      if (params.action === "propose") {
+        const requested = (params.thread ?? "").trim();
+        const open = openThreads(board);
+        const threadId = requested || (open.length === 1 ? open[0]!.id : "");
+        const thread = board.threads.get(threadId);
+        if (!thread) {
+          return textResult(
+            `No ViBoard thread ${threadId || "(missing thread)"}. Open: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`,
+            { action: "propose", error: "unknown thread", open: open.length },
+          );
+        }
+        if (thread.status !== "open") {
+          return textResult(`Viboard thread ${threadId} is closed. Open a new thread for a new topic.`, {
+            action: "propose",
+            id: threadId,
+            error: "closed thread",
+            open: open.length,
+          });
+        }
+        if (thread.kind !== "plan" || !thread.planPath) {
+          return textResult(`ViBoard: thread ${thread.id} is not a plan thread; open one with action plan.`, {
+            action: "propose",
+            id: thread.id,
+            error: "not a plan thread",
+            open: open.length,
+          });
+        }
+        const path = thread.planPath;
+        const draft = (params.text ?? "").trim() === "" ? undefined : normalizeMessage(params.text);
+        if (draft !== undefined && !draft.ok) {
+          return textResult(draft.error, { action: "propose", id: thread.id, error: draft.error, open: open.length });
+        }
+        if (draft !== undefined) {
+          const written = await writePlanFile(ctx, path, draft.text);
+          if (!written.ok) {
+            return textResult(written.error, { action: "propose", id: thread.id, error: "write failed", open: open.length });
+          }
+        }
+        let content: string | null;
+        try {
+          content = await readPlanFile(path, { localProtocolOptions: ctx.localProtocolOptions ?? {}, cwd: ctx.cwd });
+        } catch (error) {
+          return textResult(`ViBoard: could not read ${path} (${messageOf(error)}); not proposed.`, {
+            action: "propose",
+            id: thread.id,
+            error: "read failed",
+            open: open.length,
+          });
+        }
+        if (content === null) {
+          return textResult(`ViBoard: no plan file at ${path}; write it before proposing.`, {
+            action: "propose",
+            id: thread.id,
+            error: "missing plan file",
+            open: open.length,
+          });
+        }
+        const body = content.trim();
+        if (body === "") {
+          return textResult(`ViBoard: plan file ${path} is empty; write the plan before proposing.`, {
+            action: "propose",
+            id: thread.id,
+            error: "empty plan file",
+            open: open.length,
+          });
+        }
+        const header = `Plan: ${path}\n\n`;
+        const tail = `\n\n… plan truncated; read ${path} for the rest.`;
+        const room = MAX_MESSAGE - header.length - tail.length;
+        const text = body.length <= room ? header + body : header + body.slice(0, room) + tail;
+        let roles: ResolvedRoleModel[] | undefined;
+        try {
+          roles = await rolesFor(ctx);
+        } catch (error) {
+          pi.logger.warn(`ViBoard: could not read model roles: ${messageOf(error)}`);
+          roles = undefined;
+        }
+        const html = planChoiceHtml(roles);
+        const checked = normalizeHtml(html);
+        if (!checked.ok) {
+          return textResult(checked.error, { action: "propose", id: thread.id, error: checked.error, open: open.length });
+        }
+        const event = buildProposeEvent(thread.id, path, text, html, Date.now());
+        try {
+          pi.appendEntry(EVENT_TYPE, event);
+        } catch (error) {
+          return textResult(`ViBoard: could not save the plan review (${messageOf(error)}); not proposed.`, {
+            action: "propose",
+            id: thread.id,
+            error: "append failed",
+            open: open.length,
+          });
+        }
+        applyEvent(board, event);
+        void reloadDeadlines(ctx);
+        refreshWidget(ctx);
+        bump();
+        if (openView === undefined) {
+          ctx.ui.notify(`ViBoard: plan review waiting on thread ${thread.id}; run /viboard to decide.`, "info");
+        }
+        return textResult(withPlanStage(board.threads.get(thread.id), formatProposeResult(thread.id, path)), {
+          action: "propose",
+          id: thread.id,
+          open: open.length,
+        });
+      }
+
       if (params.action === "list") {
-        return textResult(formatList(board), { action: "list", open: openThreads(board).length });
+        return textResult(formatList(board, (await knobsFor(ctx)).threadSort), {
+          action: "list",
+          open: openThreads(board).length,
+        });
       }
 
       if (params.action === "read") {
@@ -481,7 +1498,7 @@ Actions:
         const thread = board.threads.get(threadId);
         if (!thread) {
           return textResult(
-            `No viboard thread ${threadId || "(missing thread)"}. Open: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`,
+            `No ViBoard thread ${threadId || "(missing thread)"}. Open: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`,
             { action: "read", error: "unknown thread", open: openThreads(board).length },
           );
         }
@@ -497,9 +1514,17 @@ Actions:
         const thread = board.threads.get(threadId);
         if (!thread) {
           return textResult(
-            `No viboard thread ${threadId || "(missing thread)"}. Open: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`,
+            `No ViBoard thread ${threadId || "(missing thread)"}. Open: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`,
             { action: "close", error: "unknown thread", open: openThreads(board).length },
           );
+        }
+        if (thread.kind === "oversight") {
+          return textResult("ViBoard: the Oversight thread is permanent; post to it instead.", {
+            action: "close",
+            id: threadId,
+            error: "permanent",
+            open: openThreads(board).length,
+          });
         }
         if (thread.status !== "open") {
           return textResult(`Viboard thread ${threadId} is already closed.`, {
@@ -509,11 +1534,18 @@ Actions:
             open: openThreads(board).length,
           });
         }
+        // An unapproved plan would otherwise vanish and the work carry on without a decision.
+        if (thread.kind === "plan" && thread.planStage !== "approved") {
+          return textResult(
+            `ViBoard: plan thread ${threadId} has not been decided. Propose it and let the operator choose Save to close it unexecuted, or ask the operator to abandon the plan; the decision arrives through the form, so do not retry the close.`,
+            { action: "close", id: threadId, error: "undecided", open: openThreads(board).length },
+          );
+        }
         const event = buildCloseEvent(threadId, Date.now());
         try {
           pi.appendEntry(EVENT_TYPE, event);
         } catch (error) {
-          return textResult(`viboard: could not close the thread (${messageOf(error)}); thread unchanged.`, {
+          return textResult(`ViBoard: could not close the thread (${messageOf(error)}); thread unchanged.`, {
             action: "close",
             id: threadId,
             error: "append failed",
@@ -521,12 +1553,13 @@ Actions:
           });
         }
         applyEvent(board, event);
+        void reloadDeadlines(ctx);
         refreshWidget(ctx);
         bump();
         return textResult(formatCloseResult(threadId), { action: "close", id: threadId, open: openThreads(board).length });
       }
 
-      return textResult("viboard: unknown action.", {
+      return textResult("ViBoard: unknown action.", {
         action: String(params.action),
         open: openThreads(board).length,
         error: "unknown action",
@@ -542,58 +1575,93 @@ Actions:
     }
   };
 
+  /** Validate, append, and apply one new thread; the caller reports any error. */
+  const createThread = (
+    ctx: ExtensionContext,
+    rawTitle: string,
+    kind: ThreadKind = "ask",
+  ): { ok: true; id: string } | { ok: false; error: string } => {
+    const title = normalizeTitle(rawTitle);
+    if (!title.ok) return { ok: false, error: title.error };
+    let plan: PlanMeta | undefined;
+    if (kind === "plan") {
+      const slug = planSlugFor(title.text);
+      if (!slug.ok) return { ok: false, error: slug.error };
+      const path = planFileUrlForSlug(slug.text);
+      const existing = openThreads(board).find(thread => thread.planPath === path);
+      if (existing) {
+        return { ok: false, error: `ViBoard: plan thread ${existing.id} already uses ${path}; pick a different title.` };
+      }
+      plan = { path };
+    }
+    // One permanent thread: the title and the flag both mean oversight, so guard before appending.
+    const oversight = kind === "oversight" || (kind !== "plan" && title.text === "Oversight");
+    if (oversight) {
+      const existing = openThreads(board).find(thread => thread.kind === "oversight");
+      if (existing) return { ok: false, error: `ViBoard: the Oversight thread already exists (${existing.id}).` };
+    }
+    const event = buildCreateEvent(board, title.text, Date.now(), plan, oversight);
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      return { ok: false, error: `ViBoard: could not save the thread (${messageOf(error)}); not opened.` };
+    }
+    applyEvent(board, event);
+    void reloadDeadlines(ctx);
+    refreshWidget(ctx);
+    return { ok: true, id: event.id };
+  };
+
   pi.registerCommand("viboard", {
-    description: "Open the viboard board, or start a thread for a topic",
+    description: "Open ViBoard, or start a thread for a topic",
     handler: async (args, ctx) => {
       if (ctx.agent.kind !== "main") {
-        ctx.ui.notify("viboard: the board belongs to the top-level session.", "warning");
+        ctx.ui.notify("ViBoard: the board belongs to the top-level session.", "warning");
         return;
       }
       if (!ctx.hasUI || ctx.mode !== "tui") {
-        ctx.ui.notify("viboard: the thread view needs the interactive TUI.", "warning");
+        ctx.ui.notify("ViBoard: the thread view needs the interactive TUI.", "warning");
         return;
       }
       if (!vibeActive(ctx)) {
         const modes = ctx.sessionModes;
         if (!modes) {
-          ctx.ui.notify("viboard: this host cannot enter vibe mode.", "warning");
+          ctx.ui.notify("ViBoard: this host cannot enter vibe mode.", "warning");
           return;
         }
         try {
           const outcome = await modes.set({ mode: "vibe", action: "enter" });
           if (!outcome.ok) {
-            ctx.ui.notify(`viboard: ${outcome.message}`, "warning");
+            ctx.ui.notify(`ViBoard: ${outcome.message}`, "warning");
             return;
           }
         } catch (error) {
-          ctx.ui.notify(`viboard: could not enter vibe mode (${messageOf(error)}).`, "warning");
+          ctx.ui.notify(`ViBoard: could not enter vibe mode (${messageOf(error)}).`, "warning");
           return;
         }
       }
 
       const raw = args.trim();
+      if (/^plan$/i.test(raw)) {
+        ctx.ui.notify("ViBoard: give the plan a topic, e.g. /viboard plan auth token refresh.", "warning");
+        return;
+      }
+      const planRequest = /^plan\s+([\s\S]+)$/i.exec(raw);
+      const topic = planRequest ? planRequest[1]!.trim() : raw;
+      // The no-topic fallback is the permanent Oversight thread.
+      const kind: ThreadKind = planRequest ? "plan" : topic === "" ? "oversight" : "ask";
       // No topic with threads on the board: reopen where the operator left off instead of starting another thread.
-      let initialThreadId: string | undefined = raw === "" ? lastSelectedId : undefined;
-      let initialFocus: PaneFocus = raw === "" ? lastFocus : "input";
-      if (raw !== "" || orderedOpenThreads(board).length === 0) {
-        const answer = raw === "" ? await ctx.ui.input("New viboard thread", "Thread topic") : raw;
-        if (answer === undefined) return;
-        const title = normalizeTitle(answer);
-        if (!title.ok) {
-          ctx.ui.notify(title.error, "warning");
+      let initialThreadId: string | undefined = topic === "" ? lastSelectedId : undefined;
+      let initialFocus: PaneFocus = topic === "" ? lastFocus : "input";
+      let openedId: string | undefined;
+      if (topic !== "" || orderedOpenThreads(board).length === 0) {
+        const created = createThread(ctx, topic === "" ? "General" : topic, kind);
+        if (!created.ok) {
+          ctx.ui.notify(created.error, "warning");
           return;
         }
-
-        const event = buildCreateEvent(board, title.text, Date.now());
-        try {
-          pi.appendEntry(EVENT_TYPE, event);
-        } catch (error) {
-          ctx.ui.notify(`viboard: could not save the thread (${messageOf(error)}); not opened.`, "error");
-          return;
-        }
-        applyEvent(board, event);
-        refreshWidget(ctx);
-        initialThreadId = event.id;
+        initialThreadId = created.id;
+        openedId = created.id;
         initialFocus = "input";
       }
 
@@ -601,79 +1669,232 @@ Actions:
       const composer = await composerFor(ctx);
       statusSettings = await statusSettingsFor(ctx);
       void refreshGit(ctx);
-      await ctx.ui.custom<BoardViewResult | undefined>(
-        (tui, theme, _keybindings, done) => {
-          let view!: BoardView;
-          view = new BoardView({
-            host: tui,
-            theme,
-            board: () => board,
-            drafts: () => drafts,
-            stream: () => feed.snapshot(),
-            saveDraft: persistDraft,
-            sendReply: (id, text) => sendReplyToThread(ctx, id, text),
-            sendForm: (id, data) => sendFormToThread(ctx, id, data),
-            cwd: ctx.cwd,
-            composer,
-            statusSettings,
-            status: () => statusFacts(ctx),
-            done: outcome => {
-              lastSelectedId = view.selectedThreadId;
-              lastFocus = view.focus;
-              done(outcome);
-            },
-            initialThreadId,
-            initialFocus,
-            saveDelayMs: knobs.draftSaveDelayMs,
-            onConversationSizeChange: size => {
-              const valid = usableSize(size);
-              if (valid) lastConversationSize = valid;
-            },
-          });
-          openView = view;
-          return view;
-        },
-        {
-          overlay: true,
-          overlayOptions: () => ({
-            fullscreen: true,
-            width: "100%",
-            maxHeight: "100%",
-            margin: 0,
-            mouseTracking: knobs.mouse,
-          }),
-        },
-      );
-      openView = undefined;
+      try {
+        await ctx.ui.custom<BoardViewResult | undefined>(
+          (tui, initialTheme, _keybindings, done) => {
+            // A preset/theme swap builds a new Theme and reassigns the module binding; the factory
+            // argument is a snapshot, so refresh per render once the host bumps its theme epoch.
+            const openedEpoch = getThemeEpoch();
+            let view!: BoardView;
+            const deps: BoardViewDeps = {
+              host: tui,
+              get theme() {
+                return getThemeEpoch() === openedEpoch ? initialTheme : theme;
+              },
+              board: () => board,
+              threadCost: id => cardCost(id, ctx),
+              requestUpdate,
+              updateCountdown,
+              factsForThread: id => mirrorFacts(id, ctx),
+              ircThreads: () => irc.threads(),
+              ircStream: id => irc.stream(id),
+              threadSort: knobs.threadSort,
+              drafts: () => drafts,
+              stream: () => feed.snapshot(),
+              saveDraft: persistDraft,
+              sendReply: (id, text) => sendReplyToThread(ctx, id, text),
+              sendIrcSteer: (id, text) => sendIrcSteer(ctx, id, text),
+              sendForm: (id, data) => sendFormToThread(ctx, id, data),
+              createThread: title => createThread(ctx, title),
+              createPlanThread: title => createThread(ctx, title, "plan"),
+              cwd: ctx.cwd,
+              composer,
+              layout: knobs,
+              statusSettings,
+              style: styleSettings,
+              status: () => statusFacts(ctx),
+              done: outcome => {
+                lastSelectedId = view.selectedThreadId;
+                lastFocus = view.focus;
+                done(outcome);
+              },
+              initialThreadId,
+              initialFocus,
+              saveDelayMs: knobs.draftSaveDelayMs,
+              onConversationSizeChange: size => {
+                const valid = usableSize(size);
+                if (valid) lastConversationSize = valid;
+              },
+            };
+            options.boardDeps?.(deps);
+            view = new BoardView(deps);
+            openView = view;
+            armShimmer(ctx);
+            return view;
+          },
+          {
+            overlay: true,
+            overlayOptions: () => ({
+              fullscreen: true,
+              width: "100%",
+              maxHeight: "100%",
+              margin: 0,
+              mouseTracking: knobs.mouse,
+            }),
+          },
+        );
+      } catch (error) {
+        pi.logger.warn(`ViBoard: board failed to open: ${messageOf(error)}`);
+        if (openedId !== undefined) {
+          const closed = buildCloseEvent(openedId, Date.now());
+          try {
+            pi.appendEntry(EVENT_TYPE, closed);
+            applyEvent(board, closed);
+            void reloadDeadlines(ctx);
+          } catch (closeError) {
+            pi.logger.warn(`ViBoard: could not close thread ${openedId} after the board failed to open: ${messageOf(closeError)}`);
+          }
+          refreshWidget(ctx);
+        }
+        const suffix = openedId === undefined ? "." : `; closed thread ${openedId}.`;
+        ctx.ui.notify(`ViBoard: the board could not open (${messageOf(error)})${suffix}`, "warning");
+      } finally {
+        openView = undefined;
+        if (shimmerTimer !== undefined && shimmerCtx !== undefined) shimmerCtx.clearTimer(shimmerTimer);
+        shimmerTimer = undefined;
+      }
     },
   });
+
+  /**
+   * Name the session from its own history; a host without side turns keeps the current name.
+   * Returns whether the turn settled the title: no assistant text (or a failed side turn) returns
+   * false so the caller leaves the interval clock alone and the next turn tries again.
+   */
+  const renameSession = async (ctx: ExtensionContext): Promise<boolean> => {
+    const sideTurn = ctx.runEphemeralTurn;
+    if (!sideTurn) return false;
+    try {
+      const { replyText } = await sideTurn({ promptText: SESSION_TITLE_PROMPT });
+      const title = sessionTitleFrom(replyText);
+      if (title === undefined) return false;
+      renameFailureLogged = false;
+      if (title === pi.getSessionName()) return true;
+      await pi.setSessionName(title);
+      // The write lands after `agent_end` already repainted, so the strip still shows the old name.
+      bump();
+      return true;
+    } catch (error) {
+      if (!renameFailureLogged) {
+        renameFailureLogged = true;
+        pi.logger.warn(`ViBoard: could not rename the session: ${messageOf(error)}`);
+      }
+      return false;
+    }
+  };
+  /**
+   * Rename at the first turn boundary after the interval elapsed. Checked at turn end rather than
+   * scheduled: a timer would rewrite the same name while nothing happened, and a turn is when a
+   * fresh title can actually differ. Every turn boundary rather than only the loop's end, because a
+   * session that keeps working (continuations, queued prompts, long tool loops) can run for hours
+   * without ever reaching `agent_end`, and its name would never refresh. The interval restarts only
+   * from a rename that landed, so a side turn that yields no title retries at the next turn instead
+   * of spending the interval.
+   */
+  const renameWhenDue = async (ctx: ExtensionContext, meaningful: boolean): Promise<void> => {
+    // Claimed before the first await: one turn ends with both `turn_end` and `agent_end`, and two
+    // slow settings reads would otherwise each start a side turn.
+    if (ctx.agent.kind !== "main" || renameInFlight) return;
+    renameInFlight = true;
+    try {
+      const { sessionRenameSeconds } = await knobsFor(ctx);
+      if (!meaningful || sessionRenameSeconds <= 0 || Date.now() - lastRenamedAt < sessionRenameSeconds * 1_000) return;
+      if (await renameSession(ctx)) lastRenamedAt = Date.now();
+    } finally {
+      renameInFlight = false;
+    }
+  };
 
   const reload = async (ctx: ExtensionContext): Promise<void> => {
     if (ctx.agent.kind !== "main") return;
     board = rebuildBoard(ctx.sessionManager.getBranch());
     drafts = rebuildDrafts(ctx.sessionManager.getBranch());
     feed.clear();
+    toolBlocks.clear();
+    // Worker sessions never survive a resume, so their mirrors go with the old session.
+    irc.clear();
+    // A branch switch renumbers threads and voids the old branch's sums, so a run still live on the
+    // host keeps no thread here: it counts only toward Oversight, never into an unrelated card.
+    for (const runId of runThread.keys()) runThread.set(runId, null);
+    foldedCost.clear();
+    spawnBriefs.clear();
+    if (ircTimer !== undefined && ircCtx !== undefined) ircCtx.clearTimer(ircTimer);
+    ircTimer = undefined;
+    if (deadlineTimer !== undefined && deadlineCtx !== undefined) deadlineCtx.clearTimer(deadlineTimer);
+    deadlineTimer = undefined;
+    deadlineState.clear();
     turnTally.reset();
     turnStartedAt = undefined;
     turnOutputTokens = undefined;
     turnCount = 0;
+    lastRenamedAt = Date.now();
+    renameFailureLogged = false;
     pendingAckThreadId = undefined;
     activeMs = 0;
     activeSince = undefined;
     gitFacts = null;
+    planAgents = [];
+    styleSettings = await styleFor(ctx);
+    try {
+      planAgents = await agentsFor(ctx);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not read the agent roster: ${messageOf(error)}`);
+    }
     refreshWidget(ctx);
     await syncTool(ctx);
     void refreshGit(ctx);
+    await reloadDeadlines(ctx);
+    armShimmer(ctx);
   };
 
-  pi.on("agent_start", () => {
+  pi.on("tool_execution_start", (event, ctx) => {
+    // The brief is the only place a run says which board thread it serves, and it exists only
+    // here and in the child's own first message; park the pairing until its result names the run.
+    const brief = ctx.agent.kind === "main" ? spawnBrief(event.toolName, event.args) : undefined;
+    if (brief !== undefined) spawnBriefs.set(event.toolCallId, brief);
+    // Same string the host's own working row shows; the registry's activity field is subagent-only.
+    const intent = activityFromIntent(event.intent);
+    if (intent !== undefined) workingIntent = intent;
+    if (event.toolName === TOOL_NAME) return;
+    const id = feed.tool(event.toolName, toolDetail(event.args));
+    if (id === undefined) return;
+    toolBlocks.set(event.toolCallId, id);
+    bump();
+  });
+
+  pi.on("tool_execution_end", (event, ctx) => {
+    const brief = spawnBriefs.get(event.toolCallId);
+    if (brief !== undefined) {
+      spawnBriefs.delete(event.toolCallId);
+      const runId = spawnRunId(event.result);
+      if (runId !== undefined && ctx.agent.kind === "main") {
+        runThread.set(runId, briefThread(brief));
+        // A task spawn settles before its own tool result lands, so its attribution only exists
+        // now; folding here covers it, and covers the partial spend of a run still in flight.
+        foldRun(runId);
+      }
+    }
+    if (event.toolName === TOOL_NAME) return;
+    const id = toolBlocks.get(event.toolCallId);
+    if (id === undefined) return;
+    toolBlocks.delete(event.toolCallId);
+    if (feed.toolResult(id, toolSummary(event.result, event.isError), event.isError)) bump();
+  });
+
+  pi.on("agent_start", (_event, ctx) => {
+    mainTurnActive = true;
+    workingIntent = undefined;
+    void reloadDeadlines(ctx);
     const now = Date.now();
     turnStartedAt = now;
     activeSince ??= now;
     turnOutputTokens = undefined;
     turnTally.reset();
-    feed.begin(now);
+    toolBlocks.clear();
+    // A reply's aside starts a turn too; earlier turns stay so the pane never blanks under the operator.
+    feed.turnBegin(now);
     bump();
+    armShimmer(ctx);
   });
 
   pi.on("message_start", event => {
@@ -709,8 +1930,12 @@ Actions:
     if (changed) bump();
   });
 
-  pi.on("message_end", event => {
-    if (event.message.role !== "assistant") return;
+  pi.on("message_end", (event, ctx) => {
+    if (event.message.role !== "assistant") {
+      // Operator replies and form answers land on the board through the next rebuild.
+      if (ctx.agent.kind === "main") void reloadDeadlines(ctx);
+      return;
+    }
     turnOutputTokens = (turnOutputTokens ?? 0) + event.message.usage.output;
     const summary = turnTally.add(event.message, turnStartedAt);
     if (summary) feed.setTurnSummary(formatTurnUsage(summary).text);
@@ -718,7 +1943,17 @@ Actions:
     bump();
   });
 
+  pi.on("turn_end", (event, ctx) => {
+    // A working session can run many turns before its loop ever ends, so the interval is also
+    // checked here; `renameWhenDue` skips when the same turn's `agent_end` already claimed it.
+    void renameWhenDue(ctx, event.message.role === "assistant" && event.message.usage.output > 0);
+  });
   pi.on("agent_end", (_event, ctx) => {
+    mainTurnActive = false;
+    workingIntent = undefined;
+    // Read the turn's own output before the counters reset: an empty turn never renames the session.
+    const meaningful = (turnOutputTokens ?? 0) > 0;
+    void reloadDeadlines(ctx);
     if (activeSince !== undefined) {
       activeMs += Date.now() - activeSince;
       activeSince = undefined;
@@ -727,7 +1962,9 @@ Actions:
     turnTally.reset();
     turnStartedAt = undefined;
     turnOutputTokens = undefined;
+    void renameWhenDue(ctx, meaningful);
     bump();
+    armShimmer(ctx);
     void refreshGit(ctx);
   });
 
@@ -750,19 +1987,83 @@ Actions:
       pendingAckThreadId = undefined;
     }
   });
+  // Rewrite only the per-request copy: the host keeps its own stored message, and the array is a deep clone.
+  pi.on("context", event => {
+    let changed = false;
+    const messages = event.messages.map(message => {
+      if (message.role !== "custom" || message.customType !== VIBE_CONTEXT_MESSAGE_TYPE) return message;
+      if (typeof message.content !== "string") return message;
+      const rewritten = rewriteVibeToolset(message.content);
+      if (rewritten === undefined) return message;
+      changed = true;
+      return { ...message, content: rewritten };
+    });
+    return changed ? { messages } : undefined;
+  });
+
   pi.on("before_agent_start", async (event, ctx) => {
+    if (ctx.agent.kind === "sub") {
+      const marker = matchPlanMarker(event.prompt);
+      if (!marker) return;
+      return { systemPrompt: [...event.systemPrompt, planSubagentPrompt(planFileUrlForSlug(marker.slug))] };
+    }
     await syncTool(ctx);
-    if (ctx.agent.kind !== "main" || !vibeActive(ctx)) return;
+    if (!vibeActive(ctx)) return;
+    const toolsetNote = event.systemPrompt.some(block => block.includes(VIBE_TOOLSET_NOTE_MARKER))
+      ? undefined
+      : VIBE_TOOLSET_NOTE;
+    const delegateNote = event.systemPrompt.some(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))
+      ? undefined
+      : VIBE_DELEGATE_NOTE;
     const knobs = await knobsFor(ctx);
     const remind = turnCount % (knobs.promptNudgeGap + 1) === 0;
     turnCount += 1;
     const ackThreadId = pendingAckThreadId;
     pendingAckThreadId = undefined;
     const additions: string[] = [];
+    const planThreads = orderedOpenThreads(board).filter(
+      thread => thread.kind === "plan" && thread.planStage !== "approved",
+    );
+    if (planThreads.length > 0 && !event.systemPrompt.some(block => block.includes(PLAN_PROMPT_MARKER))) {
+      additions.push(formatPlanPrompt(planThreads));
+    }
+    // Full gate text, not its marker: a stage or thread change must emit a new block, a repeat must not.
+    const draftingGate = planDraftingGate(
+      planThreads.filter(thread => (thread.planStage ?? "drafting") === "drafting"),
+    );
+    if (
+      draftingGate !== undefined &&
+      !event.systemPrompt.some(block => block.includes(draftingGate))
+    ) {
+      additions.push(draftingGate);
+    }
     if (remind && !event.systemPrompt.some(block => block.includes(VIBOARD_PROMPT_MARKER))) {
       additions.push(VIBOARD_PROMPT);
     }
     if (ackThreadId !== undefined) additions.push(threadAckPrompt(ackThreadId));
+    if (toolsetNote !== undefined) additions.push(toolsetNote);
+    if (delegateNote !== undefined) additions.push(delegateNote);
+    // Turn-mode deadlines only surface at a boundary; the hard backstop still rides its own timer.
+    const config = deadlineConfigFor(knobs);
+    const now = Date.now();
+    const boundaryDue = deadlineWaits(config).filter(wait => wait.mode === "turn" && wait.state.nextAt <= now);
+    // A boundary is a delivery opportunity, so it postpones the backstop: the hard nudge exists for
+    // the case where no boundary comes at all.
+    for (const { state } of boundaryDue) {
+      state.hardAt = config.hardMs > 0 ? now + config.hardMs : Number.POSITIVE_INFINITY;
+    }
+    armDeadlines(config);
+    if (boundaryDue.length > 0 && !event.systemPrompt.some(block => block.includes(VIBE_DEADLINE_MARKER))) {
+      additions.push(
+        deadlinePrompt(
+          boundaryDue.map(({ thread, state }) => ({
+            id: thread.id,
+            title: thread.title,
+            waitingMs: now - state.anchorAt,
+          })),
+        ),
+      );
+    }
     if (additions.length === 0) return;
     return { systemPrompt: [...event.systemPrompt, ...additions] };
   });

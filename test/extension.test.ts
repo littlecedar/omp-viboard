@@ -1,16 +1,57 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
+import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Theme } from "@oh-my-pi/pi-tui";
-import viboardExtension, { VIBOARD_ACK_PROMPT_MARKER, VIBOARD_PROMPT, VIBOARD_PROMPT_MARKER } from "../src/extension";
-import type { BoardView, BoardViewResult } from "../src/board-view";
+import { ensureThemeSync, setSymbolPreset, theme } from "@oh-my-pi/pi-tui";
+import { SYMBOL_PRESETS } from "@oh-my-pi/pi-tui/theme/symbols";
+import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import viboardExtension, {
+  advisorConfigured,
+  compactionBoundaryFacts,
+  SESSION_TITLE_PROMPT,
+  VIBE_DELEGATE_NOTE,
+  VIBE_DELEGATE_NOTE_MARKER,
+  VIBE_DEADLINE_MARKER,
+  VIBE_TOOLSET_NOTE,
+  VIBE_TOOLSET_NOTE_MARKER,
+  VIBE_CONTEXT_MESSAGE_TYPE,
+  rewriteVibeToolset,
+  VIBOARD_ACK_PROMPT_MARKER,
+  VIBOARD_IRC_STEER_MARKER,
+  VIBOARD_PROMPT,
+  UPDATE_REQUEST_ROW,
+  VIBOARD_UPDATE_MARKER,
+  VIBOARD_PROMPT_MARKER,
+} from "../src/extension";
+import type { BoardView, BoardViewDeps, BoardViewResult } from "../src/board-view";
 import { DEFAULT_COMPOSER_SETTINGS } from "../src/composer";
-import { DEFAULT_STATUS_SETTINGS, type BoardUsage } from "../src/status";
-import { DRAFT_TYPE, EVENT_TYPE, REVIEW_REQUEST } from "../src/state";
+import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type BoardUsage } from "../src/status";
+import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
+import type { IrcSession } from "../src/irc";
+import { DRAFT_TYPE, EVENT_TYPE, REVIEW_REQUEST, formatReplyMessage, type Thread } from "../src/state";
+import { PLAN_GATE_MARKER, PLAN_PROMPT_MARKER, formatDecisionReply, planChoiceHtml } from "../src/plan";
+
+/** Widget lines carry the brand gradient SGR on the heading; assertions read the text. */
+function plain(text: string): string {
+  return text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+}
+
+function widgetLines(fake: { widget: Array<{ content: unknown }> }): string[] | undefined {
+  const content = fake.widget.at(-1)?.content;
+  return Array.isArray(content) ? content.map(line => plain(String(line))) : undefined;
+}
 
 interface ViboardParams {
   action: string;
   title?: string;
   thread?: string;
+  slug?: string;
   text?: string;
   html?: string;
 }
@@ -66,13 +107,29 @@ interface FakePi {
   execCalls: Array<{ command: string; args: string[]; cwd?: string }>;
   exec?: (command: string, args: string[]) => Promise<{ stdout: string; stderr: string; code: number; killed: boolean }>;
   logger: { warn: string[]; debug: string[] };
+  /** Extension event bus; tests emit lifecycle frames through `emit`. */
+  events: { on(channel: string, listener: (data: unknown) => void): () => void };
+  emit(channel: string, data: unknown): void;
   appendError?: Error;
   sendError?: Error;
   sendGate?: Promise<void>;
+  /** Current session name and every name this extension wrote. */
+  sessionName?: string;
+  sessionRenames: string[];
   api: ExtensionAPI;
 }
 
 function fakePi(): FakePi {
+  const listeners = new Map<string, Array<(data: unknown) => void>>();
+  const events = {
+    on: (channel: string, listener: (data: unknown) => void): (() => void) => {
+      listeners.set(channel, [...(listeners.get(channel) ?? []), listener]);
+      return () => listeners.set(channel, (listeners.get(channel) ?? []).filter(entry => entry !== listener));
+    },
+  };
+  const emit = (channel: string, data: unknown): void => {
+    for (const listener of [...(listeners.get(channel) ?? [])]) listener(data);
+  };
   const fake: FakePi = {
     tools: [],
     commands: new Map(),
@@ -83,6 +140,9 @@ function fakePi(): FakePi {
     setActiveCalls: [],
     execCalls: [],
     logger: { warn: [], debug: [] },
+    events,
+    emit,
+    sessionRenames: [],
     api: {} as ExtensionAPI,
   };
   const api = {
@@ -93,6 +153,7 @@ function fakePi(): FakePi {
       error: () => {},
     },
     zod: zodStub,
+    events,
     setLabel: () => {},
     getActiveTools: () => [...fake.active],
     exec: async (command: string, args: string[], options?: { cwd?: string }) => {
@@ -118,6 +179,11 @@ function fakePi(): FakePi {
       if (fake.sendGate) await fake.sendGate;
       fake.sent.push({ text, options });
     },
+    getSessionName: () => fake.sessionName,
+    setSessionName: async (name: string) => {
+      fake.sessionName = name;
+      fake.sessionRenames.push(name);
+    },
   };
   fake.api = api as unknown as ExtensionAPI;
   return fake;
@@ -134,9 +200,12 @@ const GLYPHS: Record<string, string> = {
   "boxSharp.teeUp": "┴",
   "boxSharp.teeLeft": "┤",
   "boxSharp.teeRight": "├",
+  "boxSharp.cross": "┼",
 };
 const ICONS = {
   model: "⬢",
+  advisor: "👁",
+  advisorClosed: "🙈",
   folder: "📁",
   branch: "⑂",
   context: "◫",
@@ -148,6 +217,7 @@ const ICONS = {
   output: "⤴",
   cache: "cache",
   git: "git",
+  agents: "👥",
 };
 const identityTheme = {
   fg: (_color: string, text: string) => text,
@@ -173,10 +243,25 @@ interface FakeCtxOptions {
   inputs?: Array<string | undefined>;
   modeSetFailure?: { code: "busy" | "conflict" | "disabled" | "invalid_request"; message: string };
   settings?: (cwd: string) => Promise<Record<string, unknown>>;
+  style?: (ctx: ExtensionContext) => Promise<StyleSettings>;
   usage?: BoardUsage;
   sessionName?: string;
+  /** Side-turn seam; absent stands for a host without `runEphemeralTurn`. */
+  ephemeral?: (request: { promptText: string }) => Promise<{ replyText: string }>;
   contextUsage?: { tokens: number; contextWindow: number; percent: number };
   subscription?: boolean;
+  subagents?: () => number;
+  advisor?: () => boolean;
+  activity?: () => string | undefined;
+  model?: { name: string; thinking?: boolean };
+  artifactsDir?: string;
+  roles?: ResolvedRoleModel[];
+  agents?: string[];
+  ircSession?: (id: string) => IrcSession | null;
+  boardDeps?: (deps: BoardViewDeps) => void;
+  applyRole?: (role: string) => boolean | Promise<boolean>;
+  compact?: () => Promise<void>;
+  customError?: Error;
 }
 
 interface CustomOptions {
@@ -186,6 +271,10 @@ interface CustomOptions {
 
 interface FakeCtx {
   ctx: ExtensionContext;
+  /** Live handles scheduled through `ctx.setTimeout`, so tests can prove clears. */
+  timers: Set<unknown>;
+  compactCalls: number;
+  appliedRoles: string[];
   widget: Array<{ content: unknown; options: unknown }>;
   notes: Array<{ message: string; type?: string }>;
   customCalls: number;
@@ -221,6 +310,9 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
   });
   const result: FakeCtx = {
     ctx: undefined as unknown as ExtensionContext,
+    timers: new Set(),
+    compactCalls: 0,
+    appliedRoles: [],
     widget: [],
     notes: [],
     customCalls: 0,
@@ -247,6 +339,7 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
     ) => {
       result.customCalls += 1;
       result.customOptions.push(customOptions);
+      if (options.customError) throw options.customError;
       const next = actions.shift();
       if (next === undefined) return undefined;
       if (typeof next !== "function") return next;
@@ -263,6 +356,7 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
       return promise;
     },
   } as unknown as ExtensionUIContext;
+  pi.sessionName = options.sessionName;
   const ctx = {
     agent: { kind: options.kind ?? "main", id: "Main" },
     hasUI: options.hasUI ?? true,
@@ -283,14 +377,68 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
     sessionManager: {
       getBranch: () => pi.entries.map(entry => ({ type: "custom", customType: entry.customType, data: entry.data })),
       getUsageStatistics: () => options.usage ?? ZERO_USAGE,
-      getSessionName: () => options.sessionName,
+      getSessionName: () => pi.sessionName,
     },
     getContextUsage: () => options.contextUsage,
+    model: options.model,
     modelRegistry: { isUsingSubscription: () => options.subscription ?? false },
+    localProtocolOptions: options.artifactsDir ? { getArtifactsDir: () => options.artifactsDir } : undefined,
+    setTimeout: (callback: (...args: unknown[]) => void, ms?: number) => {
+      const handle = setTimeout(() => {
+        result.timers.delete(handle);
+        callback();
+      }, ms);
+      (handle as { unref?: () => void }).unref?.();
+      result.timers.add(handle);
+      return handle;
+    },
+    clearTimer: (handle: { unref?: () => void }) => {
+      clearTimeout(handle as unknown as ReturnType<typeof setTimeout>);
+      result.timers.delete(handle);
+    },
+    compact: async () => {
+      result.compactCalls += 1;
+      if (options.compact) await options.compact();
+    },
+    runEphemeralTurn: options.ephemeral
+      ? async (request: { promptText: string }) => ({
+          assistantMessage: {} as never,
+          ...(await options.ephemeral!(request)),
+        })
+      : undefined,
     ui,
   } as unknown as ExtensionContext;
   result.ctx = ctx;
   return result;
+}
+
+/** Open the board on the existing threads and hand back the deps the view was built with. */
+async function openBoard(
+  options: FakeCtxOptions & { seed?: (pi: FakePi, fake: FakeCtx) => Promise<void> } = {},
+): Promise<{ pi: FakePi; fake: FakeCtx; deps: BoardViewDeps; close: () => Promise<void> }> {
+  const release = Promise.withResolvers<undefined>();
+  let deps: BoardViewDeps | undefined;
+  const { seed, ...rest } = options;
+  const { pi, fake, command } = setup({
+    ...rest,
+    boardDeps: value => {
+      deps = value;
+    },
+    actions: [async () => await release.promise],
+  });
+  if (seed) await seed(pi, fake);
+  const opening = command.handler("", fake.ctx);
+  for (let step = 0; step < 40; step += 1) await Promise.resolve();
+  if (deps === undefined) throw new Error("the board deps were not captured");
+  return {
+    pi,
+    fake,
+    deps,
+    close: async () => {
+      release.resolve(undefined);
+      await opening;
+    },
+  };
 }
 
 function setup(options: FakeCtxOptions = {}) {
@@ -300,6 +448,19 @@ function setup(options: FakeCtxOptions = {}) {
     settings: options.settings ?? (async () => ({})),
     composer: async () => DEFAULT_COMPOSER_SETTINGS,
     statusSettings: async () => DEFAULT_STATUS_SETTINGS,
+    style: options.style ?? (async () => DEFAULT_STYLE_SETTINGS),
+    subagents: options.subagents,
+    advisor: options.advisor,
+    activity: options.activity,
+    roles: async () => options.roles,
+    agents: async () => options.agents ?? [],
+    ircSession: options.ircSession,
+    boardDeps: options.boardDeps,
+    applyRole: async (_ctx, role) => {
+      fake.appliedRoles.push(role);
+      return options.applyRole ? await options.applyRole(role) : true;
+    },
+    compact: options.compact,
   });
   const tool = pi.tools[0];
   const command = pi.commands.get("viboard")!;
@@ -342,6 +503,7 @@ describe("registration", () => {
     expect(tool.approval).toBe("read");
     expect(tool.description).toContain("plain, human language for a non-expert");
     expect(tool.description).toContain("Ask forms open automatically over the stream pane");
+    expect(tool.description).toContain("Put status and questions in the thread that owns the topic");
     expect(command).toBeDefined();
   });
 });
@@ -387,7 +549,9 @@ describe("session reload", () => {
     });
     const fake = fakeCtx(pi);
     await pi.handlers.get("session_start")!({}, fake.ctx);
-    expect(fake.widget.at(-1)!.content).toEqual(["viboard · 1 thread · /viboard to open", " t1 * One"]);
+    const content = fake.widget.at(-1)!.content as string[];
+    expect(content[0]).toContain("\x1b[38;");
+    expect(widgetLines(fake)).toEqual(["ViBoard · 1 thread · 0 plans · 0 waiting · /viboard to open"]);
     expect(fake.widget.at(-1)!.options).toEqual({ placement: "aboveEditor" });
   });
 
@@ -396,7 +560,7 @@ describe("session reload", () => {
     pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "Fresh", at: 10 } });
     const fake = fakeCtx(pi);
     await pi.handlers.get("session_start")!({}, fake.ctx);
-    expect(fake.widget.at(-1)!.content).toEqual(["viboard · 1 thread · /viboard to open", " t1   Fresh"]);
+    expect(widgetLines(fake)).toEqual(["ViBoard · 1 thread · 0 plans · 0 waiting · /viboard to open"]);
   });
 
   test("session_start in a subagent does nothing", async () => {
@@ -405,6 +569,33 @@ describe("session reload", () => {
     await pi.handlers.get("session_start")!({}, fake.ctx);
     expect(fake.widget).toHaveLength(0);
     expect(pi.entries).toHaveLength(0);
+  });
+
+  test("session_start reads the style seam once and survives a throwing reader", async () => {
+    let calls = 0;
+    const style: StyleSettings = { brand: { from: "#00ff00", capBoost: 0.5 }, glow: { cells: 2, enabled: false } };
+    const { pi } = setup({
+      style: async () => {
+        calls += 1;
+        return style;
+      },
+    });
+    await pi.handlers.get("session_start")!({}, fakeCtx(pi).ctx);
+    expect(calls).toBe(1);
+
+    const failing = setup({
+      style: async () => {
+        throw new Error("no style");
+      },
+    });
+    failing.pi.entries.push({
+      customType: EVENT_TYPE,
+      data: { v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 },
+    });
+    const broken = fakeCtx(failing.pi);
+    await failing.pi.handlers.get("session_start")!({}, broken.ctx);
+    expect(failing.pi.logger.warn.some(line => line.includes("could not read style settings"))).toBe(true);
+    expect(widgetLines(broken)?.[0]).toBe("ViBoard · 1 thread · 0 plans · 0 waiting · /viboard to open");
   });
 });
 
@@ -417,7 +608,23 @@ describe("tool actions", () => {
     expect(result.details.open).toBe(1);
     expect(pi.sent).toHaveLength(0);
     expect(pi.entries).toHaveLength(1);
-    expect(fake.widget.at(-1)!.content).toEqual(["viboard · 1 thread · /viboard to open", " t1 * One"]);
+    expect(widgetLines(fake)).toEqual(["ViBoard · 1 thread · 0 plans · 0 waiting · /viboard to open"]);
+  });
+
+  test("pane settings reach the board layout", async () => {
+    let width: number | undefined;
+    const { fake, command } = setup({
+      settings: async () => ({ leftColumnPercent: 50, threadsPercent: 40, conversationPercent: 60 }),
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          width = view.conversationSize?.width;
+          return { kind: "close" };
+        },
+      ],
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(width).toBe(55);
   });
 
   test("open/post store forms and invalid forms are rejected", async () => {
@@ -428,7 +635,7 @@ describe("tool actions", () => {
       text: "first",
       html: "<form><input name=a></form>",
     }, undefined, undefined, fake.ctx);
-    expect(ok.content[0].text).toContain("Opened viboard thread t1");
+    expect(ok.content[0].text).toContain("Opened ViBoard thread t1");
     expect(stored(pi, 0).html).toBe("<form><input name=a></form>");
     const oversized = await tool.execute(
       "3",
@@ -441,7 +648,7 @@ describe("tool actions", () => {
     expect(pi.entries).toHaveLength(1);
     for (const html of ["<div>x</div>", "<form><input></form>", "x".repeat(20001)]) {
       const bad = await tool.execute("2", { action: "open", title: "Bad", text: "x", html }, undefined, undefined, fake.ctx);
-      expect(bad.content[0].text).toContain("viboard:");
+      expect(bad.content[0].text).toContain("ViBoard:");
       expect(pi.entries).toHaveLength(1);
     }
   });
@@ -473,7 +680,7 @@ describe("tool actions", () => {
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
     await tool.execute("2", { action: "open", title: "Two", text: "second" }, undefined, undefined, fake.ctx);
     const result = await tool.execute("3", { action: "post", text: "third" }, undefined, undefined, fake.ctx);
-    expect(result.content[0].text).toContain("No viboard thread (missing thread)");
+    expect(result.content[0].text).toContain("No ViBoard thread (missing thread)");
     expect(result.details.error).toBe("unknown thread");
   });
 
@@ -481,13 +688,13 @@ describe("tool actions", () => {
     const { pi, tool, fake } = setup();
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
     const posted = await tool.execute("2", { action: "post", thread: "t1", text: "second", html: "<form><input name=b></form>" }, undefined, undefined, fake.ctx);
-    expect(posted.content[0].text).toBe("Posted to viboard thread t1. Keep working; operator replies arrive as user messages.");
+    expect(posted.content[0].text).toBe("Posted to ViBoard thread t1. Keep working; operator replies arrive as user messages.");
     const list = await tool.execute("3", { action: "list" }, undefined, undefined, fake.ctx);
     expect(list.content[0].text).toContain("2 messages");
     const read = await tool.execute("4", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
-    expect(read.content[0].text).toContain("[2] director: second [form]");
+    expect(read.content[0].text).toContain("[2] Director: second [form]");
     const closed = await tool.execute("5", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
-    expect(closed.content[0].text).toBe("Closed viboard thread t1.");
+    expect(closed.content[0].text).toBe("Closed ViBoard thread t1.");
     expect(fake.widget.at(-1)!.content).toBeUndefined();
     const readClosed = await tool.execute("6", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
     expect(readClosed.content[0].text).toContain("(closed, 2 messages)");
@@ -584,7 +791,7 @@ describe("tool actions", () => {
   test("list with no threads", async () => {
     const { tool, fake } = setup();
     const result = await tool.execute("1", { action: "list" }, undefined, undefined, fake.ctx);
-    expect(result.content[0].text).toBe("No open viboard threads.");
+    expect(result.content[0].text).toBe("No open ViBoard threads.");
   });
 });
 
@@ -618,7 +825,7 @@ describe("command", () => {
     expect(fake.modeSetCalls).toEqual([{ mode: "vibe", action: "enter" }]);
     expect(selected).toBe("t1");
     expect(focus).toBe("input");
-    expect(text).toContain("You: Fresh topic");
+    expect(text).toContain("Operator: Fresh topic");
     expect(stored(pi, 0)).toMatchObject({ kind: "create", id: "t1", title: "Fresh topic" });
     expect(fake.customCalls).toBe(1);
   });
@@ -645,18 +852,107 @@ describe("command", () => {
     expect(focus).toBe("threads");
   });
 
-  test("prompts for a topic when the command has none", async () => {
-    const { pi, fake, command } = setup({ inputs: ["Typed topic"], actions: [{ kind: "close" }] });
+  test("empty args with no threads creates the General thread without prompting", async () => {
+    let selected: string | undefined;
+    let text = "";
+    const { pi, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          text = view.render(120).join("\n");
+          selected = view.selectedThreadId;
+          return { kind: "close" };
+        },
+      ],
+    });
     await command.handler("", fake.ctx);
-    expect(stored(pi, 0).title).toBe("Typed topic");
+    expect(stored(pi, 0)).toMatchObject({ kind: "create", id: "t1", title: "General", oversight: true });
     expect(fake.customCalls).toBe(1);
+    expect(selected).toBe("t1");
+    expect(text).toContain("OVERSIGHT · General");
+    expect(text).toContain("Operator: General");
+    expect(widgetLines(fake)).toEqual(["ViBoard · 1 thread · 0 plans · 0 waiting · /viboard to open"]);
   });
 
-  test("a cancelled topic prompt opens nothing", async () => {
-    const { pi, fake, command } = setup({ inputs: [undefined] });
+  test("the Oversight thread cannot be closed and survives a resume", async () => {
+    const { pi, tool, fake, command } = setup();
     await command.handler("", fake.ctx);
-    expect(pi.entries).toHaveLength(0);
-    expect(fake.customCalls).toBe(0);
+    const closed = await tool.execute("1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(closed.content[0]!.text).toBe("ViBoard: the Oversight thread is permanent; post to it instead.");
+    expect(closed.details).toMatchObject({ action: "close", id: "t1", error: "permanent" });
+    await tool.execute("2", { action: "post", thread: "t1", text: "still here" }, undefined, undefined, fake.ctx);
+    // A forged close entry in the transcript never takes it down.
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "close", id: "t1", at: Date.now() } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    const read = await tool.execute("3", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain('Thread t1 "General" (open, oversight, 2 messages)');
+    const list = await tool.execute("4", { action: "list" }, undefined, undefined, fake.ctx);
+    expect(list.content[0]!.text).toContain('[oversight] "General"');
+    const again = await tool.execute("5", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(again.details).toMatchObject({ error: "permanent" });
+  });
+
+  test("ctrl-n Oversight with an existing one reports the error and appends nothing", async () => {
+    let shown = "";
+    const { pi, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          view.handleInput("\x0e");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          for (const char of "Oversight") view.handleInput(char);
+          view.handleInput("\r");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          shown = view.render(120).join("\n");
+          return { kind: "close" };
+        },
+      ],
+    });
+    await command.handler("", fake.ctx);
+    expect(pi.entries).toHaveLength(1);
+    expect(stored(pi, 0)).toMatchObject({ title: "General", oversight: true });
+    expect(shown).toContain("already exists");
+  });
+
+  test("ctrl-n prompts in the board and opens a new thread", async () => {
+    let selected: string | undefined;
+    let text = "";
+    const { pi, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          view.handleInput("\x0e");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          for (const char of "From key") view.handleInput(char);
+          view.handleInput("\r");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          selected = view.selectedThreadId;
+          text = view.render(120).join("\n");
+          return { kind: "close" };
+        },
+      ],
+    });
+    await command.handler("First", fake.ctx);
+    expect(stored(pi, 1)).toMatchObject({ kind: "create", id: "t2", title: "From key" });
+    expect(selected).toBe("t2");
+    expect(text).toContain("Operator: From key");
+    expect(widgetLines(fake)).toEqual(["ViBoard · 2 threads · 0 plans · 0 waiting · /viboard to open"]);
+  });
+
+  test("a cancelled new-thread prompt opens nothing", async () => {
+    const { pi, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          view.handleInput("\x0e");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          view.handleInput("\x1b");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          return { kind: "close" };
+        },
+      ],
+    });
+    await command.handler("First", fake.ctx);
+    expect(pi.entries).toHaveLength(1);
   });
 
   test("an invalid topic and a failed mode entry leave state untouched", async () => {
@@ -691,7 +987,7 @@ describe("command", () => {
       ],
     });
     await command.handler("Fresh topic", fake.ctx);
-    expect(pi.sent).toEqual([{ text: "[viboard thread t1] Fresh topic\n\nhello", options: { deliverAs: "aside" } }]);
+    expect(pi.sent).toEqual([{ text: "[ViBoard thread t1] Fresh topic\n\nhello", options: { deliverAs: "aside" } }]);
     expect(stored(pi, 1)).toMatchObject({ kind: "reply", id: "t1", text: "hello" });
   });
 
@@ -708,7 +1004,7 @@ describe("command", () => {
     });
     await command.handler("Fresh topic", fake.ctx);
     expect(pi.sent).toEqual([
-      { text: `[viboard thread t1] Fresh topic\n\n${REVIEW_REQUEST}`, options: { deliverAs: "aside" } },
+      { text: `[ViBoard thread t1] Fresh topic\n\n${REVIEW_REQUEST}`, options: { deliverAs: "aside" } },
     ]);
   });
 
@@ -755,6 +1051,122 @@ describe("command", () => {
     expect(afterReset).not.toContain("this turn");
   });
 
+  test("tool_execution_start appends one condensed line and skips viboard", async () => {
+    let text = "";
+    const { pi, fake, command } = setup({
+      settings: async () => ({ leftColumnPercent: 80 }),
+      actions: [
+        async ({ view }) => {
+          text = view.render(120).join("\n");
+          return undefined;
+        },
+      ],
+    });
+    const hook = pi.handlers.get("tool_execution_start")!;
+    hook({ type: "tool_execution_start", toolCallId: "c1", toolName: "read", args: { path: "src/state.ts" } }, fake.ctx);
+    hook({ type: "tool_execution_start", toolCallId: "c2", toolName: "viboard", args: { action: "open" } }, fake.ctx);
+    hook(
+      { type: "tool_execution_start", toolCallId: "c3", toolName: "bash", args: { command: "rg  foo\n   bar" } },
+      fake.ctx,
+    );
+    hook(
+      { type: "tool_execution_start", toolCallId: "c4", toolName: "search", args: { query: "z".repeat(80) } },
+      fake.ctx,
+    );
+    await command.handler("Fresh topic", fake.ctx);
+    expect(text).toContain("▸ read src/state.ts");
+    expect(text).toContain("▸ bash rg foo bar");
+    // The cap keeps a long argument to one condensed line.
+    expect(text).toContain(`▸ search ${"z".repeat(59)}…`);
+    expect(text).not.toContain("▸ viboard");
+  });
+
+  test("tool_execution_end appends the result to the call's row", async () => {
+    let text = "";
+    const { pi, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          text = view.render(120).join("\n");
+          return undefined;
+        },
+      ],
+    });
+    const start = pi.handlers.get("tool_execution_start")!;
+    const end = pi.handlers.get("tool_execution_end")!;
+    start({ type: "tool_execution_start", toolCallId: "c1", toolName: "read", args: { path: "src/state.ts" } }, fake.ctx);
+    end(
+      {
+        type: "tool_execution_end",
+        toolCallId: "c1",
+        toolName: "read",
+        result: { content: [{ type: "text", text: "a\nb\nc\n" }] },
+        isError: false,
+      },
+      fake.ctx,
+    );
+    start({ type: "tool_execution_start", toolCallId: "c2", toolName: "bash", args: { command: "false" } }, fake.ctx);
+    end(
+      {
+        type: "tool_execution_end",
+        toolCallId: "c2",
+        toolName: "bash",
+        result: { content: [{ type: "text", text: "exit 1\nstack" }] },
+        isError: true,
+      },
+      fake.ctx,
+    );
+    start({ type: "tool_execution_start", toolCallId: "c3", toolName: "viboard", args: { action: "open" } }, fake.ctx);
+    end(
+      {
+        type: "tool_execution_end",
+        toolCallId: "c3",
+        toolName: "viboard",
+        result: { content: [{ type: "text", text: "ok" }] },
+        isError: false,
+      },
+      fake.ctx,
+    );
+    // A call whose row never landed (viboard, or already cleared) is ignored.
+    end(
+      { type: "tool_execution_end", toolCallId: "gone", toolName: "read", result: { content: [] }, isError: false },
+      fake.ctx,
+    );
+    await command.handler("Fresh topic", fake.ctx);
+    expect(text).toContain("▸ read src/state.ts · 3 lines");
+    expect(text).toContain("▸ bash false · ✗ exit 1");
+    expect(text).not.toContain("▸ viboard");
+  });
+
+  test("a tool result after agent_start is dropped, leaving the earlier call row", async () => {
+    let text = "";
+    const { pi, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          text = view.render(120).join("\n");
+          return undefined;
+        },
+      ],
+    });
+    const start = pi.handlers.get("tool_execution_start")!;
+    const end = pi.handlers.get("tool_execution_end")!;
+    start({ type: "tool_execution_start", toolCallId: "c1", toolName: "read", args: { path: "src/state.ts" } }, fake.ctx);
+    pi.handlers.get("agent_start")!({}, fake.ctx);
+    end(
+      {
+        type: "tool_execution_end",
+        toolCallId: "c1",
+        toolName: "read",
+        result: { content: [{ type: "text", text: "a\nb\n" }] },
+        isError: false,
+      },
+      fake.ctx,
+    );
+    await command.handler("Fresh topic", fake.ctx);
+    // The last turn's rows stay in the stream, but its call ids are gone, so the late result never attaches.
+    expect(text).toContain("▸ read src/state.ts");
+    expect(text).not.toContain("3 lines");
+  });
+
   test("mounts one fullscreen page and closes on back", async () => {
     const { pi, tool, fake, command } = setup({ actions: [{ kind: "close" }] });
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
@@ -769,6 +1181,226 @@ describe("command", () => {
     expect(overlay.width).toBe("100%");
     expect(overlay.maxHeight).toBe("100%");
     expect(pi.sent).toHaveLength(0);
+  });
+
+  test("a board that fails to open closes the thread it just created", async () => {
+    const { pi, fake, command } = setup({ customError: new Error("no overlay") });
+    await command.handler("Fresh topic", fake.ctx);
+    expect(fake.customCalls).toBe(1);
+    expect(stored(pi, 1)).toMatchObject({ kind: "close", id: "t1" });
+    expect(fake.notes).toContainEqual({
+      message: "ViBoard: the board could not open (no overlay); closed thread t1.",
+      type: "warning",
+    });
+    const read = await pi.tools[0]!.execute("1", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain("(closed,");
+  });
+
+  test("the frame shows the running subagent count", async () => {
+    let text = "";
+    const { fake, command } = setup({
+      subagents: () => 3,
+      actions: [
+        async ({ view }) => {
+          text = view.render(120).join("\n");
+          return { kind: "close" };
+        },
+      ],
+    });
+    await command.handler("Fresh topic", fake.ctx);
+    expect(text.split("\n")[0]).toContain("👥 3");
+  });
+
+  test("the frame hides the subagent count when none run", async () => {
+    let text = "";
+    const { fake, command } = setup({
+      subagents: () => 0,
+      actions: [
+        async ({ view }) => {
+          text = view.render(120).join("\n");
+          return { kind: "close" };
+        },
+      ],
+    });
+    await command.handler("Fresh topic", fake.ctx);
+    expect(text.split("\n")[0]).not.toContain("👥");
+  });
+
+  test("the stream strip marks a configured advisor and drops it when none are", async () => {
+    const render = async (advisor: boolean): Promise<string> => {
+      let text = "";
+      const { fake, command } = setup({
+        advisor: () => advisor,
+        model: { name: "mock-model" },
+        actions: [
+          async ({ view }) => {
+            text = view.render(120).join("\n");
+            return { kind: "close" };
+          },
+        ],
+      });
+      await command.handler("Fresh topic", fake.ctx);
+      return text;
+    };
+    expect((await render(true)).split("\n").join("")).toContain("mock-model 👁");
+    expect((await render(false)).split("\n").join("")).not.toContain(theme.icon.advisor);
+  });
+
+  test("a symbol preset change after the board opens reaches the next render", async () => {
+    ensureThemeSync();
+    await setSymbolPreset("unicode");
+    const nerdEye = SYMBOL_PRESETS.nerd["icon.advisor"];
+    let text = "";
+    const { fake, command } = setup({
+      advisor: () => true,
+      model: { name: "mock-model" },
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          await setSymbolPreset("nerd");
+          text = view.render(120).join("\n");
+          return { kind: "close" };
+        },
+      ],
+    });
+    try {
+      await command.handler("Fresh topic", fake.ctx);
+    } finally {
+      await setSymbolPreset("unicode");
+    }
+    expect(text).toContain(nerdEye);
+  });
+
+  test("the working shimmer repaints only while a turn streams", async () => {
+    vi.useFakeTimers();
+    let timerCounts: { base: number; during: number; after: number } | undefined;
+    let renders = 0;
+    const { pi, fake, command } = setup({
+      model: { name: "mock-model" },
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          const base = fake.timers.size;
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          const during = fake.timers.size;
+          const before = fake.renders;
+          vi.advanceTimersByTime(200);
+          renders = fake.renders - before;
+          view.render(120);
+          expect(plain(view.render(120).at(-1)!)).toContain("Working…");
+          await pi.handlers.get("agent_end")!({}, fake.ctx);
+          timerCounts = { base, during, after: fake.timers.size };
+          return { kind: "close" };
+        },
+      ],
+    });
+    try {
+      await command.handler("Fresh topic", fake.ctx);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(timerCounts).toBeDefined();
+    expect(timerCounts!.during).toBeGreaterThan(timerCounts!.base);
+    // The tick repaints the open board, and the moment the turn ends the timer is gone.
+    expect(renders).toBeGreaterThan(0);
+    expect(timerCounts!.after).toBe(timerCounts!.base);
+  });
+
+  test("the working text shows the host's streamed tool intent while a turn streams", async () => {
+    let fallback = "";
+    let during = "";
+    let idle = "";
+    const { pi, fake, command } = setup({
+      model: { name: "mock-model" },
+      actions: [
+        async ({ view }) => {
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          fallback = plain(view.render(120).at(-1)!);
+          // The same field the host's own working row reads; its trailing period is stripped like there.
+          pi.handlers.get("tool_execution_start")!(
+            { type: "tool_execution_start", toolCallId: "1", toolName: "read", args: {}, intent: "Waiting on hints, title, rate." },
+            fake.ctx,
+          );
+          during = plain(view.render(120).at(-1)!);
+          await pi.handlers.get("agent_end")!({}, fake.ctx);
+          idle = plain(view.render(120).at(-1)!);
+          return { kind: "close" };
+        },
+      ],
+    });
+    await command.handler("Fresh topic", fake.ctx);
+    expect(fallback).toContain("Working…");
+    expect(during).toContain("Waiting on hints, title, rate");
+    expect(during).not.toContain("rate.");
+    expect(idle).not.toContain("Waiting on hints");
+    expect(idle).not.toContain("Working…");
+  });
+
+  test("the activity seam falls back for an empty or throwing reading", async () => {
+    let activity: () => string | undefined = () => "seam sentence";
+    const seen: string[] = [];
+    const { pi, fake, command } = setup({
+      model: { name: "mock-model" },
+      activity: () => activity(),
+      actions: [
+        async ({ view }) => {
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          seen.push(plain(view.render(120).at(-1)!));
+          activity = () => "   ";
+          seen.push(plain(view.render(120).at(-1)!));
+          activity = () => {
+            throw new Error("no ref");
+          };
+          seen.push(plain(view.render(120).at(-1)!));
+          return { kind: "close" };
+        },
+      ],
+    });
+    await command.handler("Fresh topic", fake.ctx);
+    expect(seen[0]).toContain("seam sentence");
+    expect(seen[1]).toContain("Working…");
+    expect(seen[2]).toContain("Working…");
+  });
+
+  test("the advisor probe tolerates every missing host surface", () => {
+    const configured = (value: boolean) => ({
+      session: { getAdvisorStatusOverview: () => ({ configured: value, advisors: [] }) },
+    });
+    expect(advisorConfigured(() => undefined)).toBe(false);
+    expect(advisorConfigured(() => ({ session: null }))).toBe(false);
+    expect(advisorConfigured(() => ({ session: {} }))).toBe(false);
+    expect(advisorConfigured(() => configured(false))).toBe(false);
+    expect(advisorConfigured(() => configured(true))).toBe(true);
+    expect(
+      advisorConfigured(() => ({
+        session: {
+          getAdvisorStatusOverview: () => {
+            throw new Error("handle went away");
+          },
+        },
+      })),
+    ).toBe(false);
+  });
+
+  test("the compaction probe derives host boundaries and tolerates every missing surface", () => {
+    const settings = {
+      revision: 0,
+      valueCache: [],
+      warnState: { invalid: new Map() },
+      rawValue: () => undefined,
+    } as unknown as Settings;
+    const session = { settings, model: undefined };
+    const present = compactionBoundaryFacts(200_000, () => ({ session }));
+    expect(present.compactionPercent).toBeCloseTo(85, 6);
+    expect(present.speculationPercent).toBeCloseTo(74.375, 6);
+    expect(compactionBoundaryFacts(undefined, () => ({ session }))).toEqual({});
+    expect(compactionBoundaryFacts(200_000, () => undefined)).toEqual({});
+    expect(compactionBoundaryFacts(200_000, () => ({ session: null }))).toEqual({});
+    expect(
+      compactionBoundaryFacts(200_000, () => {
+        throw new Error("handle went away");
+      }),
+    ).toEqual({});
   });
 
   test("mouse tracking follows the settings knob", async () => {
@@ -800,7 +1432,7 @@ describe("command", () => {
     await command.handler("Fresh topic", fake.ctx);
     expect(pi.sent).toEqual([
       {
-        text: '[viboard thread t1] Migration storage\n\nUser answers:\n{\n  "store": "redis"\n}',
+        text: '[ViBoard thread t1] Migration storage\n\nUser answers:\n{\n  "store": "redis"\n}',
         options: { deliverAs: "aside" },
       },
     ]);
@@ -833,7 +1465,7 @@ describe("command", () => {
     pi.sendError = new Error("offline");
     await command.handler("Fresh topic", fake.ctx);
     expect(fake.notes).toContainEqual({
-      message: "viboard: form answer saved locally but could not be delivered (offline).",
+      message: "ViBoard: form answer saved locally but could not be delivered (offline).",
       type: "error",
     });
     expect(text).toContain("redis");
@@ -875,8 +1507,8 @@ describe("command", () => {
     gate.resolve();
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
     expect(pi.sent.map(message => message.text)).toEqual([
-      "[viboard thread t1] Fresh topic\n\nfirst",
-      "[viboard thread t1] Fresh topic\n\nsecond",
+      "[ViBoard thread t1] Fresh topic\n\nfirst",
+      "[ViBoard thread t1] Fresh topic\n\nsecond",
     ]);
     expect(pi.entries.filter(entry => (entry.data as StoredEvent).kind === "reply")).toHaveLength(2);
   });
@@ -929,7 +1561,7 @@ describe("command", () => {
     pi.sendError = new Error("offline");
     await command.handler("Fresh topic", fake.ctx);
     expect(fake.notes).toContainEqual({
-      message: "viboard: reply saved locally but could not be delivered (offline).",
+      message: "ViBoard: reply saved locally but could not be delivered (offline).",
       type: "error",
     });
     expect(pi.sent).toHaveLength(0);
@@ -960,7 +1592,7 @@ describe("command", () => {
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
     await command.handler("Fresh topic", fake.ctx);
     expect(pi.sent).toHaveLength(1);
-    expect(pi.sent[0]!.text).toBe("[viboard thread t2] Fresh topic\n\nhi");
+    expect(pi.sent[0]!.text).toBe("[ViBoard thread t2] Fresh topic\n\nhi");
     expect(pi.sent[0]!.options).toEqual({ deliverAs: "aside" });
     expect(stored(pi, 2).kind).toBe("reply");
     expect(fake.customCalls).toBe(1);
@@ -1011,6 +1643,70 @@ describe("command", () => {
   });
 });
 
+describe("stream pane", () => {
+  /** One assistant turn whose text block carries `answer`. */
+  async function streamedTurn(pi: FakePi, fake: FakeCtx, answer: string): Promise<void> {
+    const update = (assistantMessageEvent: unknown) =>
+      pi.handlers.get("message_update")!({ message: { role: "assistant" }, assistantMessageEvent }, fake.ctx);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_start")!({ message: { role: "assistant" } }, fake.ctx);
+    await update({ type: "text_start" });
+    await update({ type: "text_delta", delta: answer });
+    await update({ type: "text_end", content: answer });
+    await pi.handlers.get("message_end")!(
+      {
+        message: {
+          role: "assistant",
+          usage: { input: 10, output: 20, cacheWrite: 0, cacheRead: 0, cost: { total: 0 }, reasoningTokens: 0 },
+          stopReason: "stop",
+          completedAt: Date.now() + 1_000,
+        },
+      },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+  }
+
+  for (const threadSort of ["created", "activity"] as const) {
+    test(`an operator reply keeps the stream's finished answer (${threadSort})`, async () => {
+      const { pi, fake, command } = setup({ settings: async () => ({ threadSort }) });
+      let before = "";
+      let after = "";
+      fake.actions.push(async ({ view }) => {
+        await streamedTurn(pi, fake, "STREAMKEEP");
+        before = plain(view.render(120).join("\n"));
+        // Deliver the reply the way the board does, then let its aside turn start.
+        view.handleInput("hello");
+        view.handleInput("\r");
+        for (let step = 0; step < 10; step += 1) await Promise.resolve();
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        after = plain(view.render(120).join("\n"));
+        return undefined;
+      });
+      await command.handler("Fresh topic", fake.ctx);
+      expect(before).toContain("STREAMKEEP");
+      expect(after).toContain("STREAMKEEP");
+    });
+  }
+
+  test("a session reload still clears the stream", async () => {
+    const { pi, fake, command } = setup();
+    let before = "";
+    let after = "";
+    fake.actions.push(async ({ view }) => {
+      await streamedTurn(pi, fake, "STREAMKEEP");
+      before = plain(view.render(120).join("\n"));
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      after = plain(view.render(120).join("\n"));
+      return undefined;
+    });
+    await command.handler("Fresh topic", fake.ctx);
+    expect(before).toContain("STREAMKEEP");
+    expect(after).not.toContain("STREAMKEEP");
+  });
+});
+
 describe("prompt", () => {
   test("appends the reminder while vibe is active", async () => {
     const { pi } = setup();
@@ -1019,12 +1715,35 @@ describe("prompt", () => {
       { ...startEvent, systemPrompt: ["base"] },
       ctx,
     );
-    expect(result).toEqual({ systemPrompt: ["base", VIBOARD_PROMPT] });
+    expect(result).toEqual({ systemPrompt: ["base", VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
     expect(VIBOARD_PROMPT).toContain(VIBOARD_PROMPT_MARKER);
     expect(VIBOARD_PROMPT).toContain("do not wait or poll");
     expect(VIBOARD_PROMPT).toContain("plain, human language for a non-expert");
     expect(VIBOARD_PROMPT).toContain("Ask forms open automatically over the stream pane");
     expect(VIBOARD_PROMPT).toContain("update the form with `post` plus `html`");
+    // Cross-topic status: the every-turn reminder names the rule, and so does the tool description.
+    expect(VIBOARD_PROMPT).toContain("Put status and questions in the thread that owns the topic");
+    expect(VIBOARD_PROMPT).toContain("never report another thread's work here");
+  });
+
+  test("the toolset note names the fixed vibe list and is byte-identical every turn", async () => {
+    const { pi } = setup();
+    const ctx = fakeCtx(pi).ctx;
+    const handler = pi.handlers.get("before_agent_start")!;
+    const first = (await handler({ ...startEvent, systemPrompt: [] }, ctx)) as { systemPrompt: string[] };
+    const note = first.systemPrompt.find(block => block.includes(VIBE_TOOLSET_NOTE_MARKER))!;
+    expect(note).toBe(VIBE_TOOLSET_NOTE);
+    for (const name of ["viboard", "read", "todo", "vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"]) {
+      expect(note).toContain(name);
+    }
+    expect(note).toContain("authoritative");
+    expect(note).toContain("do not reason about whether a tool exists");
+    // Marker line, list line, closing tag: no prose beyond the list.
+    expect(note.split("\n")).toHaveLength(3);
+    // Byte-identical on the next turn, even though the host reports a different active list.
+    pi.active = ["read"];
+    const second = (await handler({ ...startEvent, systemPrompt: [] }, ctx)) as { systemPrompt: string[] };
+    expect(second.systemPrompt.find(block => block.includes(VIBE_TOOLSET_NOTE_MARKER))).toBe(note);
   });
 
   test("skips outside vibe mode and for subagents", async () => {
@@ -1041,8 +1760,20 @@ describe("prompt", () => {
     const ctx = fakeCtx(pi).ctx;
     for (let turn = 0; turn < 2; turn++) {
       const result = await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, ctx);
-      expect(result).toEqual({ systemPrompt: [VIBOARD_PROMPT] });
+      expect(result).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
     }
+  });
+
+  test("the toolset note rides every vibe turn, out of the reminder cadence", async () => {
+    const { pi } = setup({ settings: async () => ({ promptNudgeGap: 2 }) });
+    const ctx = fakeCtx(pi).ctx;
+    const run = () => pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, ctx);
+    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+    const quiet = await run();
+    expect(quiet).toEqual({ systemPrompt: [VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+    const blocks = (quiet as { systemPrompt: string[] }).systemPrompt;
+    expect(blocks.filter(block => block.includes(VIBE_TOOLSET_NOTE_MARKER))).toHaveLength(1);
+    expect(blocks.join("\n")).not.toContain(VIBOARD_PROMPT_MARKER);
   });
 
 
@@ -1056,25 +1787,25 @@ describe("prompt", () => {
     };
     const component = tool.renderCall(args, {}, identityTheme);
     const rendered = component.render(120).join("\n");
-    expect(rendered).toContain("Vibe Board");
+    expect(rendered).toContain("ViBoard");
     expect(rendered).toContain("open Migration storage [form]");
     expect(rendered).not.toContain("<form>");
     expect(rendered).not.toContain("do-not-render");
     expect(rendered).not.toContain("Private message body");
     const native = tool.describeCall(args);
-    expect(native.tool).toEqual({ title: "Vibe Board", target: "open Migration storage [form]" });
+    expect(native.tool).toEqual({ title: "ViBoard", target: "open Migration storage [form]" });
     expect(JSON.stringify(native)).not.toContain("do-not-render");
   });
   test("promptNudgeGap spaces reminders and reload resets the cadence", async () => {
     const { pi } = setup({ settings: async () => ({ promptNudgeGap: 2 }) });
     const ctx = fakeCtx(pi).ctx;
     const run = () => pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, ctx);
-    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT] });
-    expect(await run()).toBeUndefined();
-    expect(await run()).toBeUndefined();
-    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT] });
+    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+    expect(await run()).toEqual({ systemPrompt: [VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+    expect(await run()).toEqual({ systemPrompt: [VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
     await pi.handlers.get("session_switch")!({}, ctx);
-    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT] });
+    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
   });
 
   test("leaving vibe mode resets the cadence", async () => {
@@ -1084,7 +1815,7 @@ describe("prompt", () => {
     await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, ctx);
     await pi.handlers.get("mode_changed")!({}, fakeCtx(pi, { vibe: false }).ctx);
     const result = await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, ctx);
-    expect(result).toEqual({ systemPrompt: [VIBOARD_PROMPT] });
+    expect(result).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
   });
 
   test("the marker prevents a duplicate block", async () => {
@@ -1093,7 +1824,40 @@ describe("prompt", () => {
       { ...startEvent, systemPrompt: [VIBOARD_PROMPT] },
       fakeCtx(pi).ctx,
     );
-    expect(result).toBeUndefined();
+    expect(result).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+  });
+
+  test("the delegation note rides every vibe turn and is never duplicated", async () => {
+    const { pi } = setup({ settings: async () => ({ promptNudgeGap: 2 }) });
+    const ctx = fakeCtx(pi).ctx;
+    const run = async (systemPrompt: string[]) =>
+      (await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt }, ctx)) as { systemPrompt: string[] };
+    const first = await run([]);
+    expect(first.systemPrompt.filter(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))).toHaveLength(1);
+    expect(VIBE_DELEGATE_NOTE).toContain("Delegate investigation to `vibe_spawn`");
+    expect(VIBE_DELEGATE_NOTE).toContain("never page through files");
+    // Independent of the nudge cadence: the quiet turn still carries it.
+    const quiet = await run([]);
+    expect(quiet.systemPrompt).toContain(VIBE_DELEGATE_NOTE);
+    expect(quiet.systemPrompt.join("\n")).not.toContain(VIBOARD_PROMPT_MARKER);
+    const marked = await run([VIBE_DELEGATE_NOTE]);
+    expect(marked.systemPrompt.filter(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))).toHaveLength(1);
+  });
+
+  test("the toolset note is neither duplicated nor injected outside vibe", async () => {
+    const { pi } = setup();
+    const marked = await pi.handlers.get("before_agent_start")!(
+      { ...startEvent, systemPrompt: [VIBE_TOOLSET_NOTE] },
+      fakeCtx(pi).ctx,
+    );
+    expect(marked).toEqual({ systemPrompt: [VIBE_TOOLSET_NOTE, VIBOARD_PROMPT, VIBE_DELEGATE_NOTE] });
+    const { pi: idlePi } = setup({ vibe: false });
+    const idle = await idlePi.handlers.get("before_agent_start")!(
+      { ...startEvent, systemPrompt: [] },
+      fakeCtx(idlePi, { vibe: false }).ctx,
+    );
+    expect(JSON.stringify(idle ?? [])).not.toContain(VIBE_TOOLSET_NOTE_MARKER);
+    expect(JSON.stringify(idle ?? [])).not.toContain(VIBE_DELEGATE_NOTE_MARKER);
   });
 
   test("a pending operator reply appends one ack reminder", async () => {
@@ -1110,18 +1874,20 @@ describe("prompt", () => {
     });
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
     await command.handler("", fake.ctx);
-    expect(pi.sent.map(message => message.text)).toEqual(["[viboard thread t1] One\n\nack me"]);
+    expect(pi.sent.map(message => message.text)).toEqual(["[ViBoard thread t1] One\n\nack me"]);
     const run = async (systemPrompt: string[]) =>
       (await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt }, fake.ctx)) as {
         systemPrompt: string[];
       };
     const result = await run([]);
-    expect(result.systemPrompt).toHaveLength(2);
+    expect(result.systemPrompt).toHaveLength(4);
     expect(result.systemPrompt[0]).toBe(VIBOARD_PROMPT);
     expect(result.systemPrompt[1]).toContain(VIBOARD_ACK_PROMPT_MARKER);
     expect(result.systemPrompt[1]).toContain("t1");
     expect(result.systemPrompt[1]).toContain("brief acknowledgment");
-    expect(await run([])).toEqual({ systemPrompt: [VIBOARD_PROMPT] });
+    expect(result.systemPrompt[2]).toBe(VIBE_TOOLSET_NOTE);
+    expect(result.systemPrompt[3]).toBe(VIBE_DELEGATE_NOTE);
+    expect(await run([])).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
   });
 
   test("a pending form answer appends the ack reminder", async () => {
@@ -1143,7 +1909,7 @@ describe("prompt", () => {
     const result = (await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, fake.ctx)) as {
       systemPrompt: string[];
     };
-    expect(result.systemPrompt).toHaveLength(2);
+    expect(result.systemPrompt).toHaveLength(4);
     expect(result.systemPrompt[1]).toContain(VIBOARD_ACK_PROMPT_MARKER);
     expect(result.systemPrompt[1]).toContain("t1");
   });
@@ -1166,9 +1932,2048 @@ describe("prompt", () => {
       { ...startEvent, systemPrompt: [VIBOARD_PROMPT] },
       fake.ctx,
     )) as { systemPrompt: string[] };
-    expect(result.systemPrompt).toHaveLength(2);
+    expect(result.systemPrompt).toHaveLength(4);
     expect(result.systemPrompt[0]).toBe(VIBOARD_PROMPT);
     expect(result.systemPrompt[1]).toContain(VIBOARD_ACK_PROMPT_MARKER);
     expect(result.systemPrompt[1]).toContain("t1");
+  });
+});
+
+describe("deadline", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Advance fake time, then drain the aside's microtasks. */
+  async function tick(ms: number): Promise<void> {
+    vi.advanceTimersByTime(ms);
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+  }
+
+  function nudges(pi: FakePi): Array<{ text: string; options?: unknown }> {
+    return pi.sent.filter(entry => entry.text.includes(VIBE_DEADLINE_MARKER));
+  }
+
+  async function operatorThread(pi: FakePi, fake: FakeCtx, title = "Storage choice"): Promise<void> {
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title, at: Date.now() } });
+    // Opening a thread arms nothing: the deadline starts at the operator's first real reply.
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "Which one?", at: Date.now() } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+  }
+
+  async function deadlineBlocks(
+    pi: FakePi,
+    ctx: ExtensionContext,
+    systemPrompt: string[] = [],
+  ): Promise<string[]> {
+    const result = (await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt }, ctx)) as {
+      systemPrompt: string[];
+    };
+    return result.systemPrompt.filter(block => block.includes(VIBE_DEADLINE_MARKER));
+  }
+
+  test("an operator message nudges at 30s and again after 5m", async () => {
+    // Mid-turn successive reminders need the nudge mode; the default delivers them at a boundary.
+    const { pi, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
+    await operatorThread(pi, fake);
+    await tick(29_000);
+    expect(nudges(pi)).toHaveLength(0);
+    await tick(1_000);
+    expect(nudges(pi)).toHaveLength(1);
+    expect(nudges(pi)[0]!.text).toContain('t1 "Storage choice" (waiting 30s)');
+    expect(nudges(pi)[0]!.options).toEqual({ deliverAs: "aside" });
+    expect(nudges(pi)[0]!.text).toContain("`viboard` `post`");
+    expect(nudges(pi)[0]!.text).toContain("repeats until the thread has an agent update");
+    // The successive deadline counts from the reminder, so the next nudge is 5m later.
+    await tick(5 * 60_000 - 1);
+    expect(nudges(pi)).toHaveLength(1);
+    await tick(1);
+    expect(nudges(pi)).toHaveLength(2);
+    expect(nudges(pi)[1]!.text).toContain("(waiting 5m)");
+  });
+
+  test("a director post nudges only while its turn runs", async () => {
+    const { pi, tool, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
+    await operatorThread(pi, fake);
+    await tool.execute("1", { action: "post", thread: "t1", text: "Still on it." }, undefined, undefined, fake.ctx);
+    await tick(10 * 60_000);
+    expect(nudges(pi)).toHaveLength(0);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await tool.execute("2", { action: "post", thread: "t1", text: "Still on it." }, undefined, undefined, fake.ctx);
+    await tick(5 * 60_000 - 1);
+    expect(nudges(pi)).toHaveLength(0);
+    await tick(1);
+    expect(nudges(pi)).toHaveLength(1);
+    expect(nudges(pi)[0]!.text).toContain("t1 \"Storage choice\" (waiting 5m)");
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await tick(30 * 60_000);
+    expect(nudges(pi)).toHaveLength(1);
+  });
+
+  test("an agent-opened thread arms no deadline", async () => {
+    const { pi, tool, fake } = setup();
+    await tool.execute("1", { action: "open", title: "Storage choice", text: "Pick one" }, undefined, undefined, fake.ctx);
+    expect(fake.timers.size).toBe(0);
+    await tick(60 * 60_000);
+    expect(nudges(pi)).toHaveLength(0);
+    expect(await deadlineBlocks(pi, fake.ctx)).toHaveLength(0);
+  });
+
+  test("the first operator reply starts the initial deadline on an opened thread", async () => {
+    const { pi, tool, fake } = setup();
+    await tool.execute("1", { action: "open", title: "Storage choice", text: "Pick one" }, undefined, undefined, fake.ctx);
+    await tick(60 * 60_000);
+    expect(nudges(pi)).toHaveLength(0);
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "SATA", at: Date.now() } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tick(29_000);
+    expect(nudges(pi)).toHaveLength(0);
+    await tick(1_000);
+    expect(nudges(pi)).toHaveLength(1);
+    expect(nudges(pi)[0]!.text).toContain("t1 \"Storage choice\" (waiting 30s)");
+  });
+
+  test("the default successive reminder lands at the next turn boundary, not as an aside", async () => {
+    // The hard backstop has its own tests; here only the boundary delivery is under test.
+    const { pi, fake } = setup({ settings: async () => ({ hardUpdateDeadlineSeconds: 0 }) });
+    await operatorThread(pi, fake);
+    await tick(30_000);
+    expect(nudges(pi)).toHaveLength(1);
+    await tick(5 * 60_000 - 1);
+    expect(nudges(pi)).toHaveLength(1);
+    expect(await deadlineBlocks(pi, fake.ctx)).toHaveLength(0);
+    await tick(1);
+    const due = await deadlineBlocks(pi, fake.ctx);
+    expect(due).toHaveLength(1);
+    expect(due[0]).toContain("(waiting 5m)");
+    await tick(10 * 60_000);
+    expect(nudges(pi)).toHaveLength(1);
+  });
+
+  test("turn-mode deadlines add the block at the boundary and never nudge", async () => {
+    const { pi, fake } = setup({
+      // The hard backstop is tested separately; with it off, turn mode only ever writes blocks.
+      settings: async () => ({
+        initialReplyDeadlineMode: "turn",
+        successiveReplyDeadlineMode: "turn",
+        hardUpdateDeadlineSeconds: 0,
+      }),
+    });
+    await operatorThread(pi, fake);
+    expect(fake.timers.size).toBe(0);
+    await tick(29_000);
+    expect(await deadlineBlocks(pi, fake.ctx)).toHaveLength(0);
+    await tick(1_000);
+    const due = await deadlineBlocks(pi, fake.ctx);
+    expect(due).toHaveLength(1);
+    expect(due[0]).toContain('t1 "Storage choice" (waiting 30s)');
+    // One block per prompt: an already-marked prompt gets no second copy.
+    const kept = await deadlineBlocks(pi, fake.ctx, [due[0]!]);
+    expect(kept).toEqual([due[0]!]);
+    await tick(10 * 60_000);
+    expect(nudges(pi)).toHaveLength(0);
+    expect(fake.timers.size).toBe(0);
+  });
+
+  test("the hard deadline nudges a turn-mode thread when no turn starts", async () => {
+    const { pi, fake } = setup({
+      settings: async () => ({ initialReplyDeadlineMode: "turn", successiveReplyDeadlineMode: "turn" }),
+    });
+    await operatorThread(pi, fake);
+    // No boundary comes, so the turn-mode deadline stays silent; the backstop is what speaks.
+    await tick(600_000 - 1);
+    expect(nudges(pi)).toHaveLength(0);
+    await tick(1);
+    expect(nudges(pi)).toHaveLength(1);
+    expect(nudges(pi)[0]!.text).toContain('t1 "Storage choice" (waiting 10m)');
+    expect(nudges(pi)[0]!.options).toEqual({ deliverAs: "aside" });
+    // Re-armed: the next backstop is one hard interval after the reminder.
+    await tick(600_000 - 1);
+    expect(nudges(pi)).toHaveLength(1);
+    await tick(1);
+    expect(nudges(pi)).toHaveLength(2);
+  });
+
+  test("the hard deadline never doubles a normal nudge", async () => {
+    const { pi, fake } = setup({
+      settings: async () => ({ successiveReplyDeadlineSeconds: 600, hardUpdateDeadlineSeconds: 600 }),
+    });
+    await operatorThread(pi, fake);
+    await tick(30_000);
+    expect(nudges(pi)).toHaveLength(1);
+    // The successive nudge and the backstop fall due at the same instant: one aside, one thread name.
+    await tick(600_000 - 1);
+    expect(nudges(pi)).toHaveLength(1);
+    await tick(1);
+    expect(nudges(pi)).toHaveLength(2);
+    expect(nudges(pi)[1]!.text.match(/t1 "/g)).toHaveLength(1);
+    await tick(600_000);
+    expect(nudges(pi)).toHaveLength(3);
+    expect(nudges(pi)[2]!.text.match(/t1 "/g)).toHaveLength(1);
+  });
+
+  test("a boundary delivery postpones the hard backstop", async () => {
+    const { pi, fake } = setup({
+      // The hard backstop alone is 10m; the boundary at 5m must postpone it.
+      settings: async () => ({
+        initialReplyDeadlineMode: "turn",
+        successiveReplyDeadlineMode: "turn",
+        hardUpdateDeadlineSeconds: 600,
+      }),
+    });
+    await operatorThread(pi, fake);
+    await tick(300_000);
+    const due = await deadlineBlocks(pi, fake.ctx);
+    expect(due).toHaveLength(1);
+    await tick(400_000);
+    expect(nudges(pi)).toHaveLength(0);
+    await tick(200_000);
+    expect(nudges(pi)).toHaveLength(1);
+  });
+
+  test("requestUpdate asks for a status update and restarts the clocks", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      // A nudge-mode successive deadline makes the restarted clock observable as an aside.
+      settings: async () => ({ successiveReplyDeadlineMode: "nudge" }),
+      seed: (pi, fake) => operatorThread(pi, fake),
+    });
+    expect(deps.updateCountdown?.("t1")).toBe(30_000);
+    const entries = pi.entries.length;
+    deps.requestUpdate!("t1");
+    // The request is visible in the thread first, exactly like a review request's operator row…
+    expect(pi.entries).toHaveLength(entries + 1);
+    expect(stored(pi, entries)).toMatchObject({ kind: "reply", id: "t1", text: UPDATE_REQUEST_ROW });
+    // …then the director gets one aside.
+    const asked = pi.sent.filter(entry => entry.text.includes(VIBOARD_UPDATE_MARKER));
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.text).toContain('t1 "Storage choice"');
+    expect(asked[0]!.text).toContain("`viboard` `post`");
+    expect(asked[0]!.options).toEqual({ deliverAs: "aside" });
+    // Both clocks move as after a nudge, not as a fresh initial deadline.
+    expect(nudges(pi)).toHaveLength(0);
+    expect(deps.updateCountdown?.("t1")).toBe(300_000);
+    await tick(300_000 - 1);
+    expect(nudges(pi)).toHaveLength(0);
+    await tick(1);
+    expect(nudges(pi)).toHaveLength(1);
+    // Unknown and closed ids are ignored: no row, no aside.
+    const afterRequest = pi.entries.length;
+    deps.requestUpdate!("t99");
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "close", id: "t1", at: Date.now() } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    deps.requestUpdate!("t1");
+    expect(pi.entries).toHaveLength(afterRequest + 1);
+    expect(pi.sent.filter(entry => entry.text.includes(VIBOARD_UPDATE_MARKER))).toHaveLength(1);
+    await close();
+  });
+
+  test("a request whose row cannot be saved still reaches the director once", async () => {
+    const { pi, fake, deps, close } = await openBoard({ seed: (pi, fake) => operatorThread(pi, fake) });
+    pi.appendError = new Error("disk full");
+    deps.requestUpdate!("t1");
+    const asked = pi.sent.filter(entry => entry.text.includes(VIBOARD_UPDATE_MARKER));
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.options).toEqual({ deliverAs: "aside" });
+    expect(pi.logger.warn.filter(message => message.includes("update request could not be saved"))).toHaveLength(1);
+    // The board still carries the row in memory, so the operator sees what they asked for.
+    expect(await pi.tools[0]!.execute("1", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx))
+      .toMatchObject({ content: [{ text: expect.stringContaining(UPDATE_REQUEST_ROW) }] });
+    await close();
+  });
+
+  test("updateCountdown reads the initial, successive, and hard deadlines", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      settings: async () => ({ successiveReplyDeadlineSeconds: 900, hardUpdateDeadlineSeconds: 600 }),
+      seed: (pi, fake) => operatorThread(pi, fake),
+    });
+    // An agent-opened thread with no operator reply has no armed deadline.
+    await pi.tools[0]!.execute("1", { action: "open", title: "Scope", text: "Pick one" }, undefined, undefined, fake.ctx);
+    expect(deps.updateCountdown?.("t1")).toBe(30_000);
+    expect(deps.updateCountdown?.("t2")).toBeUndefined();
+    expect(deps.updateCountdown?.("t99")).toBeUndefined();
+    await tick(30_000);
+    // The successive deadline is 15m out; the hard backstop is 10m out and wins the countdown.
+    expect(deps.updateCountdown?.("t1")).toBe(600_000);
+    await tick(600_000);
+    expect(nudges(pi)).toHaveLength(2);
+    expect(deps.updateCountdown?.("t1")).toBe(600_000);
+    await close();
+  });
+
+  test("zero deadlines never nudge or block", async () => {
+    const { pi, tool, fake } = setup({
+      settings: async () => ({
+        initialReplyDeadlineSeconds: 0,
+        successiveReplyDeadlineSeconds: 0,
+        hardUpdateDeadlineSeconds: 0,
+      }),
+    });
+    await operatorThread(pi, fake);
+    await tick(60 * 60_000);
+    expect(nudges(pi)).toHaveLength(0);
+    expect(fake.timers.size).toBe(0);
+    expect(await deadlineBlocks(pi, fake.ctx)).toHaveLength(0);
+    // The reminder also stops once the agent posts.
+    await tool.execute("1", { action: "post", thread: "t1", text: "On it." }, undefined, undefined, fake.ctx);
+    expect(await deadlineBlocks(pi, fake.ctx)).toHaveLength(0);
+  });
+
+  test("stored responseDeadlineMinutes drives the later reminders", async () => {
+    const { pi, fake } = setup({
+      settings: async () => ({ responseDeadlineMinutes: 2, successiveReplyDeadlineMode: "nudge" }),
+    });
+    await operatorThread(pi, fake);
+    await tick(30_000);
+    expect(nudges(pi)).toHaveLength(1);
+    await tick(2 * 60_000 - 1);
+    expect(nudges(pi)).toHaveLength(1);
+    await tick(1);
+    expect(nudges(pi)).toHaveLength(2);
+  });
+
+  test("closing the thread clears its timer and stops the reminder", async () => {
+    const { pi, tool, fake } = setup();
+    await operatorThread(pi, fake);
+    expect(fake.timers.size).toBe(1);
+    await tool.execute("1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    await tick(0);
+    expect(fake.timers.size).toBe(0);
+    await tick(60 * 60_000);
+    expect(nudges(pi)).toHaveLength(0);
+  });
+
+  test("a thread waiting on the operator is never named", async () => {
+    const { pi, fake } = setup();
+    pi.entries.push({
+      customType: EVENT_TYPE,
+      data: { v: 1, kind: "open", id: "t1", title: "Which?", text: "question", at: Date.now() - 30 * 60_000 },
+    });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tick(60 * 60_000);
+    expect(nudges(pi)).toHaveLength(0);
+    expect(await deadlineBlocks(pi, fake.ctx)).toHaveLength(0);
+  });
+});
+
+describe("session rename", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** One assistant turn: start, a usage-bearing reply, and the loop's end, then the rename's microtasks. */
+  async function assistantTurn(pi: FakePi, fake: FakeCtx, output = 20): Promise<void> {
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      {
+        message: {
+          role: "assistant",
+          usage: {
+            input: 10,
+            output,
+            cacheWrite: 0,
+            cacheRead: 0,
+            cost: { total: 0 },
+            reasoningTokens: 0,
+          },
+          stopReason: "stop",
+          completedAt: Date.now(),
+        },
+      },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+  }
+
+  /** One LLM turn of a session that keeps working: the loop's `agent_end` never arrives. */
+  async function workingTurn(pi: FakePi, fake: FakeCtx, output = 20): Promise<void> {
+    const message = {
+      role: "assistant",
+      usage: { input: 10, output, cacheWrite: 0, cacheRead: 0, cost: { total: 0 }, reasoningTokens: 0 },
+      stopReason: "stop",
+      completedAt: Date.now(),
+    };
+    await pi.handlers.get("message_end")!({ message }, fake.ctx);
+    await pi.handlers.get("turn_end")!({ turnIndex: 0, message, toolResults: [] }, fake.ctx);
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+  }
+
+  /** `sessionTitleFrom` drops the quoting, markdown, and trailing period. */
+  const titleReply = { replyText: '  "**Deadline gate.**"\nBecause the gate moved.' };
+
+  test("the rename waits for the interval and lands on the next turn", async () => {
+    const prompts: string[] = [];
+    let asked = 0;
+    const { pi, fake } = setup({
+      ephemeral: async request => {
+        prompts.push(request.promptText);
+        return { replyText: `Deadline gate ${(asked += 1)}` };
+      },
+    });
+    await assistantTurn(pi, fake);
+    // A turn before the interval, then the first turn after exactly 300s.
+    vi.advanceTimersByTime(299_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual([]);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Deadline gate 1"]);
+    // The interval counts from that rename, so the next one waits again.
+    vi.advanceTimersByTime(299_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toHaveLength(1);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Deadline gate 1", "Deadline gate 2"]);
+    expect(prompts).toEqual([SESSION_TITLE_PROMPT, SESSION_TITLE_PROMPT]);
+  });
+
+  test("a session that keeps working renames without ever reaching agent end", async () => {
+    let asked = 0;
+    const { pi, fake } = setup({
+      settings: async () => ({ sessionRenameSeconds: 60 }),
+      ephemeral: async () => ({ replyText: `Work item ${(asked += 1)}` }),
+    });
+    vi.advanceTimersByTime(59_000);
+    await workingTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual([]);
+    // A continuation turn past the interval names the session even though the loop never ends.
+    vi.advanceTimersByTime(1_000);
+    await workingTurn(pi, fake);
+    expect(asked).toBe(1);
+    expect(pi.sessionRenames).toEqual(["Work item 1"]);
+    // The interval restarts from the landed rename, mid-loop as well.
+    vi.advanceTimersByTime(59_000);
+    await workingTurn(pi, fake);
+    expect(asked).toBe(1);
+    vi.advanceTimersByTime(1_000);
+    await workingTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Work item 1", "Work item 2"]);
+  });
+
+  test("one turn's turn end and loop end share a single rename", async () => {
+    let asked = 0;
+    const { pi, fake } = setup({
+      settings: async () => ({ sessionRenameSeconds: 1 }),
+      ephemeral: async () => ({ replyText: `Work item ${(asked += 1)}` }),
+    });
+    vi.advanceTimersByTime(1_000);
+    await workingTurn(pi, fake);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(asked).toBe(1);
+    expect(pi.sessionRenames).toEqual(["Work item 1"]);
+  });
+
+  test("a mid-loop turn with no assistant output never renames", async () => {
+    const { pi, fake } = setup({ settings: async () => ({ sessionRenameSeconds: 1 }), ephemeral: async () => titleReply });
+    vi.advanceTimersByTime(1_000);
+    await workingTurn(pi, fake, 0);
+    expect(pi.sessionRenames).toEqual([]);
+    await workingTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Deadline gate"]);
+  });
+
+  test("a custom interval renames at that many seconds and again after the same wait", async () => {
+    let asked = 0;
+    const { pi, fake } = setup({
+      settings: async () => ({ sessionRenameSeconds: 60 }),
+      ephemeral: async () => ({ replyText: `Work item ${(asked += 1)}` }),
+    });
+    await assistantTurn(pi, fake);
+    vi.advanceTimersByTime(59_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual([]);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Work item 1"]);
+    vi.advanceTimersByTime(59_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toHaveLength(1);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Work item 1", "Work item 2"]);
+  });
+
+  test("zero never renames", async () => {
+    const { pi, fake } = setup({ settings: async () => ({ sessionRenameSeconds: 0 }), ephemeral: async () => titleReply });
+    for (let turn = 0; turn < 5; turn += 1) {
+      await assistantTurn(pi, fake);
+      vi.advanceTimersByTime(24 * 60 * 60_000);
+    }
+    expect(pi.sessionRenames).toEqual([]);
+  });
+
+  test("a turn with no assistant output never renames", async () => {
+    const { pi, fake } = setup({ ephemeral: async () => titleReply });
+    await assistantTurn(pi, fake);
+    vi.advanceTimersByTime(300_000);
+    await assistantTurn(pi, fake, 0);
+    expect(pi.sessionRenames).toEqual([]);
+    // The clock kept running, so the next real turn renames.
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Deadline gate"]);
+  });
+
+  test("a reload restarts the interval", async () => {
+    const { pi, fake } = setup({ ephemeral: async () => titleReply });
+    await assistantTurn(pi, fake);
+    vi.advanceTimersByTime(299_000);
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual([]);
+    vi.advanceTimersByTime(299_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual([]);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Deadline gate"]);
+  });
+
+  test("a title the session already carries is not written again", async () => {
+    const { pi, fake } = setup({ settings: async () => ({ sessionRenameSeconds: 1 }), ephemeral: async () => titleReply });
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Deadline gate"]);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toHaveLength(1);
+  });
+
+  test("a host without side turns keeps the session name", async () => {
+    const { pi, fake } = setup({ settings: async () => ({ sessionRenameSeconds: 1 }) });
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual([]);
+  });
+
+  test("a side turn with no title retries at the next turn instead of spending the interval", async () => {
+    let asked = 0;
+    const { pi, fake } = setup({
+      settings: async () => ({ sessionRenameSeconds: 60 }),
+      ephemeral: async () => ({ replyText: asked++ === 0 ? "   \n " : "Deadline gate" }),
+    });
+    await assistantTurn(pi, fake);
+    vi.advanceTimersByTime(60_000);
+    await assistantTurn(pi, fake);
+    expect(asked).toBe(1);
+    expect(pi.sessionRenames).toEqual([]);
+    // Still due: the empty reply left the clock alone, so the very next turn asks again.
+    await assistantTurn(pi, fake);
+    expect(asked).toBe(2);
+    expect(pi.sessionRenames).toEqual(["Deadline gate"]);
+    // The landed rename is what restarts the interval.
+    vi.advanceTimersByTime(59_000);
+    await assistantTurn(pi, fake);
+    expect(asked).toBe(2);
+  });
+
+  test("a failing side turn is logged once and retried on the next turn", async () => {
+    let attempts = 0;
+    const { pi, fake } = setup({
+      settings: async () => ({ sessionRenameSeconds: 60 }),
+      ephemeral: async () => {
+        attempts += 1;
+        if (attempts < 3) throw new Error("model offline");
+        return { replyText: "Deadline gate" };
+      },
+    });
+    await assistantTurn(pi, fake);
+    vi.advanceTimersByTime(60_000);
+    await assistantTurn(pi, fake);
+    expect(pi.logger.warn.filter(message => message.includes("could not rename"))).toHaveLength(1);
+    await assistantTurn(pi, fake);
+    expect(pi.logger.warn.filter(message => message.includes("could not rename"))).toHaveLength(1);
+    expect(pi.sessionRenames).toEqual([]);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Deadline gate"]);
+  });
+
+  test("a rename repaints the open board so its strip shows the new name", async () => {
+    const release = Promise.withResolvers<undefined>();
+    let view: BoardView | undefined;
+    const { pi, fake, command } = setup({
+      settings: async () => ({ sessionRenameSeconds: 1 }),
+      ephemeral: async () => ({ replyText: "Deadline gate" }),
+      actions: [
+        async driven => {
+          view = driven.view;
+          driven.view.render(120);
+          return await release.promise;
+        },
+      ],
+    });
+    let rendersAtWrite = -1;
+    const write = pi.api.setSessionName;
+    pi.api.setSessionName = async (name: string) => {
+      rendersAtWrite = fake.renders;
+      await write(name);
+    };
+    const opening = command.handler("Fresh topic", fake.ctx);
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(view).toBeDefined();
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(rendersAtWrite).toBeGreaterThanOrEqual(0);
+    // The write lands after the turn's own repaint, so the board asks for another frame that
+    // re-reads `sessionManager.getSessionName()` in its Input strip.
+    expect(fake.renders).toBeGreaterThan(rendersAtWrite);
+    release.resolve(undefined);
+    await opening;
+  });
+});
+
+describe("irc looking glass", () => {
+  function lifecycle(status: string, id = "0-Explore", agent = "Explore"): unknown {
+    return { id, agent, agentSource: "user", status, index: 0 };
+  }
+
+  function fakeIrcSession(): { session: IrcSession; send: (event: unknown) => void; listeners: () => number } {
+    const entries = new Set<(event: AgentSessionEvent) => void>();
+    return {
+      session: {
+        subscribe: listener => {
+          entries.add(listener);
+          return () => entries.delete(listener);
+        },
+      },
+      send: event => {
+        for (const listener of [...entries]) listener(event as AgentSessionEvent);
+      },
+      listeners: () => entries.size,
+    };
+  }
+
+  /** Mirrors sort after the board groups: focus Threads and step down to the mirror card. */
+  function selectMirror(view: BoardView): void {
+    for (let step = 0; step < 4 && view.focus !== "threads"; step += 1) view.handleInput("\t");
+    for (let step = 0; step < 4 && view.selectedThreadId !== "t2"; step += 1) view.handleInput("\x1b[B");
+  }
+
+  const mainMessage = (text: string): unknown => ({
+    type: "message_end",
+    message: { role: "user", content: [{ type: "text", text }] },
+  });
+  const agentMessage = (text: string): unknown => ({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text }] },
+  });
+
+  test("a started run paints a card and mirrors its session without session entries", async () => {
+    const bus = fakeIrcSession();
+    const { pi, fake, command } = setup({ ircSession: () => bus.session });
+    let card = "";
+    let mirrored = "";
+    fake.actions.push(async ({ view }) => {
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      expect(bus.listeners()).toBe(1);
+      bus.send(mainMessage("Audit the auth flow"));
+      bus.send(agentMessage("Reading src/auth.ts."));
+      const lines = view.render(120);
+      card = lines.join("\n");
+      // Select the mirror to read its conversation.
+      selectMirror(view);
+expect(view.selectedThreadId).toBe("t2");
+        mirrored = view.render(120).join("\n");
+      expect(view.focus).not.toBe("input");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(card).toContain("IRC · Explore · Audit the auth");
+    expect(mirrored).toContain("Audit the auth flow");
+    expect(mirrored).toContain("Reading src/auth.ts.");
+    expect(mirrored).toContain("Director");
+    expect(mirrored).toContain("Explore");
+    expect(mirrored).toContain("📁 /tmp/viboard");
+    expect(mirrored).toContain("Steer this worker (via the director)");
+    // Nothing about the run reaches the transcript: only the created board thread is stored.
+    expect(pi.entries).toHaveLength(1);
+    expect(JSON.stringify(pi.entries)).not.toContain("0-Explore");
+  });
+
+  test("a named worker's card carries its name before the agent type", async () => {
+    const registry = AgentRegistry.global();
+    registry.register({ id: "pane-spacer", displayName: "pane-spacer", kind: "sub", session: null });
+    try {
+      const bus = fakeIrcSession();
+      const { pi, fake, command } = setup({ ircSession: () => bus.session });
+      let card = "";
+      let mirrored = "";
+      fake.actions.push(async ({ view }) => {
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started", "pane-spacer", "task"));
+        bus.send(mainMessage("Fix the pane gap"));
+        card = view.render(120).join("\n");
+        for (let step = 0; step < 4 && view.focus !== "threads"; step += 1) view.handleInput("\t");
+        for (let step = 0; step < 4 && view.selectedThreadId !== "t2"; step += 1) view.handleInput("\x1b[B");
+        mirrored = view.render(120).join("\n");
+        return undefined;
+      });
+      await command.handler("Fresh", fake.ctx);
+expect(card).toContain("IRC · pane-spacer · Fix the pane");
+    expect(mirrored).toContain("IRC · pane-spacer · Fix the pane");
+    } finally {
+      registry.unregister("pane-spacer");
+    }
+  });
+
+  test("one model side-turn names a mirror from its briefing and repaints", async () => {
+    const bus = fakeIrcSession();
+    let asked = 0;
+    let card = "";
+    const { pi, fake, command } = setup({
+      ircSession: () => bus.session,
+      ephemeral: async ({ promptText }) => {
+        asked += 1;
+        expect(promptText).toContain("Audit auth flow");
+        return { replyText: '"Auth audit."' };
+      },
+    });
+    fake.actions.push(async ({ view }) => {
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      bus.send(mainMessage("Audit auth flow"));
+      bus.send(mainMessage("A second briefing"));
+      for (let turn = 0; turn < 6; turn += 1) await Promise.resolve();
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(asked).toBe(1);
+    expect(card).toContain("[t2] IRC · Explore · Auth audit");
+    expect(card).not.toContain("starting…");
+  });
+
+  test("a failed side-turn keeps the briefing line and logs once", async () => {
+    const bus = fakeIrcSession();
+    let asked = 0;
+    let card = "";
+    const { pi, fake, command } = setup({
+      ircSession: () => bus.session,
+      ephemeral: async () => {
+        asked += 1;
+        throw new Error("side turn failed");
+      },
+    });
+    fake.actions.push(async ({ view }) => {
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      bus.send(mainMessage("Audit auth flow"));
+      bus.send(mainMessage("Second briefing"));
+      for (let turn = 0; turn < 6; turn += 1) await Promise.resolve();
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(asked).toBe(1);
+    expect(card).toContain("IRC · Explore · Audit auth flow");
+    expect(pi.logger.warn.filter(message => message.includes("could not name IRC thread"))).toHaveLength(1);
+  });
+
+  test("settle frames keep the card, its history, and its selection", async () => {
+    for (const status of ["completed", "failed", "aborted"]) {
+      const bus = fakeIrcSession();
+      const { pi, fake, command } = setup({ ircSession: () => bus.session });
+      let selected: string | undefined;
+      let after = "";
+      fake.actions.push(async ({ view }) => {
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+        bus.send(mainMessage("Audit the auth flow"));
+        bus.send(agentMessage("Read src/auth.ts first."));
+        view.render(120);
+        selectMirror(view);
+        selected = view.selectedThreadId;
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle(status));
+        expect(bus.listeners()).toBe(1);
+        after = view.render(120).join("\n");
+        return undefined;
+      });
+      await command.handler("Fresh", fake.ctx);
+expect(selected).toBe("t2");
+    expect(after).toContain("[t2] IRC · Explore");
+      expect(after).toContain("Read src/auth.ts first.");
+      expect(pi.entries).toHaveLength(1);
+    }
+  });
+
+  test("a follow-up turn subscribes the new session and keeps the history", async () => {
+    const first = fakeIrcSession();
+    const second = fakeIrcSession();
+    let session: ReturnType<typeof fakeIrcSession> = first;
+    const { pi, fake, command } = setup({ ircSession: () => session.session });
+    let after = "";
+    fake.actions.push(async ({ view }) => {
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      first.send(mainMessage("Audit the auth flow"));
+      first.send(agentMessage("Read src/auth.ts first."));
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("completed"));
+      session = second;
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      expect(first.listeners()).toBe(0);
+      expect(second.listeners()).toBe(1);
+      second.send(agentMessage("Second turn result."));
+      view.render(120);
+      selectMirror(view);
+      after = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(after).toContain("Read src/auth.ts first.");
+    expect(after).toContain("Second turn result.");
+  });
+
+  test("removing the worker from the registry drops the card", async () => {
+    const registry = AgentRegistry.global();
+    registry.register({ id: "0-Explore", displayName: "Explore", kind: "sub", session: null });
+    const bus = fakeIrcSession();
+    const { pi, fake, command } = setup({ ircSession: () => bus.session });
+    let selected: string | undefined;
+    let after = "";
+    fake.actions.push(async ({ view }) => {
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      view.render(120);
+      selectMirror(view);
+      selected = view.selectedThreadId;
+      registry.unregister("0-Explore");
+      expect(bus.listeners()).toBe(0);
+      after = view.render(120).join("\n");
+      return undefined;
+    });
+    try {
+      await command.handler("Fresh", fake.ctx);
+    } finally {
+      registry.unregister("0-Explore");
+    }
+expect(selected).toBe("t2");
+  expect(after).not.toContain("IRC ");
+    expect(pi.entries).toHaveLength(1);
+  });
+
+  test("steering a mirror shows the row and sends one note to the director only", async () => {
+    const bus = fakeIrcSession();
+    const { pi, fake, command } = setup({ ircSession: () => bus.session });
+    let aside = "";
+    let after = "";
+    let entries = 0;
+    let selected: string | undefined;
+    fake.actions.push(async ({ view }) => {
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      bus.send(mainMessage("Audit the auth flow"));
+      bus.send(agentMessage("Reading src/auth.ts."));
+      view.render(120);
+      selectMirror(view);
+      selected = view.selectedThreadId;
+      for (let step = 0; step < 4 && view.focus !== "input"; step += 1) view.handleInput("\t");
+      for (const char of "tighten the search") view.handleInput(char);
+      view.handleInput("\r");
+      aside = pi.sent.at(-1)?.text ?? "";
+      entries = pi.entries.length;
+      after = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+expect(selected).toBe("t2");
+  expect(fake.notes).toEqual([]);
+    expect(pi.sent).toHaveLength(1);
+    expect(aside).toContain(VIBOARD_IRC_STEER_MARKER);
+    expect(aside).toContain("IRC thread t2 (worker session 0-Explore)");
+    expect(aside).toContain('"tighten the search"');
+    expect(pi.sent[0]!.options).toEqual({ deliverAs: "aside" });
+    expect(entries).toBe(1);
+    expect(after).toContain("Operator");
+    expect(after).toContain("tighten the search");
+  });
+
+  test("agent ids are never board threads for the tool", async () => {
+    const { pi, tool, fake } = setup();
+    pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+    for (const action of ["post", "read", "close"]) {
+      const result = await tool.execute("1", { action, thread: "0-Explore", text: "x" }, undefined, undefined, fake.ctx);
+      expect(result.content[0]!.text).toContain("No ViBoard thread");
+    }
+    expect(pi.entries).toHaveLength(0);
+  });
+
+  test("session_switch forgets the mirrors and their subscriptions", async () => {
+    const bus = fakeIrcSession();
+    const { pi, fake } = setup({ ircSession: () => bus.session });
+    pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+    expect(bus.listeners()).toBe(1);
+    await pi.handlers.get("session_switch")!({}, fake.ctx);
+    expect(bus.listeners()).toBe(0);
+    // A late event from the old run cannot resurrect a row.
+    bus.send(agentMessage("late"));
+    expect(pi.entries).toHaveLength(0);
+  });
+
+  describe("mirror expiry", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    test("a yielded mirror expires after its idle window and repaints", async () => {
+      const bus = fakeIrcSession();
+      const { pi, fake, command } = setup({
+        ircSession: () => bus.session,
+        settings: async () => ({ ircMirrorIdleSeconds: 10 }),
+      });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      let before = "";
+      let after = "";
+      let widgets = 0;
+      fake.actions.push(async ({ view }) => {
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+        bus.send({ type: "agent_end", yielded: true });
+        before = view.render(120).join("\n");
+        widgets = fake.widget.length;
+        expect(fake.timers.size).toBe(1);
+        vi.advanceTimersByTime(10_000);
+        after = view.render(120).join("\n");
+        return undefined;
+      });
+      await command.handler("Fresh", fake.ctx);
+      expect(before).toContain("IRC · Explore ·");
+      expect(before).toContain("1 irc");
+      expect(after).not.toContain("IRC · Explore ·");
+      expect(after).not.toContain("1 irc");
+      // The prune repaints the open board and refreshes the widget line.
+      expect(fake.widget.length).toBe(widgets + 1);
+    });
+
+    test("a zero knob keeps every mirror and arms no timer", async () => {
+      const bus = fakeIrcSession();
+      const { pi, fake, command } = setup({
+        ircSession: () => bus.session,
+        settings: async () => ({ ircMirrorIdleSeconds: 0 }),
+      });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      let after = "";
+      fake.actions.push(async ({ view }) => {
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+        bus.send({ type: "agent_end", yielded: true });
+        expect(fake.timers.size).toBe(0);
+        vi.advanceTimersByTime(24 * 60 * 60_000);
+        after = view.render(120).join("\n");
+        return undefined;
+      });
+      await command.handler("Fresh", fake.ctx);
+      expect(after).toContain("IRC · Explore ·");
+      expect(after).toContain("1 irc");
+    });
+
+    test("a worker still mid-turn is not expired", async () => {
+      const bus = fakeIrcSession();
+      const { pi, fake, command } = setup({
+        ircSession: () => bus.session,
+        settings: async () => ({ ircMirrorIdleSeconds: 10 }),
+      });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      let after = "";
+      fake.actions.push(async ({ view }) => {
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+        bus.send(mainMessage("Audit the auth flow"));
+        bus.send(agentMessage("Reading src/auth.ts."));
+        // A settle frame without the yield flag is a turn boundary, not the worker's end.
+        bus.send({ type: "agent_end", yielded: false });
+        vi.advanceTimersByTime(10 * 60_000);
+        after = view.render(120).join("\n");
+        return undefined;
+      });
+      await command.handler("Fresh", fake.ctx);
+      expect(after).toContain("IRC · Explore ·");
+      expect(after).toContain("Reading src/auth.ts.");
+    });
+
+    test("a worker the registry still reports running keeps its parked card", async () => {
+      const registry = AgentRegistry.global();
+      registry.register({ id: "0-Explore", displayName: "Explore", kind: "sub", session: null });
+      try {
+        const bus = fakeIrcSession();
+        const { pi, fake, command } = setup({
+          ircSession: () => bus.session,
+          settings: async () => ({ ircMirrorIdleSeconds: 10 }),
+        });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+        let kept = "";
+        let gone = "";
+        fake.actions.push(async ({ view }) => {
+          pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+          bus.send({ type: "agent_end", yielded: true });
+          // Past the window while the roster says running: the live card stays.
+          vi.advanceTimersByTime(20_000);
+          kept = view.render(120).join("\n");
+          registry.setStatus("0-Explore", "idle");
+          vi.advanceTimersByTime(20_000);
+          gone = view.render(120).join("\n");
+          return undefined;
+        });
+        await command.handler("Fresh", fake.ctx);
+        expect(kept).toContain("IRC · Explore ·");
+        expect(kept).toContain("1 irc");
+        expect(gone).not.toContain("IRC · Explore ·");
+        expect(gone).not.toContain("1 irc");
+      } finally {
+        registry.unregister("0-Explore");
+      }
+    });
+
+    test("a reload clears the sweep timer", async () => {
+      const bus = fakeIrcSession();
+      const { pi, fake } = setup({
+        ircSession: () => bus.session,
+        settings: async () => ({ ircMirrorIdleSeconds: 10 }),
+      });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      bus.send({ type: "agent_end", yielded: true });
+      expect(fake.timers.size).toBe(1);
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      expect(fake.timers.size).toBe(0);
+      const widgets = fake.widget.length;
+      vi.advanceTimersByTime(60 * 60_000);
+      expect(fake.widget.length).toBe(widgets);
+    });
+  });
+
+  describe("mirror facts", () => {
+    /** Seed board thread t1 so the mirror takes t2, the id the IRC tests already select. */
+    const seedThread = async (pi: FakePi, fake: FakeCtx): Promise<void> => {
+      pi.entries.push({
+        customType: EVENT_TYPE,
+        data: { v: 1, kind: "create", id: "t1", title: "Storage choice", at: Date.now() },
+      });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+    };
+
+    test("a mirror's own model and context sit over the session's other facts", async () => {
+      const bus = fakeIrcSession();
+      const worker = {
+        subscribe: bus.session.subscribe,
+        model: { name: "worker/model" },
+        getContextUsage: () => ({ percent: 12.5, tokens: 25_000, contextWindow: 200_000 }),
+      };
+      const { pi, deps, close } = await openBoard({
+        ircSession: () => worker as unknown as IrcSession,
+        sessionName: "Main session",
+        seed: seedThread,
+      });
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      const facts = deps.factsForThread!("t2");
+      expect(facts?.model).toBe("worker/model");
+      expect(facts?.contextPercent).toBe(12.5);
+      expect(facts?.contextTokens).toBe(25_000);
+      expect(facts?.contextWindow).toBe(200_000);
+      // Everything else stays the session's own.
+      expect(facts?.sessionName).toBe("Main session");
+      expect(facts?.cwd).toBe("/tmp/viboard");
+      expect(deps.factsForThread!("t1")).toBeUndefined();
+      expect(deps.factsForThread!("t99")).toBeUndefined();
+      // A mirror has no deadline or row of its own, so an update request on it is ignored.
+      const persisted = pi.entries.length;
+      deps.requestUpdate!("t2");
+      expect(pi.sent).toHaveLength(0);
+      expect(pi.entries).toHaveLength(persisted);
+      await close();
+    });
+
+    test("a parked handle leaves the mirror facts model-less instead of throwing", async () => {
+      const hostile = {
+        subscribe: () => () => {},
+        get model(): { name: string } {
+          throw new Error("parked");
+        },
+        getContextUsage(): undefined {
+          throw new Error("parked");
+        },
+      };
+      const { pi, deps, close } = await openBoard({
+        ircSession: () => hostile as unknown as IrcSession,
+        seed: seedThread,
+      });
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      const facts = deps.factsForThread!("t2");
+      expect(facts).toBeDefined();
+      expect(facts?.model).toBeUndefined();
+      expect(facts?.contextPercent).toBeUndefined();
+      expect(facts?.cwd).toBe("/tmp/viboard");
+      await close();
+    });
+
+    test("a mirror whose session is gone has no facts", async () => {
+      const { pi, deps, close } = await openBoard({ ircSession: () => null, seed: seedThread });
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      expect(deps.factsForThread!("t2")).toBeUndefined();
+      await close();
+    });
+  });
+});
+
+describe("thread spend", () => {
+  const registry = AgentRegistry.global();
+  const spawned: string[] = [];
+
+  /** A live registry handle whose own spend the test moves; no real agent session exists. */
+  function liveRun(id: string, cost: () => number): void {
+    spawned.push(id);
+    registry.register({
+      id,
+      displayName: id,
+      kind: "sub",
+      status: "running",
+      session: { sessionManager: { getUsageStatistics: () => ({ cost: cost() }) } } as never,
+    });
+  }
+
+  const costEntries = (pi: FakePi): Array<{ id?: string; runId?: string; cost?: number }> =>
+    pi.entries
+      .map(entry => entry.data as { kind?: string; id?: string; runId?: string; cost?: number })
+      .filter(data => data.kind === "cost");
+
+  /** Drive one spawn tool call through both hooks; the result is what names the run. */
+  function spawnRun(pi: FakePi, fake: FakeCtx, callId: string, toolName: string, args: unknown, result: unknown) {
+    pi.handlers.get("tool_execution_start")!({ type: "tool_execution_start", toolCallId: callId, toolName, args }, fake.ctx);
+    pi.handlers.get("tool_execution_end")!(
+      { type: "tool_execution_end", toolCallId: callId, toolName, result, isError: false },
+      fake.ctx,
+    );
+  }
+
+  const settle = (id: string, status = "completed"): unknown => ({
+    id,
+    agent: "Explore",
+    agentSource: "user",
+    status,
+    index: 0,
+  });
+
+  /** Reopen the board and return its rendered text. */
+  async function renderBoard(pi: FakePi, fake: FakeCtx): Promise<string> {
+    let text = "";
+    fake.actions.push(async ({ view }) => {
+      text = view.render(120).join("\n");
+      return undefined;
+    });
+    await pi.commands.get("viboard")!.handler("", fake.ctx);
+    return text;
+  }
+
+  const capture = (): void => {
+    for (const id of spawned.splice(0)) registry.unregister(id);
+  };
+  afterEach(capture);
+
+  test("a marked brief puts the run's spend on its card and never bills a turn twice", async () => {
+    const { pi, fake, tool } = setup();
+    await tool.execute("1", { action: "open", title: "Panes", text: "Fix the gap" }, undefined, undefined, fake.ctx);
+    let cost = 0;
+    liveRun("0-Fix", () => cost);
+    spawnRun(pi, fake, "call-1", "vibe_spawn", { cli: "good", prompt: "[ViBoard thread t1] Fix the pane gap" }, {
+      details: { spawned: { id: "0-Fix" } },
+    });
+    cost = 0.42;
+    // In flight: the card reads the live figure, and nothing is written for it.
+    expect(costEntries(pi)).toHaveLength(0);
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.42 Panes");
+    expect(costEntries(pi)).toHaveLength(0);
+    // Two turns settle; the second folds only what the first did not already bill.
+    pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle("0-Fix"));
+    const folded = costEntries(pi).map(entry => entry.cost!);
+    expect(folded[0]).toBeCloseTo(0.42, 10);
+    cost = 0.6;
+    pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle("0-Fix"));
+    const second = costEntries(pi).map(entry => entry.cost!);
+    expect(second[0]).toBeCloseTo(0.42, 10);
+    expect(second[1]).toBeCloseTo(0.18, 10);
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.60 Panes");
+  });
+
+  test("every terminal status folds the spend it sees", async () => {
+    const { pi, fake, tool } = setup();
+    await tool.execute("1", { action: "open", title: "Panes", text: "Fix the gap" }, undefined, undefined, fake.ctx);
+    for (const [index, status] of ["completed", "failed", "aborted"].entries()) {
+      const runId = `0-${status}`;
+      liveRun(runId, () => 0.11);
+      spawnRun(pi, fake, `call-${index}`, "vibe_spawn", { prompt: "[ViBoard thread t1] work" }, {
+        details: { spawned: { id: runId } },
+      });
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle(runId, status));
+    }
+    expect(costEntries(pi).map(entry => entry.runId)).toEqual(["0-completed", "0-failed", "0-aborted"]);
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.33 Panes");
+  });
+
+  test("a plan marker and a task result attribute the same way", async () => {
+    const { pi, fake, tool } = setup();
+    await tool.execute("1", { action: "plan", title: "Auth", text: "plan it" }, undefined, undefined, fake.ctx);
+    liveRun("0-Plan", () => 0.2);
+    spawnRun(pi, fake, "call-1", "vibe_spawn", { cli: "good", prompt: "[ViBoard plan t1 auth-refresh] research" }, {
+      details: { spawned: { id: "0-Plan" } },
+    });
+    pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle("0-Plan"));
+    liveRun("0-Task", () => 0.3);
+    spawnRun(pi, fake, "call-2", "task", { task: "[ViBoard thread t1] explore", solutionSpace: "x" }, {
+      details: { results: [{ id: "0-Task" }] },
+    });
+    // A task spawn settles before its own tool result lands, so the fold at the result is the only
+    // chance its spend has; the lifecycle frame for it already passed with no attribution.
+    pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle("0-Task"));
+    expect(costEntries(pi).map(entry => entry.runId)).toEqual(["0-Plan", "0-Task"]);
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.50 PLAN · drafting · Auth");
+  });
+
+  test("an unmarked or foreign brief moves only the Oversight total", async () => {
+    const { pi, fake, tool } = setup({ usage: { ...ZERO_USAGE, cost: 1, subagentCost: 0 } });
+    // The empty board seeds General, the permanent Oversight card.
+    await pi.commands.get("viboard")!.handler("", fake.ctx);
+    await tool.execute("1", { action: "open", title: "Panes", text: "Fix the gap" }, undefined, undefined, fake.ctx);
+    liveRun("0-Marked", () => 0.5);
+    liveRun("0-Bare", () => 0.35);
+    liveRun("0-Foreign", () => 0.15);
+    spawnRun(pi, fake, "call-1", "vibe_spawn", { prompt: "[ViBoard thread t2] work" }, {
+      details: { spawned: { id: "0-Marked" } },
+    });
+    spawnRun(pi, fake, "call-2", "vibe_spawn", { prompt: "no marker here" }, {
+      details: { spawned: { id: "0-Bare" } },
+    });
+    spawnRun(pi, fake, "call-3", "vibe_spawn", { prompt: "[ViBoard thread t9] ghost" }, {
+      details: { spawned: { id: "0-Foreign" } },
+    });
+    for (const runId of ["0-Marked", "0-Bare", "0-Foreign"]) pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle(runId));
+    const shown = await renderBoard(pi, fake);
+    // Only the marked run lands on a card; the session's own spend plus all three runs is Oversight.
+    expect(shown).toContain("[t2] $0.50 Panes");
+    expect(shown).toContain("$2.00 OVERSIGHT · General");
+    expect(costEntries(pi).map(entry => entry.runId)).toEqual(["0-Marked"]);
+  });
+
+  test("a resumed board restores its cards' sums from the stored cost events", async () => {
+    const { pi, fake, tool } = setup();
+    await tool.execute("1", { action: "open", title: "Panes", text: "Fix the gap" }, undefined, undefined, fake.ctx);
+    liveRun("0-Fix", () => 0.42);
+    spawnRun(pi, fake, "call-1", "vibe_spawn", { prompt: "[ViBoard thread t1] work" }, {
+      details: { spawned: { id: "0-Fix" } },
+    });
+    pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle("0-Fix"));
+    // The run is gone after a resume: only the stored event can carry its spend back.
+    capture();
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.42 Panes");
+  });
+
+  test("a branch switch drops stale attribution instead of billing the new branch's twin", async () => {
+    const { pi, fake } = setup({ usage: { ...ZERO_USAGE, cost: 1, subagentCost: 0 } });
+    // Both branches carry the same permanent Oversight card and reuse the thread id `t2`.
+    const oversight = {
+      customType: EVENT_TYPE,
+      data: { v: 1, kind: "create", id: "t1", title: "General", oversight: true, at: 1 },
+    };
+    pi.entries.push(oversight, {
+      customType: EVENT_TYPE,
+      data: { v: 1, kind: "open", id: "t2", title: "Panes", text: "Fix the gap", at: 2 },
+    });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    let cost = 0.4;
+    liveRun("0-Fix", () => cost);
+    spawnRun(pi, fake, "call-1", "vibe_spawn", { prompt: "[ViBoard thread t2] Panes" }, {
+      details: { spawned: { id: "0-Fix" } },
+    });
+    // Branch A's own t2 takes the first turn.
+    expect(costEntries(pi).map(entry => entry.id)).toEqual(["t2"]);
+    // The new branch numbers threads from scratch and so has a t2 of its own; the host keeps the
+    // run alive across the switch.
+    pi.entries.splice(
+      0,
+      pi.entries.length,
+      oversight,
+      { customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t2", title: "Panes again", text: "Fix the gap", at: 2 } },
+    );
+    await pi.handlers.get("session_branch")!({}, fake.ctx);
+    cost = 0.7;
+    pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle("0-Fix"));
+    // Nothing lands on a card the run never served; numbers may under-report, never misattribute.
+    expect(costEntries(pi)).toHaveLength(0);
+    const shown = await renderBoard(pi, fake);
+    expect(shown).not.toContain("$0.40");
+    expect(shown).toContain("[t2] Panes again");
+    // The spend it does carry shows in the one place a stranger run belongs.
+    expect(shown).toContain("$1.70 OVERSIGHT · General");
+  });
+
+  test("the marker is taught where the director reads it", () => {
+    const { tool } = setup();
+    expect(tool.description).toContain("[ViBoard thread <id>]");
+    expect(VIBE_DELEGATE_NOTE).toContain("[ViBoard thread <id>]");
+  });
+});
+
+function roleFixture(role: string, modelName: string): ResolvedRoleModel {
+  return { role, model: { name: modelName }, explicitThinkingLevel: false } as unknown as ResolvedRoleModel;
+}
+
+const ROLES = [roleFixture("default", "Claude Opus 4.8"), roleFixture("slow", "GPT-5.5")];
+const PLAN_PATH = "local://Auth-refresh-plan.md";
+
+function planEvents(html: string): unknown[] {
+  return [
+    { v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } },
+    { v: 1, kind: "propose", id: "t1", path: PLAN_PATH, text: "Plan: body", html, at: 20 },
+  ];
+}
+
+async function seed(pi: FakePi, fake: FakeCtx, events: unknown[]): Promise<void> {
+  for (const data of events) pi.entries.push({ customType: EVENT_TYPE, data });
+  await pi.handlers.get("session_start")!({}, fake.ctx);
+}
+
+/** Leave the auto-opened form, refocus it, and confirm the review is on screen. */
+async function focusPlanForm(view: BoardView, label: string): Promise<void> {
+  view.render(120);
+  view.handleInput("\x1b");
+  view.render(120);
+  for (let step = 0; step < 4 && view.focus !== "form"; step += 1) view.handleInput("\t");
+  expect(view.selectedThreadId).toBe("t1");
+  expect(view.focus).toBe("form");
+  expect(view.render(120).join("\n")).toContain(label);
+  for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+}
+
+describe("planning threads", () => {
+  test("plan opens a thread with its file, worker brief, and read-only contract", async () => {
+    const { pi, tool, fake } = setup({ agents: ["scout"] });
+    const result = await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+    expect(result.details).toMatchObject({ action: "plan", id: "t1", open: 1 });
+    expect(result.content[0]!.text).toContain(`Plan file: ${PLAN_PATH}`);
+    expect(result.content[0]!.text).toContain("brief a `good` vibe worker to draft the plan");
+    expect(result.content[0]!.text).toContain("The worker drafting the plan is read-only");
+    expect(result.content[0]!.text).toContain("other work continues normally");
+    expect(result.content[0]!.text).toContain("cannot be closed until the operator approves the plan");
+    expect(result.content[0]!.text).not.toContain("Keep the repo read-only");
+    expect(stored(pi, 0)).toMatchObject({ kind: "open", id: "t1", plan: { path: PLAN_PATH } });
+  });
+
+  test("an unapproved plan thread refuses close and stays open", async () => {
+    const { pi, tool, fake } = setup();
+    await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+    const drafting = await tool.execute("2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(drafting.content[0]!.text).toBe(
+      "ViBoard: plan thread t1 has not been decided. Propose it and let the operator choose Save to close it unexecuted, or ask the operator to abandon the plan; the decision arrives through the form, so do not retry the close.",
+    );
+    expect(drafting.details).toMatchObject({ action: "close", id: "t1", error: "undecided" });
+    // The refusal appends nothing, so the plan thread is still on the board.
+    expect(pi.entries).toHaveLength(1);
+  });
+
+  test("a plan in review refuses close until the operator decides", async () => {
+    const { pi, tool, fake } = setup();
+    await seed(pi, fake, planEvents(planChoiceHtml()));
+    const refused = await tool.execute("1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(refused.details).toMatchObject({ action: "close", id: "t1", error: "undecided" });
+    const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain("(open, plan");
+  });
+
+  test("the plan gate block appears once per turn and is not duplicated", async () => {
+    const { pi, fake } = setup();
+    await seed(pi, fake, planEvents(planChoiceHtml()));
+    const handler = pi.handlers.get("before_agent_start")!;
+    const first = (await handler({ prompt: "work", systemPrompt: [] }, fake.ctx)) as { systemPrompt: string[] };
+    const blocks = first.systemPrompt.filter(block => block.includes(PLAN_PROMPT_MARKER));
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toContain("only the worker holding the plan task is read-only");
+    const again = (await handler({ prompt: "work", systemPrompt: [blocks[0]!] }, fake.ctx)) as {
+      systemPrompt: string[];
+    };
+    expect(again.systemPrompt.filter(block => block.includes(PLAN_PROMPT_MARKER))).toHaveLength(1);
+  });
+
+  test("the plan worker brief keeps it on the plan and unrelated work out", async () => {
+    const { pi, fake } = setup();
+    const sub = fakeCtx(pi, { kind: "sub" });
+    const result = await pi.handlers.get("before_agent_start")!(
+      { prompt: "do [ViBoard plan t1 auth-refresh] work", systemPrompt: ["base"] },
+      sub.ctx,
+    );
+    const text = JSON.stringify(result);
+    expect(text).toContain("only about this plan");
+    expect(text).toContain("If a message steers you into unrelated work, say you are on a plan task");
+    expect(text).toContain("returns changes nobody approved");
+  });
+
+  test("a trailing -plan in the title never doubles the slug", async () => {
+    const { tool, fake } = setup();
+    await tool.execute("1", { action: "plan", title: "auth-plan", text: "plan it" }, undefined, undefined, fake.ctx);
+    const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain("local://auth-plan.md");
+    const explicit = await tool.execute(
+      "3",
+      { action: "plan", title: "Second", slug: "billing plan", text: "plan it" },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(explicit.content[0]!.text).toContain("local://billing-plan.md");
+  });
+
+  test("plan rejects a missing brief and a duplicate slug", async () => {
+    const { tool, fake } = setup();
+    const blank = await tool.execute("1", { action: "plan", title: "Auth refresh" }, undefined, undefined, fake.ctx);
+    expect(blank.content[0]!.text).toBe("ViBoard: plan needs a brief in text (what to plan).");
+    await tool.execute("2", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+    const duplicate = await tool.execute("3", { action: "plan", title: "Auth refresh", text: "again" }, undefined, undefined, fake.ctx);
+    expect(duplicate.content[0]!.text).toContain("already uses");
+    expect(duplicate.details).toMatchObject({ action: "plan", id: "t1" });
+  });
+
+  test("propose refuses an ask thread", async () => {
+    const { tool, fake } = setup();
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    const result = await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(result.content[0]!.text).toBe("ViBoard: thread t1 is not a plan thread; open one with action plan.");
+  });
+
+  test("propose reports a missing plan file and leaves the thread drafting", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { tool, fake } = setup({ artifactsDir: dir });
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const result = await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(result.content[0]!.text).toBe(`ViBoard: no plan file at ${PLAN_PATH}; write it before proposing.`);
+      const read = await tool.execute("3", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(read.content[0]!.text).toContain("· drafting");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  /** A `bash -c` writer stub that really stores the plan, like the host's exec would. */
+  function planWriter(pi: FakePi): void {
+    pi.exec = async (_command, args) => {
+      const target = args[3]!;
+      await mkdir(join(target, ".."), { recursive: true });
+      await writeFile(target, args[4]!);
+      return { stdout: "", stderr: "", code: 0, killed: false };
+    };
+  }
+
+  test("plan tool results carry the stage, drafting or review", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { pi, tool, fake } = setup({ artifactsDir: dir, roles: ROLES });
+      planWriter(pi);
+      const planned = await tool.execute(
+        "1",
+        { action: "plan", title: "Auth refresh", text: "plan it" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(planned.content[0]!.text).toContain("Plan stage: drafting");
+      expect(planned.content[0]!.text).toContain("do not schedule its implementation");
+      const posted = await tool.execute(
+        "2",
+        { action: "post", thread: "t1", text: "still drafting" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(posted.content[0]!.text).toContain("Plan stage: drafting");
+      const proposed = await tool.execute(
+        "3",
+        { action: "propose", thread: "t1", text: "# Plan" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(proposed.content[0]!.text).toContain("Plan stage: review");
+      const reviewed = await tool.execute(
+        "4",
+        { action: "post", thread: "t1", text: "waiting on you" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(reviewed.content[0]!.text).toContain("Plan stage: review");
+      expect(reviewed.content[0]!.text).not.toContain("not proposed yet");
+      // An ask thread carries no stage at all.
+      const ask = await tool.execute("5", { action: "open", title: "Coffee", text: "tea?" }, undefined, undefined, fake.ctx);
+      expect(ask.content[0]!.text).not.toContain("Plan stage:");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("propose writes the plan from its text, posts it, and re-propose replaces it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { pi, tool, fake } = setup({ artifactsDir: dir, roles: ROLES });
+      planWriter(pi);
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const body = "# Plan\n\n1. Add refresh.\n2. Roll back.\n";
+      const first = await tool.execute("2", { action: "propose", thread: "t1", text: body }, undefined, undefined, fake.ctx);
+      expect(first.content[0]!.text).toContain("is in review");
+      // The writer gets the path positionally; the markdown never enters the shell program.
+      const call = pi.execCalls.find(entry => entry.command === "bash")!;
+      expect(call.args[0]).toBe("-c");
+      expect(call.args[1]).toContain('printf %s "$2" > "$1"');
+      expect(call.args[2]).toBe("_");
+      expect(call.args[3]!.endsWith(join("local", "Auth-refresh-plan.md"))).toBe(true);
+      // normalizeMessage trims the composed markdown before it is stored.
+      expect(call.args[4]).toBe(body.trim());
+      expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).text()).toBe(body.trim());
+      expect(stored(pi, 1)).toMatchObject({ kind: "propose", id: "t1", path: PLAN_PATH });
+      expect(stored(pi, 1).text).toContain("2. Roll back.");
+      expect(stored(pi, 1).html).toContain('<select name="role">');
+
+      const revised = "# Plan\n\n1. Add refresh.\n2. Roll back.\n3. Emit metrics.\n";
+      const second = await tool.execute("3", { action: "propose", thread: "t1", text: revised }, undefined, undefined, fake.ctx);
+      expect(second.content[0]!.text).toContain("is in review");
+      expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).text()).toBe(revised.trim());
+      expect(stored(pi, 2).text).toContain("3. Emit metrics.");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("propose with text and no local protocol host refuses without appending", async () => {
+    const { pi, tool, fake } = setup();
+    const result = await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+    expect(result.content[0]!.text).toContain("Plan file:");
+    const propose = await tool.execute("2", { action: "propose", thread: "t1", text: "# Plan" }, undefined, undefined, fake.ctx);
+    expect(propose.content[0]!.text).toBe("ViBoard: this host cannot store plan files; the plan was not saved.");
+    expect(pi.entries).toHaveLength(1);
+  });
+
+  test("propose fails cleanly when the writer exits non-zero", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { pi, tool, fake } = setup({ artifactsDir: dir });
+      pi.exec = async () => ({ stdout: "", stderr: "disk full\n", code: 1, killed: false });
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const propose = await tool.execute("2", { action: "propose", thread: "t1", text: "# Plan" }, undefined, undefined, fake.ctx);
+      expect(propose.content[0]!.text).toBe("ViBoard: could not write the plan file (disk full); not proposed.");
+      expect(pi.entries).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("propose without text still posts a plan file written elsewhere", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      await mkdir(join(dir, "local"), { recursive: true });
+      await writeFile(join(dir, "local", "Auth-refresh-plan.md"), "# Plan\n\nfrom a worker\n");
+      const { pi, tool, fake } = setup({ artifactsDir: dir });
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const result = await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(result.content[0]!.text).toContain("is in review");
+      expect(stored(pi, 1).text).toContain("from a worker");
+      expect(pi.execCalls.filter(entry => entry.command === "bash")).toHaveLength(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("propose stores the plan body and the role choices", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      await mkdir(join(dir, "local"), { recursive: true });
+      await writeFile(join(dir, "local", "Auth-refresh-plan.md"), "# Plan\n\nstep one\n");
+      const { pi, tool, fake } = setup({ artifactsDir: dir, roles: ROLES });
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const result = await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(result.content[0]!.text).toContain("is in review");
+      const propose = stored(pi, 1);
+      expect(propose).toMatchObject({ kind: "propose", id: "t1", path: PLAN_PATH });
+      expect(propose.text?.startsWith(`Plan: ${PLAN_PATH}\n\n# Plan`)).toBe(true);
+      expect(propose.html).toContain('<select name="role">');
+      expect(propose.html).toContain('<option value="default" selected>default — Claude Opus 4.8</option>');
+      expect(propose.html).toContain('<option value="slow">slow — GPT-5.5</option>');
+      expect(fake.notes).toContainEqual({
+        message: "ViBoard: plan review waiting on thread t1; run /viboard to decide.",
+        type: "info",
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("refine returns the thread to drafting and a second propose reviews the rewritten plan", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      await mkdir(join(dir, "local"), { recursive: true });
+      const file = join(dir, "local", "Auth-refresh-plan.md");
+      await writeFile(file, "# Plan\n\nstep one\n");
+      const { pi, tool, fake, command } = setup({ artifactsDir: dir, roles: ROLES });
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+      fake.actions.push(async ({ view }) => {
+        await focusPlanForm(view, "Execute the plan now");
+        view.handleInput("\x1b[B"); // Execute -> Compact
+        view.handleInput("\x1b[B"); // Compact -> Refine
+        view.handleInput("\r"); // choose refine, move to feedback
+        for (const char of "Add a rollback step.") view.handleInput(char);
+        view.handleInput("\t"); // feedback -> role
+        view.handleInput("\t"); // role -> submit
+        view.handleInput("\r");
+        for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+        return undefined;
+      });
+      await command.handler("", fake.ctx);
+      expect(stored(pi, 2)).toMatchObject({ kind: "reply", data: { decision: "refine", feedback: "Add a rollback step." } });
+      let read = await tool.execute("3", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(read.content[0]!.text).toContain("· drafting");
+
+      await writeFile(file, "# Plan\n\n1. Add refresh.\n2. Roll back.\n");
+      const second = await tool.execute("4", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(second.content[0]!.text).toContain("is in review");
+      expect(stored(pi, 3)).toMatchObject({ kind: "propose", id: "t1", path: PLAN_PATH });
+      expect(stored(pi, 3).text).toContain("2. Roll back.");
+      read = await tool.execute("5", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(read.content[0]!.text).toContain("· review");
+
+      fake.actions.push(async ({ view }) => {
+        expect(view.render(120).join("\n")).toContain("● plan review");
+        return undefined;
+      });
+      await command.handler("", fake.ctx);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a proposal landing after a refine submit takes focus and its Enter decides", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      await mkdir(join(dir, "local"), { recursive: true });
+      const file = join(dir, "local", "Auth-refresh-plan.md");
+      await writeFile(file, "# Plan\n\nstep one\n");
+      const { pi, tool, fake, command } = setup({ artifactsDir: dir, roles: ROLES });
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+      fake.actions.push(async ({ view }) => {
+        await focusPlanForm(view, "Execute the plan now");
+        view.handleInput("\x1b[B"); // Execute -> Compact
+        view.handleInput("\x1b[B"); // Compact -> Refine
+        view.handleInput("\r"); // choose refine, move to the feedback field
+        for (const char of "Add a rollback step.") view.handleInput(char);
+        view.handleInput("\t");
+        view.handleInput("\t");
+        view.handleInput("\r");
+        for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+        expect(view.focus).toBe("input");
+        // The director rewrites the plan and proposes again while the board stays mounted.
+        await writeFile(file, "# Plan\n\n1. Add refresh.\n2. Roll back.\n");
+        await tool.execute("3", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+        view.render(120);
+        expect(view.focus).toBe("form");
+        view.handleInput("\r"); // execute is preselected: choose it, move on
+        view.handleInput("\t");
+        view.handleInput("\t");
+        view.handleInput("\r");
+        for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+        return undefined;
+      });
+      await command.handler("", fake.ctx);
+      expect(stored(pi, pi.entries.length - 1)).toMatchObject({ kind: "reply", data: { decision: "execute" } });
+      expect(pi.sent.at(-1)).toEqual({
+        text: formatReplyMessage({ id: "t1", title: "Auth refresh" } as Thread, formatDecisionReply(PLAN_PATH, "execute", "")),
+        options: { deliverAs: "aside" },
+      });
+      expect(fake.appliedRoles).toEqual(["default"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the board decision executes the plan on the default role", async () => {
+    const { pi, tool, fake, command } = setup({ roles: ROLES });
+    await seed(pi, fake, planEvents(planChoiceHtml(ROLES)));
+    fake.actions.push(async ({ view }) => {
+      await focusPlanForm(view, "Execute the plan now");
+      view.handleInput("\t");
+      view.handleInput("\t");
+      view.handleInput("\t");
+      view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      return undefined;
+    });
+    await command.handler("", fake.ctx);
+    const thread = { id: "t1", title: "Auth refresh" } as Thread;
+    expect(pi.sent).toEqual([
+      {
+        text: formatReplyMessage(thread, formatDecisionReply(PLAN_PATH, "execute", "")),
+        options: { deliverAs: "aside" },
+      },
+    ]);
+    expect(fake.appliedRoles).toEqual(["default"]);
+    expect(stored(pi, 2)).toMatchObject({ kind: "reply", id: "t1", data: { decision: "execute", role: "default" } });
+    const read = await tool.execute("9", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain("· approved");
+  });
+
+  test("the board decision can pick another role", async () => {
+    const { pi, fake, command } = setup({ roles: ROLES });
+    await seed(pi, fake, planEvents(planChoiceHtml(ROLES)));
+    fake.actions.push(async ({ view }) => {
+      await focusPlanForm(view, "Execute the plan now");
+      view.handleInput("\t");
+      view.handleInput("\t");
+      view.handleInput("\x1b[C");
+      view.handleInput("\t");
+      view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      return undefined;
+    });
+    await command.handler("", fake.ctx);
+    expect(fake.appliedRoles).toEqual(["slow"]);
+    expect(stored(pi, 2)).toMatchObject({ data: { decision: "execute", role: "slow" } });
+  });
+
+  test("a role that no longer applies warns and still delivers", async () => {
+    const { pi, fake, command } = setup({ roles: ROLES, applyRole: () => false });
+    await seed(pi, fake, planEvents(planChoiceHtml(ROLES)));
+    fake.actions.push(async ({ view }) => {
+      await focusPlanForm(view, "Execute the plan now");
+      view.handleInput("\t");
+      view.handleInput("\t");
+      view.handleInput("\t");
+      view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      return undefined;
+    });
+    await command.handler("", fake.ctx);
+    expect(fake.notes).toContainEqual({
+      message: 'ViBoard: role "default" is no longer available; the plan runs on the current model.',
+      type: "warning",
+    });
+    expect(pi.sent).toHaveLength(1);
+  });
+
+  test("compact runs before the role apply and the directive", async () => {
+    const order: string[] = [];
+    const { pi, fake, command } = setup({
+      roles: ROLES,
+      compact: async () => {
+        order.push("compact");
+      },
+      applyRole: async () => {
+        order.push("role");
+        return true;
+      },
+    });
+    await seed(
+      pi,
+      fake,
+      planEvents(
+        '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label><label><select name="role"><option value="slow">slow</option></select></label></form>',
+      ),
+    );
+    fake.actions.push(async ({ view }) => {
+      await focusPlanForm(view, "Compact");
+      view.handleInput("\t");
+      view.handleInput("\t");
+      view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      return undefined;
+    });
+    const sentBefore = pi.sent.length;
+    await command.handler("", fake.ctx);
+    expect(order).toEqual(["compact", "role"]);
+    expect(sentBefore).toBe(0);
+    expect(pi.sent).toHaveLength(1);
+    expect(pi.sent[0]!.text).toContain("chose to compact first");
+  });
+
+  test("a failed compaction still delivers the directive", async () => {
+    const { pi, fake, command } = setup({
+      compact: async () => {
+        throw new Error("boom");
+      },
+    });
+    await seed(
+      pi,
+      fake,
+      planEvents(
+        '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label></form>',
+      ),
+    );
+    fake.actions.push(async ({ view }) => {
+      await focusPlanForm(view, "Compact");
+      view.handleInput("\t");
+      view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      return undefined;
+    });
+    await command.handler("", fake.ctx);
+    expect(fake.notes).toContainEqual({
+      message: "ViBoard: compaction failed (boom); the plan runs with the current context.",
+      type: "warning",
+    });
+    expect(pi.sent).toHaveLength(1);
+  });
+
+  test("refine without feedback is rejected and stores nothing", async () => {
+    const { pi, fake, command } = setup();
+    await seed(
+      pi,
+      fake,
+      planEvents('<form><label><input type="radio" name="decision" value="refine" checked> Refine</label></form>'),
+    );
+    fake.actions.push(async ({ view }) => {
+      await focusPlanForm(view, "Refine");
+      view.handleInput("\t");
+      view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      return undefined;
+    });
+    await command.handler("", fake.ctx);
+    expect(pi.sent).toHaveLength(0);
+    expect(pi.entries).toHaveLength(2);
+    const read = await (pi.tools[0]!.execute("9", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx));
+    expect(read.content[0]!.text).toContain("· review");
+  });
+
+  test("save stores the decision and closes the thread", async () => {
+    const { pi, fake, command } = setup();
+    await seed(pi, fake, planEvents('<form><label><input type="radio" name="decision" value="save" checked> Save</label></form>'));
+    fake.actions.push(async ({ view }) => {
+      await focusPlanForm(view, "Save");
+      view.handleInput("\t");
+      view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      return undefined;
+    });
+    await command.handler("", fake.ctx);
+    expect(stored(pi, 2)).toMatchObject({ kind: "reply", data: { decision: "save" } });
+    expect(stored(pi, 3)).toMatchObject({ kind: "close", id: "t1" });
+    const list = await pi.tools[0]!.execute("9", { action: "list" }, undefined, undefined, fake.ctx);
+    expect(list.content[0]!.text).toBe("No open ViBoard threads.");
+  });
+
+  test("a plan decision sends no acknowledgment reminder", async () => {
+    const { pi, fake, command } = setup();
+    await seed(pi, fake, planEvents('<form><label><input type="radio" name="decision" value="save" checked> Save</label></form>'));
+    fake.actions.push(async ({ view }) => {
+      await focusPlanForm(view, "Save");
+      view.handleInput("\t");
+      view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      return undefined;
+    });
+    await command.handler("", fake.ctx);
+    const prompt = await pi.handlers.get("before_agent_start")!({ prompt: "next", systemPrompt: [] }, fake.ctx);
+    expect(JSON.stringify(prompt ?? [])).not.toContain(VIBOARD_ACK_PROMPT_MARKER);
+  });
+
+  test("subagent plan marker injects the research contract", async () => {
+    const { pi } = setup();
+    const handler = pi.handlers.get("before_agent_start")!;
+    const sub = fakeCtx(pi, { kind: "sub" });
+    const marked = await handler({ prompt: "do it [ViBoard plan t3 auth-refresh] now", systemPrompt: ["base"] }, sub.ctx);
+    expect(JSON.stringify(marked)).toContain("local://auth-refresh-plan.md");
+    expect(JSON.stringify(marked)).toContain("research only");
+    expect(await handler({ prompt: "plain work", systemPrompt: ["base"] }, sub.ctx)).toBeUndefined();
+  });
+
+  test("the plan protocol scopes read-only to the plan worker and stops once approved", async () => {
+    const { pi, tool, fake } = setup({ agents: ["scout", "my-agent"] });
+    await seed(
+      pi,
+      fake,
+      [{ v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } }],
+    );
+    const handler = pi.handlers.get("before_agent_start")!;
+    const prompt = await handler({ prompt: "work", systemPrompt: ["base"] }, fake.ctx);
+    const text = JSON.stringify(prompt);
+    expect(text).toContain("ViBoard plan thread");
+    expect(text).toContain("only the worker holding the plan task is read-only");
+    expect(text).toContain("other threads, workers, and changes continue normally");
+    expect(text).toContain("Never steer that worker into unrelated work");
+    expect(text).toContain("do not implement the plan before the operator approves it");
+    // The scoped rule replaces the old session-wide freeze.
+    expect(text).not.toContain("keep the repo read-only");
+    // No `task` tool in vibe, so no agent roster or plan marker recipe either.
+    expect(text).not.toContain("scout, my-agent");
+    expect(text).not.toContain("[ViBoard plan t1");
+    // Approval is what settles the protocol; the thread survives until then and closes after.
+    await seed(pi, fake, [
+      { v: 1, kind: "propose", id: "t1", path: PLAN_PATH, text: "Plan: body", html: planChoiceHtml(), at: 20 },
+      { v: 1, kind: "reply", id: "t1", text: "answer", data: { decision: "execute" }, at: 30 },
+    ]);
+    const after = await handler({ prompt: "work", systemPrompt: [] }, fake.ctx);
+    expect(JSON.stringify(after ?? [])).not.toContain(PLAN_PROMPT_MARKER);
+    const closed = await tool.execute("9", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(closed.details).toMatchObject({ action: "close", id: "t1" });
+    expect(closed.content[0]!.text).not.toContain("has not been decided");
+  });
+
+  test("/viboard plan opens a plan thread and keeps the topic", async () => {
+    const { pi, fake, command } = setup({ actions: [{ kind: "close" }] });
+    await command.handler("plan auth refresh", fake.ctx);
+    expect(stored(pi, 0)).toMatchObject({
+      kind: "create",
+      title: "auth refresh",
+      plan: { path: "local://auth-refresh-plan.md" },
+    });
+    expect(fake.customCalls).toBe(1);
+  });
+
+  test("/viboard plan without a topic warns and creates nothing", async () => {
+    const { pi, fake, command } = setup();
+    await command.handler("plan", fake.ctx);
+    expect(fake.notes).toContainEqual({
+      message: "ViBoard: give the plan a topic, e.g. /viboard plan auth token refresh.",
+      type: "warning",
+    });
+    expect(pi.entries).toHaveLength(0);
+  });
+});
+
+const DRAFTING_PLAN = [
+  { v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } },
+];
+
+function gateBlocks(result: unknown): string[] {
+  const prompt = (result as { systemPrompt?: string[] } | undefined)?.systemPrompt ?? [];
+  return prompt.filter(block => block.includes(PLAN_GATE_MARKER));
+}
+
+describe("plan drafting gate", () => {
+  test("a drafting plan thread gates the turn before it is proposed", async () => {
+    const { pi, fake } = setup();
+    await seed(pi, fake, DRAFTING_PLAN);
+    const blocks = gateBlocks(await pi.handlers.get("before_agent_start")!({ prompt: "work", systemPrompt: ["base"] }, fake.ctx));
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toContain(`t1 ("Auth refresh", ${PLAN_PATH})`);
+    expect(blocks[0]).toContain("still drafting");
+    expect(blocks[0]).toContain("not proposed yet");
+    expect(blocks[0]).toContain("do not implement the plan");
+    expect(blocks[0]).toContain("do not schedule its implementation");
+    expect(blocks[0]).toContain("call `viboard` `propose` with the markdown");
+    expect(blocks[0]).toContain("the operator decides from the review form");
+    expect(blocks[0]).toContain("Other threads and unrelated work continue normally");
+  });
+
+  test("the gate follows the stage: drafting, proposed, then refined back to drafting", async () => {
+    const { pi, fake } = setup();
+    const handler = pi.handlers.get("before_agent_start")!;
+    await seed(pi, fake, DRAFTING_PLAN);
+    expect(gateBlocks(await handler({ prompt: "work", systemPrompt: [] }, fake.ctx))).toHaveLength(1);
+    await seed(pi, fake, planEvents(planChoiceHtml()).slice(1));
+    expect(gateBlocks(await handler({ prompt: "work", systemPrompt: [] }, fake.ctx))).toHaveLength(0);
+    await seed(pi, fake, [
+      { v: 1, kind: "reply", id: "t1", text: "tighten", data: { decision: "refine", feedback: "tighten" }, at: 30 },
+    ]);
+    expect(gateBlocks(await handler({ prompt: "work", systemPrompt: [] }, fake.ctx))).toHaveLength(1);
+  });
+
+  test("the gate is emitted once and deduped on its own bytes", async () => {
+    const { pi, fake } = setup();
+    const handler = pi.handlers.get("before_agent_start")!;
+    await seed(pi, fake, DRAFTING_PLAN);
+    const first = gateBlocks(await handler({ prompt: "work", systemPrompt: [] }, fake.ctx));
+    expect(first).toHaveLength(1);
+    const again = gateBlocks(await handler({ prompt: "work", systemPrompt: [first[0]!] }, fake.ctx));
+    expect(again).toHaveLength(1);
+  });
+
+  test("one gate block names every drafting plan thread", async () => {
+    const { pi, fake } = setup();
+    await seed(pi, fake, [
+      ...DRAFTING_PLAN,
+      { v: 1, kind: "open", id: "t2", title: "Billing", text: "plan it", at: 11, plan: { path: "local://Billing-plan.md" } },
+    ]);
+    const blocks = gateBlocks(await pi.handlers.get("before_agent_start")!({ prompt: "work", systemPrompt: [] }, fake.ctx));
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toContain("t1 (");
+    expect(blocks[0]).toContain("t2 (");
+    expect(blocks[0]).toContain("are still drafting, so these plans are not proposed yet");
+  });
+
+  test("no plan thread means no gate bytes", async () => {
+    const { pi, fake } = setup();
+    const handler = pi.handlers.get("before_agent_start")!;
+    expect(JSON.stringify((await handler({ prompt: "work", systemPrompt: [] }, fake.ctx)) ?? [])).not.toContain(
+      PLAN_GATE_MARKER,
+    );
+    await seed(pi, fake, [{ v: 1, kind: "open", id: "t1", title: "Coffee", text: "tea?", at: 10 }]);
+    expect(gateBlocks(await handler({ prompt: "work", systemPrompt: [] }, fake.ctx))).toHaveLength(0);
+  });
+
+  test("an approved plan leaves no gate and no plan protocol behind", async () => {
+    const { pi, fake } = setup();
+    await seed(pi, fake, [
+      ...DRAFTING_PLAN,
+      ...planEvents(planChoiceHtml()).slice(1),
+      { v: 1, kind: "reply", id: "t1", text: "go", data: { decision: "execute" }, at: 40 },
+    ]);
+    const result = await pi.handlers.get("before_agent_start")!({ prompt: "work", systemPrompt: [] }, fake.ctx);
+    expect(JSON.stringify(result ?? [])).not.toContain(PLAN_GATE_MARKER);
+    expect(JSON.stringify(result ?? [])).not.toContain(PLAN_PROMPT_MARKER);
+  });
+});
+
+describe("host vibe context", () => {
+  const hostDirective = [
+    "<vibe-mode>",
+    "Vibe mode ON. You are DIRECTOR: drive two worker CLIs, full coding agents with every normal tool; NEVER edit, run, grep, or build yourself. Verify work by reading files.",
+    "",
+    "Toolset: `read`, `todo`, `vibe_spawn`, `vibe_send`, `vibe_wait`, `vibe_kill`, `vibe_list`.",
+    "",
+    "# Workers",
+    "</vibe-mode>",
+  ].join("\n");
+  const vibeMessage = { role: "custom", customType: VIBE_CONTEXT_MESSAGE_TYPE, content: hostDirective, display: false };
+
+  test("rewrites the stale toolset sentence in the request copy only", async () => {
+    const { pi } = setup();
+    const messages = [{ role: "user", content: "hi" }, vibeMessage];
+    const result = (await pi.handlers.get("context")!(
+      { type: "context", messages },
+      fakeCtx(pi).ctx,
+    )) as { messages: Array<{ content: unknown }> };
+    expect(result.messages).toHaveLength(2);
+    expect(result.messages[0]).toBe(messages[0]);
+    const content = result.messages[1]!.content as string;
+    const toolsetLines = content.split("\n").filter(line => line.startsWith("Toolset: "));
+    expect(toolsetLines).toEqual([
+      "Toolset: `viboard`, `read`, `todo`, `vibe_spawn`, `vibe_send`, `vibe_wait`, `vibe_kill`, `vibe_list`. That list is authoritative; do not reason about whether a tool exists.",
+    ]);
+    expect(content).toContain("# Workers");
+    // The message the host stored is untouched, and a second request rewrites to the same bytes.
+    expect(vibeMessage.content).toBe(hostDirective);
+    const again = (await pi.handlers.get("context")!(
+      { type: "context", messages },
+      fakeCtx(pi).ctx,
+    )) as { messages: Array<{ content: unknown }> };
+    expect(again.messages[1]!.content).toBe(content);
+  });
+
+  test("leaves a directive with no toolset sentence and every other message alone", async () => {
+    const { pi } = setup();
+    const clean = {
+      role: "custom",
+      customType: VIBE_CONTEXT_MESSAGE_TYPE,
+      content: "<vibe-mode>No list here.</vibe-mode>",
+      display: false,
+    };
+    const result = await pi.handlers.get("context")!(
+      { type: "context", messages: [{ role: "user", content: "hi" }, clean] },
+      fakeCtx(pi).ctx,
+    );
+    expect(result).toBeUndefined();
+  });
+
+  test("rewriteVibeToolset names the fixed list without a host enumerator", () => {
+    const rewritten = rewriteVibeToolset(hostDirective)!;
+    for (const name of ["viboard", "read", "todo", "vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"]) {
+      expect(rewritten).toContain(`\`${name}\``);
+    }
   });
 });

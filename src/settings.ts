@@ -1,14 +1,51 @@
 import { getPluginSettings } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
+import type { ThreadSort } from "./state";
 
 export const PLUGIN_NAME = "omp-viboard";
 
-export interface ViboardKnobs {
+export interface PaneLayout {
+  leftColumnPercent: number;
+  threadsPercent: number;
+  conversationPercent: number;
+}
+
+export const DEFAULT_PANE_LAYOUT: PaneLayout = {
+  leftColumnPercent: 40,
+  threadsPercent: 70,
+  conversationPercent: 70,
+};
+
+/** How a reply deadline reaches the director: mid-turn aside, or the next turn's prompt. */
+export type DeadlineMode = "nudge" | "turn";
+export interface ViboardKnobs extends PaneLayout {
+  /** Operator-facing `draftSaveDelaySeconds` is read as seconds; the board's debounce stays in ms. */
   draftSaveDelayMs: number;
   promptNudgeGap: number;
+  sessionRenameSeconds: number;
+  ircMirrorIdleSeconds: number;
+  initialReplyDeadlineSeconds: number;
+  successiveReplyDeadlineSeconds: number;
+  hardUpdateDeadlineSeconds: number;
+  initialReplyDeadlineMode: DeadlineMode;
+  successiveReplyDeadlineMode: DeadlineMode;
+  threadSort: ThreadSort;
   mouse: boolean;
 }
 
-export const DEFAULT_KNOBS: ViboardKnobs = { draftSaveDelayMs: 800, promptNudgeGap: 0, mouse: true };
+export const DEFAULT_KNOBS: ViboardKnobs = {
+  ...DEFAULT_PANE_LAYOUT,
+  draftSaveDelayMs: 800,
+  promptNudgeGap: 0,
+  sessionRenameSeconds: 300,
+  ircMirrorIdleSeconds: 300,
+  initialReplyDeadlineSeconds: 30,
+  successiveReplyDeadlineSeconds: 300,
+  hardUpdateDeadlineSeconds: 600,
+  initialReplyDeadlineMode: "nudge",
+  successiveReplyDeadlineMode: "turn",
+  threadSort: "created",
+  mouse: true,
+};
 
 /** Raw merged plugin settings (global + project overrides). */
 export function loadRawSettings(cwd: string): Promise<Record<string, unknown>> {
@@ -23,11 +60,53 @@ function numeric(value: unknown): number | undefined {
 
 export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   const knobs = { ...DEFAULT_KNOBS };
-  const delay = numeric(raw.draftSaveDelayMs);
-  if (delay !== undefined) knobs.draftSaveDelayMs = Math.max(0, Math.min(10_000, Math.floor(delay)));
+  // The manifest setting is seconds; the board's own debounce field stays milliseconds. Settings
+  // stored before that rename were milliseconds, so they keep their exact timing.
+  const delaySeconds = numeric(raw.draftSaveDelaySeconds);
+  const legacyDelayMs = numeric(raw.draftSaveDelayMs);
+  const draftSeconds =
+    delaySeconds ?? (legacyDelayMs === undefined ? undefined : legacyDelayMs / 1_000);
+  if (draftSeconds !== undefined) {
+    knobs.draftSaveDelayMs = Math.round(Math.max(0, Math.min(10, draftSeconds)) * 1_000);
+  }
   const gap = numeric(raw.promptNudgeGap);
   if (gap !== undefined) knobs.promptNudgeGap = Math.max(0, Math.min(50, Math.floor(gap)));
+  const renameSeconds = numeric(raw.sessionRenameSeconds);
+  if (renameSeconds !== undefined) {
+    knobs.sessionRenameSeconds = Math.max(0, Math.min(86_400, Math.floor(renameSeconds)));
+  }
+  const mirrorIdle = numeric(raw.ircMirrorIdleSeconds);
+  if (mirrorIdle !== undefined) knobs.ircMirrorIdleSeconds = Math.max(0, Math.min(86_400, Math.floor(mirrorIdle)));
+  const initialSeconds = numeric(raw.initialReplyDeadlineSeconds);
+  if (initialSeconds !== undefined) {
+    knobs.initialReplyDeadlineSeconds = Math.max(0, Math.min(3600, Math.floor(initialSeconds)));
+  }
+  // Settings stored before the minutes-to-seconds rename still time the same way: their value was minutes.
+  const seconds = numeric(raw.successiveReplyDeadlineSeconds);
+  const legacyMinutes = numeric(raw.successiveReplyDeadlineMinutes) ?? numeric(raw.responseDeadlineMinutes);
+  const successiveSeconds = seconds ?? (legacyMinutes === undefined ? undefined : legacyMinutes * 60);
+  if (successiveSeconds !== undefined) {
+    knobs.successiveReplyDeadlineSeconds = Math.max(0, Math.min(86_400, Math.floor(successiveSeconds)));
+  }
+  const hardSeconds = numeric(raw.hardUpdateDeadlineSeconds);
+  if (hardSeconds !== undefined) {
+    knobs.hardUpdateDeadlineSeconds = Math.max(0, Math.min(86_400, Math.floor(hardSeconds)));
+  }
+  const mode = (value: unknown, fallback: DeadlineMode): DeadlineMode => {
+    if (value === "nudge" || value === "turn") return value;
+    return value === undefined ? fallback : "nudge";
+  };
+  knobs.initialReplyDeadlineMode = mode(raw.initialReplyDeadlineMode, knobs.initialReplyDeadlineMode);
+  knobs.successiveReplyDeadlineMode = mode(raw.successiveReplyDeadlineMode, knobs.successiveReplyDeadlineMode);
+  knobs.threadSort = raw.threadSort === "activity" ? "activity" : "created";
   if (typeof raw.mouse === "boolean") knobs.mouse = raw.mouse;
   else if (raw.mouse === "true" || raw.mouse === "false") knobs.mouse = raw.mouse === "true";
+  const percent = (value: unknown, fallback: number): number => {
+    const parsed = numeric(value);
+    return parsed === undefined ? fallback : Math.max(20, Math.min(80, Math.floor(parsed)));
+  };
+  knobs.leftColumnPercent = percent(raw.leftColumnPercent, DEFAULT_PANE_LAYOUT.leftColumnPercent);
+  knobs.threadsPercent = percent(raw.threadsPercent, DEFAULT_PANE_LAYOUT.threadsPercent);
+  knobs.conversationPercent = percent(raw.conversationPercent, DEFAULT_PANE_LAYOUT.conversationPercent);
   return knobs;
 }
