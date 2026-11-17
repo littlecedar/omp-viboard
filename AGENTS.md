@@ -78,18 +78,26 @@ flowchart LR
   `reload`), and once `sessionRenameSeconds` (300) have passed they run one `ctx.runEphemeralTurn` (no
   model override, so the side turn uses the session's own model) asking for a short title from the
   conversation, trims the first reply line (`sessionTitleFrom`, 80 chars), and writes it with
-  `pi.setSessionName`; a turn with no assistant output never renames, `0` disables it, and a host
-  without `runEphemeralTurn` keeps the current name. The ask itself is `sessionTitlePrompt(
-  recentSessionWindow(getBranch()))`: the newest six message rows, 600 chars each and 2,400 chars in
-  total (~1k tokens), oldest first, and **never the current title** — a model handed its own old title
-  copies it back, which was the stale-name bug. `writtenTitles` holds every name the session carried
-  while ViBoard was loaded (seeded from `getSessionName()` in `reload`) and `titleKey` normalizes case
-  and spacing: a candidate equal to the current name or to any earlier one is an echo, so nothing is
-  written and the interval is not restarted (a `pi.logger.debug` names it). After the write the name is
-  read back and the interval restarts only when the read name matches the candidate. `setSessionName`
-  reaches the host as source `user`, which permanently mutes the host's own auto-titler for that
-  session while the plugin is active — intended, and why the read-back exists. A rename overwrites any
-  name, a manual one included: ViBoard is the namer while it is loaded. The check
+  `pi.setSessionName`; a turn with no assistant output never renames, `0` hands naming back to omp,
+  and a host without `runEphemeralTurn` keeps the current name. The ask itself is
+  `sessionTitlePrompt(recentSessionWindow(getBranch(), wide), avoid)`: the newest ten message rows
+  (700 chars each, 4,000 total ≈ 1.2k tokens; twenty/900/8,000 once a rejection has happened), oldest
+  first; **never the current title** — a model handed its own old title copies it back, which was the
+  stale-name bug — and the names this session already used are listed only as "do not reuse".
+  `usedTitles` (seeded from `getSessionName()` in `reload`, capped at 40) plus `titleKey` (case and
+  spacing folded) is the echo test: a candidate equal to the live name or to any earlier one is
+  rejected — nothing written, `renameRejections` ++, a `pi.logger.debug` with the streak length, and
+  the interval is **not** restarted, so the next boundary asks again with the wider window. After the
+  write the name is read back and the interval restarts only when the read name matches the candidate.
+  `setSessionName` reaches the host as source `user`, which permanently mutes the host's own
+  auto-titler for that session while the plugin is active — intended, and why the read-back exists.
+  A rename overwrites any name, a manual one included: ViBoard is the namer while it is loaded.
+  Handing back is therefore only possible for a *new* session: `0` stops ViBoard's writes, but the
+  host refuses `auto` titles once the source is `user` (`session-manager.ts:3469`) and its refresh
+  path requires `titleSource !== "user"` (`agent-session.ts:11684-11690 #titleRefreshable`), while the
+  only reset of both name and source is `#resetToNewSession` (`session-manager.ts:2067-2082`). So
+  the operator sets the knob to 0 and runs `/new` (or starts a fresh `omp`); the current session keeps
+  whatever name it already carries. The check
   runs at the turn boundary rather than on a timer, so a rename lands on the first turn after the
   interval; `turn_end` is what lets a session that keeps working through continuations, queued
   prompts, or long tool loops refresh its name without ever reaching `agent_end`. Only a side turn

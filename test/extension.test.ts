@@ -2342,7 +2342,10 @@ describe("session rename", () => {
     vi.advanceTimersByTime(1_000);
     await assistantTurn(pi, fake);
     expect(pi.sessionRenames).toEqual(["Deadline gate 1", "Deadline gate 2"]);
-    expect(prompts).toEqual([sessionTitlePrompt(""), sessionTitlePrompt("")]);
+    expect(prompts[0]).toBe(sessionTitlePrompt(""));
+    // The live title is never in the ask, not even in the avoid list: the echo check covers it.
+    expect(prompts[1]).toBe(sessionTitlePrompt(""));
+    expect(prompts[1]).not.toContain("Deadline gate 1");
   });
 
   test("a session that keeps working renames without ever reaching agent end", async () => {
@@ -2475,13 +2478,14 @@ describe("session rename", () => {
     await assistantTurn(pi, fake);
     const prompt = prompts[0]!;
     expect(prompt).toContain("turn 11");
-    expect(prompt).toContain("turn 7");
-    // Only the newest six messages: older turns stay out of the ask.
-    expect(prompt).not.toContain("turn 5");
-    // The current name is never in the prompt: a model handed its old title copies it back.
+    expect(prompt).toContain("turn 2");
+    // Only the newest ten messages: the older turns stay out of the ask.
+    expect(prompt).not.toContain("turn 1:");
+    expect(prompt).not.toContain("turn 0");
+    // The current name is never in the prompt: a model handed its live title copies it back.
     expect(prompt).not.toContain("Old hand-picked name");
     expect(prompt.endsWith(SESSION_TITLE_PROMPT)).toBe(true);
-    expect(prompt.length).toBeLessThan(2_400 + SESSION_TITLE_PROMPT.length + 120);
+    expect(prompt.length).toBeLessThan(4_000 + SESSION_TITLE_PROMPT.length + 120);
     expect(pi.sessionRenames).toEqual(["Recent window work"]);
   });
 
@@ -2527,6 +2531,67 @@ describe("session rename", () => {
     expect(asked).toBe(3);
     expect(pi.sessionRenames).toEqual(["Alpha window work", "Beta window work"]);
     expect(pi.logger.debug.filter(message => message.includes("repeats an earlier name"))).toHaveLength(1);
+  });
+
+  test("older names are listed to avoid, the live title never is", async () => {
+    const prompts: string[] = [];
+    const replies = ["Alpha window work", "Beta window work", "Gamma window work"];
+    let asked = 0;
+    const { pi, fake } = setup({
+      settings: async () => ({ sessionRenameSeconds: 1 }),
+      ephemeral: async request => {
+        prompts.push(request.promptText);
+        return { replyText: replies[asked++]! };
+      },
+    });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    for (let turn = 0; turn < 3; turn += 1) {
+      vi.advanceTimersByTime(1_000);
+      await assistantTurn(pi, fake);
+    }
+    expect(pi.sessionRenames).toEqual(replies);
+    // The third ask lists the earlier title to avoid; the live one is left out of the ask entirely.
+    expect(prompts[2]).toContain("Titles this session already used");
+    expect(prompts[2]).toContain("- Alpha window work");
+    expect(prompts[2]).not.toContain("Beta window work");
+  });
+
+  test("two echoes widen the ask and a new name lands on the next boundary", async () => {
+    const prompts: string[] = [];
+    const replies = ["Seeded name", "seeded  name", "Distinct new work"];
+    let asked = 0;
+    const { pi, fake } = setup({
+      sessionName: "Seeded name",
+      settings: async () => ({ sessionRenameSeconds: 1 }),
+      ephemeral: async request => {
+        prompts.push(request.promptText);
+        return { replyText: replies[asked++]! };
+      },
+    });
+    for (let step = 0; step < 20; step += 1) {
+      pi.transcript.push({ role: step % 2 === 0 ? "user" : "assistant", text: `turn ${step}` });
+    }
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    // The narrow ask keeps the newest ten rows.
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(prompts[0]).toContain("Operator: turn 18");
+    expect(prompts[0]).not.toContain("Operator: turn 2\n");
+    // Two echoes change nothing and do not spend the interval: each next boundary asks again.
+    await assistantTurn(pi, fake);
+    await assistantTurn(pi, fake);
+    expect(asked).toBe(3);
+    expect(pi.sessionRenames).toEqual(["Distinct new work"]);
+    // The second rejection onward widened the window, so older work is visible again.
+    expect(prompts[0]).not.toContain("Operator: turn 2\n");
+    expect(prompts[2]).toContain("Operator: turn 2\n");
+    expect(prompts[2]!.length).toBeGreaterThan(prompts[0]!.length);
+    expect(
+      pi.logger.debug.filter(message => message.includes("repeats an earlier name")),
+    ).toEqual([
+      'ViBoard: session title "Seeded name" repeats an earlier name; not written (1 in a row).',
+      'ViBoard: session title "seeded name" repeats an earlier name; not written (2 in a row).',
+    ]);
   });
 
   test("a name the operator set is overwritten while ViBoard is active", async () => {

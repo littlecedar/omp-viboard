@@ -36,7 +36,7 @@
         "min": 0,
         "max": 86400,
         "step": 30,
-        "description": "Session rename interval — seconds since the last rename before the next turn boundary renames the session from the conversation so far (0 never renames)."
+        "description": "Session rename interval — seconds since the last rename before the next turn boundary renames the session from its recent work (0 lets omp name the session instead)."
       },
       "ircMirrorIdleSeconds": {
         "type": "number",
