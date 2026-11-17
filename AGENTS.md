@@ -116,7 +116,9 @@ flowchart LR
   Reply deadlines run on the host's contained timers (`ctx.setTimeout`/`ctx.clearTimer`, cleared by
   `reload`), not the prompt cadence: per-thread anchors `{anchorAt, nextAt, reminded}` are recomputed on
   every board mutation, `message_end` (user turns), `agent_start`/`agent_end`, and before each fire, and
-  `mainTurnActive` gates director-anchored threads so a settled thread stops reminding. An operator
+  a director-anchored thread is live only while the turn that made its last post still runs: the gate
+  compares that post's `at` with the live `turnStartedAt` (set by `agent_start`, cleared by `agent_end`),
+  so a settled thread never reminds and a later turn cannot re-anchor the old post's backstop. An operator
   message gets `initialReplyDeadlineSeconds` (30) first, then `successiveReplyDeadlineSeconds` (300) between
   later reminders; a director message uses the successive deadline only while its turn runs. Threads with
   an open form and IRC mirrors never qualify, and neither does a thread the operator has not replied in
@@ -482,7 +484,9 @@ close, and `reload`/`agent_end` re-evaluate it.
 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts` and
  the extension's deadline describe, the only group using `beforeEach`/`afterEach`).
- 13 files, 551 tests, 3695 `expect()` calls, 0 failures, measured 2026-11-17 after the mirror activity line (a selected
+ 13 files, 553 tests, 3699 `expect()` calls, 0 failures, measured 2026-11-17 after the settled-thread
+ deadline gate (a director post's backstop dies with its turn, so idle time and unrelated later turns
+ leave a settled thread silent), the mirror activity line (a selected
  mirror's own run activity, never the session's), speaker name colors (Director/Operator token gradients with a
  single-color fallback when the theme cannot resolve hexes, marker
  attribution, settle deltas, Oversight total, in-flight overlay not persisted, resume, 120/85-column

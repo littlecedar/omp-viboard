@@ -2024,6 +2024,37 @@ describe("deadline", () => {
     expect(nudges(pi)).toHaveLength(1);
   });
 
+  test("a director post in a settled thread never reminds while the session idles", async () => {
+    // The live General thread: the operator replies, the director posts inside that turn, the turn
+    // ends, and no operator message follows. Nothing may remind after the backstop's 10 minutes.
+    const { pi, tool, fake } = setup();
+    await operatorThread(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await tool.execute("1", { action: "post", thread: "t1", text: "Still on it." }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await tick(30 * 60_000);
+    expect(nudges(pi)).toHaveLength(0);
+  });
+
+  test("a later turn never revives a settled director post's backstop", async () => {
+    // A director post speaks only for the turn that made it. Unrelated work five minutes later must
+    // not re-anchor its 10-minute backstop on the old post and fire it mid-turn.
+    const { pi, tool, fake } = setup();
+    await operatorThread(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await tool.execute("1", { action: "post", thread: "t1", text: "Still on it." }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await tick(5 * 60_000);
+    expect(nudges(pi)).toHaveLength(0);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await tick(0);
+    // The settled post's backstop is not re-anchored on unrelated work.
+    expect(fake.timers.size).toBe(0);
+    await tick(5 * 60_000 + 1_000);
+    expect(nudges(pi)).toHaveLength(0);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+  });
+
   test("an agent-opened thread arms no deadline", async () => {
     const { pi, tool, fake } = setup();
     await tool.execute("1", { action: "open", title: "Storage choice", text: "Pick one" }, undefined, undefined, fake.ctx);

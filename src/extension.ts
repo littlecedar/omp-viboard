@@ -610,7 +610,6 @@ contextPercent: context?.percent,
   // Reply deadlines: one host timer for the earliest nudge, one anchor per thread.
   let deadlineTimer: Timer | undefined;
   let deadlineCtx: ExtensionContext | undefined;
-  let mainTurnActive = false;
   /** The host's last streamed tool intent, i.e. the sentence its own working row shows. */
   let workingIntent: string | undefined;
   let deadlineConfig = deadlineConfigFor(DEFAULT_KNOBS);
@@ -644,8 +643,9 @@ if (thread.kind === "irc" || activeFormMessage(thread) !== undefined) continue;
 // only a later operator reply means someone waits on the agent.
 if (!thread.messages.some((message, index) => index > 0 && message.author === "operator")) continue;
 const last = lastMessage(thread);
-      // A director post settles the thread unless its turn is still running.
-      if (last.author === "director" && !mainTurnActive) continue;
+      // A director post speaks only for the turn that made it: once that turn ends, or any later turn
+      // starts, the thread is settled and its backstop must not be re-anchored on the old post.
+      if (last.author === "director" && !(turnStartedAt !== undefined && last.at >= turnStartedAt)) continue;
       let state = deadlineState.get(thread.id);
       if (state?.anchorAt !== last.at) {
         const ms = last.author === "operator" && config.initialMs > 0 ? config.initialMs : config.successiveMs;
@@ -2050,11 +2050,10 @@ Worker spend lands on the card named by the brief's first words: start every bri
   });
 
   pi.on("agent_start", (_event, ctx) => {
-    mainTurnActive = true;
     workingIntent = undefined;
-    void reloadDeadlines(ctx);
     const now = Date.now();
     turnStartedAt = now;
+    void reloadDeadlines(ctx);
     activeSince ??= now;
     turnOutputTokens = undefined;
     turnTally.reset();
@@ -2117,7 +2116,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     void renameWhenDue(ctx, event.message.role === "assistant" && event.message.usage.output > 0);
   });
   pi.on("agent_end", (_event, ctx) => {
-    mainTurnActive = false;
+    turnStartedAt = undefined;
     workingIntent = undefined;
     // Read the turn's own output before the counters reset: an empty turn never renames the session.
     const meaningful = (turnOutputTokens ?? 0) > 0;
@@ -2128,7 +2127,6 @@ Worker spend lands on the card named by the brief's first words: start every bri
     }
     feed.end(Date.now(), turnOutputTokens);
     turnTally.reset();
-    turnStartedAt = undefined;
     turnOutputTokens = undefined;
     void renameWhenDue(ctx, meaningful);
     bump();
