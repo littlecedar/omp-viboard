@@ -78,8 +78,18 @@ flowchart LR
   `reload`), and once `sessionRenameSeconds` (300) have passed they run one `ctx.runEphemeralTurn` (no
   model override, so the side turn uses the session's own model) asking for a short title from the
   conversation, trims the first reply line (`sessionTitleFrom`, 80 chars), and writes it with
-  `pi.setSessionName`; a turn with no assistant output never renames, `0` disables it, an unchanged
-  title is not written again, and a host without `runEphemeralTurn` keeps the current name. The check
+  `pi.setSessionName`; a turn with no assistant output never renames, `0` disables it, and a host
+  without `runEphemeralTurn` keeps the current name. The ask itself is `sessionTitlePrompt(
+  recentSessionWindow(getBranch()))`: the newest six message rows, 600 chars each and 2,400 chars in
+  total (~1k tokens), oldest first, and **never the current title** — a model handed its own old title
+  copies it back, which was the stale-name bug. `writtenTitles` holds every name the session carried
+  while ViBoard was loaded (seeded from `getSessionName()` in `reload`) and `titleKey` normalizes case
+  and spacing: a candidate equal to the current name or to any earlier one is an echo, so nothing is
+  written and the interval is not restarted (a `pi.logger.debug` names it). After the write the name is
+  read back and the interval restarts only when the read name matches the candidate. `setSessionName`
+  reaches the host as source `user`, which permanently mutes the host's own auto-titler for that
+  session while the plugin is active — intended, and why the read-back exists. A rename overwrites any
+  name, a manual one included: ViBoard is the namer while it is loaded. The check
   runs at the turn boundary rather than on a timer, so a rename lands on the first turn after the
   interval; `turn_end` is what lets a session that keeps working through continuations, queued
   prompts, or long tool loops refresh its name without ever reaching `agent_end`. Only a side turn

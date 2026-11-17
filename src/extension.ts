@@ -222,7 +222,66 @@ function threadAckPrompt(threadId: string): string {
 
 /** Side-turn ask: the host keeps its title generator private, so the session names itself from its own history. */
 export const SESSION_TITLE_PROMPT =
-  "Rename this session: reply with a title of 3-6 words naming what the work here has actually been about. Reply with the title alone, no quotes and no trailing period.";
+  "Reply with a title of 3-6 words naming what the latest work in this session has been about, different from every earlier name this session carried. Reply with the title alone, no quotes and no trailing period.";
+
+/** Titles come from this many of the newest messages; the whole slice is capped to stay a small ask. */
+const RENAME_WINDOW_MESSAGES = 6;
+/** Characters kept from one message in that slice. */
+const RENAME_WINDOW_MESSAGE_CHARS = 600;
+/** Characters of the whole slice, roughly a thousand tokens. */
+const RENAME_WINDOW_CHARS = 2_400;
+
+/** One transcript row from a session entry: user text as `Operator`, assistant text as `Director`. */
+function renameRow(entry: unknown): string | undefined {
+  if (typeof entry !== "object" || entry === null || Reflect.get(entry, "type") !== "message") return undefined;
+  const message = Reflect.get(entry, "message");
+  if (typeof message !== "object" || message === null) return undefined;
+  const role = Reflect.get(message, "role");
+  const speaker = role === "user" ? "Operator" : role === "assistant" ? "Director" : undefined;
+  if (speaker === undefined) return undefined;
+  const content = Reflect.get(message, "content");
+  const text =
+    typeof content === "string"
+      ? content
+      : Array.isArray(content)
+        ? content
+            .filter(part => typeof part === "object" && part !== null && Reflect.get(part, "type") === "text")
+            .map(part => String(Reflect.get(part as object, "text")))
+            .join(" ")
+        : "";
+  const line = text.replace(/\s+/g, " ").trim();
+  return line === "" ? undefined : `${speaker}: ${line}`;
+}
+
+/**
+ * The newest messages as a bounded transcript, oldest first. The title ask is anchored on this slice
+ * rather than on the whole history, so a long session cannot drown the recent work it must name.
+ * The current title is deliberately absent: a model handed its own old title copies it back.
+ */
+export function recentSessionWindow(entries: readonly unknown[]): string {
+  const rows: string[] = [];
+  let budget = RENAME_WINDOW_CHARS;
+  for (let index = entries.length - 1; index >= 0 && rows.length < RENAME_WINDOW_MESSAGES && budget > 0; index -= 1) {
+    const row = renameRow(entries[index]);
+    if (row === undefined) continue;
+    const capped = row.length > RENAME_WINDOW_MESSAGE_CHARS ? `${row.slice(0, RENAME_WINDOW_MESSAGE_CHARS)}…` : row;
+    const kept = capped.length > budget ? `${capped.slice(0, Math.max(0, budget - 1))}…` : capped;
+    budget -= kept.length;
+    rows.unshift(kept);
+  }
+  return rows.join("\n");
+}
+
+/** The full ask: the bounded slice first, then what to reply with. */
+export function sessionTitlePrompt(recent: string): string {
+  const window = recent === "" ? "" : `Recent conversation (oldest first):\n${recent}\n\n`;
+  return `Rename this session from its latest work.\n\n${window}${SESSION_TITLE_PROMPT}`;
+}
+
+/** Titles compare case- and spacing-insensitively, so an echo in another case is still an echo. */
+function titleKey(title: string): string {
+  return title.replace(/\s+/g, " ").trim().toLowerCase();
+}
 
 /** The name rides the status line, so the first reply line is trimmed to this many characters. */
 const MAX_SESSION_TITLE = 80;
@@ -350,6 +409,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let lastRenamedAt = Date.now();
   let renameFailureLogged = false;
   let renameInFlight = false;
+  /** Every name this session has carried while ViBoard was loaded; a repeat is an echo, not a refresh. */
+  const writtenTitles = new Set<string>();
   let pendingAckThreadId: string | undefined;
   // The agents option seam stays (a future host may expose `task` again); no prompt names them.
   let planAgents: string[] = [];
@@ -1758,20 +1819,32 @@ Worker spend lands on the card named by the brief's first words: start every bri
 
   /**
    * Name the session from its own history; a host without side turns keeps the current name.
-   * Returns whether the turn settled the title: no assistant text (or a failed side turn) returns
-   * false so the caller leaves the interval clock alone and the next turn tries again.
+   * Returns whether a rename landed: no assistant text, a failed side turn, or a title this session
+   * already carried leaves the interval clock alone, so the next turn retries with newer content.
    */
   const renameSession = async (ctx: ExtensionContext): Promise<boolean> => {
     const sideTurn = ctx.runEphemeralTurn;
     if (!sideTurn) return false;
     try {
-      const { replyText } = await sideTurn({ promptText: SESSION_TITLE_PROMPT });
+      const { replyText } = await sideTurn({ promptText: sessionTitlePrompt(recentSessionWindow(ctx.sessionManager.getBranch())) });
       const title = sessionTitleFrom(replyText);
       if (title === undefined) return false;
       renameFailureLogged = false;
-      if (title === pi.getSessionName()) return true;
+      const current = pi.getSessionName();
+      if ((current !== undefined && titleKey(title) === titleKey(current)) || writtenTitles.has(titleKey(title))) {
+        // An echo of a name this session already carried (the model reproduces an older title it read
+        // in the context), so nothing is written and the next turn's newer content gets the ask.
+        pi.logger.debug(`ViBoard: session title "${title}" repeats an earlier name; not written.`);
+        return false;
+      }
       await pi.setSessionName(title);
-      // The write lands after `agent_end` already repainted, so the strip still shows the old name.
+      // ViBoard's write is recorded with source `user`, which permanently mutes the host's own
+      // auto-titler for this session. That is intended while the plugin is active, and it is why the
+      // interval restarts from our own read-back rather than assuming the write took.
+      const landed = pi.getSessionName();
+      if (landed === undefined || titleKey(landed) !== titleKey(title)) return false;
+      writtenTitles.add(titleKey(landed));
+      // The write lands after the boundary already repainted, so the strip still shows the old name.
       bump();
       return true;
     } catch (error) {
@@ -1828,6 +1901,10 @@ Worker spend lands on the card named by the brief's first words: start every bri
     turnOutputTokens = undefined;
     turnCount = 0;
     lastRenamedAt = Date.now();
+    // Whatever name the session carries now counts as already used, so the first tick cannot
+    // "refresh" the name back to itself.
+    const loadedTitle = ctx.sessionManager.getSessionName();
+    if (loadedTitle !== undefined && loadedTitle !== "") writtenTitles.add(titleKey(loadedTitle));
     renameFailureLogged = false;
     pendingAckThreadId = undefined;
     activeMs = 0;

@@ -25,6 +25,8 @@ import viboardExtension, {
   VIBOARD_ACK_PROMPT_MARKER,
   VIBOARD_IRC_STEER_MARKER,
   VIBOARD_PROMPT,
+  recentSessionWindow,
+  sessionTitlePrompt,
   UPDATE_REQUEST_ROW,
   VIBOARD_UPDATE_MARKER,
   VIBOARD_PROMPT_MARKER,
@@ -116,6 +118,8 @@ interface FakePi {
   /** Current session name and every name this extension wrote. */
   sessionName?: string;
   sessionRenames: string[];
+  /** Conversation rows the branch reports as `message` entries, for the rename window. */
+  transcript: Array<{ role: "user" | "assistant"; text: string }>;
   api: ExtensionAPI;
 }
 
@@ -143,6 +147,7 @@ function fakePi(): FakePi {
     events,
     emit,
     sessionRenames: [],
+    transcript: [],
     api: {} as ExtensionAPI,
   };
   const api = {
@@ -375,7 +380,13 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
       },
     },
     sessionManager: {
-      getBranch: () => pi.entries.map(entry => ({ type: "custom", customType: entry.customType, data: entry.data })),
+      getBranch: () => [
+        ...pi.entries.map(entry => ({ type: "custom", customType: entry.customType, data: entry.data })),
+        ...(pi.transcript ?? []).map(entry => ({
+          type: "message",
+          message: { role: entry.role, content: [{ type: "text", text: entry.text }] },
+        })),
+      ],
       getUsageStatistics: () => options.usage ?? ZERO_USAGE,
       getSessionName: () => pi.sessionName,
     },
@@ -2331,7 +2342,7 @@ describe("session rename", () => {
     vi.advanceTimersByTime(1_000);
     await assistantTurn(pi, fake);
     expect(pi.sessionRenames).toEqual(["Deadline gate 1", "Deadline gate 2"]);
-    expect(prompts).toEqual([SESSION_TITLE_PROMPT, SESSION_TITLE_PROMPT]);
+    expect(prompts).toEqual([sessionTitlePrompt(""), sessionTitlePrompt("")]);
   });
 
   test("a session that keeps working renames without ever reaching agent end", async () => {
@@ -2444,6 +2455,110 @@ describe("session rename", () => {
     vi.advanceTimersByTime(1_000);
     await assistantTurn(pi, fake);
     expect(pi.sessionRenames).toHaveLength(1);
+  });
+
+  test("the rename prompt carries only the recent window and none of the old title", async () => {
+    const prompts: string[] = [];
+    const { pi, fake } = setup({
+      sessionName: "Old hand-picked name",
+      settings: async () => ({ sessionRenameSeconds: 1 }),
+      ephemeral: async request => {
+        prompts.push(request.promptText);
+        return { replyText: "Recent window work" };
+      },
+    });
+    for (let step = 0; step < 12; step += 1) {
+      pi.transcript.push({ role: step % 2 === 0 ? "user" : "assistant", text: `turn ${step}` });
+    }
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    const prompt = prompts[0]!;
+    expect(prompt).toContain("turn 11");
+    expect(prompt).toContain("turn 7");
+    // Only the newest six messages: older turns stay out of the ask.
+    expect(prompt).not.toContain("turn 5");
+    // The current name is never in the prompt: a model handed its old title copies it back.
+    expect(prompt).not.toContain("Old hand-picked name");
+    expect(prompt.endsWith(SESSION_TITLE_PROMPT)).toBe(true);
+    expect(prompt.length).toBeLessThan(2_400 + SESSION_TITLE_PROMPT.length + 120);
+    expect(pi.sessionRenames).toEqual(["Recent window work"]);
+  });
+
+  test("an echoed title is not written and the interval keeps retrying", async () => {
+    let asked = 0;
+    const { pi, fake } = setup({
+      sessionName: "ViBoard chrome, costs and timers",
+      settings: async () => ({ sessionRenameSeconds: 1 }),
+      ephemeral: async () => {
+        asked += 1;
+        return { replyText: "ViBoard chrome, costs and timers" };
+      },
+    });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(asked).toBe(1);
+    expect(pi.sessionRenames).toEqual([]);
+    expect(pi.logger.debug.filter(message => message.includes("repeats an earlier name"))).toHaveLength(1);
+    // Nothing landed, so the interval was not spent: the next turn asks again.
+    await assistantTurn(pi, fake);
+    expect(asked).toBe(2);
+    expect(pi.sessionRenames).toEqual([]);
+  });
+
+  test("an older name this session carried is rejected, a new one is written once", async () => {
+    const replies = ["Alpha window work", "Beta window work", "Alpha window work"];
+    let asked = 0;
+    const { pi, fake } = setup({
+      settings: async () => ({ sessionRenameSeconds: 1 }),
+      ephemeral: async () => ({ replyText: replies[asked++]! }),
+    });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Alpha window work"]);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Alpha window work", "Beta window work"]);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    // "Alpha window work" is not the current name, but this session already carried it: an echo.
+    expect(asked).toBe(3);
+    expect(pi.sessionRenames).toEqual(["Alpha window work", "Beta window work"]);
+    expect(pi.logger.debug.filter(message => message.includes("repeats an earlier name"))).toHaveLength(1);
+  });
+
+  test("a name the operator set is overwritten while ViBoard is active", async () => {
+    const { pi, fake } = setup({
+      sessionName: "Hand-picked name",
+      settings: async () => ({ sessionRenameSeconds: 1 }),
+      ephemeral: async () => ({ replyText: "Fresh recent work" }),
+    });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(pi.sessionRenames).toEqual(["Fresh recent work"]);
+  });
+
+  test("a write the host does not land does not restart the interval", async () => {
+    let asked = 0;
+    const { pi, fake } = setup({
+      settings: async () => ({ sessionRenameSeconds: 1 }),
+      ephemeral: async () => {
+        asked += 1;
+        return { replyText: "Never landed" };
+      },
+    });
+    pi.api.setSessionName = async () => {};
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    vi.advanceTimersByTime(1_000);
+    await assistantTurn(pi, fake);
+    expect(asked).toBe(1);
+    // The read-back never shows the candidate, so the next turn retries instead of waiting an interval.
+    await assistantTurn(pi, fake);
+    expect(asked).toBe(2);
+    expect(pi.sessionRenames).toEqual([]);
   });
 
   test("a host without side turns keeps the session name", async () => {
