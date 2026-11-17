@@ -4,7 +4,7 @@ export const MAX_STREAM_BLOCKS = 24;
 export const MAX_STREAM_BLOCK_CHARS = 8_000;
 export const MAX_STREAM_CHARS = 24_000;
 
-export type StreamKind = "thinking" | "text";
+export type StreamKind = "thinking" | "text" | "tool";
 
 export interface StreamBlock {
   id: number;
@@ -23,6 +23,52 @@ export interface StreamSnapshot {
 }
 
 const ELLIPSIS = "…";
+const MAX_TOOL_DETAIL = 60;
+const TOOL_TARGET_KEYS = ["path", "file_path", "command", "query", "pattern", "url"] as const;
+
+/** First meaningful tool argument as one condensed line; empty when the call has no target. */
+export function toolDetail(args: unknown): string {
+  if (typeof args !== "object" || args === null) return "";
+  const record = args as Record<string, unknown>;
+  for (const key of TOOL_TARGET_KEYS) {
+    const value = record[key];
+    if (typeof value !== "string") continue;
+    const text = value.replace(/\s+/g, " ").trim();
+    if (text === "") continue;
+    return text.length > MAX_TOOL_DETAIL ? `${text.slice(0, MAX_TOOL_DETAIL - 1)}${ELLIPSIS}` : text;
+  }
+  return "";
+}
+/** One tool row stays a single condensed line; results truncate at this cap. */
+const MAX_TOOL_ROW = 60;
+const MAX_TOOL_SUMMARY = 40;
+
+/** First string text part of a tool result payload; the host sends content blocks. */
+export function resultText(result: unknown): string {
+  if (typeof result === "string") return result;
+  if (typeof result !== "object" || result === null || !("content" in result)) return "";
+  const content = result.content;
+  if (!Array.isArray(content)) return "";
+  for (const part of content) {
+    if (typeof part !== "object" || part === null || !("text" in part)) continue;
+    if (typeof part.text === "string") return part.text;
+  }
+  return "";
+}
+
+/** Tail for a finished tool row: the error's first line, else a line or char count of the text part. */
+export function toolSummary(result: unknown, isError: boolean): string {
+  const text = resultText(result);
+  if (isError) {
+    const line = text.trim().split("\n")[0] ?? "";
+    return line.length > MAX_TOOL_SUMMARY ? `${line.slice(0, MAX_TOOL_SUMMARY - 1)}${ELLIPSIS}` : line;
+  }
+  const trimmed = text.trimEnd();
+  if (trimmed === "") return "";
+  if (!text.includes("\n")) return `${trimmed.length} chars`;
+  const lines = trimmed.split("\n").length;
+  return `${lines} line${lines === 1 ? "" : "s"}`;
+}
 
 /** Keep the newest text when a block outgrows its cap. */
 function clipTail(text: string): string {
@@ -57,8 +103,20 @@ export class StreamFeed {
     this.#meter.end(outputTokens, at);
   }
 
+  /** Whether a turn is streaming, without copying blocks like `snapshot()`. */
+  get active(): boolean {
+    return this.#active;
+  }
+
   begin(at: number = Date.now()): void {
     this.#blocks = [];
+    this.#active = true;
+    this.#updatedAt = at;
+    this.generationBegin(at);
+    this.#turn = undefined;
+  }
+  /** Start the next turn of the same stream: earlier turns stay, the live rate and turn summary restart. */
+  turnBegin(at: number = Date.now()): void {
     this.#active = true;
     this.#updatedAt = at;
     this.generationBegin(at);
@@ -92,6 +150,29 @@ export class StreamFeed {
     }
     if (text === "") return false;
     this.#blocks.push({ id: this.#nextId++, kind, text: clipTail(text) });
+    this.#trim();
+    return true;
+  }
+
+  /** One finished tool call as a single condensed line block: `name detail`; id lets its result attach later. */
+  tool(name: string, detail: string, at: number = Date.now()): number | undefined {
+    const call = detail === "" ? name : `${name} ${detail}`;
+    if (call === "") return undefined;
+    const id = this.#nextId++;
+    this.#blocks.push({ id, kind: "tool", text: clipTail(call) });
+    this.#updatedAt = at;
+    this.#trim();
+    return id;
+  }
+
+  /** Append result summary to an earlier tool row, keeping one line within the row cap. */
+  toolResult(id: number, summary: string, isError: boolean): boolean {
+    if (summary === "") return false;
+    const block = this.#blocks.find(item => item.id === id);
+    if (!block || block.kind !== "tool") return false;
+    const text = `${block.text} · ${isError ? "✗ " : ""}${summary}`;
+    block.text = text.length <= MAX_TOOL_ROW ? text : `${text.slice(0, MAX_TOOL_ROW - 1)}${ELLIPSIS}`;
+    this.#updatedAt = Date.now();
     this.#trim();
     return true;
   }

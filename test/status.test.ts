@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { visibleWidth, type Theme } from "@oh-my-pi/pi-tui";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ContextLineMode } from "@oh-my-pi/pi-tui/status-line";
+import { SYMBOL_PRESETS } from "@oh-my-pi/pi-tui/theme/symbols";
 import {
   DEFAULT_STATUS_SETTINGS,
+  inlineContextText,
   inputStatusText,
   statusSettingsFrom,
   statusStripLine,
@@ -24,6 +27,8 @@ function fakeSettings(values: Record<string, unknown>): Settings {
 
 const ICONS = {
   model: "⬢",
+  advisor: "👁",
+  advisorClosed: "🙈",
   folder: "📁",
   branch: "⑂",
   context: "◫",
@@ -39,11 +44,65 @@ const ICONS = {
 
 const theme = {
   fg: (_color: string, text: string) => text,
+  symbol: (key: string) => SYMBOL_PRESETS.unicode[key as keyof (typeof SYMBOL_PRESETS)["unicode"]] ?? "",
   icon: ICONS,
+  thinking: {
+    minimal: "○ min",
+    low: "◔ low",
+    medium: "◑ med",
+    high: "◒ high",
+    xhigh: "◕ xhi",
+    max: "◉ max",
+    autoPending: "⟳",
+  },
+  status: { disabled: "⦸" },
   getSymbolPreset: () => "unicode",
+  sep: {
+    powerline: "◀",
+    powerlineThin: "›",
+    powerlineLeft: "◀",
+    powerlineRight: "▶",
+    powerlineThinLeft: "›",
+    powerlineThinRight: "‹",
+    powerlineCapLeft: "",
+    block: "█",
+    space: " ",
+    asciiLeft: ">",
+    asciiRight: "<",
+    dot: " · ",
+    slash: "/",
+    pipe: "|",
+  },
 } as unknown as Theme;
 
 const style = (_color: string, text: string) => text;
+
+/** Theme whose symbols come straight from the host's preset families, like a resolved host Theme. */
+function presetTheme(preset: keyof typeof SYMBOL_PRESETS): Theme {
+  const symbols = SYMBOL_PRESETS[preset];
+  return {
+    fg: (_color: string, text: string) => text,
+    symbol: (key: string) => symbols[key as keyof typeof symbols] ?? "",
+    icon: {
+      ...ICONS,
+      context: symbols["icon.context"],
+      advisor: symbols["icon.advisor"],
+      advisorClosed: symbols["icon.advisorClosed"],
+    },
+    thinking: {
+      minimal: symbols["thinking.minimal"],
+      low: symbols["thinking.low"],
+      medium: symbols["thinking.medium"],
+      high: symbols["thinking.high"],
+      xhigh: symbols["thinking.xhigh"],
+      max: symbols["thinking.max"],
+      autoPending: symbols["thinking.autoPending"],
+    },
+    status: { disabled: symbols["status.disabled"] },
+    getSymbolPreset: () => preset,
+    sep: theme.sep,
+  } as unknown as Theme;
+}
 
 function usage(overrides: Partial<BoardUsage> = {}): BoardUsage {
   return {
@@ -62,22 +121,27 @@ function usage(overrides: Partial<BoardUsage> = {}): BoardUsage {
   };
 }
 
-function streamText(facts: Partial<BoardStatusFacts>, extra: { streaming?: boolean; form?: boolean } = {}) {
+function streamText(
+  facts: Partial<BoardStatusFacts>,
+  extra: { form?: boolean; formKind?: "ask" | "plan"; settings?: typeof DEFAULT_STATUS_SETTINGS } = {},
+) {
   return streamStatusText({
     facts: { cwd: "/tmp/viboard", ...facts },
-    settings: DEFAULT_STATUS_SETTINGS,
-    streaming: extra.streaming ?? false,
+    settings: extra.settings ?? DEFAULT_STATUS_SETTINGS,
     form: extra.form ?? false,
+    formKind: extra.formKind,
     theme,
     style,
   });
 }
 
 describe("status settings", () => {
-  test("default preset adds session name to the input strip", () => {
+  test("default preset keeps the session name in the input base", () => {
     const settings = statusSettingsFrom(fakeSettings({}));
     expect(settings.stream).toEqual([]);
-    expect(settings.input).toEqual(["session_name"]);
+    // `session_name` is base, so a preset that also lists it adds no duplicate extra.
+    expect(settings.input).toEqual([]);
+    expect(settings.separator).toBe("powerline-thin");
     expect(settings.path).toEqual({ abbreviate: true, maxLength: 40 });
     expect(settings.git).toEqual({
       enabled: true,
@@ -127,6 +191,11 @@ describe("status settings", () => {
     expect(settings.path).toEqual({ abbreviate: false, maxLength: 12 });
   });
 
+  test("separator setting passes through from host settings", () => {
+    const settings = statusSettingsFrom(fakeSettings({ "statusLine.separator": "pipe" }));
+    expect(settings.separator).toBe("pipe");
+  });
+
   test("segment options merge over the preset defaults", () => {
     const settings = statusSettingsFrom(
       fakeSettings({
@@ -135,6 +204,9 @@ describe("status settings", () => {
       }),
     );
     expect(settings.path).toEqual({ abbreviate: true, maxLength: 30 });
+    expect(settings.showThinkingLevel).toBe(true);
+    // Host `compact` preset sets `model.showThinkingLevel: false`; the strip follows it.
+    expect(statusSettingsFrom(fakeSettings({ "statusLine.preset": "compact" })).showThinkingLevel).toBe(false);
     expect(settings.git).toMatchObject({
       showBranch: true,
       showStaged: false,
@@ -145,39 +217,289 @@ describe("status settings", () => {
 });
 
 describe("status strips", () => {
-  test("stream strip shows state, model, and context", () => {
+  test("default stream strip shows model without cost or context", () => {
     const text = streamText({
       model: "demo-model",
       contextPercent: 42,
       contextTokens: 84_000,
       contextWindow: 200_000,
+      usage: usage({ cost: 0.42 }),
     });
-    expect(text).toBe("○ idle · ⬢ demo-model · ◫ 42.0%/200K");
+    expect(text).toBe("demo-model");
+    expect(text).not.toContain("$");
+    expect(text).not.toContain("42.0%");
   });
 
-  test("stream state reflects streaming and the ask form", () => {
-    expect(streamText({}, { streaming: true }).startsWith("● streaming")).toBe(true);
-    expect(streamText({}, { form: true }).startsWith("● ask form")).toBe(true);
+  test("the stream strip carries no rate; form marker leads", () => {
+    expect(streamText({ model: "demo-model" })).toBe("demo-model");
+    expect(streamText({}, { form: true, formKind: "ask" })).toBe("● ask form");
   });
 
-test("unknown context is omitted", () => {
-    expect(streamText({})).toBe("○ idle");
+  test("a form names a plan review and idle prints no state", () => {
+    expect(streamText({}, { form: true, formKind: "plan" })).toBe("● plan review");
+    expect(streamText({}, { form: false, formKind: "plan" })).toBe("");
+    expect(streamText({}, { form: false })).toBe("");
   });
 
-  test("input strip shows path, git, and cost", () => {
+  test("a narrow strip clips the tail and never prints a rate", () => {
+    const line = statusStripLine(
+      streamText({ model: "a-very-long-model-name", contextPercent: 42, contextTokens: 84_000, contextWindow: 200_000 }),
+      30,
+      style,
+      "─",
+    );
+    expect(line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")).not.toContain("tok/s");
+    expect(visibleWidth(line)).toBe(30);
+  });
+
+  test("unknown context is omitted", () => {
+    expect(streamText({})).toBe("");
+  });
+
+  test("the model segment leads with the effort glyph and drops the level text", () => {
+    // Host compact form: the leading glyph of the level's own display sits left of the model name.
+    const levels = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+    for (const level of levels) {
+      const glyph = theme.thinking[level].split(" ")[0];
+      expect(streamText({ model: "m", thinkingLevel: level })).toBe(`${glyph} m`);
+    }
+    expect(streamText({ model: "m", thinkingLevel: "off" })).toBe("⦸ m");
+    expect(streamText({ model: "m", thinkingLevel: "auto" })).toBe("⟳ m");
+    expect(streamText({ model: "m" })).toBe("m");
+    expect(streamText({ model: "m", thinkingLevel: "bogus" })).toBe("m");
+  });
+
+  test("each host symbol preset drives the effort glyph and the advisor icon", () => {
+    for (const preset of ["unicode", "nerd", "ascii"] as const) {
+      const symbols = SYMBOL_PRESETS[preset];
+      const text = (facts: Partial<BoardStatusFacts>) =>
+        streamStatusText({
+          facts: { cwd: "/tmp/viboard", ...facts },
+          settings: DEFAULT_STATUS_SETTINGS,
+          form: false,
+          theme: presetTheme(preset),
+          style,
+        });
+      const glyph = (display: string) => display.split(" ")[0];
+      expect(text({ model: "m", thinkingLevel: "high" })).toBe(`${glyph(symbols["thinking.high"])} m`);
+      expect(text({ model: "m", thinkingLevel: "off" })).toBe(`${glyph(symbols["status.disabled"])} m`);
+      expect(text({ model: "m", thinkingLevel: "auto" })).toBe(`${glyph(symbols["thinking.autoPending"])} m`);
+      expect(text({ model: "m", advisor: true })).toBe(`m ${symbols["icon.advisor"]}`);
+    }
+  });
+
+  test("non-compact settings keep the host tail instead of the leading glyph", () => {
+    const settings = { ...DEFAULT_STATUS_SETTINGS, compactThinkingLevel: false };
+    expect(streamText({ model: "m", thinkingLevel: "high" }, { settings })).toBe("m · ◒ high");
+    expect(streamText({ model: "m", thinkingLevel: "off" }, { settings })).toBe("m · ⦸ off");
+    expect(streamText({ model: "m", thinkingLevel: "auto" }, { settings })).toBe("m · ⟳ auto");
+  });
+
+  test("the effort glyph is painted in the model's own token", () => {
+    const paints: [string, string][] = [];
+    const text = streamStatusText({
+      facts: { cwd: "/tmp/viboard", model: "m", thinkingLevel: "high" },
+      settings: DEFAULT_STATUS_SETTINGS,
+      form: false,
+      theme,
+      style: (color, value) => {
+        paints.push([color, value]);
+        return value;
+      },
+    });
+    expect(text).toBe("◒ m");
+    expect(paints.slice(0, 1)).toEqual([["statusLineModel", "◒ m"]]);
+  });
+
+  test("a live thinking level change reaches the next strip", () => {
+    const facts = { model: "m", thinkingLevel: "low" };
+    expect(streamText(facts)).toBe("◔ m");
+    expect(streamText({ ...facts, thinkingLevel: "max" })).toBe("◉ m");
+  });
+
+  test("a configured advisor keeps its icon after the model name", () => {
+    expect(streamText({ model: "m", advisor: true, thinkingLevel: "high" })).toBe("◒ m 👁");
+    // Presence only: no level keeps the icon alone, after the name.
+    expect(streamText({ model: "m", advisor: true })).toBe("m 👁");
+  });
+
+  test("no configured advisor reads exactly as before", () => {
+    expect(streamText({ model: "m", advisor: false, thinkingLevel: "high" })).toBe("◒ m");
+    expect(streamText({ model: "m", thinkingLevel: "off" })).toBe("⦸ m");
+    expect(streamText({ model: "m" })).toBe("m");
+  });
+
+  test("the advisor icon follows the facts between renders", () => {
+    const facts = { model: "m", thinkingLevel: "high", advisor: true };
+    expect(streamText(facts)).toBe("◒ m 👁");
+    expect(streamText({ ...facts, advisor: false })).toBe("◒ m");
+  });
+
+  test("host model.showThinkingLevel=false hides the effort glyph", () => {
+    const settings = { ...DEFAULT_STATUS_SETTINGS, showThinkingLevel: false };
+    expect(streamText({ model: "m", thinkingLevel: "high" }, { settings })).toBe("m");
+  });
+
+  test("inline context draws the host embedded gauge with preset glyphs", () => {
+    const facts = {
+      cwd: "/tmp/viboard",
+      contextPercent: 42,
+      contextTokens: 84_000,
+      contextWindow: 200_000,
+      compactionPercent: 85,
+      speculationPercent: 58,
+    };
+    const inline = (preset: keyof typeof SYMBOL_PRESETS, width = 80): string =>
+      inlineContextText(
+        { facts, settings: DEFAULT_STATUS_SETTINGS, form: false, theme: presetTheme(preset), style },
+        width,
+      );
+    for (const preset of ["unicode", "nerd", "ascii"] as const) {
+      const symbols = SYMBOL_PRESETS[preset];
+      const gauge = inline(preset);
+      expect(visibleWidth(gauge)).toBe(40);
+      expect(gauge).toContain(symbols["boxRound.horizontal"]);
+      expect(gauge).toContain(symbols["context.speculation"]);
+      expect(gauge).toContain(symbols["context.compaction"]);
+      expect(gauge).toContain("42%");
+      expect(gauge).toContain("200K");
+      // Host cells: 42% label at usedCount (15), speculation 58% at 20, compaction 85% at 30, window at 35.
+      const cellOf = (text: string): number => visibleWidth(gauge.slice(0, gauge.indexOf(text)));
+      expect(cellOf("42%")).toBe(15);
+      expect(cellOf(symbols["context.speculation"])).toBe(20);
+      expect(cellOf(symbols["context.compaction"])).toBe(30);
+      expect(cellOf("200K")).toBe(35);
+    }
+  });
+
+  test("the gauge follows contextLine modes and falls back when narrow", () => {
+    const facts = {
+      cwd: "/tmp/viboard",
+      contextPercent: 42,
+      contextTokens: 84_000,
+      contextWindow: 200_000,
+      compactionPercent: 85,
+      speculationPercent: 58,
+    };
+    const inline = (width: number, contextLine: ContextLineMode = "embedded"): string =>
+      inlineContextText(
+        { facts, settings: { ...DEFAULT_STATUS_SETTINGS, contextLine }, form: false, theme, style },
+        width,
+      );
+    const percentage = inline(80, "percentage");
+    expect(percentage).toContain(SYMBOL_PRESETS.unicode["boxRound.horizontal"]);
+    expect(percentage).not.toContain("42%");
+    expect(percentage).not.toContain("200K");
+    expect(percentage).not.toContain(SYMBOL_PRESETS.unicode["context.speculation"]);
+    const annotated = inline(80, "annotated");
+    expect(annotated).not.toContain("42%");
+    expect(annotated).not.toContain("200K");
+    expect(annotated).toContain(SYMBOL_PRESETS.unicode["context.speculation"]);
+    expect(annotated).toContain(SYMBOL_PRESETS.unicode["context.compaction"]);
+expect(inline(80, "off")).toBe("");
+    // The strip gauge starts at 15 cells; below that the plain reading stays whole.
+    const narrow = inline(14);
+    expect(narrow).toContain("42.0%");
+    expect(narrow).toContain("200K");
+    expect(narrow).not.toContain(SYMBOL_PRESETS.unicode["boxRound.horizontal"]);
+    expect(inline(15)).toContain(SYMBOL_PRESETS.unicode["boxRound.horizontal"]);
+    expect(inline(7)).toBe("42.0%");
+    expect(inline(4)).toBe("");
+  });
+
+  test("gauge markers disappear when the host reports no boundaries", () => {
+    const gauge = inlineContextText(
+      {
+        facts: { cwd: "/tmp/viboard", contextPercent: 42, contextTokens: 84_000, contextWindow: 200_000 },
+        settings: DEFAULT_STATUS_SETTINGS,
+        form: false,
+        theme,
+        style,
+      },
+      80,
+    );
+    expect(gauge).toContain("42%");
+    expect(gauge).toContain("200K");
+    expect(gauge).not.toContain(SYMBOL_PRESETS.unicode["context.speculation"]);
+    expect(gauge).not.toContain(SYMBOL_PRESETS.unicode["context.compaction"]);
+  });
+
+  test("gauge marker cells round mid-window points and keep clamp edges", () => {
+    const inline = (compactionPercent: number, speculationPercent: number | undefined): string =>
+      inlineContextText(
+        {
+          facts: {
+            cwd: "/tmp/viboard",
+            contextPercent: 42,
+            contextTokens: 84_000,
+            contextWindow: 200_000,
+            compactionPercent,
+            speculationPercent,
+          },
+          settings: DEFAULT_STATUS_SETTINGS,
+          form: false,
+          theme,
+          style,
+        },
+        80,
+      );
+    const mid = inline(85.4, 58.6);
+    expect(mid.indexOf(SYMBOL_PRESETS.unicode["context.speculation"])).toBe(21);
+    expect(mid.indexOf(SYMBOL_PRESETS.unicode["context.compaction"])).toBe(30);
+    const edges = inline(99, 0);
+    expect(edges.indexOf(SYMBOL_PRESETS.unicode["context.speculation"])).toBe(0);
+    expect(edges.indexOf(SYMBOL_PRESETS.unicode["context.compaction"])).toBe(34);
+    const hardOnly = inline(85, undefined);
+    expect(hardOnly).toContain(SYMBOL_PRESETS.unicode["context.compaction"]);
+    expect(hardOnly).not.toContain(SYMBOL_PRESETS.unicode["context.speculation"]);
+  });
+
+  test("context_total keeps the preset context icons", () => {
+    const facts = {
+      cwd: "/tmp/viboard",
+      contextPercent: 42,
+      contextTokens: 84_000,
+      contextWindow: 200_000,
+    };
+    const total = (preset: keyof typeof SYMBOL_PRESETS): string =>
+      streamStatusText({
+        facts,
+        settings: { ...DEFAULT_STATUS_SETTINGS, stream: ["context_total"] },
+        form: false,
+        theme: presetTheme(preset),
+        style,
+      });
+    expect(total("unicode")).toBe("🪣 200K");
+    expect(total("nerd")).toBe("󰨾 200K");
+    expect(total("ascii")).toBe("ctx: 200K");
+  });
+
+  test("inline context is empty without a reading", () => {
+    expect(
+      inlineContextText(
+        { facts: { cwd: "/tmp/viboard" }, settings: DEFAULT_STATUS_SETTINGS, form: false, theme, style },
+        60,
+      ),
+    ).toBe("");
+  });
+
+  test("input strip shows the session name and no path or git", () => {
     const text = inputStatusText({
       facts: {
         cwd: "/tmp/viboard",
+        sessionName: "Fix context rows",
         git: { branch: "main", staged: 0, unstaged: 2, untracked: 0 },
         usage: usage({ cost: 0.42 }),
       },
       settings: DEFAULT_STATUS_SETTINGS,
-      streaming: false,
       form: false,
       theme,
       style,
     });
-    expect(text).toBe("📁 /tmp/viboard · ⑂ main *2 · $0.42");
+    expect(text).toBe("Fix context rows");
+    expect(text).not.toContain("📁");
+    expect(text).not.toContain("⑂");
+    expect(text).not.toContain("main");
   });
 
   test("extra tokens and time render from settings", () => {
@@ -188,13 +510,40 @@ test("unknown context is omitted", () => {
         activeMs: 150_000,
       },
       settings: { ...DEFAULT_STATUS_SETTINGS, stream: ["token_total", "time_spent"] },
-      streaming: false,
       form: false,
       theme,
       style,
     });
     expect(text).toContain("🪙 1.2K");
     expect(text).toContain("⏱ 2m30s");
+  });
+
+  test("separator setting swaps the strip join glyph", () => {
+    const settings = { ...DEFAULT_STATUS_SETTINGS, separator: "pipe" as const, stream: ["token_total"] as const };
+    const text = streamStatusText({
+      facts: {
+        cwd: "/tmp/viboard",
+        model: "demo-model",
+        usage: usage({ input: 1_200 }),
+      },
+      settings,
+      form: false,
+      theme,
+      style,
+    });
+    expect(text).toBe("demo-model | 🪙 1.2K");
+  });
+
+  test("an empty separator glyph joins segments with a single space", () => {
+    const settings = { ...DEFAULT_STATUS_SETTINGS, separator: "none" as const };
+    const text = streamStatusText({
+      facts: { cwd: "/tmp/viboard", model: "demo-model" },
+      settings,
+      form: false,
+      theme,
+      style,
+    });
+    expect(text).toBe("demo-model");
   });
 
   test("strip line fills exactly the requested width", () => {

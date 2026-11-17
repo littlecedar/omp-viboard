@@ -3,16 +3,40 @@ export const EVENT_VERSION = 1;
 export const MAX_TITLE = 120;
 export const MAX_MESSAGE = 20_000;
 export const MAX_HTML = 20_000;
-export const MAX_WIDGET_THREADS = 4;
+export const MAX_SLUG = 64;
+/** Cap on a run id a cost event may name; registry ids are short, so anything long is corrupt. */
+export const MAX_RUN_ID = 200;
+export const PLAN_URL = new RegExp(`^local://[A-Za-z0-9_-]{1,${MAX_SLUG}}-plan\\.md$`);
 
 export type Author = "director" | "operator";
+export type ThreadKind = "ask" | "plan" | "irc" | "oversight";
+export type PlanStage = "drafting" | "review" | "approved";
+
+export const PLAN_DECISIONS = ["execute", "compact", "refine", "save"] as const;
+export type PlanDecision = (typeof PLAN_DECISIONS)[number];
+
+export function isPlanDecision(value: unknown): value is PlanDecision {
+  return typeof value === "string" && (PLAN_DECISIONS as readonly string[]).includes(value);
+}
+
+export interface PlanMeta {
+  path: string;
+}
+
+/** First line of every research subagent task the director spawns for a plan thread. */
+export function planMarker(threadId: string, slug: string): string {
+  return `[ViBoard plan ${threadId} ${slug}]`;
+}
 
 export interface Message {
   author: Author;
   text: string;
   at: number;
   html?: string;
+  choice?: "plan";
   data?: Record<string, unknown>;
+  /** Who said it on an IRC thread (`<agent> #1`, `Main`); ask/plan threads leave it unset. */
+  label?: string;
 }
 
 export interface Thread {
@@ -21,11 +45,20 @@ export interface Thread {
   status: "open" | "closed";
   createdAt: number;
   messages: Message[];
+  kind: ThreadKind;
+  planPath?: string;
+  planStage?: PlanStage;
+  /** IRC threads mirror one subagent and carry its registry id; they never come from session entries. */
+  agentId?: string;
+  /** IRC threads carry the worker's display name (or agent type); the title builder prepends it. */
+  agentName?: string;
 }
 
 export interface BoardState {
   seq: number;
   threads: Map<string, Thread>;
+  /** Thread id → settled subagent spend accrued for it; live runs are added by the caller. */
+  costs: Map<string, number>;
 }
 
 export interface OpenEvent {
@@ -35,6 +68,7 @@ export interface OpenEvent {
   title: string;
   text: string;
   html?: string;
+  plan?: PlanMeta;
   at: number;
 }
 
@@ -63,15 +97,41 @@ export interface CloseEvent {
   at: number;
 }
 
+export interface ProposeEvent {
+  v: 1;
+  kind: "propose";
+  id: string;
+  path: string;
+  text: string;
+  html: string;
+  at: number;
+}
+
 export interface CreateEvent {
   v: 1;
   kind: "create";
   id: string;
   title: string;
+  plan?: PlanMeta;
+  /** The permanent Oversight thread: pinned first and never closable. */
+  oversight?: true;
   at: number;
 }
 
-export type BoardEvent = CreateEvent | OpenEvent | PostEvent | ReplyEvent | CloseEvent;
+/**
+ * Settled spend of one subagent run, folded into its thread's sum. Written once when the run
+ * finishes: a thread's card outlives neither the session nor the registry entry for that run.
+ */
+export interface CostEvent {
+  v: 1;
+  kind: "cost";
+  id: string;
+  runId: string;
+  cost: number;
+  at: number;
+}
+
+export type BoardEvent = CreateEvent | OpenEvent | PostEvent | ReplyEvent | CloseEvent | ProposeEvent | CostEvent;
 
 export type Validation = { ok: true; text: string } | { ok: false; error: string };
 export type HtmlValidation = { ok: true; html: string | undefined } | { ok: false; error: string };
@@ -98,8 +158,23 @@ function optionalData(value: unknown): Record<string, unknown> | undefined | fal
   return value;
 }
 
+function optionalPlan(value: unknown): PlanMeta | undefined | false {
+  if (value === undefined) return undefined;
+  if (!isPlainObject(value) || typeof value.path !== "string" || !PLAN_URL.test(value.path)) return false;
+  return { path: value.path };
+}
+
 export function createBoard(): BoardState {
-  return { seq: 0, threads: new Map() };
+  return { seq: 0, threads: new Map(), costs: new Map() };
+}
+
+/**
+ * Allocate the next board id for a runtime-only IRC mirror and advance the sequence, so a board
+ * thread created next skips that number. Replaying a session without its mirrors may reuse one.
+ */
+export function allocateThreadId(state: BoardState): string {
+  state.seq += 1;
+  return `t${state.seq}`;
 }
 
 export function parseEvent(value: unknown): BoardEvent | undefined {
@@ -111,15 +186,38 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
   const at = value.at;
 
   switch (value.kind) {
-    case "create":
+    case "create": {
       if (typeof value.title !== "string" || value.title.length > MAX_TITLE) return undefined;
-      return { v: EVENT_VERSION, kind: "create", id, title: value.title, at };
+      const plan = optionalPlan(value.plan);
+      if (plan === false) return undefined;
+      if (value.oversight !== undefined && value.oversight !== true) return undefined;
+      return {
+        v: EVENT_VERSION,
+        kind: "create",
+        id,
+        title: value.title,
+        at,
+        ...(plan === undefined ? {} : { plan }),
+        ...(value.oversight === true ? { oversight: true as const } : {}),
+      };
+    }
     case "open": {
       if (typeof value.title !== "string" || value.title.length > MAX_TITLE) return undefined;
       if (typeof value.text !== "string" || value.text.length > MAX_MESSAGE) return undefined;
       const html = optionalString(value.html, MAX_HTML);
       if (html === false) return undefined;
-      return { v: EVENT_VERSION, kind: "open", id, title: value.title, text: value.text, at, ...(html === undefined ? {} : { html }) };
+      const plan = optionalPlan(value.plan);
+      if (plan === false) return undefined;
+      return {
+        v: EVENT_VERSION,
+        kind: "open",
+        id,
+        title: value.title,
+        text: value.text,
+        at,
+        ...(html === undefined ? {} : { html }),
+        ...(plan === undefined ? {} : { plan }),
+      };
     }
     case "post": {
       if (typeof value.text !== "string" || value.text.length > MAX_MESSAGE) return undefined;
@@ -135,6 +233,18 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
     }
     case "close":
       return { v: EVENT_VERSION, kind: "close", id, at };
+    case "propose": {
+      if (typeof value.path !== "string" || !PLAN_URL.test(value.path)) return undefined;
+      if (typeof value.text !== "string" || value.text.length < 1 || value.text.length > MAX_MESSAGE) return undefined;
+      if (typeof value.html !== "string" || value.html.length < 1 || value.html.length > MAX_HTML) return undefined;
+      if (!value.html.includes("<form")) return undefined;
+      return { v: EVENT_VERSION, kind: "propose", id, path: value.path, text: value.text, html: value.html, at };
+    }
+    case "cost": {
+      if (typeof value.runId !== "string" || value.runId.length < 1 || value.runId.length > MAX_RUN_ID) return undefined;
+      if (typeof value.cost !== "number" || !Number.isFinite(value.cost) || value.cost < 0) return undefined;
+      return { v: EVENT_VERSION, kind: "cost", id, runId: value.runId, cost: value.cost, at };
+    }
     default:
       return undefined;
   }
@@ -145,12 +255,17 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
     const numericId = Number(event.id.slice(1));
     state.seq = Math.max(state.seq, numericId);
     if (state.threads.has(event.id)) return false;
+    // Only the flag marks oversight here; old sessions get promoted after a full replay.
+    const oversight = !event.plan && event.oversight === true;
+    if (oversight && [...state.threads.values()].some(thread => thread.kind === "oversight")) return false;
     state.threads.set(event.id, {
       id: event.id,
       title: event.title,
       status: "open",
       createdAt: event.at,
       messages: [{ author: "operator", text: event.title, at: event.at }],
+      kind: event.plan ? "plan" : oversight ? "oversight" : "ask",
+      ...(event.plan ? { planPath: event.plan.path, planStage: "drafting" as const } : {}),
     });
     return true;
   }
@@ -164,19 +279,42 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       status: "open",
       createdAt: event.at,
       messages: [{ author: "director", text: event.text, at: event.at, ...(event.html ? { html: event.html } : {}) }],
+      kind: event.plan ? "plan" : "ask",
+      ...(event.plan ? { planPath: event.plan.path, planStage: "drafting" as const } : {}),
     });
+    return true;
+  }
+
+  // Spend folds without the open guard: a settled run's cost survives the card it accumulated under.
+  if (event.kind === "cost") {
+    state.costs.set(event.id, (state.costs.get(event.id) ?? 0) + event.cost);
     return true;
   }
 
   const thread = state.threads.get(event.id);
   if (!thread || thread.status !== "open") return false;
+  // The Oversight thread is permanent: a forged or replayed close cannot remove it.
+  if (event.kind === "close" && thread.kind === "oversight") return false;
+  // A plan thread closes only after the operator's decision, so a replayed close cannot drop an unapproved plan.
+  if (event.kind === "close" && thread.kind === "plan" && thread.planStage !== "approved") return false;
 
+  if (event.kind === "propose") {
+    if (thread.kind !== "plan") return false;
+    thread.planPath = event.path;
+    thread.planStage = "review";
+    thread.messages.push({ author: "director", text: event.text, at: event.at, html: event.html, choice: "plan" });
+    return true;
+  }
   if (event.kind === "post") {
     thread.messages.push({ author: "director", text: event.text, at: event.at, ...(event.html ? { html: event.html } : {}) });
     return true;
   }
   if (event.kind === "reply") {
+    const choiceOpen = thread.kind === "plan" && thread.planStage === "review" && activeFormMessage(thread)?.choice === "plan";
     thread.messages.push({ author: "operator", text: event.text, at: event.at, ...(event.data ? { data: event.data } : {}) });
+    if (choiceOpen && isPlanDecision(event.data?.decision)) {
+      thread.planStage = event.data.decision === "refine" ? "drafting" : "approved";
+    }
     return true;
   }
   thread.status = "closed";
@@ -191,15 +329,76 @@ export function rebuildBoard(entries: Iterable<unknown>): BoardState {
     const event = parseEvent(entry.data);
     if (event) applyEvent(state, event);
   }
+  promoteOversight(state);
+  retitleLegacyOversight(state);
   return state;
 }
 
-export function buildCreateEvent(state: BoardState, title: string, now: number): CreateEvent {
-  return { v: EVENT_VERSION, kind: "create", id: `t${state.seq + 1}`, title, at: now };
+/**
+ * Sessions that predate the flag: after the replay, the newest still-open thread titled exactly
+ * "Oversight" becomes the permanent one. Closed history never qualifies, so an old closed ask
+ * thread stays closed and a later open one takes the pin.
+ */
+function promoteOversight(state: BoardState): void {
+  const threads = [...state.threads.values()];
+  if (threads.some(thread => thread.kind === "oversight")) return;
+  const candidate = threads
+    .filter(thread => thread.status === "open" && thread.kind === "ask" && thread.title.trim() === "Oversight")
+    .sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))[0];
+  if (candidate) candidate.kind = "oversight";
 }
 
-export function buildOpenEvent(state: BoardState, title: string, text: string, html: string | undefined, now: number): OpenEvent {
-  return { v: EVENT_VERSION, kind: "open", id: `t${state.seq + 1}`, title, text, at: now, ...(html ? { html } : {}) };
+/**
+ * Default oversight title is `General`, but a transcript written under the old default carries
+ * `Oversight` in its create event, so replay renames the pinned thread. Idempotent; other titles
+ * and the seeded first message are left alone.
+ */
+function retitleLegacyOversight(state: BoardState): void {
+  for (const thread of state.threads.values()) {
+    if (thread.kind === "oversight" && thread.title.trim() === "Oversight") thread.title = "General";
+  }
+}
+
+export function buildCreateEvent(
+  state: BoardState,
+  title: string,
+  now: number,
+  plan?: PlanMeta,
+  oversight?: boolean,
+): CreateEvent {
+  return {
+    v: EVENT_VERSION,
+    kind: "create",
+    id: `t${state.seq + 1}`,
+    title,
+    at: now,
+    ...(plan ? { plan } : {}),
+    ...(oversight ? { oversight: true as const } : {}),
+  };
+}
+
+export function buildOpenEvent(
+  state: BoardState,
+  title: string,
+  text: string,
+  html: string | undefined,
+  now: number,
+  plan?: PlanMeta,
+): OpenEvent {
+  return {
+    v: EVENT_VERSION,
+    kind: "open",
+    id: `t${state.seq + 1}`,
+    title,
+    text,
+    at: now,
+    ...(html ? { html } : {}),
+    ...(plan ? { plan } : {}),
+  };
+}
+
+export function buildProposeEvent(id: string, path: string, text: string, html: string, now: number): ProposeEvent {
+  return { v: EVENT_VERSION, kind: "propose", id, path, text, html, at: now };
 }
 
 export function buildPostEvent(id: string, text: string, html: string | undefined, now: number): PostEvent {
@@ -212,6 +411,10 @@ export function buildReplyEvent(id: string, text: string, now: number, data?: Re
 
 export function buildCloseEvent(id: string, now: number): CloseEvent {
   return { v: EVENT_VERSION, kind: "close", id, at: now };
+}
+
+export function buildCostEvent(id: string, runId: string, cost: number, now: number): CostEvent {
+  return { v: EVENT_VERSION, kind: "cost", id, runId, cost, at: now };
 }
 
 export const DRAFT_TYPE = "omp-viboard-draft";
@@ -253,12 +456,32 @@ export function openThreads(state: BoardState): Thread[] {
   return [...state.threads.values()].filter(thread => thread.status === "open");
 }
 
-export function orderedOpenThreads(state: BoardState): Thread[] {
-  return openThreads(state).sort((a, b) => {
-    const delta = lastMessage(b).at - lastMessage(a).at;
-    if (delta !== 0) return delta;
+export type ThreadSort = "created" | "activity";
+
+/** Fixed group order; ask is the catch-all rank. */
+const KIND_RANK: Record<Thread["kind"], number> = { oversight: 0, plan: 1, ask: 2, irc: 3 };
+
+/**
+ * Group by kind (oversight, plan, ask, IRC), then within a group either oldest-created first
+ * (`created`) or last activity first (`activity`); id breaks ties.
+ */
+export function orderedThreads(threads: readonly Thread[], sort: ThreadSort = "activity"): Thread[] {
+  return [...threads].sort((a, b) => {
+    const group = KIND_RANK[a.kind] - KIND_RANK[b.kind];
+    if (group !== 0) return group;
+    if (sort === "created") {
+      const born = a.createdAt - b.createdAt;
+      if (born !== 0) return born;
+    } else {
+      const delta = (b.messages.at(-1)?.at ?? b.createdAt) - (a.messages.at(-1)?.at ?? a.createdAt);
+      if (delta !== 0) return delta;
+    }
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
+}
+
+export function orderedOpenThreads(state: BoardState, sort: ThreadSort = "activity"): Thread[] {
+  return orderedThreads(openThreads(state), sort);
 }
 
 export function lastMessage(thread: Thread): Message {
@@ -267,6 +490,11 @@ export function lastMessage(thread: Thread): Message {
 
 export function lastAuthor(thread: Thread): Author {
   return lastMessage(thread).author;
+}
+
+/** Human-facing speaker label, used by tool text and the conversation pane. */
+export function authorLabel(author: Author): "Director" | "Operator" {
+  return author === "director" ? "Director" : "Operator";
 }
 
 const FORM_BLOCK = /<form\b[\s\S]*?<\/form>/i;
@@ -287,7 +515,8 @@ export function formHtml(message: Message): string | undefined {
 export function messageText(message: Message): string {
   if (message.author !== "director") return message.text;
   if (!formHtml(message)) return message.text;
-  return message.text.replace(FORM_BLOCKS, "").trim();
+  // A form-carrying message may carry bare field fragments outside the form block; tags never show.
+  return message.text.replace(FORM_BLOCKS, "").replace(/<\/?[A-Za-z][^>]*>/g, "").trim();
 }
 
 export function latestFormMessage(thread: Thread): Message | undefined {
@@ -330,44 +559,55 @@ export function hasForm(thread: Thread): boolean {
 export function formatWidgetLines(state: BoardState): string[] | undefined {
   const threads = orderedOpenThreads(state);
   if (threads.length === 0) return undefined;
-  const lines = [`viboard · ${threads.length} thread${threads.length === 1 ? "" : "s"} · /viboard to open`];
-  for (const thread of threads.slice(0, MAX_WIDGET_THREADS)) {
-    const form = latestFormMessage(thread) ? "[form] " : "";
-    lines.push(` ${thread.id}${lastAuthor(thread) === "director" ? " *" : "  "} ${form}${thread.title}`);
-  }
-  if (threads.length > MAX_WIDGET_THREADS) lines.push(` +${threads.length - MAX_WIDGET_THREADS} more · /viboard`);
-  return lines;
+  const plans = threads.filter(thread => thread.kind === "plan").length;
+  // Waiting is the open form the agent is blocked on.
+  const waiting = threads.filter(thread => activeFormMessage(thread) !== undefined).length;
+  return [
+    `ViBoard · ${threads.length} thread${threads.length === 1 ? "" : "s"} · ${plans} plan${plans === 1 ? "" : "s"} · ${waiting} waiting · /viboard to open`,
+  ];
 }
 
 function shorten(text: string, limit: number): string {
   return text.length <= limit ? text : `${text.slice(0, limit - 3)}...`;
 }
 
-export function formatList(state: BoardState): string {
-  const threads = orderedOpenThreads(state);
-  if (threads.length === 0) return "No open viboard threads.";
-  const lines = [`Open viboard threads (${threads.length}):`];
+export function formatList(state: BoardState, sort: ThreadSort = "created"): string {
+  const threads = orderedOpenThreads(state, sort);
+  if (threads.length === 0) return "No open ViBoard threads.";
+  const lines = [`Open ViBoard threads (${threads.length}):`];
   for (const thread of threads) {
     const count = thread.messages.length;
+    const tag =
+      thread.kind === "plan"
+        ? ` [plan ${thread.planStage ?? "drafting"}]`
+        : thread.kind === "oversight"
+          ? " [oversight]"
+          : "";
     const body = messageText(lastMessage(thread)).replace(/\s+/g, " ").trim();
     const snippet = shorten(body || "[form]", 160);
-    lines.push(`- ${thread.id} "${thread.title}" · ${count} message${count === 1 ? "" : "s"} · last: ${lastAuthor(thread)} · "${snippet}"`);
+    lines.push(`- ${thread.id}${tag} "${thread.title}" · ${count} message${count === 1 ? "" : "s"} · last: ${authorLabel(lastAuthor(thread))} · "${snippet}"`);
   }
   return lines.join("\n");
 }
 
 export function formatReadThread(thread: Thread): string {
   const count = thread.messages.length;
-  const lines = [`Thread ${thread.id} "${thread.title}" (${thread.status}, ${count} message${count === 1 ? "" : "s"}):`];
+  const planSuffix = thread.kind === "plan" ? `, plan ${thread.planPath} · ${thread.planStage ?? "drafting"}` : "";
+  const kindSuffix = thread.kind === "oversight" ? ", oversight" : "";
+  const lines = [
+    `Thread ${thread.id} "${thread.title}" (${thread.status}${kindSuffix}${planSuffix}, ${count} message${count === 1 ? "" : "s"}):`,
+  ];
   thread.messages.forEach((message, index) => {
     const body = messageText(message);
-    lines.push(`[${index + 1}] ${message.author}:${body ? ` ${body}` : ""}${formHtml(message) ? " [form]" : ""}`);
+    lines.push(
+      `[${index + 1}] ${authorLabel(message.author)}:${body ? ` ${body}` : ""}${formHtml(message) ? " [form]" : ""}`,
+    );
   });
   return lines.join("\n");
 }
 
 export function formatReplyMessage(thread: Thread, text: string): string {
-  return `[viboard thread ${thread.id}] ${thread.title}\n\n${text}`;
+  return `[ViBoard thread ${thread.id}] ${thread.title}\n\n${text}`;
 }
 
 export function formatFormAnswer(data: Record<string, unknown>): string {
@@ -385,15 +625,23 @@ function conversationHint(size: ConversationSize | undefined): string {
 }
 
 export function formatOpenResult(id: string, open: number, size?: ConversationSize): string {
-  return `Opened viboard thread ${id} (${open} thread${open === 1 ? "" : "s"} open). Keep working; operator replies arrive as user messages. Do not poll; use post to continue this thread.${conversationHint(size)}`;
+  return `Opened ViBoard thread ${id} (${open} thread${open === 1 ? "" : "s"} open). Keep working; operator replies arrive as user messages. Do not poll; use post to continue this thread.${conversationHint(size)}`;
 }
 
 export function formatPostResult(id: string, size?: ConversationSize): string {
-  return `Posted to viboard thread ${id}. Keep working; operator replies arrive as user messages.${conversationHint(size)}`;
+  return `Posted to ViBoard thread ${id}. Keep working; operator replies arrive as user messages.${conversationHint(size)}`;
 }
 
 export function formatCloseResult(id: string): string {
-  return `Closed viboard thread ${id}.`;
+  return `Closed ViBoard thread ${id}.`;
+}
+
+export function formatPlanOpenResult(id: string, path: string, open: number, size?: ConversationSize): string {
+  return `Opened ViBoard plan thread ${id} (${open} thread${open === 1 ? "" : "s"}). Plan file: ${path}. The worker drafting the plan is read-only and answers only about the plan; other work continues normally. Once the scope and the operator's preferences are known, brief a \`good\` vibe worker to draft the plan, verify its critical claims, and call viboard propose with its markdown in text so ViBoard writes the file and posts the review. The thread cannot be closed until the operator approves the plan.${conversationHint(size)}`;
+}
+
+export function formatProposeResult(id: string, path: string): string {
+  return `Plan ${id} is in review on the board (${path}), written from the text you proposed. Wait for the operator's decision; do not implement or close the thread until it arrives.`;
 }
 
 export function sanitizeText(value: string): string {
@@ -403,25 +651,25 @@ export function sanitizeText(value: string): string {
 export function normalizeTitle(value: unknown): Validation {
   const raw = String(value ?? "").replace(/\r\n?/g, "\n");
   const text = sanitizeText(raw).replace(/\s+/g, " ").trim();
-  if (!text) return { ok: false, error: "viboard: title is required (max 120 characters)." };
-  if (text.length > MAX_TITLE) return { ok: false, error: `viboard: title is too long (${text.length} > 120 characters).` };
+  if (!text) return { ok: false, error: "ViBoard: title is required (max 120 characters)." };
+  if (text.length > MAX_TITLE) return { ok: false, error: `ViBoard: title is too long (${text.length} > 120 characters).` };
   return { ok: true, text };
 }
 
 export function normalizeMessage(value: unknown): Validation {
   const raw = String(value ?? "").replace(/\r\n?/g, "\n");
   const text = sanitizeText(raw).trim();
-  if (!text) return { ok: false, error: "viboard: message is required (max 20000 characters)." };
-  if (text.length > MAX_MESSAGE) return { ok: false, error: `viboard: message is too long (${text.length} > 20000 characters).` };
+  if (!text) return { ok: false, error: "ViBoard: message is required (max 20000 characters)." };
+  if (text.length > MAX_MESSAGE) return { ok: false, error: `ViBoard: message is too long (${text.length} > 20000 characters).` };
   return { ok: true, text };
 }
 
 export function normalizeHtml(value: unknown): HtmlValidation {
   const html = String(value ?? "").trim();
   if (!html) return { ok: true, html: undefined };
-  if (html.length > MAX_HTML) return { ok: false, error: `viboard: form is too long (${html.length} > 20000 characters).` };
-  if (!/<form\b/i.test(html)) return { ok: false, error: "viboard: form must contain one <form>." };
-  if (!/\bname\s*=/i.test(html)) return { ok: false, error: "viboard: the form needs at least one control with a name." };
+  if (html.length > MAX_HTML) return { ok: false, error: `ViBoard: form is too long (${html.length} > 20000 characters).` };
+  if (!/<form\b/i.test(html)) return { ok: false, error: "ViBoard: form must contain one <form>." };
+  if (!/\bname\s*=/i.test(html)) return { ok: false, error: "ViBoard: the form needs at least one control with a name." };
   return { ok: true, html };
 }
 

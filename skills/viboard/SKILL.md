@@ -1,0 +1,136 @@
+---
+name: viboard
+description: Ask the operator through ViBoard threads instead of chat whenever the `viboard` tool is available: open one thread per topic, keep each thread current, and close it once settled.
+---
+
+# Talking to the operator on the board
+
+ViBoard is an asynchronous question board. Each thread is one topic, and the operator
+answers when they have time while you keep working. A question in chat stops the run until
+it is answered; a thread does not, which is the whole reason the board exists. So when the
+`viboard` tool is available, use it for anything you need from the operator.
+
+## Threads and their ids
+
+`open` returns an id such as `t3`. That id is how everything else names the thread: `post`,
+`read`, and `close` all take it, and `list` shows the open threads with their ids and titles
+so you can find it again. `read` gives one thread's messages in order. Reach for `list` when
+you are unsure which id is which — it is cheap, and guessing from a title costs a failed call.
+
+## Ask on the board, not in chat
+
+Open a thread with `open` as soon as a decision, a preference, or a missing fact genuinely
+changes what you do next. "Genuinely changes" is the test: if you can settle it yourself by
+reading code, running a command, or asking a worker, do that. The board is for what only the
+operator knows or decides — priorities, trade-offs, taste, facts from outside the repo.
+
+Open it as early as the decision appears, not after you have finished everything else. The
+operator's answer can then shape work you have not done yet, which is cheaper for everyone.
+
+## One thread per topic
+
+A thread is a conversation about one thing. If two questions could be answered separately
+and one does not depend on the other, they are two threads. Bundling them makes the operator
+answer the easy one and forget the hard one, and it makes the thread impossible to close.
+
+When the topic evolves into something else, open a new thread rather than stretching the old
+one. Titles should name the topic so the operator can find it later (`Token refresh on
+logout`, not `Question`).
+
+## Post updates where the work is
+
+Use `post` for a follow-up on the same topic: the answer you found, the option you ruled out,
+a narrower question after their reply, a status worth knowing. Keep each thread's story in
+that thread; reporting one thread's work in another loses it.
+
+Write for someone who has not read your transcript. State the question, the realistic
+options, and what you will do with each answer. Short sentences, plain words; leave out file
+paths, symbol names, and tool chatter unless the choice actually turns on them.
+
+## Answers arrive; do not wait
+
+Operator replies come back to you as messages. Do not poll, do not sit idle waiting, and do
+not ask "did you see my question?". If you have nothing new to say, say nothing: a reply is
+not a request for acknowledgement. A short acknowledgement is fine when it helps them know
+you saw it, but keep it to that and continue the work.
+
+## Close what is settled
+
+A thread that answered its question is noise in the operator's list. Close it with `close` as
+soon as the decision is made, the work is done, or the topic stops mattering. Before you end
+a run, look at the open threads and close the ones that no longer need anything.
+
+Leave a thread open only while you are still waiting on the operator for something that
+changes the work. An answered question with no decision is not open; make the decision you
+can make and close it. An explicit instruction from the operator about a specific thread — say
+"leave that one open for reference" — wins over this advice; the closing rule is a default and
+their word overrides it. Asking them about every thread before closing it is not the override.
+
+## One thread never closes
+
+The pinned thread titled `General` is the operator's permanent channel: cross-cutting status
+and questions that do not belong to a single topic live there, and it stays above every other
+card. Post to it when that is the right place, but never close it — the refusal comes back as
+`error: "permanent"`, which means "post to it instead", not "retry" or "open another one".
+Opening a second one is refused for the same reason: a permanent channel only works if there
+is exactly one.
+
+## Review requests
+
+When the operator asks you to review a thread, judge it against the current state of the
+work. If the question is answered or moot, close it. If something is genuinely still open,
+post the remaining question in that thread — one clear question — and leave it open.
+
+## Forms for structured choices
+
+When the choice is enumerable (pick one, pick several, rate, choose among named options),
+send an HTML form in the message instead of prose. Forms are faster to answer and give you
+structured data. Keep them short and about one decision: a long form turns into a
+questionnaire the operator postpones. Use free-text questions only for open-ended input.
+
+If their answer changes an earlier question, post a replacement form for the changed part;
+the previous form is already answered and will not come back.
+
+## Plan threads
+
+When the operator asks for a plan, open a planning thread with the `plan` action. The worker
+drafting the plan is read-only and answers only about the plan; the rest of the work continues
+normally, but nothing in the plan is implemented before the operator approves it, and that
+worker is never steered into unrelated work — a plan worker steered elsewhere comes back with
+changes nobody approved. Explore enough to be concrete, ask the preference questions that
+change the design with forms, and have a strong worker draft the detailed plan while you keep
+working.
+
+Then call `propose` with the full plan markdown in `text`. That posts it for review and
+presents the decision form. Stop there: wait for the operator's decision, do not implement
+while the review is open. If they ask for a refinement, take their feedback, update the
+brief, and `propose` the revised markdown; do not answer the feedback with a chat summary.
+A plan thread cannot be closed before the operator decides: if `close` is refused, the plan
+has no decision yet. Propose it so the operator can choose Save and close it unexecuted, or ask
+the operator to abandon the plan; the decision arrives through the form, so do not retry the close.
+
+## Worker streams are a looking glass
+
+A thread tagged as an IRC mirror is a read-only view of a subagent's conversation, not one of
+your board threads. Your `list` and `read` never name them, and posting there is not possible.
+Use it to see what a worker is doing and how it is responding. When the operator steers from
+the board, that note reaches you, not the worker: relay it with `vibe_send` unless it
+conflicts with the brief or the run is over.
+
+The mirror disappearing does not mean the work vanished; it means a finished worker's stream
+was cleaned up. The thread's outcome belongs in a board thread if the operator needs it.
+
+## After a compaction or resume
+
+Threads outlive your context: a compaction or a resumed session leaves the board as it was
+while your memory of the conversation is gone. Before answering something that seems to come
+from nowhere, run `list` for the open threads and `read` the one you mean to answer: trust what
+the thread records over what you remember about it, so the reply lands in the thread that asked
+instead of in an invented history. Worker mirrors are runtime-only, so a resumed session starts
+without them; their absence is normal, not lost work.
+
+## Reminders are about you
+
+Deadlines nudge you when a thread you own has gone unanswered past its time. They mean "post
+an update or close it", not "send something every few minutes". Answering the thread or
+closing it is the fix; repeating the same status is not.

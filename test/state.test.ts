@@ -4,14 +4,19 @@ import {
   EVENT_TYPE,
   MAX_HTML,
   MAX_MESSAGE,
+  MAX_RUN_ID,
+  MAX_SLUG,
   MAX_TITLE,
+  PLAN_URL,
   activeFormMessage,
   applyEvent,
   buildCloseEvent,
+  buildCostEvent,
   buildCreateEvent,
   buildDraftEvent,
   buildOpenEvent,
   buildPostEvent,
+  buildProposeEvent,
   buildReplyEvent,
   createBoard,
   formatCloseResult,
@@ -19,12 +24,15 @@ import {
   formatFormInput,
   formatList,
   formatOpenResult,
+  formatPlanOpenResult,
   formatPostResult,
+  formatProposeResult,
   formatReadThread,
   formatReplyMessage,
   formatWidgetLines,
   formHtml,
   hasForm,
+  isPlanDecision,
   lastAuthor,
   lastMessage,
   latestFormMessage,
@@ -34,6 +42,7 @@ import {
   normalizeTitle,
   openThreads,
   orderedOpenThreads,
+  orderedThreads,
   parseDraftEvent,
   parseEvent,
   rebuildBoard,
@@ -41,7 +50,10 @@ import {
   REVIEW_REQUEST,
   sanitizeFormData,
   sanitizeText,
+  type BoardEvent,
   type BoardState,
+  type Thread,
+  type OpenEvent,
 } from "../src/state";
 
 function entry(data: unknown): unknown {
@@ -162,12 +174,12 @@ describe("events", () => {
     expect(activeFormMessage(thread)!.at).toBe(10);
     expect(formHtml(thread.messages[0]!)).toBe(html);
     expect(messageText(thread.messages[0]!)).toBe("Please pick:");
-    expect(formatReadThread(thread)).toBe('Thread t1 "One" (open, 1 message):\n[1] director: Please pick: [form]');
+    expect(formatReadThread(thread)).toBe('Thread t1 "One" (open, 1 message):\n[1] Director: Please pick: [form]');
     applyEvent(state, buildPostEvent("t1", html, undefined, 20));
     expect(messageText(lastMessage(thread))).toBe("");
-    expect(formatReadThread(thread)).toContain("[2] director: [form]");
-    expect(formatList(state)).toContain('last: director · "[form]"');
-    expect(formatWidgetLines(state)).toContain(" t1 * [form] One");
+    expect(formatReadThread(thread)).toContain("[2] Director: [form]");
+    expect(formatList(state)).toContain('last: Director · "[form]"');
+    expect(formatWidgetLines(state)).toEqual(["ViBoard · 1 thread · 0 plans · 1 waiting · /viboard to open"]);
   });
 
   test("a form answer deactivates the form", () => {
@@ -198,6 +210,53 @@ describe("events", () => {
     expect(body).toContain("update the form");
     expect(body).toContain("`viboard` `post`");
     expect(REVIEW_REQUEST).toContain("close it if you agree it can be closed");
+  });
+
+  test("cost events fold into their thread's sum and replay", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    open(state, "Two", "second", 11);
+    applyEvent(state, buildCostEvent("t1", "pane-spacer", 0.42, 20));
+    applyEvent(state, buildCostEvent("t1", "pane-spacer", 0.03, 21));
+    applyEvent(state, buildCostEvent("t2", "sonic", 1.5, 22));
+    // Spend outlives the card: a closed thread keeps what its workers already cost.
+    applyEvent(state, buildCloseEvent("t2", 30));
+    applyEvent(state, buildCostEvent("t2", "sonic", 0.25, 31));
+    expect(state.costs.get("t1")).toBeCloseTo(0.45, 10);
+    expect(state.costs.get("t2")).toBeCloseTo(1.75, 10);
+    expect(state.costs.get("t3")).toBeUndefined();
+
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 }),
+      entry({ v: 1, kind: "cost", id: "t1", runId: "pane-spacer", cost: 0.4, at: 20 }),
+      entry({ v: 1, kind: "cost", id: "t1", runId: "pane-spacer", cost: 0.05, at: 21 }),
+      entry({ v: 1, kind: "cost", id: "t9", runId: "ghost", cost: 0.1, at: 22 }),
+    ]);
+    expect(rebuilt.costs.get("t1")).toBeCloseTo(0.45, 10);
+    // A cost naming no known thread folds nothing into the board's cards.
+    expect(rebuilt.threads.has("t9")).toBe(false);
+  });
+
+  test("cost events validate their fields like the rest of the board", () => {
+    expect(parseEvent({ v: 1, kind: "cost", id: "t1", runId: "r", cost: 0.5, at: 1 })).toEqual({
+      v: 1,
+      kind: "cost",
+      id: "t1",
+      runId: "r",
+      cost: 0.5,
+      at: 1,
+    });
+    for (const bad of [
+      { runId: "", cost: 1 },
+      { runId: "x".repeat(MAX_RUN_ID + 1), cost: 1 },
+      { runId: 7, cost: 1 },
+      { runId: "r", cost: -1 },
+      { runId: "r", cost: Number.NaN },
+      { runId: "r", cost: Number.POSITIVE_INFINITY },
+      { runId: "r", cost: "1" },
+      { runId: "r", cost: 1, at: Number.NaN },
+    ])
+      expect(parseEvent({ v: 1, kind: "cost", id: "t1", at: 1, ...bad })).toBeUndefined();
   });
 
   test("replay of open, post, reply, close reconstructs state", () => {
@@ -261,6 +320,79 @@ describe("events", () => {
 });
 
 describe("ordering and formats", () => {
+  test("orderedThreads sorts by last activity, then id, and keeps empty threads last", () => {
+    const ask: Thread = {
+      id: "t1",
+      title: "Ask",
+      status: "open",
+      createdAt: 300,
+      messages: [{ author: "director", text: "first", at: 400 }],
+      kind: "ask",
+    };
+    const irc: Thread = {
+      id: "0-Explore",
+      title: "Explore #1",
+      status: "open",
+      createdAt: 500,
+      messages: [],
+      kind: "irc",
+      agentId: "0-Explore",
+    };
+    const plan: Thread = {
+      id: "t2",
+      title: "Plan",
+      status: "open",
+      createdAt: 100,
+      messages: [{ author: "director", text: "plan it", at: 200 }],
+      kind: "plan",
+    };
+    // Kind groups are fixed: plan before ask before IRC, whatever the inner sort.
+    expect(orderedThreads([irc, plan, ask], "created").map(thread => thread.id)).toEqual(["t2", "t1", "0-Explore"]);
+    expect(orderedThreads([irc, plan, ask], "activity").map(thread => thread.id)).toEqual(["t2", "t1", "0-Explore"]);
+    // Activity mode sorts each group newest first; an empty IRC thread's activity is its creation.
+    expect(orderedThreads([{ ...ask, messages: [{ author: "director", text: "x", at: 900 }] }, irc], "activity").map(thread => thread.id)).toEqual(["t1", "0-Explore"]);
+  });
+
+  test("created mode orders each kind group oldest first with an id tiebreak", () => {
+    const thread = (id: string, kind: Thread["kind"], createdAt: number, at = createdAt): Thread => ({
+      id,
+      title: id,
+      status: "open",
+      createdAt,
+      messages: [{ author: "operator", text: id, at }],
+      kind,
+      ...(kind === "irc" ? { agentId: id } : {}),
+    });
+    const oversight = thread("t4", "oversight", 400);
+    const plan = thread("t3", "plan", 300);
+    const askNew = thread("t2", "ask", 200);
+    const askOld = thread("t1", "ask", 100);
+    const irc = thread("0-Explore", "irc", 50);
+    expect(orderedThreads([askNew, irc, plan, askOld, oversight], "created").map(item => item.id)).toEqual([
+      "t4",
+      "t3",
+      "t1",
+      "t2",
+      "0-Explore",
+    ]);
+    // Same creation time falls back to the id.
+    const tie = thread("t6", "ask", 100, 900);
+    expect(orderedThreads([askOld, tie], "created").map(item => item.id)).toEqual(["t1", "t6"]);
+    // Activity mode would put the newer ask first inside its group.
+    expect(orderedThreads([askOld, askNew], "activity").map(item => item.id)).toEqual(["t2", "t1"]);
+  });
+
+  test("session entries never yield an IRC thread", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    applyEvent(state, buildPostEvent("t1", "more", undefined, 20));
+    // A hand-made IRC-shaped entry is rejected: ids are agent ids, not t<N>.
+    expect(parseEvent({ v: 1, kind: "open", id: "0-Explore", title: "x", text: "y", at: 30 })).toBeUndefined();
+    const rebuilt = rebuildBoard([entry({ v: 1, kind: "open", id: "0-Explore", title: "x", text: "y", at: 30 })]);
+    expect(rebuilt.threads.size).toBe(0);
+    expect([...state.threads.values()].every(thread => thread.kind !== "irc")).toBe(true);
+  });
+
   test("orderedOpenThreads sorts by last message time, then id", () => {
     const state = createBoard();
     open(state, "One", "first", 100);
@@ -278,10 +410,10 @@ describe("ordering and formats", () => {
     const fresh = state.threads.get("t1")!;
     expect(lastAuthor(fresh)).toBe("operator");
     expect(formatList(state)).toBe(
-      'Open viboard threads (2):\n- t1 "Fresh" · 1 message · last: operator · "Fresh"\n- t2 "One" · 1 message · last: director · "first"',
+      'Open ViBoard threads (2):\n- t2 "One" · 1 message · last: Director · "first"\n- t1 "Fresh" · 1 message · last: Operator · "Fresh"',
     );
-    expect(formatReadThread(fresh)).toBe('Thread t1 "Fresh" (open, 1 message):\n[1] operator: Fresh');
-    expect(formatWidgetLines(state)).toEqual(["viboard · 2 threads · /viboard to open", " t1   Fresh", " t2 * One"]);
+    expect(formatReadThread(fresh)).toBe('Thread t1 "Fresh" (open, 1 message):\n[1] Operator: Fresh');
+    expect(formatWidgetLines(state)).toEqual(["ViBoard · 2 threads · 0 plans · 0 waiting · /viboard to open"]);
     applyEvent(state, buildPostEvent("t2", "later", undefined, 60));
     expect(orderedOpenThreads(state).map(thread => thread.id)).toEqual(["t2", "t1"]);
   });
@@ -290,33 +422,37 @@ describe("ordering and formats", () => {
     expect(formatWidgetLines(createBoard())).toBeUndefined();
   });
 
-  test("widget marks director-last threads and truncates", () => {
+  test("widget counts threads, plans, and waiting without any titles or unread segment", () => {
     const state = createBoard();
-    for (let i = 1; i <= 6; i += 1) open(state, `Title ${i}`, "first", i * 10);
-    applyEvent(state, buildReplyEvent("t6", "answer", 1000));
-    const lines = formatWidgetLines(state)!;
-    expect(lines).toEqual([
-      "viboard · 6 threads · /viboard to open",
-      " t6   Title 6",
-      " t5 * Title 5",
-      " t4 * Title 4",
-      " t3 * Title 3",
-      " +2 more · /viboard",
-    ]);
+    open(state, "Ask one", "first", 10);
+    applyEvent(state, buildOpenEvent(state, "Plan one", "plan it", undefined, 20, { path: "local://plan-one-plan.md" }));
+    applyEvent(state, buildReplyEvent("t1", "answered", 30));
+    applyEvent(state, buildCreateEvent(state, "Fresh", 40));
+    // Plan one's formless director post counts nothing; only an open form is waiting.
+    expect(formatWidgetLines(state)).toEqual(["ViBoard · 3 threads · 1 plan · 0 waiting · /viboard to open"]);
+    for (const title of ["Ask one", "Plan one", "Fresh"]) {
+      expect(formatWidgetLines(state)!.join("\n")).not.toContain(title);
+    }
+    expect(formatWidgetLines(state)!.join("\n")).not.toContain("unread");
+    applyEvent(state, buildPostEvent("t1", "which one?", '<form><input name="a"></form>', 45));
+    // An open form is waiting.
+    expect(formatWidgetLines(state)).toEqual(["ViBoard · 3 threads · 1 plan · 1 waiting · /viboard to open"]);
+    applyEvent(state, buildOpenEvent(state, "Plan two", "plan it", undefined, 50, { path: "local://plan-two-plan.md" }));
+    expect(formatWidgetLines(state)).toEqual(["ViBoard · 4 threads · 2 plans · 1 waiting · /viboard to open"]);
   });
 
   test("widget handles one thread", () => {
     const state = createBoard();
     open(state, "Only", "first", 10);
-    expect(formatWidgetLines(state)).toEqual(["viboard · 1 thread · /viboard to open", " t1 * Only"]);
+    expect(formatWidgetLines(state)).toEqual(["ViBoard · 1 thread · 0 plans · 0 waiting · /viboard to open"]);
   });
 
   test("formatList handles empty and non-empty boards", () => {
-    expect(formatList(createBoard())).toBe("No open viboard threads.");
+    expect(formatList(createBoard())).toBe("No open ViBoard threads.");
     const state = createBoard();
     open(state, "One", "line one\nline two", 10);
     applyEvent(state, buildReplyEvent("t1", "answer", 20));
-    expect(formatList(state)).toBe('Open viboard threads (1):\n- t1 "One" · 2 messages · last: operator · "answer"');
+    expect(formatList(state)).toBe('Open ViBoard threads (1):\n- t1 "One" · 2 messages · last: Operator · "answer"');
     open(state, "Two", "x".repeat(200), 30);
     expect(formatList(state)).toContain("...");
   });
@@ -327,7 +463,7 @@ describe("ordering and formats", () => {
     applyEvent(state, buildReplyEvent("t1", "User answers:\n{}", 20, {}));
     const thread = state.threads.get("t1")!;
     expect(formatReadThread(thread)).toBe(
-      'Thread t1 "One" (open, 2 messages):\n[1] director: first [form]\n[2] operator: User answers:\n{}',
+      'Thread t1 "One" (open, 2 messages):\n[1] Director: first [form]\n[2] Operator: User answers:\n{}',
     );
     applyEvent(state, buildCloseEvent("t1", 30));
     expect(formatReadThread(thread)).toContain('(closed, 2 messages)');
@@ -337,7 +473,7 @@ describe("ordering and formats", () => {
     const state = createBoard();
     open(state, "Migration storage", "first", 10);
     expect(formatReplyMessage(state.threads.get("t1")!, "Redis for prod.")).toBe(
-      "[viboard thread t1] Migration storage\n\nRedis for prod.",
+      "[ViBoard thread t1] Migration storage\n\nRedis for prod.",
     );
   });
 
@@ -349,21 +485,21 @@ describe("ordering and formats", () => {
 
   test("result strings are exact", () => {
     expect(formatOpenResult("t1", 1)).toBe(
-      "Opened viboard thread t1 (1 thread open). Keep working; operator replies arrive as user messages. Do not poll; use post to continue this thread.",
+      "Opened ViBoard thread t1 (1 thread open). Keep working; operator replies arrive as user messages. Do not poll; use post to continue this thread.",
     );
     expect(formatOpenResult("t2", 2)).toContain("(2 threads open)");
     expect(formatPostResult("t1")).toBe(
-      "Posted to viboard thread t1. Keep working; operator replies arrive as user messages.",
+      "Posted to ViBoard thread t1. Keep working; operator replies arrive as user messages.",
     );
-    expect(formatCloseResult("t1")).toBe("Closed viboard thread t1.");
+    expect(formatCloseResult("t1")).toBe("Closed ViBoard thread t1.");
     const size = { width: 68, height: 26 };
     const hint =
       " Conversation size: 68 character columns × 26 visible rows (terminal cells). Avoid tables wider than 68 columns; prefer lists.";
     expect(formatOpenResult("t1", 1, size)).toBe(
-      `Opened viboard thread t1 (1 thread open). Keep working; operator replies arrive as user messages. Do not poll; use post to continue this thread.${hint}`,
+      `Opened ViBoard thread t1 (1 thread open). Keep working; operator replies arrive as user messages. Do not poll; use post to continue this thread.${hint}`,
     );
     expect(formatPostResult("t1", size)).toBe(
-      `Posted to viboard thread t1. Keep working; operator replies arrive as user messages.${hint}`,
+      `Posted to ViBoard thread t1. Keep working; operator replies arrive as user messages.${hint}`,
     );
   });
 });
@@ -373,19 +509,19 @@ describe("normalization", () => {
     expect(normalizeTitle("  a \n b  ")).toEqual({ ok: true, text: "a b" });
     expect(normalizeTitle("\x1b[31mred\x1b[0m")).toEqual({ ok: true, text: "red" });
     expect(normalizeTitle("\x00x\x7f")).toEqual({ ok: true, text: "x" });
-    expect(normalizeTitle("")).toEqual({ ok: false, error: "viboard: title is required (max 120 characters)." });
+    expect(normalizeTitle("")).toEqual({ ok: false, error: "ViBoard: title is required (max 120 characters)." });
     const long = normalizeTitle("x".repeat(MAX_TITLE + 1));
-    expect(long).toEqual({ ok: false, error: "viboard: title is too long (121 > 120 characters)." });
+    expect(long).toEqual({ ok: false, error: "ViBoard: title is too long (121 > 120 characters)." });
   });
 
   test("normalizeMessage preserves newlines and tabs, strips escapes", () => {
     expect(normalizeMessage("  a\n\nb\tc  ")).toEqual({ ok: true, text: "a\n\nb\tc" });
     expect(normalizeMessage("\x1b[31mred\x1b[0m")).toEqual({ ok: true, text: "red" });
     expect(normalizeMessage("\x00a\x01b\x7f")).toEqual({ ok: true, text: "ab" });
-    expect(normalizeMessage("")).toEqual({ ok: false, error: "viboard: message is required (max 20000 characters)." });
+    expect(normalizeMessage("")).toEqual({ ok: false, error: "ViBoard: message is required (max 20000 characters)." });
     expect(normalizeMessage("x".repeat(MAX_MESSAGE + 1))).toEqual({
       ok: false,
-      error: "viboard: message is too long (20001 > 20000 characters).",
+      error: "ViBoard: message is too long (20001 > 20000 characters).",
     });
   });
 
@@ -394,12 +530,12 @@ describe("normalization", () => {
     expect(normalizeHtml("<form><input name=a></form>")).toEqual({ ok: true, html: "<form><input name=a></form>" });
     expect(normalizeHtml("x".repeat(MAX_HTML + 1))).toEqual({
       ok: false,
-      error: "viboard: form is too long (20001 > 20000 characters).",
+      error: "ViBoard: form is too long (20001 > 20000 characters).",
     });
-    expect(normalizeHtml("<div>x</div>")).toEqual({ ok: false, error: "viboard: form must contain one <form>." });
+    expect(normalizeHtml("<div>x</div>")).toEqual({ ok: false, error: "ViBoard: form must contain one <form>." });
     expect(normalizeHtml("<form><input></form>")).toEqual({
       ok: false,
-      error: "viboard: the form needs at least one control with a name.",
+      error: "ViBoard: the form needs at least one control with a name.",
     });
   });
 
@@ -454,5 +590,332 @@ describe("drafts", () => {
       "junk",
     ]);
     expect([...drafts.entries()]).toEqual([["t1", "second"]]);
+  });
+});
+
+describe("oversight thread", () => {
+  function oversight(state: BoardState, at = 10): void {
+    applyEvent(state, buildCreateEvent(state, "Oversight", at, undefined, true));
+  }
+
+  test("create round-trips the flag and rebuilds the kind", () => {
+    const state = createBoard();
+    const event = buildCreateEvent(state, "Oversight", 5, undefined, true);
+    expect(event).toEqual({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 5, oversight: true });
+    expect(parseEvent(event)).toEqual(event);
+    oversight(state);
+    expect(state.threads.get("t1")!.kind).toBe("oversight");
+    const rebuilt = rebuildBoard([entry(event)]);
+    expect(rebuilt.threads.get("t1")!.kind).toBe("oversight");
+    // Only exactly `true` is accepted; anything else rejects the whole event.
+    for (const bad of [false, 1, "true", null, {}]) {
+      expect(parseEvent({ ...event, oversight: bad })).toBeUndefined();
+    }
+    // The flag alone marks oversight at apply time; a title only promotes after a full replay.
+    const plain = createBoard();
+    applyEvent(plain, { v: 1, kind: "create", id: "t1", title: "Oversight", at: 5 });
+    expect(plain.threads.get("t1")!.kind).toBe("ask");
+    // A second flagged create is refused, so a forged transcript cannot add another permanent thread.
+    expect(applyEvent(state, { v: 1, kind: "create", id: "t2", title: "Other", at: 6, oversight: true })).toBe(false);
+  });
+
+  test("replay promotes the newest still-open Oversight and keeps the closed one closed", () => {
+    // The t1 create/close then later t6 create sequence that broke the live session.
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10 }),
+      entry({ v: 1, kind: "close", id: "t1", at: 20 }),
+      entry({ v: 1, kind: "create", id: "t6", title: "Oversight", at: 30 }),
+      entry({ v: 1, kind: "post", id: "t6", text: "status", at: 31 }),
+    ]);
+    expect(rebuilt.threads.get("t1")!.status).toBe("closed");
+    expect(rebuilt.threads.get("t1")!.kind).toBe("ask");
+    expect(rebuilt.threads.get("t6")!.kind).toBe("oversight");
+    expect(rebuilt.threads.get("t6")!.messages).toHaveLength(2);
+    expect(orderedOpenThreads(rebuilt).map(thread => thread.id)).toEqual(["t6"]);
+  });
+
+  test("two open historical Oversight threads promote only the newest", () => {
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10 }),
+      entry({ v: 1, kind: "create", id: "t2", title: "Oversight", at: 20 }),
+    ]);
+    expect(rebuilt.threads.get("t1")!.kind).toBe("ask");
+    expect(rebuilt.threads.get("t2")!.kind).toBe("oversight");
+  });
+
+  test("an explicitly flagged oversight wins and an Oversight-titled plan is never promoted", () => {
+    const planPath = "local://oversight-plan.md";
+    const flagged = rebuildBoard([
+      entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10 }),
+      entry({ v: 1, kind: "create", id: "t2", title: "Other", at: 20, oversight: true }),
+    ]);
+    expect(flagged.threads.get("t1")!.kind).toBe("ask");
+    expect(flagged.threads.get("t2")!.kind).toBe("oversight");
+    const planned = rebuildBoard([
+      entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10, plan: { path: planPath } }),
+    ]);
+    expect(planned.threads.get("t1")!.kind).toBe("plan");
+  });
+
+  test("titles that only resemble Oversight stay ask", () => {
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "create", id: "t1", title: "oversight", at: 10 }),
+      entry({ v: 1, kind: "create", id: "t2", title: "Oversight thread", at: 20 }),
+    ]);
+    expect(rebuilt.threads.get("t1")!.kind).toBe("ask");
+    expect(rebuilt.threads.get("t2")!.kind).toBe("ask");
+  });
+
+  test("replay retitles a legacy pinned Oversight thread to General", () => {
+    const promoted = rebuildBoard([entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10 })]);
+    expect(promoted.threads.get("t1")!.kind).toBe("oversight");
+    expect(promoted.threads.get("t1")!.status).toBe("open");
+    expect(promoted.threads.get("t1")!.title).toBe("General");
+    // Only the title moves; the seeded first message keeps its old text.
+    expect(promoted.threads.get("t1")!.messages[0]!.text).toBe("Oversight");
+    const flagged = rebuildBoard([
+      entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10, oversight: true }),
+    ]);
+    expect(flagged.threads.get("t1")!.title).toBe("General");
+  });
+
+  test("replay leaves an already-General oversight thread titled General", () => {
+    const events = [
+      entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10 }),
+      entry({ v: 1, kind: "post", id: "t1", text: "status", at: 20 }),
+    ];
+    const once = rebuildBoard(events);
+    const twice = rebuildBoard(events);
+    expect(once.threads.get("t1")!.title).toBe("General");
+    expect(twice.threads.get("t1")!.title).toBe("General");
+    const already = rebuildBoard([
+      entry({ v: 1, kind: "create", id: "t1", title: "General", at: 10, oversight: true }),
+    ]);
+    expect(already.threads.get("t1")!.kind).toBe("oversight");
+    expect(already.threads.get("t1")!.title).toBe("General");
+  });
+
+  test("an Oversight-titled ask thread that is not pinned keeps its title", () => {
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10 }),
+      entry({ v: 1, kind: "close", id: "t1", at: 20 }),
+      entry({ v: 1, kind: "create", id: "t2", title: "Other", at: 30, oversight: true }),
+    ]);
+    expect(rebuilt.threads.get("t1")!.kind).toBe("ask");
+    expect(rebuilt.threads.get("t1")!.title).toBe("Oversight");
+    // The older still-open one loses promotion to the newer one and keeps its title as well.
+    const twoOpen = rebuildBoard([
+      entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10 }),
+      entry({ v: 1, kind: "create", id: "t2", title: "Oversight", at: 20 }),
+    ]);
+    expect(twoOpen.threads.get("t1")!.title).toBe("Oversight");
+    expect(twoOpen.threads.get("t2")!.title).toBe("General");
+  });
+
+  test("a close event is refused and the thread stays open", () => {
+    const state = createBoard();
+    oversight(state);
+    const thread = state.threads.get("t1")!;
+    expect(applyEvent(state, buildCloseEvent("t1", 20))).toBe(false);
+    expect(thread.status).toBe("open");
+    // A replayed transcript carrying a forged close still rebuilds it open.
+    const fresh = createBoard();
+    const rebuilt = rebuildBoard([
+      entry(buildCreateEvent(fresh, "Oversight", 5, undefined, true)),
+      entry({ v: 1, kind: "close", id: "t1", at: 6 }),
+    ]);
+    expect(rebuilt.threads.get("t1")!.status).toBe("open");
+  });
+
+  test("ordering pins it above newer threads and formats tag it", () => {
+    const state = createBoard();
+    oversight(state, 10);
+    open(state, "One", "first", 100);
+    expect(orderedOpenThreads(state).map(thread => thread.id)).toEqual(["t1", "t2"]);
+    // A newer activity never outranks the pin.
+    applyEvent(state, buildPostEvent("t2", "later", undefined, 200));
+    expect(orderedOpenThreads(state).map(thread => thread.id)).toEqual(["t1", "t2"]);
+    expect(formatList(state)).toBe(
+      'Open ViBoard threads (2):\n- t1 [oversight] "Oversight" · 1 message · last: Operator · "Oversight"\n- t2 "One" · 2 messages · last: Director · "later"',
+    );
+    expect(formatReadThread(state.threads.get("t1")!)).toBe(
+      'Thread t1 "Oversight" (open, oversight, 1 message):\n[1] Operator: Oversight',
+    );
+    expect(formatWidgetLines(state)).toEqual(["ViBoard · 2 threads · 0 plans · 0 waiting · /viboard to open"]);
+  });
+});
+
+describe("plan threads", () => {
+  const planPath = "local://auth-refresh-plan.md";
+
+  test("plan open sets kind, path, and drafting stage", () => {
+    const state = createBoard();
+    const event = buildOpenEvent(state, "Auth refresh", "plan it", undefined, 10, { path: planPath });
+    expect(event.plan).toEqual({ path: planPath });
+    expect(applyEvent(state, event)).toBe(true);
+    const thread = state.threads.get("t1")!;
+    expect(thread.kind).toBe("plan");
+    expect(thread.planPath).toBe(planPath);
+    expect(thread.planStage).toBe("drafting");
+  });
+
+  test("legacy create and open replay as ask threads", () => {
+    const state = createBoard();
+    applyEvent(state, buildCreateEvent(state, "Fresh", 5));
+    open(state, "One", "first", 10);
+    expect(state.threads.get("t1")!.kind).toBe("ask");
+    expect(state.threads.get("t2")!.kind).toBe("ask");
+    expect(state.threads.get("t2")!.planPath).toBeUndefined();
+  });
+
+  test("propose moves the thread to review with a plan choice form", () => {
+    const state = createBoard();
+    applyEvent(state, buildOpenEvent(state, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
+    const propose = buildProposeEvent("t1", planPath, "Plan: body", `<form><input name="a"></form>`, 20);
+    expect(applyEvent(state, propose)).toBe(true);
+    const thread = state.threads.get("t1")!;
+    expect(thread.planStage).toBe("review");
+    expect(thread.messages).toHaveLength(2);
+    expect(thread.messages[1]!.choice).toBe("plan");
+    expect(activeFormMessage(thread)).toBe(thread.messages[1]!);
+  });
+
+  test("decision replies set the plan stage", () => {
+    const make = () => {
+      const state = createBoard();
+      applyEvent(state, buildOpenEvent(state, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
+      applyEvent(state, buildProposeEvent("t1", planPath, "Plan: body", `<form><input name="a"></form>`, 20));
+      return state;
+    };
+    const approved = make();
+    applyEvent(approved, buildReplyEvent("t1", "answer", 30, { decision: "execute" }));
+    expect(approved.threads.get("t1")!.planStage).toBe("approved");
+
+    const refined = make();
+    applyEvent(refined, buildReplyEvent("t1", "answer", 30, { decision: "refine" }));
+    expect(refined.threads.get("t1")!.planStage).toBe("drafting");
+
+    const unknown = make();
+    applyEvent(unknown, buildReplyEvent("t1", "answer", 30, { decision: "whatever" }));
+    expect(unknown.threads.get("t1")!.planStage).toBe("review");
+  });
+
+  test("a close before the decision is refused and after approval it applies", () => {
+    const state = createBoard();
+    applyEvent(state, buildOpenEvent(state, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
+    expect(applyEvent(state, buildCloseEvent("t1", 20))).toBe(false);
+    expect(state.threads.get("t1")!.status).toBe("open");
+    applyEvent(state, buildProposeEvent("t1", planPath, "Plan: body", `<form><input name="a"></form>`, 30));
+    expect(applyEvent(state, buildCloseEvent("t1", 40))).toBe(false);
+    expect(state.threads.get("t1")!.status).toBe("open");
+    applyEvent(state, buildReplyEvent("t1", "answer", 50, { decision: "save" }));
+    expect(applyEvent(state, buildCloseEvent("t1", 60))).toBe(true);
+    expect(state.threads.get("t1")!.status).toBe("closed");
+    // A replayed close without the decision cannot drop the thread either.
+    const replayed = rebuildBoard([
+      entry({ v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: planPath } }),
+      entry({ v: 1, kind: "close", id: "t1", at: 20 }),
+    ]);
+    expect(replayed.threads.get("t1")!.status).toBe("open");
+  });
+
+  test("a refine decision then a second propose makes only the new form active", () => {
+    const state = createBoard();
+    applyEvent(state, buildOpenEvent(state, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
+    const thread = state.threads.get("t1")!;
+    const stages = [thread.planStage];
+
+    const first = buildProposeEvent("t1", planPath, "Plan: first", `<form><input name="a"></form>`, 20);
+    applyEvent(state, first);
+    stages.push(thread.planStage);
+    const firstForm = activeFormMessage(thread);
+    expect([firstForm?.at, messageText(firstForm!)]).toEqual([20, "Plan: first"]);
+
+    applyEvent(state, buildReplyEvent("t1", "answer", 30, { decision: "refine" }));
+    stages.push(thread.planStage);
+    expect(activeFormMessage(thread)).toBeUndefined();
+
+    const second = buildProposeEvent("t1", planPath, "Plan: second", `<form><input name="b"></form>`, 40);
+    applyEvent(state, second);
+    stages.push(thread.planStage);
+
+    expect(stages).toEqual(["drafting", "review", "drafting", "review"]);
+    const active = activeFormMessage(thread);
+    expect(active).toBe(thread.messages.at(-1)!);
+    expect(active).not.toBe(firstForm);
+    expect(active?.choice).toBe("plan");
+    expect([active?.at, messageText(active!)]).toEqual([40, "Plan: second"]);
+    expect(latestFormMessage(thread)).toBe(active);
+  });
+
+  test("propose on an ask thread is ignored", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    expect(applyEvent(state, buildProposeEvent("t1", planPath, "Plan", `<form><input name="a"></form>`, 20))).toBe(false);
+    expect(state.threads.get("t1")!.planStage).toBeUndefined();
+  });
+
+  test("parseEvent accepts a valid propose and rejects malformed ones", () => {
+    const valid: BoardEvent = {
+      v: 1,
+      kind: "propose",
+      id: "t1",
+      path: planPath,
+      text: "Plan",
+      html: `<form><input name="a"></form>`,
+      at: 5,
+    };
+    expect(parseEvent(valid)).toEqual(valid);
+    const bad = [
+      { ...valid, path: "local://auth.md" },
+      { ...valid, path: `local://${"x".repeat(MAX_SLUG + 1)}-plan.md` },
+      { ...valid, text: "" },
+      { ...valid, text: "x".repeat(MAX_MESSAGE + 1) },
+      { ...valid, html: "" },
+      { ...valid, html: "<div>no form</div>" },
+      { ...valid, html: "x".repeat(MAX_HTML + 1) },
+    ];
+    expect(PLAN_URL.test(planPath)).toBe(true);
+    for (const value of bad) expect(parseEvent(value)).toBeUndefined();
+  });
+
+  test("parseEvent rejects plan metadata off the plan URL", () => {
+    const base: OpenEvent = { v: 1, kind: "open", id: "t1", title: "x", text: "y", at: 1 };
+    expect(parseEvent({ ...base, plan: { path: "local://x.md" } })).toBeUndefined();
+    expect(parseEvent({ ...base, plan: { path: 7 } })).toBeUndefined();
+    expect(parseEvent({ ...base, plan: { path: planPath } })).toEqual({ ...base, plan: { path: planPath } });
+    expect(parseEvent({ v: 1, kind: "create", id: "t1", title: "x", at: 1, plan: { path: planPath } })).toEqual({
+      v: 1,
+      kind: "create",
+      id: "t1",
+      title: "x",
+      at: 1,
+      plan: { path: planPath },
+    });
+  });
+
+  test("plan threads are listed and read with their plan tag", () => {
+    const state = createBoard();
+    applyEvent(state, buildOpenEvent(state, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
+    expect(formatList(state)).toBe(
+      `Open ViBoard threads (1):\n- t1 [plan drafting] "Auth refresh" · 1 message · last: Director · "plan it"`,
+    );
+    expect(formatReadThread(state.threads.get("t1")!)).toBe(
+      `Thread t1 "Auth refresh" (open, plan ${planPath} · drafting, 1 message):\n[1] Director: plan it`,
+    );
+  });
+
+  test("plan result strings name the worker briefing and the decision wait", () => {
+    expect(formatPlanOpenResult("t1", planPath, 1)).toBe(
+      `Opened ViBoard plan thread t1 (1 thread). Plan file: ${planPath}. The worker drafting the plan is read-only and answers only about the plan; other work continues normally. Once the scope and the operator's preferences are known, brief a \`good\` vibe worker to draft the plan, verify its critical claims, and call viboard propose with its markdown in text so ViBoard writes the file and posts the review. The thread cannot be closed until the operator approves the plan.`,
+    );
+    expect(formatProposeResult("t1", planPath)).toBe(
+      `Plan t1 is in review on the board (${planPath}), written from the text you proposed. Wait for the operator's decision; do not implement or close the thread until it arrives.`,
+    );
+  });
+
+  test("isPlanDecision accepts exactly the four decisions", () => {
+    for (const decision of ["execute", "compact", "refine", "save"]) expect(isPlanDecision(decision)).toBe(true);
+    for (const value of ["", "keep", null, 3, undefined]) expect(isPlanDecision(value)).toBe(false);
   });
 });

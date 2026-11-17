@@ -4,6 +4,8 @@ import {
   MAX_STREAM_BLOCK_CHARS,
   MAX_STREAM_CHARS,
   StreamFeed,
+  resultText,
+  toolSummary,
 } from "../src/stream";
 
 describe("stream feed", () => {
@@ -51,6 +53,72 @@ describe("stream feed", () => {
     feed.delta("text", "partial");
     feed.finishBlock("text", "complete answer");
     expect(feed.snapshot().blocks[0]!.text).toBe("complete answer");
+  });
+
+  test("tool pushes one finished block and counts toward the tail", () => {
+    const feed = new StreamFeed();
+    feed.begin(1);
+    feed.startBlock("text");
+    feed.delta("text", "answer");
+    expect(feed.tool("read", "src/state.ts", 5)).toBe(2);
+    expect(feed.tool("bash", "", 6)).toBe(3);
+    expect(feed.tool("", "", 7)).toBeUndefined();
+    const snapshot = feed.snapshot();
+    expect(snapshot.blocks.map(block => [block.kind, block.text])).toEqual([
+      ["text", "answer"],
+      ["tool", "read src/state.ts"],
+      ["tool", "bash"],
+    ]);
+    expect(snapshot.blocks.at(-1)!.id).toBe(3);
+    // Snapshot copies: mutating a returned block changes nothing.
+    snapshot.blocks[1]!.text = "mutated";
+    expect(feed.snapshot().blocks[1]!.text).toBe("read src/state.ts");
+  });
+
+  test("toolResult appends output to its row within the 60-char cap", () => {
+    const feed = new StreamFeed();
+    feed.begin(1);
+    const call = feed.tool("read", "src/state.ts", 5)!;
+    expect(feed.toolResult(call, "3 lines", false)).toBe(true);
+    expect(feed.snapshot().blocks).toEqual([{ id: call, kind: "tool", text: "read src/state.ts · 3 lines" }]);
+    expect(feed.toolResult(call, "exit 1", true)).toBe(true);
+    expect(feed.snapshot().blocks[0]!.text).toBe("read src/state.ts · 3 lines · ✗ exit 1");
+
+    const long = new StreamFeed();
+    long.begin(1);
+    const longCall = long.tool("read", "src/state.ts", 5)!;
+    long.toolResult(longCall, "z".repeat(80), false);
+    const text = long.snapshot().blocks[0]!.text;
+    expect(text).toHaveLength(60);
+    expect(text.endsWith("…")).toBe(true);
+    expect(long.snapshot().updatedAt).toBeGreaterThan(5);
+  });
+
+  test("toolResult ignores an unknown block or an empty summary", () => {
+    const feed = new StreamFeed();
+    feed.begin(1);
+    const call = feed.tool("read", "src/state.ts", 5)!;
+    expect(feed.toolResult(call + 99, "3 lines", false)).toBe(false);
+    expect(feed.toolResult(call, "", false)).toBe(false);
+    expect(feed.snapshot().blocks[0]!.text).toBe("read src/state.ts");
+  });
+
+  test("tool blocks trim with the same block and char budgets", () => {
+    const feed = new StreamFeed();
+    feed.begin(1);
+    for (let index = 0; index < MAX_STREAM_BLOCKS + 2; index++) feed.tool("read", `file-${index}`);
+    const blocks = feed.snapshot().blocks;
+    expect(blocks).toHaveLength(MAX_STREAM_BLOCKS);
+    expect(blocks[0]!.text).toBe("read file-2");
+    expect(blocks.at(-1)!.text).toBe(`read file-${MAX_STREAM_BLOCKS + 1}`);
+
+    const chars = new StreamFeed();
+    chars.begin(1);
+    for (let index = 0; index < 8; index++) chars.tool("bash", "z".repeat(4000));
+    expect(chars.snapshot().blocks.length).toBeLessThan(8);
+    expect(chars.snapshot().blocks.reduce((sum, block) => sum + block.text.length, 0)).toBeLessThanOrEqual(
+      MAX_STREAM_CHARS,
+    );
   });
 
   test("finishBlock with empty text and no trailing block is a no-op", () => {
@@ -128,6 +196,25 @@ describe("stream feed", () => {
     expect(feed.snapshot(10).turn).toBeUndefined();
   });
 
+  test("turnBegin keeps the earlier turns and only resets the turn summary", () => {
+    const feed = new StreamFeed(text => text.length);
+    feed.begin(1);
+    feed.startBlock("text");
+    feed.delta("text", "first answer", 2_000);
+    feed.setTurnSummary("1.0s · 30 tok this turn");
+    feed.end(3);
+    feed.turnBegin(4);
+    const snapshot = feed.snapshot();
+    expect(snapshot.blocks.map(block => block.text)).toEqual(["first answer"]);
+    expect(snapshot.turn).toBeUndefined();
+    expect(snapshot.active).toBe(true);
+    expect(snapshot.updatedAt).toBe(4);
+    // A new assistant message opens its own block instead of merging into the old one.
+    feed.startBlock("text");
+    feed.delta("text", "second answer");
+    expect(feed.snapshot().blocks.map(block => block.text)).toEqual(["first answer", "second answer"]);
+  });
+
   test("end stops the feed without clearing blocks", () => {
     const feed = new StreamFeed();
     feed.begin(5);
@@ -137,5 +224,28 @@ describe("stream feed", () => {
     expect(snapshot.active).toBe(false);
     expect(snapshot.updatedAt).toBe(9);
     expect(snapshot.blocks).toHaveLength(1);
+  });
+
+  test("resultText reads the first text part of either payload shape", () => {
+    expect(resultText("plain")).toBe("plain");
+    expect(resultText({ content: [{ type: "image", data: "x" }, { type: "text", text: "found it" }] })).toBe(
+      "found it",
+    );
+    expect(resultText({ content: "not an array" })).toBe("");
+    expect(resultText({ content: [{ type: "text", text: 7 }] })).toBe("");
+    expect(resultText(null)).toBe("");
+    expect(resultText(42)).toBe("");
+  });
+
+  test("toolSummary counts lines or characters and keeps an error's first line", () => {
+    expect(toolSummary({ content: [{ type: "text", text: "one\ntwo\nthree\n" }] }, false)).toBe("3 lines");
+    expect(toolSummary({ content: [{ type: "text", text: "just one line" }] }, false)).toBe("13 chars");
+    expect(toolSummary({ content: [{ type: "text", text: "only\n" }] }, false)).toBe("1 line");
+    expect(toolSummary({ content: [{ type: "text", text: "   \n\n" }] }, false)).toBe("");
+    // An error keeps its first line, capped at 40 characters.
+    expect(toolSummary({ content: [{ type: "text", text: "exit 1\nstack" }] }, true)).toBe("exit 1");
+    const long = "x".repeat(80);
+    expect(toolSummary({ content: [{ type: "text", text: `${long}\nmore` }] }, true)).toBe(`${"x".repeat(39)}…`);
+    expect(toolSummary(undefined, true)).toBe("");
   });
 });

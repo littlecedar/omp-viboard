@@ -1,0 +1,609 @@
+import { describe, expect, test } from "bun:test";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import { IrcThreads, MAX_IRC_CHARS, MAX_IRC_MESSAGES, type IrcSession } from "../src/irc";
+import { allocateThreadId, buildOpenEvent, createBoard } from "../src/state";
+
+function fakeSession(): { session: IrcSession; send: (event: unknown) => void; listeners: () => number } {
+  const entries = new Set<(event: AgentSessionEvent) => void>();
+  return {
+    session: {
+      subscribe: listener => {
+        entries.add(listener);
+        return () => entries.delete(listener);
+      },
+    },
+    send: event => {
+      for (const listener of [...entries]) listener(event as AgentSessionEvent);
+    },
+    listeners: () => entries.size,
+  };
+}
+
+function assistant(text: string): unknown {
+  return { type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } };
+}
+
+function main(text: string): unknown {
+  return { type: "message_end", message: { role: "user", content: [{ type: "text", text }] } };
+}
+
+/** The worker's yield: session's `agent_end` settle frame tagged as a finished turn. */
+function yielded(isYielded = true): unknown {
+  return { type: "agent_end", yielded: isYielded };
+}
+
+/** One assistant stream delta as the session reports it. */
+function update(assistantMessageEvent: Record<string, unknown>): unknown {
+  return { type: "message_update", assistantMessageEvent };
+}
+
+describe("irc threads", () => {
+  test("start opens one thread per run and ignores a second start", () => {
+    const irc = new IrcThreads();
+    expect(irc.start({ id: "0-Explore", agent: "Explore" }, null)).toBe(true);
+    expect(irc.start({ id: "0-Explore", agent: "Explore" }, null)).toBe(false);
+    const threads = irc.threads();
+    expect(threads).toHaveLength(1);
+    expect(threads[0]).toMatchObject({
+      id: "0-Explore",
+      title: "starting…",
+      status: "open",
+      kind: "irc",
+      agentId: "0-Explore",
+      agentName: "Explore",
+    });
+    expect(threads[0]!.messages).toEqual([]);
+  });
+
+  test("a mirror takes the next board id and the next created thread skips it", () => {
+    const board = createBoard();
+    const irc = new IrcThreads({ nextId: () => allocateThreadId(board) });
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    expect(irc.threads()[0]!.id).toBe("t1");
+    expect(irc.threads()[0]!.agentId).toBe("0-Explore");
+    expect(buildOpenEvent(board, "After mirror", "body", undefined, 1).id).toBe("t2");
+  });
+
+  test("steering and streams resolve the allocated thread id back to the run", () => {
+    const board = createBoard();
+    const irc = new IrcThreads({ nextId: () => allocateThreadId(board) });
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    const id = irc.threads()[0]!.id;
+    expect(irc.has(id)).toBe(true);
+    expect(irc.runId(id)).toBe("0-Explore");
+    expect(irc.stream(id)).toBeDefined();
+    expect(irc.steer(id, "tighten the search")).toBe(true);
+    expect(irc.threads()[0]!.messages.at(-1)!.text).toBe("tighten the search");
+    irc.event("0-Explore", assistant("hello"));
+    expect(irc.threads()[0]!.messages.at(-1)!.text).toBe("hello");
+    expect(irc.finish("0-Explore")).toBe(true);
+    expect(irc.has(id)).toBe(false);
+  });
+
+  test("a mirrored card change asks the board to repaint; a quiet event does not", () => {
+    let changed = 0;
+    const fake = fakeSession();
+    const irc = new IrcThreads({
+      changed: () => {
+        changed += 1;
+      },
+    });
+    expect(irc.start({ id: "0-Explore", agent: "Explore" }, fake.session)).toBe(true);
+    // The assistant's finished message is where its usage lands, so the card's spend can move.
+    fake.send(assistant("hello"));
+    expect(changed).toBe(1);
+    // Stream deltas repaint the mirror's own feed, never the board.
+    fake.send(update({ type: "text_delta", delta: "x" }));
+    expect(changed).toBe(1);
+    fake.send(main("from the director"));
+    expect(changed).toBe(2);
+    // A settled run appends nothing, so it asks for no repaint of its own.
+    fake.send(yielded());
+    expect(changed).toBe(2);
+  });
+
+  test("a model namer replaces the interim briefing line exactly once per run", async () => {
+    let asked = 0;
+    let changed = 0;
+    let seenBriefing = "";
+    const irc = new IrcThreads({
+      name: async (thread, briefing) => {
+        asked += 1;
+        seenBriefing = briefing;
+        expect(thread.title).toBe("Audit the auth flow");
+        return "Auth audit";
+      },
+      changed: () => {
+        changed += 1;
+      },
+    });
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    irc.event("0-Explore", main("Audit the auth flow"));
+    expect(irc.threads()[0]!.title).toBe("Audit the auth flow");
+    for (let turn = 0; turn < 4; turn += 1) await Promise.resolve();
+    expect(irc.threads()[0]!.title).toBe("Auth audit");
+    expect(changed).toBe(1);
+    expect(seenBriefing).toBe("Audit the auth flow");
+    irc.event("0-Explore", main("A second briefing"));
+    for (let turn = 0; turn < 4; turn += 1) await Promise.resolve();
+    expect(asked).toBe(1);
+    expect(irc.threads()[0]!.title).toBe("Auth audit");
+  });
+
+  test("a failed namer leaves the interim title and never retries", async () => {
+    let asked = 0;
+    const irc = new IrcThreads({
+      name: async () => {
+        asked += 1;
+        throw new Error("side turn failed");
+      },
+    });
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    irc.event("0-Explore", main("Audit the auth flow"));
+    for (let turn = 0; turn < 4; turn += 1) await Promise.resolve();
+    expect(irc.threads()[0]!.title).toBe("Audit the auth flow");
+    irc.event("0-Explore", main("Second briefing"));
+    for (let turn = 0; turn < 4; turn += 1) await Promise.resolve();
+    expect(asked).toBe(1);
+  });
+
+  test("a later start keeps the thread and follows the new session", () => {
+    const irc = new IrcThreads();
+    const first = fakeSession();
+    const second = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, first.session);
+    first.send(main("Audit the auth flow"));
+    expect(irc.start({ id: "0-Explore", agent: "Explore" }, second.session)).toBe(true);
+    expect(first.listeners()).toBe(0);
+    expect(second.listeners()).toBe(1);
+    expect(irc.threads()[0]!.messages).toHaveLength(1);
+    second.send(assistant("Still here."));
+    expect(irc.threads()[0]!.messages.at(-1)!.text).toBe("Still here.");
+    // The same session again changes nothing.
+    expect(irc.start({ id: "0-Explore", agent: "Explore" }, second.session)).toBe(false);
+  });
+
+  test("a start without a session then one with a session subscribes", () => {
+    const irc = new IrcThreads();
+    expect(irc.start({ id: "0-Explore", agent: "Explore" }, null)).toBe(true);
+    const bus = fakeSession();
+    expect(irc.start({ id: "0-Explore", agent: "Explore" }, bus.session)).toBe(true);
+    expect(bus.listeners()).toBe(1);
+    bus.send(assistant("hello"));
+    expect(irc.threads()[0]!.messages.map(message => message.text)).toEqual(["hello"]);
+  });
+
+  test("finish forgets the session, so a restart subscribes again", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, bus.session);
+    expect(irc.finish("0-Explore")).toBe(true);
+    expect(bus.listeners()).toBe(0);
+    expect(irc.start({ id: "0-Explore", agent: "Explore" }, bus.session)).toBe(true);
+    expect(bus.listeners()).toBe(1);
+  });
+
+  test("steer appends an Operator row, trims the caps, and refuses an unknown run", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    expect(irc.has("0-Explore")).toBe(true);
+    expect(irc.steer("0-Explore", "tighten the search")).toBe(true);
+    const rows = irc.threads()[0]!.messages;
+    expect(rows.at(-1)).toMatchObject({ author: "operator", text: "tighten the search", label: "Operator" });
+    // An unknown run cannot be steered.
+    expect(irc.has("nope")).toBe(false);
+    expect(irc.steer("nope", "hello")).toBe(false);
+    // The existing caps still apply to steer rows.
+    for (let index = 0; index < MAX_IRC_MESSAGES + 5; index += 1) irc.steer("0-Explore", `note ${index}`);
+    expect(irc.threads()[0]!.messages).toHaveLength(MAX_IRC_MESSAGES);
+  });
+
+  test("finish drops the thread and unknown ids are inert", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    expect(irc.threads()[0]!.title).toBe("starting…");
+    expect(irc.finish("nope")).toBe(false);
+    expect(irc.event("nope", assistant("hello"))).toBe(false);
+    expect(irc.finish("0-Explore")).toBe(true);
+    expect(irc.finish("0-Explore")).toBe(false);
+    expect(irc.threads()).toEqual([]);
+  });
+
+  test("mirrors both directions with labels, and a Director message retitles the thread", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, bus.session);
+    bus.send(main("Audit the auth flow\nfor leaked tokens"));
+    bus.send(assistant("Read src/auth.ts first."));
+    const thread = irc.threads()[0]!;
+    expect(thread.title).toBe("Audit the auth flow for leaked tokens");
+    expect(thread.messages.map(message => [message.label, message.text])).toEqual([
+      ["Director", "Audit the auth flow\nfor leaked tokens"],
+      ["Explore", "Read src/auth.ts first."],
+    ]);
+    // Every mirrored row is an operator message, so no form can ever activate on it.
+    expect(thread.messages.every(message => message.author === "operator")).toBe(true);
+  });
+
+  test("a custom-role message counts as Director and later Director messages keep the title", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    irc.event("0-Explore", { type: "message_end", message: { role: "custom", content: "go" } });
+    irc.event("0-Explore", main("second briefing"));
+    const thread = irc.threads()[0]!;
+    expect(thread.title).toBe("go");
+    expect(thread.messages.map(message => message.label)).toEqual(["Director", "Director"]);
+  });
+
+  test("a mirror titles itself with the agent name first, before and after the first Director message", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "1-fixer", agent: "fixer" }, bus.session);
+    expect(irc.threads()[0]!.title).toBe("starting…");
+    bus.send(main("Auditing the parser"));
+    expect(irc.threads()[0]!.title).toBe("Auditing the parser");
+    // The 120-character cap trims the subject, never the name.
+    const long = new IrcThreads();
+    const name = "a".repeat(40);
+    long.start({ id: "2-long", agent: name }, null);
+    long.event("2-long", main("y".repeat(300)));
+    const title = long.threads()[0]!.title;
+    expect(title).toBe("y".repeat(120));
+    expect(long.threads()[0]!.agentName).toBe(name);
+  });
+
+  test("a named run keeps its worker name and titles only the thread name", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "pane-spacer", name: "pane-spacer", agent: "task" }, bus.session);
+    expect(irc.threads()[0]!).toMatchObject({ title: "starting…", agentName: "pane-spacer" });
+    bus.send(main("Fix the pane gap"));
+    expect(irc.threads()[0]!.title).toBe("Fix the pane gap");
+    // A later turn's start keeps the saved name and interim title.
+    bus.send(main("Second briefing"));
+    expect(irc.threads()[0]!.title).toBe("Fix the pane gap");
+    // Assistant rows carry that same worker name, not the `task` agent type.
+    bus.send(assistant("Patching the gap."));
+    expect(irc.threads()[0]!.messages.at(-1)?.label).toBe("pane-spacer");
+  });
+
+  test("an unnamed run falls back to the agent type and never emits `undefined`", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    expect(irc.threads()[0]!).toMatchObject({ title: "starting…", agentName: "Explore" });
+    const typed = new IrcThreads();
+    typed.start({ id: "0-task", name: "task", agent: "task" }, null);
+    expect(typed.threads()[0]!.agentName).toBe("task");
+    const bare = new IrcThreads();
+    bare.start({ id: "0-bare", name: "  ", agent: "" }, null);
+    expect(bare.threads()[0]!.title).toBe("starting…");
+    expect(bare.threads()[0]!.agentName).toBeUndefined();
+  });
+
+  test("two runs of the same agent type stay distinct by worker name", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "pane-spacer", name: "pane-spacer", agent: "task" }, null);
+    irc.start({ id: "menu-fixer", name: "menu-fixer", agent: "task" }, null);
+    expect(irc.threads().map(thread => [thread.title, thread.agentName]).sort()).toEqual([
+      ["starting…", "menu-fixer"],
+      ["starting…", "pane-spacer"],
+    ]);
+  });
+
+  test("the 120 cap applies to the thread name", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "pane-spacer", name: "pane-spacer", agent: "task" }, null);
+    irc.event("pane-spacer", main("y".repeat(300)));
+    expect(irc.threads()[0]!.title).toBe("y".repeat(120));
+  });
+
+  test("a tool call lands in the run's stream and adds no conversation row", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    irc.event("0-Explore", { type: "tool_execution_start", toolName: "read", args: { path: "src/state.ts" } });
+    irc.event("0-Explore", { type: "tool_execution_start", toolName: "grep", args: { pattern: "  spaced\npattern " } });
+    expect(irc.threads()[0]!.messages).toEqual([]);
+    expect(irc.stream("0-Explore")!.blocks.map(block => [block.kind, block.text])).toEqual([
+      ["tool", "read src/state.ts"],
+      ["tool", "grep spaced pattern"],
+    ]);
+  });
+
+  test("ignores events it does not mirror", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    for (const event of [
+      { type: "message_update" },
+      { type: "agent_start" },
+      { type: "message_end", message: { role: "assistant", content: [{ type: "tool_use", id: "x" }] } },
+      { type: "tool_execution_start" },
+      "junk",
+      null,
+    ]) {
+      expect(irc.event("0-Explore", event)).toBe(false);
+    }
+    expect(irc.threads()[0]!.messages).toEqual([]);
+  });
+
+  test("caps keep the newest rows and the newest characters", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    for (let index = 0; index < MAX_IRC_MESSAGES + 20; index += 1) irc.event("0-Explore", assistant(`row ${index}`));
+    const rows = irc.threads()[0]!.messages;
+    expect(rows).toHaveLength(MAX_IRC_MESSAGES);
+    expect(rows.at(-1)!.text).toBe(`row ${MAX_IRC_MESSAGES + 19}`);
+    const big = new IrcThreads();
+    big.start({ id: "0-Explore", agent: "Explore" }, null);
+    for (let index = 0; index < 10; index += 1) big.event("0-Explore", assistant(String(index).repeat(9_000)));
+    const kept = big.threads()[0]!.messages;
+    expect(kept.reduce((total, message) => total + message.text.length, 0)).toBeLessThanOrEqual(MAX_IRC_CHARS);
+    expect(kept.at(-1)!.text.startsWith("999")).toBe(true);
+  });
+
+  test("clear unsubscribes and forgets every thread", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, bus.session);
+    expect(bus.listeners()).toBe(1);
+    irc.clear();
+    expect(bus.listeners()).toBe(0);
+    expect(irc.threads()).toEqual([]);
+    expect(bus.send(assistant("late"))).toBeUndefined();
+  });
+
+  test("finish stops mirroring the run's session", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, bus.session);
+    irc.finish("0-Explore");
+    expect(bus.listeners()).toBe(0);
+  });
+
+  test("threads sort by last activity, an empty thread by its creation", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Old", agent: "Old" }, null);
+    irc.event("0-Old", assistant("old"));
+    irc.start({ id: "1-New", agent: "New" }, null);
+    irc.event("1-New", assistant("new"));
+    // Same-millisecond events tie on id, so pin the activity stamps instead.
+    const older = irc.threads().find(thread => thread.id === "0-Old")!;
+    older.messages[0]!.at = 1_000;
+    const newer = irc.threads().find(thread => thread.id === "1-New")!;
+    newer.messages[0]!.at = 2_000;
+    expect(irc.threads().map(thread => thread.id)).toEqual(["1-New", "0-Old"]);
+  });
+
+  test("a yielded mirror expires only once the idle window passes", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, bus.session);
+    bus.send(assistant("Reading src/auth.ts."));
+    bus.send(yielded());
+    const parkedAt = Date.now();
+    expect(irc.prune(parkedAt + 299_000, 300_000)).toBe(false);
+    expect(irc.has("0-Explore")).toBe(true);
+    expect(irc.prune(parkedAt + 300_000, 300_000)).toBe(true);
+    expect(irc.has("0-Explore")).toBe(false);
+  });
+
+  test("a silent turn that has not yielded never expires", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, bus.session);
+    bus.send(main("Audit the auth flow"));
+    // Long silent step: no yield, so the card stays however far the clock moves.
+    expect(irc.prune(Date.now() + 10_000_000, 300_000)).toBe(false);
+    expect(irc.has("0-Explore")).toBe(true);
+    // Nor does a continuation frame park it: the agent is still doing its own work.
+    bus.send(yielded(false));
+    expect(irc.prune(Date.now() + 10_000_000, 300_000)).toBe(false);
+    expect(irc.has("0-Explore")).toBe(true);
+  });
+
+  test("any later event unparks a yielded mirror until it yields again", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, bus.session);
+    bus.send(yielded());
+    bus.send(assistant("Woke on the director's steer."));
+    expect(irc.prune(Date.now() + 10_000_000, 300_000)).toBe(false);
+    expect(irc.has("0-Explore")).toBe(true);
+    // A fresh yield restarts the countdown from there.
+    bus.send(yielded());
+    expect(irc.prune(Date.now() + 300_000, 300_000)).toBe(true);
+    expect(irc.has("0-Explore")).toBe(false);
+  });
+
+  test("prune never removes a mirror when idleMs is zero or negative", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, bus.session);
+    bus.send(yielded());
+    expect(irc.prune(Date.now() + 10_000_000, 0)).toBe(false);
+    expect(irc.prune(Date.now() + 10_000_000, -1)).toBe(false);
+    expect(irc.has("0-Explore")).toBe(true);
+  });
+
+  test("prune unsubscribes and forgets the run, so a restart opens a fresh thread", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, bus.session);
+    bus.send(main("Audit the auth flow"));
+    bus.send(assistant("Reading src/auth.ts."));
+    bus.send(yielded());
+    expect(irc.prune(Date.now() + 300_000, 300_000)).toBe(true);
+    expect(bus.listeners()).toBe(0);
+    bus.send(assistant("late"));
+    expect(irc.threads()).toEqual([]);
+    const next = fakeSession();
+    expect(irc.start({ id: "0-Explore", agent: "Explore" }, next.session)).toBe(true);
+    expect(next.listeners()).toBe(1);
+    const thread = irc.threads()[0]!;
+    expect(thread.title).toBe("starting…");
+    expect(thread.messages).toEqual([]);
+    next.send(main("second run"));
+    expect(irc.threads()[0]!.title).toBe("second run");
+  });
+
+  test("pruning one parked mirror leaves the others alone", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "0-Old", agent: "Old" }, bus.session);
+    bus.send(yielded());
+    irc.start({ id: "1-Working", agent: "Working" }, null);
+    expect(irc.prune(Date.now() + 300_000, 300_000)).toBe(true);
+    expect(irc.threads().map(thread => thread.id)).toEqual(["1-Working"]);
+    expect(irc.has("0-Old")).toBe(false);
+    expect(irc.has("1-Working")).toBe(true);
+  });
+
+  test("prune keeps a run the predicate calls live until it stops keeping it", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, bus.session);
+    bus.send(yielded());
+    const now = Date.now() + 300_000;
+    expect(irc.prune(now, 300_000, id => id === "0-Explore")).toBe(false);
+    expect(irc.has("0-Explore")).toBe(true);
+    expect(irc.prune(now, 300_000, () => false)).toBe(true);
+    expect(irc.has("0-Explore")).toBe(false);
+  });
+
+  test("each run's stream keeps its own blocks", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-A", agent: "A" }, null);
+    irc.start({ id: "1-B", agent: "B" }, null);
+    irc.event("0-A", update({ type: "text_delta", delta: "alpha" }));
+    irc.event("1-B", update({ type: "text_delta", delta: "beta" }));
+    expect(irc.stream("0-A")!.blocks.map(block => [block.kind, block.text])).toEqual([["text", "alpha"]]);
+    expect(irc.stream("1-B")!.blocks.map(block => [block.kind, block.text])).toEqual([["text", "beta"]]);
+    expect(irc.stream("nope")).toBeUndefined();
+  });
+
+  test("thinking, text, and tool calls each land as their own stream kind", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    irc.event("0-Explore", { type: "agent_start" });
+    irc.event("0-Explore", { type: "message_start", message: { role: "assistant" } });
+    irc.event("0-Explore", update({ type: "thinking_start" }));
+    irc.event("0-Explore", update({ type: "thinking_delta", delta: "weighing" }));
+    irc.event("0-Explore", update({ type: "thinking_end", content: "weighing" }));
+    irc.event("0-Explore", update({ type: "text_start" }));
+    irc.event("0-Explore", update({ type: "text_delta", delta: "reading" }));
+    irc.event("0-Explore", update({ type: "text_end", content: "reading" }));
+    irc.event("0-Explore", {
+      type: "tool_execution_start",
+      toolName: "read",
+      toolCallId: "c1",
+      args: { path: "src/state.ts" },
+    });
+    const snapshot = irc.stream("0-Explore")!;
+    expect(snapshot.active).toBe(true);
+    expect(snapshot.blocks.map(block => [block.kind, block.text])).toEqual([
+      ["thinking", "weighing"],
+      ["text", "reading"],
+      ["tool", "read src/state.ts"],
+    ]);
+  });
+
+  test("a mirror's stream is gone after finish, prune, and clear", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, bus.session);
+    bus.send(update({ type: "text_delta", delta: "hello" }));
+    expect(irc.stream("0-Explore")!.blocks).toHaveLength(1);
+    irc.finish("0-Explore");
+    expect(irc.stream("0-Explore")).toBeUndefined();
+    const parked = new IrcThreads();
+    const parkedBus = fakeSession();
+    parked.start({ id: "0-Parked", agent: "Parked" }, parkedBus.session);
+    parkedBus.send(update({ type: "text_delta", delta: "quiet" }));
+    parkedBus.send(yielded());
+    expect(parked.prune(Date.now() + 300_000, 300_000)).toBe(true);
+    expect(parked.stream("0-Parked")).toBeUndefined();
+    const cleared = new IrcThreads();
+    cleared.start({ id: "0-Clear", agent: "Clear" }, null);
+    cleared.event("0-Clear", update({ type: "text_delta", delta: "hi" }));
+    cleared.clear();
+    expect(cleared.stream("0-Clear")).toBeUndefined();
+  });
+
+  test("a later turn keeps feeding the same buffer, and a restart after expiry starts clean", () => {
+    const irc = new IrcThreads();
+    const first = fakeSession();
+    const second = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, first.session);
+    first.send(update({ type: "text_delta", delta: "one" }));
+    expect(irc.start({ id: "0-Explore", agent: "Explore" }, second.session)).toBe(true);
+    second.send(update({ type: "text_delta", delta: " two" }));
+    expect(irc.stream("0-Explore")!.blocks.map(block => block.text)).toEqual(["one two"]);
+    // The next turn begins the buffer again, exactly as the director feed does.
+    second.send({ type: "agent_start" });
+    expect(irc.stream("0-Explore")!.blocks).toEqual([]);
+    second.send(yielded());
+    expect(irc.prune(Date.now() + 300_000, 300_000)).toBe(true);
+    expect(irc.stream("0-Explore")).toBeUndefined();
+    const third = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, third.session);
+    expect(irc.stream("0-Explore")!.blocks).toEqual([]);
+    third.send(update({ type: "text_delta", delta: "fresh" }));
+    expect(irc.stream("0-Explore")!.blocks.map(block => block.text)).toEqual(["fresh"]);
+  });
+
+  test("a worker tool call gains the result tail in its stream, one line within the row cap", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    irc.event("0-Explore", {
+      type: "tool_execution_start",
+      toolName: "read",
+      toolCallId: "c1",
+      args: { path: "src/state.ts" },
+    });
+    irc.event("0-Explore", {
+      type: "tool_execution_end",
+      toolName: "read",
+      toolCallId: "c1",
+      result: { content: [{ type: "text", text: "one\ntwo\nthree" }] },
+    });
+    const blocks = irc.stream("0-Explore")!.blocks;
+    expect(blocks.map(block => [block.kind, block.text])).toEqual([["tool", "read src/state.ts · 3 lines"]]);
+    // Tool calls never become conversation rows; the tail lands in the run's stream.
+    expect(irc.threads()[0]!.messages).toEqual([]);
+  });
+
+  test("a failed worker tool call gains the error tail", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    irc.event("0-Explore", {
+      type: "tool_execution_start",
+      toolName: "bash",
+      toolCallId: "c2",
+      args: { command: "bun test" },
+    });
+    irc.event("0-Explore", {
+      type: "tool_execution_end",
+      toolName: "bash",
+      toolCallId: "c2",
+      isError: true,
+      result: { content: [{ type: "text", text: "exit 1\nboom" }] },
+    });
+    expect(irc.stream("0-Explore")!.blocks.map(block => block.text)).toEqual([
+      "bash bun test · ✗ exit 1",
+    ]);
+  });
+
+  test("a tool result for a call the mirror never saw is inert", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    expect(
+      irc.event("0-Explore", {
+        type: "tool_execution_end",
+        toolName: "read",
+        toolCallId: "unknown",
+        result: { content: [{ type: "text", text: "one" }] },
+      }),
+    ).toBe(false);
+    expect(irc.stream("0-Explore")!.blocks).toEqual([]);
+    expect(irc.threads()[0]!.messages).toEqual([]);
+  });
+});

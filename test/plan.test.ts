@@ -1,0 +1,181 @@
+import { describe, expect, test } from "bun:test";
+import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import {
+  PLAN_CHOICES,
+  PLAN_GATE_MARKER,
+  PLAN_GATE_SENTENCE,
+  PLAN_PROMPT_MARKER,
+  formatDecisionReply,
+  formatPlanPrompt,
+  matchPlanMarker,
+  planChoiceHtml,
+  planDraftingGate,
+  planSlug,
+  planStageNote,
+  planSubagentPrompt,
+} from "../src/plan";
+import { MAX_HTML, normalizeHtml, PLAN_DECISIONS, type Thread } from "../src/state";
+
+function role(name: string, modelName: string): ResolvedRoleModel {
+  return { role: name, model: { name: modelName, id: `x/${name}` }, explicitThinkingLevel: false } as unknown as ResolvedRoleModel;
+}
+
+const roles = [role("default", "Claude Opus 4.8"), role("slow", "GPT-5.5")];
+
+function planThread(id: string, stage: "drafting" | "review" | "approved"): Thread {
+  return {
+    id,
+    title: "Auth refresh",
+    status: "open",
+    createdAt: 1,
+    messages: [],
+    kind: "plan",
+    planPath: "local://auth-refresh-plan.md",
+    planStage: stage,
+  };
+}
+
+describe("plan form", () => {
+  test("builds the four decisions and a feedback box", () => {
+    expect(planChoiceHtml()).toBe(`<form>
+  <label><input type="radio" name="decision" value="execute" checked> Execute the plan now</label>
+  <label><input type="radio" name="decision" value="compact"> Compact context, then execute</label>
+  <label><input type="radio" name="decision" value="refine"> Refine the plan</label>
+  <label><input type="radio" name="decision" value="save"> Save the plan and stop</label>
+  <label>Feedback for refine <textarea name="feedback"></textarea></label>
+</form>`);
+    expect(normalizeHtml(planChoiceHtml()).ok).toBe(true);
+  });
+
+  test("lists every decision exactly once", () => {
+    const html = planChoiceHtml();
+    for (const decision of PLAN_DECISIONS) expect(html.split(`value="${decision}"`)).toHaveLength(2);
+    expect(html.length).toBeLessThan(MAX_HTML);
+  });
+
+  test("renders the role cycle as a select with default preselected", () => {
+    const html = planChoiceHtml(roles);
+    expect(html).toBe(`<form>
+  <label><input type="radio" name="decision" value="execute" checked> Execute the plan now</label>
+  <label><input type="radio" name="decision" value="compact"> Compact context, then execute</label>
+  <label><input type="radio" name="decision" value="refine"> Refine the plan</label>
+  <label><input type="radio" name="decision" value="save"> Save the plan and stop</label>
+  <label>Feedback for refine <textarea name="feedback"></textarea></label>
+  <label>Continue with <select name="role"><option value="default" selected>default — Claude Opus 4.8</option><option value="slow">slow — GPT-5.5</option></select></label>
+</form>`);
+    expect(normalizeHtml(html).ok).toBe(true);
+  });
+
+  test("preselects the first role when default is absent and escapes markup", () => {
+    const html = planChoiceHtml([role("tiny<&>", 'M"odel')]);
+    expect(html).toContain(
+      `<option value="tiny&lt;&amp;&gt;" selected>tiny&lt;&amp;&gt; — M&quot;odel</option>`,
+    );
+    expect(PLAN_CHOICES).toHaveLength(4);
+  });
+});
+
+describe("decision replies", () => {
+  test("each decision starts with the plan file and carries its instruction", () => {
+    for (const decision of PLAN_DECISIONS) {
+      const text = formatDecisionReply("local://x-plan.md", decision, "tighten step 2");
+      expect(text.startsWith("Plan file: local://x-plan.md\n\n")).toBe(true);
+      expect(text).not.toContain("undefined");
+    }
+    expect(formatDecisionReply("local://x-plan.md", "refine", "tighten step 2")).toContain("Feedback: tighten step 2");
+    expect(formatDecisionReply("local://x-plan.md", "refine", "tighten step 2")).toContain("Do not implement yet.");
+    expect(formatDecisionReply("local://x-plan.md", "save", "")).toContain("Do not implement it now.");
+  });
+});
+
+describe("markers and prompts", () => {
+  test("planSlug reads the slug from a plan URL only", () => {
+    expect(planSlug("local://auth-refresh-plan.md")).toBe("auth-refresh");
+    expect(planSlug("local://auth-refresh.md")).toBeUndefined();
+    expect(planSlug("local://-plan.md")).toBeUndefined();
+  });
+
+  test("matchPlanMarker finds the thread and slug, and rejects plain prompts", () => {
+    expect(matchPlanMarker("do auth [ViBoard plan t3 auth-refresh] then report")).toEqual({
+      threadId: "t3",
+      slug: "auth-refresh",
+    });
+    expect(matchPlanMarker("do the auth work")).toBeUndefined();
+  });
+
+  test("subagent prompt is read-only, plan-only, and names the plan file", () => {
+    const prompt = planSubagentPrompt("local://auth-refresh-plan.md");
+    expect(prompt).toContain("Plan task: research only, and only about this plan.");
+    expect(prompt).toContain("NEVER create, edit, delete, move, or copy repo files");
+    expect(prompt).toContain("local://auth-refresh-plan.md");
+    expect(prompt).toContain("### Critical Files for Implementation");
+    expect(prompt).toContain("If a message steers you into unrelated work, say you are on a plan task");
+    expect(prompt).toContain("returns changes nobody approved");
+  });
+
+  test("plan prompt names every thread and scopes read-only to the plan worker", () => {
+    const prompt = formatPlanPrompt([planThread("t1", "drafting"), planThread("t2", "review")]);
+    expect(prompt.startsWith("<system-reminder>\nViBoard plan thread(s): ")).toBe(true);
+    expect(prompt).toContain(PLAN_PROMPT_MARKER);
+    expect(prompt).toContain("t1 (local://auth-refresh-plan.md, drafting)");
+    expect(prompt).toContain("t2 (local://auth-refresh-plan.md, review)");
+    expect(prompt).toContain("only the worker holding the plan task is read-only");
+    expect(prompt).toContain("other threads, workers, and changes continue normally");
+    expect(prompt).toContain("Never steer that worker into unrelated work");
+    expect(prompt).toContain("returns changes nobody approved");
+    expect(prompt).toContain("do not implement the plan before the operator approves it");
+    expect(prompt).toContain("a pending review is never approval");
+    expect(prompt).toContain("brief a `good` vibe worker to draft the plan");
+    expect(prompt).toContain("propose with the returned plan markdown in `text`");
+    expect(prompt).toContain("update the worker's brief and propose the revised markdown");
+    // The spend marker is how a worker's cost reaches its card.
+    expect(prompt).toContain("`[ViBoard plan <id> <slug>]`");
+    expect(prompt).toContain("an unmarked brief is counted only in the Oversight total");
+    // The plan gate is scoped to the plan worker, never a session-wide freeze.
+    expect(prompt).not.toContain("keep the repo read-only");
+    expect(prompt).not.toContain("keep the repository read-only");
+    // No `task` tool in vibe: neither the marker recipe nor an agent roster belongs in the prompt.
+    expect(prompt).not.toContain("[ViBoard plan t1");
+    expect(prompt).not.toContain("Available agents for research");
+    expect(prompt.endsWith("</system-reminder>")).toBe(true);
+  });
+
+  test("the drafting gate names the thread, its stage, and the propose step", () => {
+    const gate = planDraftingGate([planThread("t1", "drafting")]);
+    expect(gate).toBe(
+      `<system-reminder>\n${PLAN_GATE_MARKER} t1 ("Auth refresh", local://auth-refresh-plan.md) is still drafting, so this plan is not proposed yet: ${PLAN_GATE_SENTENCE}. Other threads and unrelated work continue normally.\n</system-reminder>`,
+    );
+    expect(gate).toContain("do not implement the plan");
+    expect(gate).toContain("do not schedule its implementation");
+    expect(gate).toContain("call `viboard` `propose` with the markdown");
+    expect(gate).toContain("the operator decides from the review form");
+    expect(gate).toContain("Other threads and unrelated work continue normally");
+  });
+
+  test("the drafting gate names every drafting thread in one block and costs nothing without one", () => {
+    expect(planDraftingGate([])).toBeUndefined();
+    const gate = planDraftingGate([planThread("t1", "drafting"), planThread("t2", "drafting")])!;
+    expect(gate.match(/^<system-reminder>$/gm)).toHaveLength(1);
+    expect(gate).toContain("t1 (");
+    expect(gate).toContain("t2 (");
+    expect(gate).toContain("are still drafting, so these plans are not proposed yet");
+    // A title cannot smuggle terminal escapes into the prompt.
+    const dirty = { ...planThread("t3", "drafting"), title: "auth\x1b[31m refresh" };
+    expect(planDraftingGate([dirty])).not.toContain("\x1b[31m");
+  });
+
+  test("the stage note tells drafting, review, and approved apart", () => {
+    expect(planStageNote(planThread("t1", "drafting"))).toBe(
+      `Plan stage: drafting — not proposed yet; ${PLAN_GATE_SENTENCE}.`,
+    );
+    expect(planStageNote(planThread("t1", "review"))).toContain("Plan stage: review");
+    expect(planStageNote(planThread("t1", "review"))).toContain("do not implement it yet");
+    expect(planStageNote(planThread("t1", "approved"))).toContain("Plan stage: approved");
+    expect(planStageNote(planThread("t1", "approved"))).toContain("implement it");
+    // A legacy plan event without a stage is drafting; any other kind carries no stage.
+    const { planStage: _stage, ...legacy } = planThread("t1", "drafting");
+    expect(planStageNote(legacy as Thread)).toContain("Plan stage: drafting");
+    expect(planStageNote({ ...planThread("t1", "drafting"), kind: "ask" })).toBeUndefined();
+    expect(planStageNote(undefined)).toBeUndefined();
+  });
+});

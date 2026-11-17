@@ -1,18 +1,24 @@
 import { describe, expect, test, vi } from "bun:test";
 import type { MarkdownTheme, Theme } from "@oh-my-pi/pi-tui";
 import { ensureThemeSync, isFocusable, visibleWidth } from "@oh-my-pi/pi-tui";
+import { SYMBOL_PRESETS } from "@oh-my-pi/pi-tui/theme/symbols";
 import { setWordPredictionHost } from "@oh-my-pi/pi-tui/prompt/word-completion";
 import {
   BoardView,
   cardIndexAt,
+  cardLines,
   type BoardViewDeps,
   type BoardViewHost,
   type BoardViewResult,
   type PaneFocus,
+  threadTitle,
+  threadTitleParts,
+  threadCostText,
 } from "../src/board-view";
 import {
   applyEvent,
   buildCreateEvent,
+  buildProposeEvent,
   buildOpenEvent,
   buildPostEvent,
   buildReplyEvent,
@@ -20,10 +26,15 @@ import {
   formatFormInput,
   REVIEW_REQUEST,
   type BoardState,
+  type Thread,
+  type ThreadSort,
 } from "../src/state";
 import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "../src/composer";
-import type { BoardStatusFacts, StatusSettings } from "../src/status";
-import type { StreamSnapshot } from "../src/stream";
+import { planChoiceHtml } from "../src/plan";
+import type { PaneLayout } from "../src/settings";
+import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type StatusSettings } from "../src/status";
+import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
+import { StreamFeed, type StreamSnapshot } from "../src/stream";
 
 const identityMarkdown: MarkdownTheme = {
   heading: text => text,
@@ -54,9 +65,13 @@ const GLYPHS: Record<string, string> = {
   "boxSharp.teeUp": "┴",
   "boxSharp.teeLeft": "┤",
   "boxSharp.teeRight": "├",
+  "boxSharp.cross": "┼",
+  "nav.cursor": "❯",
 };
 const ICONS = {
   model: "⬢",
+  advisor: "👁",
+  advisorClosed: "🙈",
   folder: "📁",
   branch: "⑂",
   context: "◫",
@@ -69,11 +84,82 @@ const ICONS = {
   cache: "cache",
   git: "git",
   session: "🆔",
+  agents: "👥",
+};
+const SEP = {
+  powerline: "◀",
+  powerlineThin: "›",
+  powerlineLeft: "◀",
+  powerlineRight: "▶",
+  powerlineThinLeft: "›",
+  powerlineThinRight: "‹",
+  powerlineCapLeft: "",
+  block: "█",
+  space: " ",
+  asciiLeft: ">",
+  asciiRight: "<",
+  dot: " · ",
+  slash: "/",
+  pipe: "|",
 };
 const identityTheme = {
   fg: (_color: string, text: string) => text,
   symbol: (key: string) => GLYPHS[key] ?? "",
   icon: ICONS,
+  thinking: {
+    minimal: "○ min",
+    low: "◔ low",
+    medium: "◑ med",
+    high: "◒ high",
+    xhigh: "◕ xhi",
+    max: "◉ max",
+    autoPending: "⟳",
+  },
+  sep: SEP,
+} as unknown as Theme;
+// Emits real SGR so a test can inspect how the board re-balances styles around a junction.
+const ansiTheme = {
+  fg: (color: string, text: string) => `\x1b[38;5;${color === "borderAccent" ? 33 : 240}m${text}\x1b[39m`,
+  symbol: (key: string) => GLYPHS[key] ?? "",
+  icon: ICONS,
+  sep: SEP,
+} as unknown as Theme;
+// Distinct SGR per stream color; only assistantMessageText is declared, like a host theme.
+const streamTheme = {
+  fg: (color: string, text: string) =>
+    `\x1b[38;5;${color === "thinkingText" ? 141 : color === "assistantMessageText" ? 42 : 240}m${text}\x1b[39m`,
+  hasColor: (color: string) => color === "assistantMessageText",
+  symbol: (key: string) => GLYPHS[key] ?? "",
+  icon: ICONS,
+  sep: SEP,
+} as unknown as Theme;
+const sgrMarkdown: MarkdownTheme = { ...identityMarkdown, italic: text => `\x1b[3m${text}\x1b[23m` };
+// Distinct SGR per frame color so segment and border styling can be told apart.
+const FRAME_COLORS: Record<string, number> = {
+  accent: 33,
+  borderAccent: 33,
+  muted: 240,
+  statusLineSubagents: 141,
+  statusLineSep: 244,
+  borderMuted: 238,
+  dim: 244,
+  warning: 202,
+  success: 42,
+  statusLineCost: 214,
+};
+// Hex tokens feed the brand gradient and the junction glow.
+const FRAME_HEX: Record<string, string> = {
+  accent: "#ff2fd6",
+  borderAccent: "#3b82f6",
+  borderMuted: "#303030",
+};
+const frameTheme = {
+  fg: (color: string, text: string) => `\x1b[38;5;${FRAME_COLORS[color] ?? 250}m${text}\x1b[39m`,
+  symbol: (key: string) => GLYPHS[key] ?? "",
+  icon: ICONS,
+  sep: SEP,
+  getColorHex: (color: string) => FRAME_HEX[color] ?? "#e5e5e7",
+  getColorMode: () => "truecolor",
 } as unknown as Theme;
 // HtmlFormDialog draws with pi-tui's global theme; the board supplies only its own panes.
 ensureThemeSync();
@@ -110,13 +196,25 @@ interface HarnessOptions {
   initialFocus?: PaneFocus;
   saveDelayMs?: number;
   sendReply?: (id: string, text: string) => Promise<{ ok: true } | { ok: false; error: string }>;
+  sendIrcSteer?: (id: string, text: string) => { ok: true } | { ok: false; error: string };
   sendForm?: (id: string, data: Record<string, unknown>) => Promise<{ ok: true } | { ok: false; error: string }>;
+  createThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
+  createPlanThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
   stream?: () => StreamSnapshot;
   composer?: ComposerSettings;
   status?: () => BoardStatusFacts;
   statusSettings?: StatusSettings;
+  style?: StyleSettings;
+  layout?: PaneLayout;
+  ircThreads?: () => readonly Thread[];
+  ircStream?: (id: string) => StreamSnapshot | undefined;
+  updateCountdown?: (threadId: string) => number | undefined;
+  requestUpdate?: (threadId: string) => void;
+  factsForThread?: (threadId: string) => BoardStatusFacts | undefined;
+  threadSort?: ThreadSort;
   cwd?: string;
   theme?: Theme;
+  markdownTheme?: MarkdownTheme;
 }
 
 interface Harness {
@@ -125,9 +223,11 @@ interface Harness {
   results: BoardViewResult[];
   saved: Array<[string, string]>;
   sent: Array<[string, string]>;
+  steers: Array<[string, string]>;
   sentForms: Array<[string, Record<string, unknown>]>;
   sizes: Array<{ width: number; height: number }>;
   renders: () => number;
+  setRows: (rows: number) => void;
 }
 
 function harness(options: HarnessOptions): Harness {
@@ -135,10 +235,12 @@ function harness(options: HarnessOptions): Harness {
   const results: BoardViewResult[] = [];
   const saved: Array<[string, string]> = [];
   const sent: Array<[string, string]> = [];
+  const steers: Array<[string, string]> = [];
   const sentForms: Array<[string, Record<string, unknown>]> = [];
   const sizes: Array<{ width: number; height: number }> = [];
+  const terminal = { rows: options.rows ?? 40, columns: 120 };
   const host: BoardViewHost = {
-    terminal: { rows: options.rows ?? 40, columns: 120 },
+    terminal,
     requestRender: () => {
       renders += 1;
     },
@@ -147,6 +249,12 @@ function harness(options: HarnessOptions): Harness {
     host,
     theme: options.theme ?? identityTheme,
     board: () => options.board,
+    ircThreads: options.ircThreads,
+    ircStream: options.ircStream,
+    updateCountdown: options.updateCountdown,
+    requestUpdate: options.requestUpdate,
+    factsForThread: options.factsForThread,
+    threadSort: options.threadSort,
     drafts: () => options.drafts ?? new Map(),
     stream: options.stream ?? (() => ({ blocks: [], active: false, updatedAt: undefined })),
     saveDraft: (id, text) => saved.push([id, text]),
@@ -154,28 +262,104 @@ function harness(options: HarnessOptions): Harness {
       sent.push([id, text]);
       return options.sendReply ? options.sendReply(id, text) : Promise.resolve({ ok: true } as const);
     },
+    sendIrcSteer: (id, text) => {
+      steers.push([id, text]);
+      return options.sendIrcSteer ? options.sendIrcSteer(id, text) : ({ ok: true } as const);
+    },
     sendForm: (id, data) => {
       sentForms.push([id, data]);
       return options.sendForm ? options.sendForm(id, data) : Promise.resolve({ ok: true } as const);
     },
+    createThread: options.createThread,
+    createPlanThread: options.createPlanThread,
     cwd: options.cwd ?? "/tmp/viboard",
     composer: options.composer ?? DEFAULT_COMPOSER_SETTINGS,
+    layout: options.layout,
     status: options.status,
     statusSettings: options.statusSettings,
+    style: options.style,
     done: result => results.push(result),
     initialThreadId: options.initialThreadId,
     initialFocus: options.initialFocus,
     saveDelayMs: options.saveDelayMs,
-    markdownTheme: identityMarkdown,
+    markdownTheme: options.markdownTheme ?? identityMarkdown,
     onConversationSizeChange: size => sizes.push(size),
   };
   const view = new BoardView(deps);
   view.focused = true;
-  return { view, host, results, saved, sent, sentForms, sizes, renders: () => renders };
+  return {
+    view,
+    host,
+    results,
+    saved,
+    sent,
+    steers,
+    sentForms,
+    sizes,
+    renders: () => renders,
+    setRows: rows => {
+      terminal.rows = rows;
+    },
+  };
 }
 
 function plain(line: string): string {
-  return line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+  // The hardware-cursor marker is zero cells but not zero characters: drop it so column math holds.
+  return line.replace(/\x1b_pi:c\x07/g, "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+}
+/** Glyph at a visible column, so border cells stay addressable beside wide body text. */
+function cellAt(line: string, col: number): string {
+  let at = 0;
+  for (const token of line.matchAll(/\x1b\[([0-9;]*)m|([\s\S])/gu)) {
+    const char = token[2];
+    if (char === undefined) continue;
+    if (at === col) return char;
+    at += visibleWidth(char);
+  }
+  return "";
+}
+/** SGR active at a visible column, so a test can read one border cell's color. */
+function sgrAt(line: string, col: number): string {
+  let sgr = "";
+  let at = 0;
+  for (const token of line.matchAll(/\x1b\[([0-9;]*)m|([\s\S])/gu)) {
+    if (token[1] !== undefined) {
+      sgr = token[0];
+      continue;
+    }
+    if (at === col) return sgr;
+    at += visibleWidth(token[2]!);
+  }
+  return sgr;
+}
+
+const SGR_ATTRS: Record<number, string> = { 1: "bold", 3: "italic", 4: "underline", 7: "inverse" };
+const SGR_ATTR_OFF: Record<number, string> = { 22: "bold", 23: "italic", 24: "underline", 27: "inverse" };
+
+/**
+ * Attributes still active at a visible column, replaying SGR the way a terminal would. Foreground is
+ * ignored: every styled segment resets it, so only bold/italic/underline/inverse outlive the pane edge.
+ */
+function openAttrsAt(line: string, col: number): string[] {
+  const active = new Set<string>();
+  let at = 0;
+  for (const token of line.matchAll(/\x1b\[([0-9;]*)m|([\s\S])/g)) {
+    const codes = token[1];
+    if (codes !== undefined) {
+      const parts = codes.split(";").filter(Boolean).map(Number);
+      if (parts.length === 0 || parts.includes(0)) active.clear();
+      for (const part of parts) {
+        const name = SGR_ATTRS[part];
+        const off = SGR_ATTR_OFF[part];
+        if (name !== undefined) active.add(name);
+        else if (off !== undefined) active.delete(off);
+      }
+      continue;
+    }
+    if (at >= col) break;
+    at += visibleWidth(token[2]!);
+  }
+  return [...active].sort();
 }
 
 function inner(lines: readonly string[]): string[] {
@@ -186,6 +370,16 @@ function dividerColumn(lines: readonly string[]): number {
   const text = plain(lines[1]!);
   const unicode = text.indexOf("│", 1);
   return unicode >= 0 ? unicode : text.indexOf("|", 1);
+}
+
+/** Body rows carrying a status strip: their frame or divider edge is a junction, not a vertical. */
+function stripRows(lines: readonly string[]): number[] {
+  const divider = dividerColumn(lines);
+  const vertical = plain(lines[1]!)[0];
+  return inner(lines).flatMap((line, row) => {
+    const cells = plain(line);
+    return cells[0] === vertical && cells[divider] === vertical ? [] : [row];
+  });
 }
 
 function rightText(lines: readonly string[]): string {
@@ -215,35 +409,110 @@ describe("board view", () => {
     const lines = h.view.render(120);
     expect(lines).toHaveLength(40);
     expect(lines[0]!.startsWith("╭")).toBe(true);
-    expect(lines[0]).toContain("viboard");
+    expect(lines[0]).toContain("ViBoard");
     expect(lines[0]).toContain("┬");
     expect(lines.at(-1)!.startsWith("╰")).toBe(true);
     expect(lines.at(-1)).toContain("┴");
     const divider = dividerColumn(lines);
     expect(divider).toBeGreaterThan(0);
-    expect(rightText(lines)).toContain("t1 · One");
-    expect(leftText(lines)).toContain("Threads · 1 open");
+    expect(plain(lines[0]!)).toContain("📁 /tmp/viboard");
+    expect(rightText(lines)).toContain("first");
+    expect(leftText(lines)).toContain("One");
+    // The removed Threads title lives on as the frame's sort segment.
+    expect(plain(lines[0]!)).toContain("sort created");
     for (const line of inner(lines)) {
-      expect(line.startsWith("│")).toBe(true);
-      expect(line.endsWith("│")).toBe(true);
+      expect(/^[│├]/.test(line)).toBe(true);
+      expect(/[│┤]$/.test(line)).toBe(true);
       expect(visibleWidth(line)).toBe(120);
     }
   });
 
-  test("the left column splits the inner height 30/70", () => {
+  test("the left column splits the inner height 70/30", () => {
     const board = createBoard();
     open(board, "One", "first", 1_000);
     const lines = harness({ board }).view.render(120);
     const body = inner(lines);
     const divider = dividerColumn(lines);
-    const streamRow = body.findIndex(line => plain(line).slice(1, divider).includes("○ idle"));
+    const streamRow = stripRows(lines)[0]!;
     expect(streamRow).toBeGreaterThan(0);
-    expect(streamRow / body.length).toBeGreaterThanOrEqual(0.25);
-    expect(streamRow / body.length).toBeLessThanOrEqual(0.35);
-    const inputRow = body.findIndex(line => plain(line).slice(divider + 1, -1).includes("/tmp/viboard"));
-    expect(inputRow).toBeGreaterThan(streamRow);
-    expect(plain(body[streamRow]!)).toContain("┤");
-    expect(plain(body[inputRow]!)).toContain("├");
+    expect(streamRow / body.length).toBeGreaterThanOrEqual(0.65);
+    expect(streamRow / body.length).toBeLessThanOrEqual(0.75);
+    // Both strips start at 70%, so they share one row and the divider joins two rules.
+    expect(stripRows(lines)).toHaveLength(1);
+    expect(plain(body[streamRow]!).at(0)).toBe("├");
+    expect(plain(body[streamRow]!).at(-1)).toBe("┤");
+  });
+
+  test("every pane ends one blank row above its bottom edge", () => {
+    const board = createBoard();
+    for (let index = 1; index <= 8; index += 1) open(board, `T${index}`, `thread ${index}`, 1_000 + index);
+    post(board, "t1", Array.from({ length: 40 }, (_, index) => `conversation row ${index}`).join("\n"), 2_000);
+    const blocks = Array.from({ length: 24 }, (_, index) => ({
+      id: index + 1,
+      kind: "tool" as const,
+      text: `read src/file-${index}.ts`,
+    }));
+    const drafts = new Map([["t1", Array.from({ length: 20 }, (_, index) => `draft row ${index}`).join("\n")]]);
+    const lines = harness({
+      board,
+      rows: 41,
+      drafts,
+      initialThreadId: "t1",
+      initialFocus: "input",
+      stream: () => ({ blocks, active: false, updatedAt: undefined }),
+    }).view.render(120);
+    const divider = dividerColumn(lines);
+    const body = inner(lines).map(plain);
+    const sides = [
+      (row: string): string => row.slice(1, divider),
+      (row: string): string => row.slice(divider + 1, -1),
+    ];
+    const strip = stripRows(lines)[0]!;
+    expect(strip).toBeGreaterThan(0);
+    // No title rows: upper panes start with content, lower ones right under the strips.
+    expect(body[0]!.slice(1, divider)).toContain("T1");
+    expect(body[0]!.slice(divider + 1, -1)).toContain("conversation row");
+    expect(body[strip + 1]!.slice(1, divider).trim()).not.toBe("");
+    expect(body[strip + 1]!.slice(divider + 1, -1).trimStart()).toStartWith("❯");
+    // The removed pane titles are gone from the whole frame.
+    expect(leftText(lines)).not.toContain("Threads ·");
+    expect(leftText(lines)).not.toContain("Stream ·");
+    expect(rightText(lines)).not.toContain("Input");
+    // Upper panes end blank above the shared strip row, content on the row before.
+    for (const side of sides) {
+      expect(side(body[strip - 1]!).trim()).toBe("");
+      expect(side(body[strip - 2]!).trim()).not.toBe("");
+    }
+    // Lower panes end blank above the frame's bottom border, content on the row before.
+    const last = body.length - 1;
+    for (const side of sides) {
+      expect(side(body[last]!).trim()).toBe("");
+      expect(side(body[last - 1]!).trim()).not.toBe("");
+    }
+    // A short terminal still gives the Stream pane its content row.
+    const short = harness({ board, rows: 9 }).view.render(120);
+    expect(leftText(short)).toContain("no output yet");
+  });
+
+  test("custom pane percentages set the starting layout", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const h = harness({
+      board,
+      layout: { leftColumnPercent: 50, threadsPercent: 40, conversationPercent: 60 },
+    });
+    const lines = h.view.render(120);
+    const body = inner(lines);
+    const divider = dividerColumn(lines);
+    expect(divider).toBe(60);
+    expect(h.view.conversationSize?.width).toBe(55);
+    const [streamRow, inputRow] = stripRows(lines);
+    expect(streamRow).toBeGreaterThan(11);
+    expect(inputRow).toBeLessThan(25);
+    expect(inputRow).toBeGreaterThan(streamRow!);
+    // Strips on separate rows keep their tees.
+    expect(plain(body[streamRow!]!)[divider]).toBe("┤");
+    expect(plain(body[inputRow!]!)[divider]).toBe("├");
   });
 
   test("ascii symbol preset patches plain junctions", () => {
@@ -251,22 +520,130 @@ describe("board view", () => {
     open(board, "One", "first", 1_000);
     const ascii = {
       fg: (_color: string, text: string) => text,
-      symbol: (key: string) => (key.includes("horizontal") ? "-" : key.includes("vertical") ? "|" : "+"),
+      symbol: (key: string) =>
+        key === "nav.cursor" ? ">" : key.includes("horizontal") ? "-" : key.includes("vertical") ? "|" : "+",
       icon: ICONS,
     } as unknown as Theme;
     const lines = harness({ board, theme: ascii }).view.render(120);
     const body = inner(lines);
     const divider = dividerColumn(lines);
-    const streamRow = body.findIndex(line => plain(line).slice(1, divider).includes("○ idle"));
-    const inputRow = body.findIndex(line => plain(line).slice(divider + 1, -1).includes("/tmp/viboard"));
+    const [streamRow] = stripRows(lines);
     expect(lines[0]).toContain("+");
     expect(lines.at(-1)).toContain("+");
-    expect(plain(body[streamRow]!)[divider]).toBe("+");
-    expect(plain(body[inputRow]!)[divider]).toBe("+");
+    expect(plain(body[streamRow!]!)[divider]).toBe("+");
+    expect(plain(body[streamRow!]!)[0]).toBe("+");
+    expect(plain(body[streamRow!]!).at(-1)).toBe("+");
     expect(lines.join("\n")).not.toMatch(/[┬┴├┤]/);
+    // The prompt pip follows the same preset: ascii `> `, not the unicode angle bracket.
+    const inputRow = rightText(lines).split("\n").find(row => row.includes("Reply to this thread"))!;
+    expect(inputRow.trimStart().startsWith(">")).toBe(true);
   });
 
-  test("reports the conversation markdown body size and notifies only on change", () => {
+  test("a shared strip row crosses into the outer frame and the column divider", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const lines = harness({ board }).view.render(120);
+    const body = inner(lines);
+    const divider = dividerColumn(lines);
+    const streamRow = stripRows(lines)[0]!;
+    expect(plain(body[streamRow]!)[0]).toBe("├");
+    expect(plain(body[streamRow]!)[divider]).toBe("┼");
+    expect(plain(body[streamRow]!).at(-1)).toBe("┤");
+  });
+
+  test("an overlong strip never puts an ellipsis next to a junction", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const h = harness({
+      board,
+      status: () => ({
+        cwd: "/tmp/viboard",
+        model: "m".repeat(80),
+        contextPercent: 42,
+        contextWindow: 200_000,
+        contextTokens: 84_000,
+      }),
+    });
+    const lines = h.view.render(120);
+    expect(leftText(lines)).toContain("m".repeat(20));
+    for (const line of lines) expect(plain(line)).not.toMatch(/…[┤├┬┴]/);
+  });
+
+  test("a junction resets the border style before the row tail", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const lines = harness({ board, theme: ansiTheme }).view.render(120);
+    const divider = dividerColumn(lines);
+    const streamRow = stripRows(lines)[0]!;
+    const raw = inner(lines)[streamRow]!;
+    const at = raw.indexOf("┼");
+    expect(raw.slice(at)).toStartWith("┼\x1b[39m\x1b[0m");
+    const tail = raw.slice(at + "┼\x1b[39m\x1b[0m".length);
+    // The tail resumes the strip's own muted rule instead of the junction's accent.
+    expect(tail.startsWith("\x1b[38;5;240m")).toBe(true);
+  });
+
+  test("frame status shows the running subagent badge after the thread count", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const h = harness({ board, status: () => ({ cwd: "/tmp/viboard", subagents: 3 }) });
+    // Wide enough for the whole status run left of the junction.
+    const lines = h.view.render(200);
+    const top = plain(lines[0]!);
+    expect(top).toContain("👥 3");
+    expect(top.indexOf("ViBoard")).toBeLessThan(top.indexOf("1 open"));
+    expect(top.indexOf("1 open")).toBeLessThan(top.indexOf("sort created"));
+    expect(top.indexOf("sort created")).toBeLessThan(top.indexOf("👥 3"));
+    expect(top.indexOf("👥 3")).toBeLessThan(top.indexOf("📁 /tmp/viboard"));
+    expect(visibleWidth(lines[0]!)).toBe(200);
+    expect(plain(h.view.render(120)[0]!)).not.toContain("👥┬");
+  });
+
+  test("frame status hides the subagent badge at zero or undefined", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    for (const subagents of [0, undefined]) {
+      const h = harness({ board, status: () => ({ cwd: "/tmp/viboard", subagents }) });
+      expect(plain(h.view.render(120)[0]!)).not.toContain("👥");
+    }
+  });
+
+  test("frame status segments keep their own SGR inside the border", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const h = harness({
+      board,
+      theme: frameTheme,
+      status: () => ({ cwd: "/tmp/viboard", subagents: 3 }),
+    });
+    const raw = h.view.render(200)[0]!;
+    // The brand word is a truecolor gradient; the frame prefix and rule stay borderMuted.
+    expect(raw).toContain("\x1b[38;5;238m╭─ \x1b[39m\x1b[38;2;");
+    expect(raw).toContain("\x1b[38;5;240m1 open\x1b[39m");
+    expect(raw).toContain("\x1b[38;5;244m›\x1b[39m");
+    expect(raw).toContain("\x1b[38;5;141m👥 3\x1b[39m");
+    // The review action moved to the bottom border; the top carries no action run.
+    expect(raw).not.toContain("ctrl-r");
+    const bottom = h.view.render(200).at(-1)!;
+    expect(bottom).toContain("\x1b[38;5;244mctrl-r review & close\x1b[39m");
+    expect(plain(raw).endsWith("╮")).toBe(true);
+  });
+
+  test("top border paints the brand word in the configured style color", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const h = harness({
+      board,
+      theme: frameTheme,
+      style: { ...DEFAULT_STYLE_SETTINGS, brand: { from: "#00ff00", capBoost: 0 } },
+    });
+    const raw = h.view.render(200)[0]!;
+    // capBoost 0 keeps the first letter at the configured start: green, not the default magenta.
+    expect(raw).toContain("\x1b[38;2;0;255;0mV");
+    expect(raw).not.toContain("\x1b[38;2;255;47;214mV");
+  });
+
+  test("reports conversation markdown body size and notifies only on change", () => {
     const board = createBoard();
     open(board, "One", "first", 10);
     const h = harness({ board });
@@ -309,10 +686,11 @@ describe("board view", () => {
     open(board, "Two", "second", 11);
     const h = harness({ board });
     h.view.render(120);
-    expect(h.view.selectedThreadId).toBe("t2");
-    h.view.handleInput("\x1b[B");
+    // Created order: oldest first, so the first thread is selected and down moves to the newer one.
     expect(h.view.selectedThreadId).toBe("t1");
-    expect(h.view.render(120).some(line => line.includes("▸ One"))).toBe(true);
+    h.view.handleInput("\x1b[B");
+    expect(h.view.selectedThreadId).toBe("t2");
+    expect(h.view.render(120).some(line => line.includes("▸ [t2] Two"))).toBe(true);
   });
 
   test("each thread keeps its own draft and switching flushes the previous one", () => {
@@ -327,25 +705,79 @@ describe("board view", () => {
     expect(h.view.render(120).join("\n")).toContain("draft two");
     h.view.handleInput("!");
     h.view.handleInput("\x1b");
-    h.view.handleInput("\x1b[B");
+    h.view.handleInput("\x1b[A");
     expect(h.view.selectedThreadId).toBe(t1);
     expect(h.saved).toEqual([[t2, "draft two!"]]);
     expect(h.view.render(120).join("\n")).toContain("draft one");
   });
 
-  test("the selected thread's form renders over the stream pane, not the input pane", () => {
+  test("the selected thread's form renders in the Input pane while the Stream stays visible", () => {
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, FORM_HTML);
-    const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      stream: () => ({
+        blocks: [{ id: 1, kind: "text" as const, text: "live stream answer" }],
+        active: true,
+        updatedAt: 1,
+      }),
+    });
     const lines = h.view.render(120);
     const full = lines.join("\n");
     const input = rightText(lines);
     expect(h.view.focus).toBe("input");
     expect(full).toContain("Which database?");
-    expect(full).toContain("SQLite");
-    expect(full).toContain("Postgres");
-    expect(input).not.toContain("SQLite");
+    expect(input).toContain("SQLite");
+    expect(input).toContain("Postgres");
+    expect(leftText(lines)).toContain("live stream answer");
+    expect(leftText(lines)).not.toContain("SQLite");
+    expect(full).not.toContain("❯");
     expect(lines).toHaveLength(40);
+  });
+
+  test("ask and plan forms fill the Input pane at 120 and 85 in both presets", () => {
+    const ask = createBoard();
+    const askId = open(ask, "Ask", "Which?", 10, FORM_HTML);
+    const plan = createBoard();
+    const planOpen = buildOpenEvent(plan, "Plan", "plan it", undefined, 10, { path: "local://auth-plan.md" });
+    applyEvent(plan, planOpen);
+    const planId = planOpen.id;
+    applyEvent(plan, buildProposeEvent(planId, "local://auth-plan.md", "body", planChoiceHtml(), 20));
+    const ascii = {
+      fg: (_color: string, text: string) => text,
+      symbol: (key: string) =>
+        key === "nav.cursor" ? ">" : key.includes("horizontal") ? "-" : key.includes("vertical") ? "|" : "+",
+      icon: ICONS,
+    } as unknown as Theme;
+    for (const theme of [frameTheme, ascii]) {
+      for (const [board, id, short, marker] of [
+        [ask, askId, "Which", "SQLite"],
+        [plan, planId, "Execute", "Execute"],
+      ] as const) {
+        for (const width of [120, 85]) {
+          const lines = harness({
+            board,
+            theme,
+            initialThreadId: id,
+            initialFocus: "threads",
+            stream: () => ({
+              blocks: [{ id: 1, kind: "text" as const, text: "stream stays visible" }],
+              active: true,
+              updatedAt: 1,
+            }),
+          }).view.render(width);
+          const divider = dividerColumn(lines);
+          const row = lines.findIndex(line => plain(line).includes(short));
+          expect(row).toBeGreaterThan(0);
+          expect(plain(lines[row]!).slice(divider + 1, -1)).toContain(short);
+          expect(leftText(lines)).not.toContain(marker);
+          expect(leftText(lines)).toContain("stream stays visible");
+          for (const line of lines) expect(visibleWidth(line)).toBe(width);
+        }
+      }
+    }
   });
 
   test("keyboard selection submits the inline form and returns to the editor", async () => {
@@ -388,6 +820,7 @@ describe("board view", () => {
     let attempts = 0;
     const h = harness({
       board,
+      rows: 63,
       initialThreadId: t1,
       initialFocus: "input",
       sendForm: () => {
@@ -429,7 +862,7 @@ describe("board view", () => {
     expect(h.sent).toEqual([[t1, "hi"]]);
   });
 
-  test("a form inside message text renders over the stream pane and not as markup", () => {
+  test("a form inside message text renders in Input without markup or a composer", () => {
     const board = createBoard();
     const t1 = open(board, "One", `Pick one:\n\n${FORM_HTML}`, 10);
     const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
@@ -437,10 +870,11 @@ describe("board view", () => {
     const full = lines.join("\n");
     expect(h.view.focus).toBe("input");
     expect(full).toContain("Which database?");
-    expect(full).toContain("SQLite");
-    expect(full).toContain("Postgres");
-    expect(rightText(lines)).not.toContain("Postgres");
+    expect(rightText(lines)).toContain("SQLite");
+    expect(rightText(lines)).toContain("Postgres");
+    expect(leftText(lines)).not.toContain("Postgres");
     expect(full).not.toContain("<form>");
+    expect(full).not.toContain("❯");
     expect(leftText(lines)).toContain("[form]");
   });
 
@@ -450,7 +884,7 @@ describe("board view", () => {
     const h = harness({ board, initialThreadId: t1, initialFocus: "threads" });
     const lines = h.view.render(120);
     expect(h.view.focus).toBe("form");
-    expect(leftText(lines)).toContain("Stream · ask form");
+    expect(leftText(lines)).toContain("● ask form");
   });
 
   test("thread switch hides the old form and paints the new active form", () => {
@@ -461,16 +895,16 @@ describe("board view", () => {
     expect(h.view.render(120).join("\n")).toContain("Which database?");
     h.view.handleInput("\x1b");
     h.view.handleInput("\x1b");
-    h.view.handleInput("\x1b[A");
+    h.view.handleInput("\x1b[B");
     const plain = h.view.render(120).join("\n");
     expect(h.view.selectedThreadId).toBe(t2);
     expect(plain).not.toContain("Which database?");
-    expect(plain).not.toContain("Stream · ask form");
-    h.view.handleInput("\x1b[<0;4;7M");
+    expect(plain).not.toContain("● ask form");
+    clickText(h.view, "One");
     const back = h.view.render(120).join("\n");
     expect(h.view.selectedThreadId).toBe(t1);
     expect(back).toContain("Which database?");
-    expect(back).toContain("Stream · ask form");
+    expect(back).toContain("● ask form");
   });
 
   test("answered forms are never painted", () => {
@@ -483,7 +917,178 @@ describe("board view", () => {
     expect(h.view.focus).toBe("input");
     expect(full).not.toContain("Which database?");
     expect(full).not.toContain("Postgres");
-    expect(full).not.toContain("Stream · ask form");
+    expect(full).not.toContain("● ask form");
+  });
+
+  /** Click the first board row showing `text`, in whichever column draws it. */
+  function clickText(view: BoardView, text: string): void {
+    const lines = view.render(120);
+    const divider = dividerColumn(lines);
+    const index = lines.findIndex(line => plain(line).includes(text));
+    expect(index).toBeGreaterThan(0);
+    const row = plain(lines[index]!);
+    const col = row.slice(0, divider).includes(text) ? 4 : divider + 3;
+    view.handleInput(`\x1b[<0;${col};${index + 1}M`);
+  }
+
+  test("clicking a form option row picks it and clicking Submit sends it", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input" });
+    h.view.render(120);
+    tabToForm(h.view);
+    clickText(h.view, "Postgres");
+    clickText(h.view, "Submit");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([[t1, { db: "postgres" }]]);
+    expect(h.view.focus).toBe("input");
+  });
+
+  test("clicking Submit sends the preselected radio", async () => {
+    const board = createBoard();
+    const html = [
+      "<form><p>Which database?</p>",
+      '<label><input type="radio" name="db" value="sqlite" checked> SQLite</label>',
+      '<label><input type="radio" name="db" value="postgres"> Postgres</label>',
+      "</form>",
+    ].join("");
+    const t1 = open(board, "One", "Which?", 10, html);
+    const h = harness({ board, rows: 60, initialThreadId: t1, initialFocus: "input" });
+    h.view.render(120);
+    tabToForm(h.view);
+    clickText(h.view, "Submit");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([[t1, { db: "sqlite" }]]);
+  });
+
+  test("clicking the Other row types there and Submit sends the typed answer", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input" });
+    h.view.render(120);
+    tabToForm(h.view);
+    clickText(h.view, "Other:");
+    for (const char of "mysql") h.view.handleInput(char);
+    expect(plain(h.view.render(120).join("\n"))).toContain("Other: mysql");
+    clickText(h.view, "Submit");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([[t1, { db: "mysql" }]]);
+  });
+
+  test("clicking the second text field's row types into that field", async () => {
+    const board = createBoard();
+    const html = [
+      "<form><p>Two answers</p>",
+      '<label>First answer<input type="text" name="first"></label>',
+      '<label>Second answer<input type="text" name="second"></label>',
+      "</form>",
+    ].join("");
+    const t1 = open(board, "One", "Both?", 10, html);
+    // Tall enough for both fields and Submit on one page.
+    const h = harness({ board, rows: 140, initialThreadId: t1, initialFocus: "input" });
+    h.view.render(120);
+    tabToForm(h.view);
+    // A label row is not a control; the value row two lines down is the second field.
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const label = lines.findIndex(line => plain(line).includes("Second answer"));
+    expect(label).toBeGreaterThan(0);
+    h.view.handleInput(`\x1b[<0;${divider + 3};${label + 2}M`);
+    for (const char of "beta") h.view.handleInput(char);
+    expect(plain(h.view.render(120).join("\n"))).toContain("beta");
+    clickText(h.view, "Submit");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([[t1, { first: "", second: "beta" }]]);
+  });
+
+  test("clicking a non-control form row only focuses the form", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
+    const h = harness({ board, rows: 60, initialThreadId: t1, initialFocus: "threads" });
+    h.view.render(120);
+    expect(h.view.focus).toBe("form");
+    clickText(h.view, "Which database?");
+    expect(h.sentForms).toEqual([]);
+    expect(h.view.focus).toBe("form");
+    expect(h.view.render(120).join("\n")).toContain("SQLite");
+  });
+
+  test("clicking a plan review option after typing in the textarea keeps the text and decides", async () => {
+    const planPath = "local://auth-plan.md";
+    const board = createBoard();
+    applyEvent(board, buildOpenEvent(board, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
+    applyEvent(board, buildProposeEvent("t1", planPath, "Plan: body", planChoiceHtml(), 20));
+    // Tall enough that the whole review form fits one page, so every control is clickable.
+    const h = harness({ board, rows: 140, initialThreadId: "t1", initialFocus: "threads" });
+    h.view.render(120);
+    expect(h.view.focus).toBe("form");
+    // The label row is not a control; the value row under it is the field.
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const label = lines.findIndex(line => plain(line).includes("Feedback for refine"));
+    expect(label).toBeGreaterThan(0);
+    h.view.handleInput(`\x1b[<0;${divider + 3};${label + 2}M`);
+    for (const char of "Add a rollback step.") h.view.handleInput(char);
+    expect(plain(h.view.render(120).join("\n"))).toContain("step.");
+    clickText(h.view, "Refine the plan");
+    clickText(h.view, "Submit");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([["t1", { decision: "refine", feedback: "Add a rollback step." }]]);
+  });
+
+  test("a click below a disabled option picks the right option", async () => {
+    const html = [
+      "<form><p>Pick one</p>",
+      '<label><input type="radio" name="pick" value="a"> Alpha</label>',
+      '<label><input type="radio" name="pick" value="b" disabled> Bravo</label>',
+      '<label><input type="radio" name="pick" value="c"> Charlie</label>',
+      "</form>",
+    ].join("");
+    // A click on the disabled row decides nothing: Submit sends no answer at all.
+    const first = createBoard();
+    const disabled = open(first, "One", "Which?", 10, html);
+    const off = harness({ board: first, rows: 63, initialThreadId: disabled, initialFocus: "threads" });
+    off.view.render(120);
+    clickText(off.view, "Bravo");
+    clickText(off.view, "Submit");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(off.sentForms).toEqual([["t1", {}]]);
+    // A click on the row below it picks that option, not the one the count drifted to.
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, html);
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "threads" });
+    h.view.render(120);
+    clickText(h.view, "Charlie");
+    clickText(h.view, "Submit");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([["t1", { pick: "c" }]]);
+  });
+
+  test("a form keeps the software cursor when the board runs hardware cursor", () => {
+    const board = createBoard();
+    const html = [
+      "<form><p>Which database?</p>",
+      '<label><input type="radio" name="db" value="sqlite"> SQLite</label>',
+      '<label>Notes <input type="text" name="notes" value="keep me"></label>',
+      "</form>",
+    ].join("");
+    const t1 = open(board, "One", "Which?", 10, html);
+    const h = harness({ board, rows: 60, initialThreadId: t1, initialFocus: "threads" });
+    h.view.render(120);
+    // The board forwards the host's hardware-cursor preference; the form must ignore it.
+    h.view.setUseTerminalCursor(true);
+    h.view.render(120);
+    clickText(h.view, "keep me");
+    // A focused text field with a value draws its own cursor cell, so the form stayed software.
+    const row = h.view.render(120).find(line => plain(line).includes("keep me"))!;
+    expect(row).toContain("\x1b[7m");
   });
 
   test("typing while a form is active appends the form note and keeps the form", () => {
@@ -517,6 +1122,252 @@ describe("board view", () => {
     expect(h.view.render(120).join("\n")).toContain("no active form in the open threads");
   });
 
+  test("ctrl-n opens the in-board title prompt over the stream pane", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({ board, createThread: () => ({ ok: true, id: "t2" }) });
+    h.view.render(120);
+    h.view.handleInput("\x0e");
+    const lines = h.view.render(120);
+    expect(leftText(lines)).toContain("New thread");
+    expect(leftText(lines)).toContain("Thread title:");
+    expect(leftText(lines)).toContain("Enter to create · Esc to cancel");
+  });
+
+  test("typing a title and pressing enter creates and selects the thread", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const titles: string[] = [];
+    const h = harness({
+      board,
+      createThread: title => {
+        titles.push(title);
+        return { ok: true, id: create(board, title, 11) };
+      },
+    });
+    h.view.render(120);
+    h.view.handleInput("\x0e");
+    h.view.handleInput("Fresh topic");
+    expect(leftText(h.view.render(120))).toContain("Fresh topic");
+    h.view.handleInput("\r");
+    expect(titles).toEqual(["Fresh topic"]);
+    expect(h.view.selectedThreadId).toBe("t2");
+    expect(h.view.focus).toBe("input");
+    expect(leftText(h.view.render(120))).not.toContain("New thread");
+  });
+
+  test("escape cancels the title prompt without creating a thread", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    let calls = 0;
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "threads",
+      createThread: () => {
+        calls += 1;
+        return { ok: true, id: "t2" };
+      },
+    });
+    h.view.render(120);
+    h.view.handleInput("\x0e");
+    h.view.handleInput("Discard me");
+    h.view.handleInput("\x1b");
+    expect(calls).toBe(0);
+    expect(h.view.selectedThreadId).toBe(t1);
+    expect(h.view.focus).toBe("threads");
+    expect(leftText(h.view.render(120))).not.toContain("New thread");
+  });
+
+  test("a failed create keeps the prompt open and shows the error", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      createThread: () => ({ ok: false, error: "ViBoard: title already used." }),
+    });
+    h.view.render(120);
+    h.view.handleInput("\x0e");
+    h.view.handleInput("One");
+    h.view.handleInput("\r");
+    const lines = h.view.render(120);
+    expect(leftText(lines)).toContain("New thread");
+    expect(leftText(lines)).toContain("title already used");
+    expect(h.view.selectedThreadId).toBe("t1");
+  });
+
+  test("ctrl-n does nothing without a createThread dep", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({ board });
+    h.view.render(120);
+    h.view.handleInput("\x0e");
+    expect(leftText(h.view.render(120))).not.toContain("New thread");
+    expect(plain(h.view.render(120).at(-1)!)).not.toContain("ctrl-n");
+  });
+
+  test("ctrl-p opens the title prompt in plan mode", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      createThread: () => ({ ok: true, id: "t2" }),
+      createPlanThread: () => ({ ok: true, id: "t3" }),
+    });
+    h.view.render(120);
+    h.view.handleInput("\x10");
+    const lines = h.view.render(120);
+    expect(leftText(lines)).toContain("New plan");
+    expect(leftText(lines)).not.toContain("New thread");
+  });
+
+  test("ctrl-p from input focus opens the plan prompt and the composer gets nothing", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialFocus: "input",
+      createThread: () => ({ ok: true, id: "t2" }),
+      createPlanThread: () => ({ ok: true, id: "t3" }),
+    });
+    h.view.render(120);
+    const inputPane = (): string => {
+      const text = rightText(h.view.render(120));
+      return text.slice(text.lastIndexOf("Input")).replace(/\x1b_pi:c\x07/g, "");
+    };
+    const before = inputPane();
+    h.view.handleInput("\x10");
+    const lines = h.view.render(120);
+    expect(leftText(lines)).toContain("New plan");
+    expect(h.view.focus).toBe("input");
+    expect(inputPane()).toBe(before);
+    // The prompt owns the keyboard now, so the next keystroke never reaches the composer.
+    h.view.handleInput("Z");
+    expect(inputPane()).toBe(before);
+  });
+
+  test("ctrl-p submits through createPlanThread, not createThread", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const planTitles: string[] = [];
+    const askTitles: string[] = [];
+    const h = harness({
+      board,
+      createThread: title => {
+        askTitles.push(title);
+        return { ok: true, id: "t2" };
+      },
+      createPlanThread: title => {
+        planTitles.push(title);
+        return { ok: true, id: "t3" };
+      },
+    });
+    h.view.render(120);
+    h.view.handleInput("\x10");
+    h.view.handleInput("Auth refresh");
+    h.view.handleInput("\r");
+    expect(planTitles).toEqual(["Auth refresh"]);
+    expect(askTitles).toEqual([]);
+    expect(leftText(h.view.render(120))).not.toContain("New plan");
+  });
+
+  test("ctrl-p does nothing without a createPlanThread dep", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({ board, createThread: () => ({ ok: true, id: "t2" }) });
+    h.view.render(120);
+    h.view.handleInput("\x10");
+    expect(leftText(h.view.render(120))).not.toContain("New plan");
+  });
+
+  test("bottom hints advertise ctrl-p only when the board can create plans", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      createThread: () => ({ ok: true, id: "t2" }),
+      createPlanThread: () => ({ ok: true, id: "t3" }),
+    });
+    const lines = h.view.render(200);
+    expect(plain(lines[0]!)).not.toContain("ctrl-");
+    const bottom = plain(lines.at(-1)!);
+    // Review first, then the create actions.
+    expect(bottom.indexOf("ctrl-r review & close")).toBeLessThan(bottom.indexOf("ctrl-p plan"));
+    expect(bottom.indexOf("ctrl-p plan")).toBeLessThan(bottom.indexOf("ctrl-n new"));
+    const askOnly = harness({ board, initialThreadId: t1, createThread: () => ({ ok: true, id: "t2" }) });
+    expect(plain(askOnly.view.render(200).at(-1)!)).not.toContain("ctrl-p");
+  });
+
+  test("bottom hints advertise ctrl-n only when the board can create threads", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1, createThread: () => ({ ok: true, id: "t2" }) });
+    const lines = h.view.render(200);
+    expect(plain(lines[0]!)).not.toContain("ctrl-");
+    expect(plain(lines.at(-1)!)).toContain("ctrl-n new");
+    expect(plain(lines.at(-1)!)).toContain("ctrl-r review & close");
+    // The top border is brand, counts and the right path segment.
+    const narrow = plain(h.view.render(50)[0]!);
+    expect(narrow).toContain("📁");
+    expect(narrow).not.toContain("ctrl-");
+  });
+
+  test("an oversight thread offers no review & close", async () => {
+    const board = createBoard();
+    applyEvent(board, buildCreateEvent(board, "Oversight", 10, undefined, true));
+    const h = harness({
+      board,
+      initialThreadId: "t1",
+      initialFocus: "threads",
+      createThread: () => ({ ok: true, id: "t2" }),
+      createPlanThread: () => ({ ok: true, id: "t3" }),
+    });
+    expect(h.view.selectedThreadId).toBe("t1");
+    const bottom = plain(h.view.render(200).at(-1)!);
+    expect(bottom).not.toContain("ctrl-r review & close");
+    expect(bottom).toContain("ctrl-p plan");
+    expect(bottom).toContain("ctrl-n new");
+    expect(plain(h.view.render(200)[0]!)).not.toContain("OVERSIGHT");
+    // No review hint, so a click on that stretch cannot request a review.
+    h.view.handleInput("\x1b[<0;40;40M");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(h.sent).toEqual([]);
+    // An ask thread keeps the review hint.
+    const ask = createBoard();
+    const askId = open(ask, "One", "first", 10);
+    const askBottom = plain(
+      harness({
+        board: ask,
+        initialThreadId: askId,
+        createThread: () => ({ ok: true, id: "t2" }),
+        createPlanThread: () => ({ ok: true, id: "t3" }),
+      }).view.render(200).at(-1)!,
+    );
+    expect(askBottom).toContain("ctrl-r review & close › ctrl-p plan › ctrl-n new");
+  });
+
+  test("bottom actions share the hint style instead of accent", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "threads",
+      theme: frameTheme,
+      createThread: () => ({ ok: true, id: "t2" }),
+    });
+    const lines = h.view.render(200);
+    const bottom = lines.at(-1)!;
+    const dim = `\x1b[38;5;${FRAME_COLORS.dim}m`;
+    expect(bottom).toContain(`${dim}ctrl-r review & close\x1b[39m`);
+    expect(bottom).toContain(`${dim}ctrl-n new\x1b[39m`);
+    expect(bottom).not.toContain(`\x1b[38;5;${FRAME_COLORS.accent}mctrl-r review & close`);
+    // The top border carries no hints at all.
+    expect(lines[0]!).not.toContain("↑/↓ select");
+    expect(lines[0]!).not.toContain("ctrl-r");
+  });
+
   test("ctrl-r records and sends the review request", async () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
@@ -525,6 +1376,14 @@ describe("board view", () => {
     h.view.handleInput("\x12");
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
     expect(h.sent).toEqual([[t1, REVIEW_REQUEST]]);
+    // The oversight thread can never be closed, so the key posts nothing there.
+    const oversight = createBoard();
+    applyEvent(oversight, buildCreateEvent(oversight, "Oversight", 10, undefined, true));
+    const o = harness({ board: oversight, initialThreadId: "t1", initialFocus: "threads" });
+    o.view.render(120);
+    o.view.handleInput("\x12");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(o.sent).toEqual([]);
   });
 
   test("submitted replies enter the editor history", async () => {
@@ -539,17 +1398,567 @@ describe("board view", () => {
     expect(rightText(h.view.render(120))).toContain("hello");
   });
 
-  test("clicking the framed footer action requests review", async () => {
+  test("clicking the bottom review hint requests review", async () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
-    const h = harness({ board, initialThreadId: t1, initialFocus: "threads" });
-    h.view.render(120);
-    h.view.handleInput("\x1b[<0;4;40M");
+    const h = harness({ board, initialThreadId: t1, initialFocus: "threads", rows: 40 });
+    const lines = h.view.render(120);
+    const bottom = plain(lines.at(-1)!);
+    const col = bottom.indexOf("ctrl-r review & close");
+    expect(col).toBeGreaterThan(0);
+    h.view.handleInput(`\x1b[<0;${col + 1};40M`);
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
     expect(h.sent).toEqual([[t1, REVIEW_REQUEST]]);
-    h.view.handleInput("\x1b[<0;30;40M");
+    // The same column on the top border and a blank bottom column are not review targets.
+    h.view.handleInput(`\x1b[<0;${col + 1};1M`);
+    h.view.handleInput("\x1b[<0;4;40M");
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
     expect(h.sent).toHaveLength(1);
+  });
+
+  test("input focus keeps every hint in the right segment", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
+    const bottom = plain(h.view.render(120).at(-1)!);
+    const junction = bottom.indexOf("┴");
+    expect(junction).toBeGreaterThan(0);
+    const left = bottom.slice(0, junction);
+    const right = bottom.slice(junction + 1);
+    // The left segment carries no hints at all; the whole run sits under Input.
+    expect(left.replace(/^╰[─ ]*/u, "").trim()).toBe("");
+    expect(right).toContain("ctrl-r review & close › esc exit");
+    expect(right.replace(/ ─╯$/u, "").trimEnd().endsWith("esc exit")).toBe(true);
+  });
+
+  test("border rows keep a space and rule before the right corner", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1 });
+    for (const width of [120, 94, 80]) {
+      const lines = h.view.render(width);
+      const top = plain(lines[0]!);
+      const bottom = plain(lines.at(-1)!);
+      expect(top.endsWith("─╮")).toBe(true);
+      expect(bottom.endsWith("─╯")).toBe(true);
+      expect(visibleWidth(lines[0]!)).toBe(width);
+      expect(visibleWidth(lines.at(-1)!)).toBe(width);
+    }
+    const top = plain(h.view.render(120)[0]!);
+    expect(top).toContain("📁 /tmp/viboard ─");
+    expect(top.at(-2)).toBe("─");
+    const bottom = plain(h.view.render(120).at(-1)!);
+    expect(bottom).toContain("review & close ─╯");
+  });
+
+  test("top border carries path then git and drops git before path", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const status = () => ({
+      cwd: "/tmp/viboard",
+      git: { branch: "main", staged: 0, unstaged: 2, untracked: 1 },
+    });
+    const h = harness({ board, status });
+    for (const width of [85, 94, 120, 160]) {
+      expect(visibleWidth(h.view.render(width)[0]!)).toBe(width);
+    }
+    const wide = h.view.render(160);
+    expect(plain(wide[0]!)).toContain("📁 /tmp/viboard › ⑂ main *2 ?1");
+    expect(plain(wide[0]!)).not.toContain("[t1]");
+    expect(visibleWidth(wide[0]!)).toBe(160);
+    const mid = h.view.render(47);
+    expect(plain(mid[0]!)).toContain("📁 /tmp/viboard");
+    expect(plain(mid[0]!)).not.toContain("⑂");
+    expect(visibleWidth(mid[0]!)).toBe(47);
+    expect(plain(mid[0]!).endsWith("─╮")).toBe(true);
+    const tight = h.view.render(25);
+    expect(plain(tight[0]!)).not.toContain("📁");
+    expect(plain(tight[0]!)).not.toContain("⑂");
+    expect(visibleWidth(tight[0]!)).toBe(25);
+  });
+
+  test("an empty board keeps its rule run to the corner without a blank inside it", () => {
+    const board = createBoard();
+    const h = harness({ board });
+    for (const width of [120, 94, 25]) {
+      const top = plain(h.view.render(width)[0]!);
+      expect(top.endsWith("─╮")).toBe(true);
+      expect(visibleWidth(h.view.render(width)[0]!)).toBe(width);
+      expect(top).not.toMatch(/─+ ─+/);
+    }
+  });
+
+test("row 0 puts path in the right segment after muted counts", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const lines = harness({ board, theme: frameTheme, initialFocus: "threads" }).view.render(200);
+    const top = lines[0]!;
+    expect(plain(top)).toContain("ViBoard › 1 open › sort created");
+    expect(plain(top)).toContain("📁 /tmp/viboard");
+    expect(plain(top).indexOf("📁")).toBeGreaterThan(plain(top).indexOf("sort created"));
+    expect(plain(top)).not.toContain("[t1]");
+    expect(top).toContain("\x1b[38;5;240m1 open\x1b[39m");
+    expect(top).not.toContain("Threads");
+  });
+
+  test("the right segment starts one rule cell right of the junction", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const lines = harness({ board, theme: frameTheme, initialFocus: "threads" }).view.render(200);
+    const top = plain(lines[0]!);
+    const junction = top.indexOf("┬");
+    expect(junction).toBeGreaterThan(0);
+    // One rule cell and one gap cell: `┬─ 📁`.
+    expect(top[junction + 1]).toBe("─");
+    expect(top[junction + 2]).toBe(" ");
+    expect(top.indexOf("📁")).toBe(junction + 3);
+    // The conversation pane's first row is the label row, not a title row.
+    const firstRow = rightText(lines).split("\n")[0]!;
+    expect(firstRow).toMatch(/^(Director|Operator) · /);
+    expect(rightText(lines)).not.toContain("t1 · One");
+  });
+
+  test("the working status shimmers in the left footer segment only while a turn streams", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const shimmerTheme = {
+      fg: (_color: string, text: string) => text,
+      bold: (text: string) => `\x1b[1m${text}\x1b[22m`,
+      getFgAnsi: (color: string) => `\x1b[38;5;${color === "accent" ? "33" : color === "muted" ? "250" : "244"}m`,
+      symbol: (key: string) => GLYPHS[key] ?? "",
+      icon: ICONS,
+      sep: SEP,
+    } as unknown as Theme;
+    let working: string | undefined;
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      theme: shimmerTheme,
+      status: () => ({ cwd: "/tmp/viboard", working }),
+    });
+    const quiet = plain(h.view.render(120).at(-1)!);
+    expect(quiet).not.toContain("Working…");
+    expect(quiet.slice(0, quiet.indexOf("┴"))).toMatch(/^╰──*/u);
+
+    working = "Working…";
+    const bottom = h.view.render(120).at(-1)!;
+    expect(plain(bottom)).toContain("Working…");
+    // A live status gets the old rule-space lead, never the idle double-rule lead.
+    expect(plain(bottom).startsWith("╰─ Working…")).toBe(true);
+    expect(plain(bottom)).not.toContain("╰──Working");
+    // The host shimmer paints the text from its palette tiers, and it stays left of the junction.
+    // Palette ANSI proves the host shimmer ran; the muted fallback emits none.
+    expect(bottom.slice(0, bottom.indexOf("┴"))).toContain("\x1b[38;5;");
+    expect(bottom.indexOf("Working…")).toBeLessThan(plain(bottom).indexOf("┴"));
+    // Hints keep their right segment while the status shows.
+    expect(plain(bottom).slice(plain(bottom).indexOf("┴"))).toContain("↑/↓ select");
+  });
+
+  test("the bottom border runs unbroken under each pane's scrollbar", () => {
+    const board = createBoard();
+    for (let i = 0; i < 12; i += 1) open(board, `Thread ${i}`, `body ${i}`, 10 + i);
+    const blocks = Array.from({ length: 24 }, (_, index) => ({
+      id: index + 1,
+      kind: "text" as const,
+      text: `stream line ${index}`,
+    }));
+    const h = harness({ board, rows: 30, stream: () => ({ blocks, active: false, updatedAt: 1 }) });
+    const lines = h.view.render(120).map(plain);
+    const bottom = lines.at(-1)!;
+    const body = lines.slice(1, -1);
+    const junction = bottom.indexOf("┴");
+    const barColumns = new Set<number>();
+    for (const row of body) for (let col = 0; col < row.length; col += 1) if (row[col] === "█") barColumns.add(col);
+    // Both the Threads pane (left) and the always-on Conversation pane (right) show a scrollbar here.
+    expect([...barColumns].some(col => col < junction)).toBe(true);
+    expect([...barColumns].some(col => col > junction)).toBe(true);
+    // The cell under every scrollbar row is the frame's rule (or a right-aligned hint over it), never blank.
+    for (const col of barColumns) {
+      if (col < junction) expect(bottom[col]).toBe("─");
+      else expect(bottom.slice(col, col + 1)).not.toMatch(/^[ │█]$/);
+    }
+    expect(bottom.slice(junction - 1, junction + 2)).toBe("─┴─");
+    // On a narrow frame the right hints drop out, so that scrollbar column reads as the rule too.
+    const narrow = harness({ board, rows: 30, stream: () => ({ blocks, active: false, updatedAt: 1 }) })
+      .view.render(80)
+      .map(plain);
+    const narrowBottom = narrow.at(-1)!;
+    const narrowCols = new Set<number>();
+    for (const row of narrow.slice(1, -1)) for (let col = 0; col < row.length; col += 1) if (row[col] === "█") narrowCols.add(col);
+    for (const col of narrowCols) expect(narrowBottom[col]).not.toMatch(/^[ │█]$/);
+
+    const plainBoard = createBoard();
+    open(plainBoard, "One", "first", 10);
+    const quiet = harness({ board: plainBoard, rows: 30 }).view.render(120).map(plain);
+    const quietBottom = quiet.at(-1)!;
+    const quietJunction = quietBottom.indexOf("┴");
+    // Nothing scrolls on the left, and the rule still meets the junction with no gap.
+    for (const row of quiet.slice(1, -1)) {
+      expect(row.slice(1, quietJunction).includes("█")).toBe(false);
+    }
+    expect(quietBottom.slice(quietJunction - 1, quietJunction + 2)).toBe("─┴─");
+  });
+
+  test("the idle bottom border leaves the Stream-side rule run unbroken", () => {
+    for (const width of [120, 85]) {
+      const board = createBoard();
+      open(board, "One", "first", 10);
+      const bottom = harness({ board }).view.render(width).map(plain).at(-1)!;
+      const junction = bottom.indexOf("┴");
+      expect(junction).toBeGreaterThan(1);
+      expect(bottom.startsWith("╰──")).toBe(true);
+      // Left segment: corner, rule run, junction. No gap where the idle status would sit.
+      expect(bottom.slice(1, junction)).toBe("─".repeat(junction - 1));
+      // Right segment: rule run, exactly one separator cell, then the right-aligned hints.
+      const right = bottom.slice(junction + 1, -1);
+      const hintStart = right.search(/[^─]/);
+      expect(hintStart).toBeGreaterThan(0);
+      expect(right.slice(0, hintStart)).toBe("─".repeat(hintStart));
+      expect(right[hintStart]).toBe(" ");
+      expect(right[hintStart + 1]).not.toBe(" ");
+    }
+  });
+
+  test("threads and form focus keep their hints in the right segment", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const threads = plain(harness({ board, initialThreadId: t1, initialFocus: "threads" }).view.render(120).at(-1)!);
+    const junction = threads.indexOf("┴");
+    const right = threads.slice(junction + 1).replace(/^[─ ]+/u, "");
+    expect(right.startsWith("↑/↓ select")).toBe(true);
+    expect(threads.slice(0, junction)).not.toContain("↑/↓");
+    const formBoard = createBoard();
+    const formId = open(formBoard, "One", "Which?", 10, FORM_HTML);
+    const h = harness({ board: formBoard, initialThreadId: formId, initialFocus: "threads" });
+    const bottom = plain(h.view.render(120).at(-1)!);
+    expect(h.view.focus).toBe("form");
+    const formJunction = bottom.indexOf("┴");
+    expect(bottom.slice(formJunction + 1).replace(/^[─ ]+/u, "")).toStartWith("↑/↓ move");
+    expect(bottom.slice(0, formJunction)).not.toContain("↑/↓ move");
+  });
+
+  test("the update hint survives at normal widths in both focuses", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const run = (focus: PaneFocus, width: number): string => {
+      const lines = harness({
+        board,
+        initialThreadId: t1,
+        initialFocus: focus,
+        requestUpdate: () => {},
+        createThread: () => ({ ok: true, id: "t2" }),
+        createPlanThread: () => ({ ok: true, id: "t2" }),
+      }).view.render(width);
+      const bottom = plain(lines.at(-1)!);
+      const junction = bottom.indexOf("┴");
+      return bottom.slice(junction + 1).replace(/^[─ ]+/u, "").replace(/ ─╯$/u, "");
+    };
+    expect(run("input", 120)).toBe("ctrl-u request update › ctrl-r review & close › ctrl-p plan");
+    expect(run("input", 85)).toBe("ctrl-u request update › ctrl-r review & close");
+    expect(run("threads", 120)).toBe("↑/↓ select › ctrl-u request update › enter or type to reply");
+    expect(run("threads", 85)).toBe("↑/↓ select › ctrl-u request update");
+  });
+
+  test("a narrow frame drops whole hints from the tail of the priority list", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const narrow = plain(harness({ board, initialThreadId: t1, initialFocus: "threads" }).view.render(80).at(-1)!);
+    // Priority order is `select`, `reply`, `esc exit`, `ctrl-s sort`, `tab pane`; the tail goes first,
+    // so only the pane's action and `esc` are left, and no part is cut mid-word.
+    expect(narrow).toContain("↑/↓ select");
+    expect(narrow).toContain("enter or type to reply");
+    expect(narrow).not.toContain("esc exit");
+    expect(narrow).not.toContain("ctrl-s sort");
+    expect(narrow).not.toContain("tab pane");
+    expect(narrow).not.toContain("…");
+
+    const inputBoard = createBoard();
+    const id = open(inputBoard, "One", "first", 10);
+    const input = plain(
+      harness({ board: inputBoard, initialThreadId: id, initialFocus: "input" }).view.render(60).at(-1)!,
+    );
+    expect(input).toContain("ctrl-r review & close");
+    expect(input).not.toContain("esc exit");
+    expect(input).not.toContain("…");
+  });
+
+  test("separator setting drives the frame status and the key hints", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const thin = harness({ board, initialThreadId: t1, initialFocus: "threads" });
+    const thinLines = thin.view.render(120);
+    expect(plain(thinLines[0]!)).toContain("ViBoard › 1 open › sort created");
+    expect(plain(thinLines[0]!)).toContain("📁 /tmp/viboard");
+    expect(plain(thinLines.at(-1)!)).toContain("↑/↓ select › enter or type to reply");
+
+    const settings: StatusSettings = { ...DEFAULT_STATUS_SETTINGS, separator: "pipe" };
+    const pipe = harness({ board, initialThreadId: t1, initialFocus: "threads", statusSettings: settings });
+    const pipeLines = pipe.view.render(120);
+    expect(plain(pipeLines[0]!)).toContain("ViBoard | 1 open | sort created");
+    expect(plain(pipeLines[0]!)).toContain("📁 /tmp/viboard");
+    expect(plain(pipeLines.at(-1)!)).toContain("↑/↓ select | enter or type to reply");
+  });
+
+  test("junction glow fades borderAccent into borderMuted along border cells only", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const lines = harness({
+      board,
+      initialThreadId: t1,
+      theme: frameTheme,
+      status: () => ({ cwd: "/tmp/viboard", model: "demo-model", contextPercent: 42, contextWindow: 200_000 }),
+    }).view.render(120);
+    const top = lines[0]!;
+    const tee = top.indexOf("\x1b[38;5;33m┬");
+    expect(tee).toBeGreaterThan(0);
+    const before = top.slice(0, tee);
+    const after = top.slice(tee + "\x1b[38;5;33m┬".length);
+    // The status run leaves rule cells left of the junction: blended near the junction,
+    // plain borderMuted fill further out. The right segment starts with the path.
+    expect(before).toMatch(/\x1b\[38;2;[\d;]+m─/);
+    expect(before).toContain("\x1b[38;5;238m─");
+    expect(after).toContain("\x1b[38;5;250m📁 /tmp/viboard");
+    // Strip text keeps its own styling; the context gauge legitimately paints its window label.
+    const divider = dividerColumn(lines);
+    const strip = inner(lines)[stripRows(lines)[0]!]!;
+    expect(strip).toContain("\x1b[38;5;33m");
+    expect(plain(strip).slice(1, divider)).toContain("demo-model");
+  });
+
+  test("junction glow width follows glow.cells", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const glowRun = (text: string): number => [...text.matchAll(/\x1b\[38;2;[\d;]+m─/g)].length;
+    // Row 0's right segment starts with status text, so only the rule left of the junction blends.
+    const sides = (line: string): number => {
+      const tee = line.indexOf("┬");
+      return glowRun(line.slice(0, tee));
+    };
+    const wide = harness({ board, initialThreadId: t1, theme: frameTheme }).view.render(120);
+    const narrow = harness({
+      board,
+      initialThreadId: t1,
+      theme: frameTheme,
+      style: { ...DEFAULT_STYLE_SETTINGS, glow: { cells: 2, enabled: true } },
+    }).view.render(120);
+    expect(sides(wide[0]!)).toBe(6);
+    expect(sides(narrow[0]!)).toBe(2);
+    expect(narrow.map(plain)).toEqual(wide.map(plain));
+    expect(visibleWidth(narrow[0]!)).toBe(120);
+  });
+
+  test("junction glow fades vertical border cells above and below inner junctions", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const lines = harness({ board, initialThreadId: t1, theme: frameTheme }).view.render(120);
+    const divider = dividerColumn(lines);
+    const junctionRows = (col: number, glyphs: string[]): number[] =>
+      lines.flatMap((line, row) => (glyphs.includes(cellAt(line, col)) ? [row] : []));
+    const blended = (cells: string[]): boolean =>
+      cells.every(cell => /^\x1b\[38;2;[\d;]+m$/.test(cell)) && new Set(cells).size > 1;
+    const run = (col: number, from: number, step: 1 | -1): string[] =>
+      Array.from({ length: 3 }, (_, index) => sgrAt(lines[from + step * (index + 1)]!, col));
+    const dividerTees = junctionRows(divider, ["┤", "├", "┼"]);
+    expect(dividerTees).toHaveLength(1);
+    for (const row of dividerTees) {
+      expect(blended(run(divider, row, -1))).toBe(true);
+      expect(blended(run(divider, row, 1))).toBe(true);
+    }
+    // The outer frame verticals fade on the same inner junction rows.
+    const leftTees = junctionRows(0, ["├"]);
+    const rightTees = junctionRows(119, ["┤"]);
+    expect(leftTees).toHaveLength(1);
+    expect(rightTees).toHaveLength(1);
+    expect(blended(run(0, leftTees[0]!, -1))).toBe(true);
+    expect(blended(run(0, leftTees[0]!, 1))).toBe(true);
+    expect(blended(run(119, rightTees[0]!, -1))).toBe(true);
+    expect(blended(run(119, rightTees[0]!, 1))).toBe(true);
+    for (const line of lines) expect(visibleWidth(line)).toBe(120);
+  });
+
+  test("disabling the glow leaves vertical border cells plain", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const lines = harness({
+      board,
+      initialThreadId: t1,
+      theme: frameTheme,
+      style: { ...DEFAULT_STYLE_SETTINGS, glow: { cells: 6, enabled: false } },
+    }).view.render(120);
+    const divider = dividerColumn(lines);
+    expect(lines.filter(line => /\x1b\[38;2;[\d;]+m│/.test(line))).toHaveLength(0);
+    const tee = lines.findIndex(line => ["┤", "├", "┼"].includes(cellAt(line, divider)));
+    expect(tee).toBeGreaterThan(1);
+    const muted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
+    expect(sgrAt(lines[tee - 1]!, divider)).toBe(muted);
+    expect(sgrAt(lines[tee + 1]!, divider)).toBe(muted);
+    expect(sgrAt(lines[tee - 1]!, 0)).toBe(muted);
+    for (const line of lines) expect(visibleWidth(line)).toBe(120);
+  });
+
+  test("disabling the glow leaves no blended border cells around junctions", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const lines = harness({
+      board,
+      initialThreadId: t1,
+      theme: frameTheme,
+      style: { ...DEFAULT_STYLE_SETTINGS, glow: { cells: 6, enabled: false } },
+    }).view.render(120);
+    expect(lines.filter(line => /\x1b\[38;2;[\d;]+m─/.test(line))).toHaveLength(0);
+    // The junction glyph is still accent-patched, with muted fill immediately before it.
+    expect(lines[0]).toContain("\x1b[38;5;238m──────────────\x1b[38;5;33m┬\x1b[39m\x1b[0m");
+    expect(plain(lines[0]!)).toContain("┬");
+  });
+
+  test("bottom hints move whole parts right segment instead cutting words", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const threads = plain(harness({ board, initialThreadId: t1, initialFocus: "threads" }).view.render(120).at(-1)!);
+    // Tail drop: view-only toggles and `esc` go before the review action.
+    for (const hint of ["↑/↓ select", "enter or type to reply", "ctrl-r review & close"]) {
+      expect(threads).toContain(hint);
+    }
+    expect(threads).not.toContain("tab pane");
+    expect(threads).not.toContain("ctrl-s sort");
+    const conversation = plain(
+      harness({ board, initialThreadId: t1, initialFocus: "conversation" }).view.render(120).at(-1)!,
+    );
+    for (const hint of ["↑/↓ scroll", "ctrl-r review & close", "esc exit"]) {
+      expect(conversation).toContain(hint);
+    }
+    expect(conversation).toContain("pgup/pgdn page");
+    expect(conversation).not.toContain("home/end");
+    const formBoard = createBoard();
+    const formId = open(formBoard, "One", "Which?", 10, FORM_HTML);
+    const form = plain(
+      harness({ board: formBoard, initialThreadId: formId, initialFocus: "threads" }).view.render(120).at(-1)!,
+    );
+    for (const hint of ["↑/↓ move", "enter submit", "ctrl-r review & close", "esc back"]) {
+      expect(form).toContain(hint);
+    }
+    expect(form).not.toContain("space pick");
+  });
+
+  test("ctrl+backspace word-deletes through the host editor in the Input pane", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const typeAndDelete = (key: string): string | undefined => {
+      const h = harness({ board, initialThreadId: id, initialFocus: "input" });
+      for (const char of "alpha beta gamma") h.view.handleInput(char);
+      h.view.handleInput(key);
+      h.view.handleInput("\r");
+      return h.sent.at(-1)?.[1];
+    };
+    // The board forwards keys to the host editor, whose deleteWordBackward binding covers
+    // ctrl+w, ctrl+backspace as kitty/modifyOtherKeys report it, and alt+backspace.
+    expect(typeAndDelete("\x17")).toBe("alpha beta");
+    expect(typeAndDelete("\x1b[127;5u")).toBe("alpha beta");
+    expect(typeAndDelete("\x1b[27;5;127~")).toBe("alpha beta");
+    // A raw `0x08` is the ambiguous BS byte the host reads as plain Backspace unless the terminal
+    // opts into `PI_TUI_RAW_BACKSPACE_IS_CTRL`; the board keeps that host policy.
+    expect(typeAndDelete("\x08")).toBe("alpha beta gamm");
+  });
+
+  test("word delete at the start is a no-op and a form focus ignores it", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: id, initialFocus: "input" });
+    h.view.handleInput("\x17");
+    h.view.handleInput("x");
+    h.view.handleInput("\r");
+    // Nothing was there to delete, and the draft is intact.
+    expect(h.sent).toEqual([[id, "x"]]);
+
+    const formBoard = createBoard();
+    const formId = open(formBoard, "One", "Which?", 10, FORM_HTML);
+    const form = harness({ board: formBoard, initialThreadId: formId, initialFocus: "threads" });
+    form.view.render(120);
+    form.view.handleInput("\x17");
+    // The form owns the keystroke path: no editor edit, no reply.
+    expect(form.view.focus).toBe("form");
+    expect(form.sent).toEqual([]);
+    expect(form.sentForms).toEqual([]);
+  });
+
+  test("clicking the sort segment flips the order like ctrl-s", () => {
+    const board = createBoard();
+    open(board, "First", "one", 10);
+    open(board, "Second", "two", 20);
+    const h = harness({ board, initialThreadId: "t2" });
+    const top = plain(h.view.render(200)[0]!);
+    const divider = dividerColumn(h.view.render(200));
+    const head = top.slice(0, divider);
+    expect(head).toContain("ViBoard");
+    expect(head).toContain("2 open");
+    expect(head).toContain("sort created");
+    expect(top.slice(divider)).not.toContain("sort created");
+    const at = top.indexOf("sort created");
+    expect(at).toBeGreaterThan(0);
+    h.view.handleInput(`\x1b[<0;${at + 3};1M`);
+    const flipped = plain(h.view.render(200)[0]!);
+    expect(flipped).toContain("sort activity");
+    expect(leftText(h.view.render(200)).indexOf("Second")).toBeLessThan(leftText(h.view.render(200)).indexOf("First"));
+    // A click beside the run (the pane label) leaves the mode alone.
+    const label = flipped.indexOf("Threads");
+    h.view.handleInput(`\x1b[<0;${label + 2};1M`);
+    expect(plain(h.view.render(200)[0]!)).toContain("sort activity");
+  });
+
+  test("the sort target exists only where the run renders", () => {
+    const board = createBoard();
+    open(board, "First", "one", 10);
+    open(board, "Second", "two", 20);
+    // At 80 columns the tail drop has removed the sort run: nothing to click, no stale target.
+    const narrow = harness({ board, initialThreadId: "t2" });
+    const top = plain(narrow.view.render(46)[0]!);
+    expect(top).not.toContain("[t2]");
+    expect(top).toContain("📁");
+    expect(top).not.toContain("sort");
+    narrow.view.handleInput("\x1b[<0;20;1M");
+    narrow.view.handleInput("\x1b[<0;30;1M");
+    const after = plain(narrow.view.render(46)[0]!);
+    expect(after).toBe(top);
+    expect(plain(narrow.view.render(200)[0]!)).toContain("sort created");
+
+    // At 200 the run is drawn, measured from the same parts, and clicking it flips the mode.
+    const wide = harness({ board, initialThreadId: "t2" });
+    const wideTop = plain(wide.view.render(200)[0]!);
+    const at = wideTop.indexOf("sort created");
+    wide.view.handleInput(`\x1b[<0;${at + 3};1M`);
+    expect(plain(wide.view.render(200)[0]!)).toContain("sort activity");
+
+    // A tiny frame falls back gracefully and keeps no target.
+    const tiny = harness({ board, initialThreadId: "t2" });
+    const hidden = plain(tiny.view.render(23)[0]!);
+    expect(hidden).not.toContain("sort");
+    tiny.view.handleInput("\x1b[<0;5;1M");
+    expect(plain(tiny.view.render(23)[0]!)).toBe(hidden);
+  });
+  test("left segment drops sort before counts and tiny frames stay rule-only", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    // 47: the split leaves the left segment too narrow for sort, but counts survive.
+    const narrow = harness({ board });
+    const narrowTop = plain(narrow.view.render(47)[0]!);
+    expect(narrowTop).not.toContain("[t1]");
+    expect(narrowTop).toContain("1 open");
+    expect(narrowTop).not.toContain("sort");
+    expect(visibleWidth(narrow.view.render(47)[0]!)).toBe(47);
+
+    // 200: the sort run is back and clicking it flips the mode.
+    const wide = harness({ board });
+    const wideTop = plain(wide.view.render(200)[0]!);
+    expect(wideTop).toContain("sort created");
+    wide.view.handleInput(`\x1b[<0;${wideTop.indexOf("sort created") + 1};1M`);
+    expect(plain(wide.view.render(200)[0]!)).toContain("sort activity");
+
+    // A tiny frame still carries no title and no sort target.
+    const tiny = harness({ board });
+    const hidden = plain(tiny.view.render(25)[0]!);
+    expect(hidden).not.toContain("[t1]");
+    expect(hidden).not.toContain("sort");
+    expect(visibleWidth(tiny.view.render(25)[0]!)).toBe(25);
   });
 
   test("a created thread shows the operator turn and focuses the input for the first reply", () => {
@@ -560,7 +1969,7 @@ describe("board view", () => {
     expect(h.view.selectedThreadId).toBe(id);
     expect(h.view.focus).toBe("input");
     expect(text).toContain("Fresh topic");
-    expect(text).toContain("You: Fresh topic");
+    expect(text).toContain("Operator: Fresh topic");
     h.view.handleInput("hello");
     h.view.handleInput("\r");
     expect(h.sent).toEqual([[id, "hello"]]);
@@ -601,7 +2010,7 @@ describe("board view", () => {
     expect(h.view.focus).toBe("conversation");
   });
 
-  test("input title shows vim mode and the stream strip shows model and context", () => {
+test("the input pane leads with context then the large prompt pip; the stream strip keeps model only", () => {
     const board = createBoard();
     create(board, "Fresh", 10);
     const h = harness({
@@ -611,16 +2020,23 @@ describe("board view", () => {
       status: () => ({
         cwd: "/tmp/viboard",
         model: "demo-model",
+        thinkingLevel: "max",
         contextPercent: 42,
-        contextWindow: 200_000,
         contextTokens: 84_000,
+        contextWindow: 200_000,
       }),
     });
     const lines = h.view.render(120);
-    expect(rightText(lines)).toContain("Input · INSERT");
-    expect(leftText(lines)).toContain("demo-model");
-    expect(leftText(lines)).toContain("42.0%/200K");
-    expect(rightText(lines)).not.toContain("demo-model");
+    const input = rightText(lines);
+    // No title row: host context gauge, one space, large pip, then the composer.
+    expect(input).toContain("42%");
+    expect(input).toContain("200K");
+    expect(input).toContain("❯");
+    expect(input).toContain("Reply to this thread");
+    expect(input).not.toContain("Input");
+    expect(leftText(lines)).toContain("◉ demo-model");
+    expect(leftText(lines)).not.toContain("42%");
+    expect(input).not.toContain("demo-model");
     expect(lines[0]).not.toContain("demo-model");
   });
 
@@ -636,6 +2052,34 @@ describe("board view", () => {
     h.view.handleInput("\t");
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
     expect(rightText(h.view.render(120))).toContain("orchestrate");
+  });
+
+  test("a tool block renders as one dim condensed line", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const feed = new StreamFeed();
+    feed.begin(20);
+    expect(feed.tool("read", "src/state.ts", 21)).toBe(1);
+    const wide = harness({ board, stream: () => feed.snapshot(30), theme: frameTheme }).view.render(120);
+    const dim = `\x1b[38;5;${FRAME_COLORS.dim!}m`;
+    expect(wide.join("\n")).toContain(`${dim}▸ read src/state.ts\x1b[39m`);
+    const rows = leftText(wide)
+      .split("\n")
+      .map(line => line.trimEnd())
+      .filter(line => line.includes("▸ read src/state.ts"));
+    expect(rows).toEqual(["▸ read src/state.ts"]);
+
+    const long = new StreamFeed();
+    long.tool("bash", "rg --files-with-matches src/board-view.ts", 21);
+    const narrow = harness({ board, stream: () => long.snapshot(30), theme: frameTheme }).view.render(60);
+    const clipped = leftText(narrow)
+      .split("\n")
+      .map(line => line.trimEnd())
+      .filter(line => line.includes("▸ bash"));
+    expect(clipped).toHaveLength(1);
+    expect(clipped[0]!.startsWith("▸ bash rg")).toBe(true);
+    expect(clipped[0]).not.toContain("board-view.ts");
+    for (const line of narrow) expect(visibleWidth(line)).toBe(60);
   });
 
   test("large paste renders a staged chip on the input pane", () => {
@@ -662,25 +2106,153 @@ describe("board view", () => {
     expect(h.saved.at(-1)?.[1]).toContain("line 11");
   });
 
-  test("stream pane renders the live rate and turn summary", () => {
+  test("Stream strip carries the live rate after the model; bottom-left keeps only activity", () => {
+    const board = createBoard();
+    create(board, "Fresh", 10);
+    const snapshot = {
+      updatedAt: 1,
+      blocks: [{ id: 1, kind: "text" as const, text: "done" }],
+      rate: 42.5,
+    };
+    const h = harness({
+      board,
+      initialFocus: "input",
+      stream: () => ({ ...snapshot, active: true }),
+      status: () => ({ cwd: "/tmp/viboard", model: "m", working: "Working…" }),
+    });
+    const lines = h.view.render(120);
+    const bottom = plain(lines.at(-1)!);
+    const bottomLeft = bottom.slice(0, bottom.indexOf("┴"));
+    expect(bottomLeft).toContain("Working…");
+    expect(bottomLeft).not.toContain("tok/s");
+    const strip = plain(inner(lines)[stripRows(lines)[0]!]!);
+    expect(strip).toContain("m › 42.5 tok/s");
+    expect(strip.indexOf("m")).toBeLessThan(strip.indexOf("42.5 tok/s"));
+    // Idle prints no rate anywhere and keeps the activity status.
+    const idleH = harness({
+      board,
+      initialFocus: "input",
+      stream: () => ({ ...snapshot, active: false }),
+      status: () => ({ cwd: "/tmp/viboard", model: "m", working: "Working…" }),
+    });
+    const idleLines = idleH.view.render(120);
+    expect(idleLines.join("\n")).not.toContain("tok/s");
+    expect(plain(idleLines.at(-1)!)).toContain("Working…");
+  });
+
+  test("a long activity status truncates while the Stream strip keeps the whole rate", () => {
     const board = createBoard();
     create(board, "Fresh", 10);
     const h = harness({
       board,
       initialFocus: "input",
+      stream: () => ({ blocks: [], active: true, updatedAt: 1, rate: 7 }),
+      status: () => ({ cwd: "/tmp/viboard", working: "w".repeat(200) }),
+    });
+    const lines = h.view.render(120);
+    const bottom = plain(lines.at(-1)!);
+    const bottomLeft = bottom.slice(0, bottom.indexOf("┴"));
+    expect(bottomLeft).not.toContain("tok/s");
+    expect(bottomLeft).not.toContain("w".repeat(50));
+    expect(visibleWidth(bottomLeft)).toBeLessThan(60);
+    expect(plain(inner(lines)[stripRows(lines)[0]!]!)).toContain("7.0 tok/s");
+  });
+
+  test("the Stream strip drops the whole rate before squeezing the model", () => {
+    const board = createBoard();
+    create(board, "Fresh", 10);
+    const h = harness({
+      board,
+      initialFocus: "input",
+      stream: () => ({ blocks: [], active: true, updatedAt: 1, rate: 42.5 }),
+      status: () => ({ cwd: "/tmp/viboard", model: "m".repeat(80) }),
+    });
+    const lines = h.view.render(120);
+    const strip = plain(inner(lines)[stripRows(lines)[0]!]!);
+    expect(strip).toContain("m".repeat(20));
+    expect(strip).not.toContain("tok/s");
+    expect(plain(lines.at(-1)!)).not.toContain("tok/s");
+  });
+
+  test("a notice or pending send shows alone, with no rate after it", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const streams = () => ({ blocks: [], active: true, updatedAt: 1, rate: 9.9 });
+    const h = harness({ board, initialThreadId: id, initialFocus: "threads", stream: streams });
+    h.view.render(120);
+    h.view.handleInput("\x13");
+    const notice = plain(h.view.render(120).at(-1)!);
+    expect(notice).toContain("ViBoard: thread order: activity");
+    expect(notice).not.toContain("tok/s");
+
+    const { promise: pending, resolve: finish } = Promise.withResolvers<{ ok: true } | { ok: false; error: string }>();
+    const sending = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      stream: streams,
+      sendReply: () => pending,
+    });
+    sending.view.render(120);
+    sending.view.handleInput("hi");
+    sending.view.handleInput("\r");
+    const during = plain(sending.view.render(120).at(-1)!);
+    expect(during).toContain("sending…");
+    expect(during).not.toContain("tok/s");
+    finish({ ok: true });
+    await pending;
+  });
+
+  test("stream thinking blocks render italic thinkingText and prose uses assistantMessageText", () => {
+    const board = createBoard();
+    create(board, "Fresh", 10);
+    const h = harness({
+      board,
+      initialFocus: "input",
+      theme: streamTheme,
+      markdownTheme: sgrMarkdown,
       stream: () => ({
         active: false,
         updatedAt: 1,
-        blocks: [{ id: 1, kind: "text", text: "done" }],
-        rate: 42.5,
-        turn: "1.0s · 30 tok this turn",
+        blocks: [
+          { id: 1, kind: "thinking", text: "pondering" },
+          { id: 2, kind: "text", text: "answer" },
+        ],
       }),
     });
-    const full = h.view.render(120).join("\n");
-    expect(full).toContain("Stream · 42.5 tok/s");
-    expect(full).not.toContain("⚡ 42.5 tok/s");
-    expect(full).not.toContain("Stream · idle");
-    expect(full).toContain("1.0s · 30 tok this turn");
+    const raw = h.view.render(120).join("\n");
+    expect(raw).toContain("\x1b[3m");
+    expect(raw).toContain("\x1b[38;5;141m");
+    expect(raw).toContain("\x1b[38;5;42m");
+  });
+
+  test("a styled stream row closes its attributes before the column divider", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    post(board, id, "plain conversation body", 11);
+    const h = harness({
+      board,
+      theme: streamTheme,
+      markdownTheme: sgrMarkdown,
+      // Narrow left column so the thinking block wraps into the rows the conversation pane also paints.
+      layout: { leftColumnPercent: 26, threadsPercent: 30, conversationPercent: 80 },
+      stream: () => ({
+        active: true,
+        updatedAt: 2,
+        blocks: [{ id: 1, kind: "thinking", text: "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda" }],
+      }),
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const italic = inner(lines).filter(line => /\x1b\[3[;m]/.test(line));
+    expect(italic.length).toBeGreaterThan(1);
+    for (const line of italic) {
+      // Wrapped rows end with the open italic run; the pane row must close it before the divider joins.
+      expect(line).toMatch(/\x1b\[0m +\x1b\[[0-9;]*m│/);
+      expect(openAttrsAt(line, divider)).toEqual([]);
+    }
+    expect(rightText(lines)).toContain("plain conversation body");
+    for (const line of lines) expect(visibleWidth(line)).toBe(120);
   });
 
   test("a blurred board emits no cursor marker", () => {
@@ -720,7 +2292,8 @@ describe("board view", () => {
     create(board, "Fresh", 10);
     const h = harness({ board, initialFocus: "input" });
     const input = rightText(h.view.render(120));
-    expect(input).toContain("Input");
+    expect(input).toContain("❯");
+    expect(input).not.toContain("Input");
     for (const line of input.split("\n")) {
       expect(line.trimStart().startsWith("╭")).toBe(false);
       expect(line.trimStart().startsWith("│")).toBe(false);
@@ -751,9 +2324,10 @@ describe("board view", () => {
     open(board, "Two", "second", 11);
     const h = harness({ board });
     h.view.render(120);
-    expect(h.view.selectedThreadId).toBe("t2");
-    h.view.handleInput("\x1b[<0;4;7M");
+    // Created order puts t1 first; clicking the second card selects it.
     expect(h.view.selectedThreadId).toBe(t1);
+    clickText(h.view, "Two");
+    expect(h.view.selectedThreadId).toBe("t2");
   });
 
   test("conversation wheel leaves the tail", () => {
@@ -768,6 +2342,103 @@ describe("board view", () => {
     expect(rightText(after)).not.toBe(conversationBefore);
   });
 
+  test("dragging the column divider resizes both columns", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({ board });
+    const before = dividerColumn(h.view.render(120));
+    const widthBefore = h.view.conversationSize?.width;
+    h.view.handleInput(`\x1b[<0;${before + 1};2M`);
+    h.view.handleInput(`\x1b[<32;${before + 11};2M`);
+    h.view.handleInput(`\x1b[<0;${before + 11};2m`);
+    const after = h.view.render(120);
+    expect(dividerColumn(after)).toBeGreaterThan(before);
+    expect(h.view.conversationSize?.width).not.toBe(widthBefore);
+  });
+
+  test("dragging the stream strip resizes Threads and Stream", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({ board });
+    const before = stripRows(h.view.render(120))[0]!;
+    const row = before + 2;
+    h.view.handleInput(`\x1b[<0;5;${row}M`);
+    h.view.handleInput(`\x1b[<32;5;${row + 6}M`);
+    h.view.handleInput(`\x1b[<0;5;${row + 6}m`);
+    const after = stripRows(h.view.render(120)).at(-1)!;
+    expect(after).toBeGreaterThan(before);
+  });
+
+  test("dragging the four-pane cross moves both dividers at once", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({ board });
+    const before = h.view.render(120);
+    const divider = dividerColumn(before);
+    const strip = stripRows(before)[0]!;
+    // The four panes meet on the shared strip row's `┼`; that one cell drags both axes.
+    expect(plain(inner(before)[strip]!)[divider]).toBe("┼");
+    h.view.handleInput(`\x1b[<0;${divider + 1};${strip + 2}M`);
+    h.view.handleInput(`\x1b[<32;${divider + 11};${strip + 8}M`);
+    h.view.handleInput(`\x1b[<0;${divider + 11};${strip + 8}m`);
+    const after = h.view.render(120);
+    const moved = dividerColumn(after);
+    expect(moved).toBeGreaterThan(divider);
+    const nextStrip = stripRows(after)[0]!;
+    expect(nextStrip).toBeGreaterThan(strip);
+    // Both columns still share the rule, so the cell under the pointer stays a cross.
+    expect(plain(inner(after)[nextStrip]!)[moved]).toBe("┼");
+  });
+
+  test("the cells beside the cross still drag one axis", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({ board });
+    const start = h.view.render(120);
+    const divider = dividerColumn(start);
+    const strip = stripRows(start)[0]!;
+    // Same strip row, left of the cross: rows move, columns stay.
+    h.view.handleInput(`\x1b[<0;5;${strip + 2}M`);
+    h.view.handleInput(`\x1b[<32;${divider + 21};${strip + 8}M`);
+    h.view.handleInput(`\x1b[<0;5;${strip + 8}m`);
+    const rows = h.view.render(120);
+    expect(dividerColumn(rows)).toBe(divider);
+    expect(stripRows(rows).at(-1)!).toBeGreaterThan(strip);
+    // The divider column away from that row: columns move, rows stay.
+    const other = createBoard();
+    open(other, "One", "first", 10);
+    const c = harness({ board: other });
+    const first = c.view.render(120);
+    const col = dividerColumn(first);
+    const row = stripRows(first)[0]!;
+    c.view.handleInput(`\x1b[<0;${col + 1};2M`);
+    c.view.handleInput(`\x1b[<32;${col + 11};${row + 6}M`);
+    c.view.handleInput(`\x1b[<0;${col + 11};${row + 6}m`);
+    const resized = c.view.render(120);
+    expect(dividerColumn(resized)).toBeGreaterThan(col);
+    expect(stripRows(resized)[0]!).toBe(row);
+  });
+
+  test("dragging the column divider stops at the 24-column minimum", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({ board });
+    const before = dividerColumn(h.view.render(120));
+    h.view.handleInput(`\x1b[<0;${before + 1};2M`);
+    h.view.handleInput("\x1b[<32;1;2M");
+    h.view.handleInput("\x1b[<0;1;2m");
+    expect(dividerColumn(h.view.render(120))).toBeGreaterThanOrEqual(25);
+  });
+
+  test("clicks off the dividers do not resize", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({ board });
+    const before = dividerColumn(h.view.render(120));
+    h.view.handleInput("\x1b[<0;10;2M");
+    expect(dividerColumn(h.view.render(120))).toBe(before);
+  });
+
   test("markdown renders, labels stay human, and answers replace raw JSON", () => {
     const board = createBoard();
     const id = open(board, "One", "**bold**\n\n- item\n\n| a | b |\n| --- | --- |\n| 1 | 2 |", 10);
@@ -778,8 +2449,8 @@ describe("board view", () => {
     expect(text).toContain("item");
     expect(text).toContain("1");
     expect(text).toContain("2");
-    expect(text).toContain("Agent");
-    expect(text).toContain("You");
+    expect(text).toContain("Director");
+    expect(text).toContain("Operator");
     expect(text).not.toContain("director");
     expect(text).not.toContain("operator");
     expect(text).not.toContain('{"');
@@ -889,16 +2560,1171 @@ describe("board view", () => {
     expect(cardIndexAt(17, 4)).toBe(5);
   });
 
+  test("a live thinking level change reaches the next stream strip", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    let level = "low";
+    const h = harness({ board, status: () => ({ cwd: "/tmp/viboard", model: "m", thinkingLevel: level }) });
+    expect(leftText(h.view.render(120))).toContain("◔ m");
+    level = "max";
+    expect(leftText(h.view.render(120))).toContain("◉ m");
+    level = "bogus";
+    const unknown = leftText(h.view.render(120));
+    expect(unknown).toContain("m");
+    expect(unknown).not.toContain("◉");
+  });
+
+  test("the advisor icon follows the facts between renders", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    let advisor = true;
+    const h = harness({
+      board,
+      status: () => ({ cwd: "/tmp/viboard", model: "m", thinkingLevel: "high", advisor }),
+    });
+    expect(leftText(h.view.render(120))).toContain("◒ m 👁");
+    advisor = false;
+    const hidden = leftText(h.view.render(120));
+    expect(hidden).toContain("◒ m");
+    expect(hidden).not.toContain("👁");
+  });
+
+  test("a symbol preset change reaches the next stream strip and the frame", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    let preset: keyof typeof SYMBOL_PRESETS = "nerd";
+    const symbols = () => SYMBOL_PRESETS[preset];
+    // A live theme, like the host's module binding after a preset swap builds a new Theme.
+    const live = {
+      fg: (_color: string, text: string) => text,
+      symbol: (key: string) => symbols()[key as keyof (typeof SYMBOL_PRESETS)["unicode"]] ?? "",
+      get icon() {
+        return { ...ICONS, context: symbols()["icon.context"], advisor: symbols()["icon.advisor"] };
+      },
+      get thinking() {
+        const s = symbols();
+        return {
+          minimal: s["thinking.minimal"],
+          low: s["thinking.low"],
+          medium: s["thinking.medium"],
+          high: s["thinking.high"],
+          xhigh: s["thinking.xhigh"],
+          max: s["thinking.max"],
+          autoPending: s["thinking.autoPending"],
+        };
+      },
+      get status() {
+        return { disabled: symbols()["status.disabled"] };
+      },
+      getColorHex: (color: string) => (color === "borderAccent" ? "#3b82f6" : "#303030"),
+      getColorMode: () => "truecolor",
+      getSymbolPreset: () => preset,
+      sep: SEP,
+    } as unknown as Theme;
+    const h = harness({
+      board,
+      theme: live,
+      status: () => ({
+        cwd: "/tmp/viboard",
+        model: "m",
+        thinkingLevel: "high",
+        advisor: true,
+        contextPercent: 42,
+        contextTokens: 84_000,
+        contextWindow: 200_000,
+        compactionPercent: 85,
+        speculationPercent: 58,
+      }),
+    });
+    const nerd = h.view.render(160);
+    expect(leftText(nerd)).toContain(
+      `${SYMBOL_PRESETS.nerd["thinking.high"].split(" ")[0]} m ${SYMBOL_PRESETS.nerd["icon.advisor"]}`,
+    );
+    expect(plain(nerd[0]!).startsWith(SYMBOL_PRESETS.nerd["boxRound.topLeft"])).toBe(true);
+    const stripRow = (rows: readonly string[]): string =>
+      rightText(rows).split("\n").find(row => row.includes("42%"))!;
+    const promptRow = (rows: readonly string[]): string =>
+      rightText(rows).split("\n").find(row => row.includes("Reply to this thread"))!;
+    expect(promptRow(nerd)).toContain(SYMBOL_PRESETS.nerd["nav.cursor"]);
+    expect(stripRow(nerd)).toContain(SYMBOL_PRESETS.nerd["boxRound.horizontal"]);
+    expect(stripRow(nerd)).toContain(SYMBOL_PRESETS.nerd["context.speculation"]);
+    expect(stripRow(nerd)).toContain(SYMBOL_PRESETS.nerd["context.compaction"]);
+    expect(stripRow(nerd)).toContain("42%");
+    expect(stripRow(nerd)).toContain("200K");
+    expect(visibleWidth(inner(nerd)[stripRows(nerd)[0]!]!)).toBe(160);
+
+    preset = "ascii";
+    const lines = h.view.render(160);
+    expect(promptRow(lines)).toContain(">");
+    expect(stripRow(lines)).toContain(SYMBOL_PRESETS.ascii["boxRound.horizontal"]);
+    expect(stripRow(lines)).toContain(SYMBOL_PRESETS.ascii["context.speculation"]);
+    expect(stripRow(lines)).toContain(SYMBOL_PRESETS.ascii["context.compaction"]);
+    expect(leftText(lines)).toContain(
+      `${SYMBOL_PRESETS.ascii["thinking.high"].split(" ")[0]} m ${SYMBOL_PRESETS.ascii["icon.advisor"]}`,
+    );
+    // The frame repaints in the ascii family: `+` corners, `-` rules, `|` columns.
+    const body = inner(lines);
+    const divider = dividerColumn(lines);
+    const [strip] = stripRows(lines);
+    expect(plain(lines[0]!).startsWith("+")).toBe(true);
+    expect(plain(lines.at(-1)!).endsWith("+")).toBe(true);
+    expect(plain(body[strip]!)[0]).toBe("+");
+    expect(plain(body[strip]!)[divider]).toBe("+");
+    expect(plain(body[strip]!).at(-1)).toBe("+");
+    // Glow and the junction patch keep the same cells: the cross is flanked by ascii rules, no flood.
+    const crossRow = plain(body[strip]!);
+    expect(crossRow[divider - 1]).toBe("-");
+    expect(crossRow[divider + 1]).toBe("-");
+    // The cross-cell hit test still lands on the shared-strip cell under the ascii cross.
+    h.view.handleInput(`\x1b[<0;${divider + 1};${strip + 2}M`);
+    h.view.handleInput(`\x1b[<32;${divider + 11};${strip + 8}M`);
+    h.view.handleInput(`\x1b[<0;${divider + 11};${strip + 8}m`);
+    const moved = h.view.render(160);
+    const movedDivider = dividerColumn(moved);
+    const [movedStrip] = stripRows(moved);
+    expect(movedDivider).toBeGreaterThan(divider);
+    expect(movedStrip).toBeGreaterThan(strip);
+    expect(plain(inner(moved)[movedStrip]!)[movedDivider]).toBe("+");
+
+    preset = "unicode";
+    const unicode = h.view.render(160);
+    expect(promptRow(unicode)).toContain(SYMBOL_PRESETS.unicode["nav.cursor"]);
+    expect(stripRow(unicode)).toContain(SYMBOL_PRESETS.unicode["boxRound.horizontal"]);
+    expect(stripRow(unicode)).toContain(SYMBOL_PRESETS.unicode["context.speculation"]);
+    expect(stripRow(unicode)).toContain(SYMBOL_PRESETS.unicode["context.compaction"]);
+    expect(stripRow(unicode)).toContain("42%");
+    expect(stripRow(unicode)).toContain("200K");
+    expect(visibleWidth(inner(unicode)[stripRows(unicode)[0]!]!)).toBe(160);
+  });
+
+test("Input strip widens the reading to the room left by the session name", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const status = () => ({
+      cwd: "/tmp/viboard",
+      sessionName: "Fix context rows",
+      contextPercent: 23.7,
+      contextTokens: 237_000,
+      contextWindow: 1_000_000,
+      compactionPercent: 33,
+      speculationPercent: 40,
+    });
+    const render = (width: number): readonly string[] =>
+      harness({ board, initialThreadId: id, initialFocus: "input", status }).view.render(width);
+    const widths: Record<number, number> = {};
+    for (const width of [85, 94, 120, 160] as const) {
+      const lines = render(width);
+      const strip = rightText(lines).split("\n").find(row => row.includes("Fix context rows"))!;
+      const gauge = strip.slice(0, strip.indexOf(" › Fix context rows"));
+      expect(strip.startsWith("─")).toBe(true);
+      widths[width] = visibleWidth(gauge);
+      expect(strip).not.toContain("23.7%/1M");
+      expect(visibleWidth(inner(lines)[stripRows(lines)[0]!]!)).toBe(width);
+    }
+    expect(widths).toEqual({ 85: 27, 94: 33, 120: 38, 160: 38 });
+  });
+
+  test("Input strip carries context before the session name and drops the reading first", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const status = () => ({
+      cwd: "/tmp/viboard",
+      sessionName: "Fix context rows",
+      contextPercent: 23.7,
+      contextTokens: 237_000,
+      contextWindow: 1_000_000,
+      compactionPercent: 40,
+      speculationPercent: 33,
+    });
+    const render = (width: number): readonly string[] =>
+      harness({ board, initialThreadId: id, initialFocus: "input", status }).view.render(width);
+    const strip = (width: number): string => {
+      const lines = render(width);
+      return rightText(lines).split("\n").find(row => row.includes("Fix context rows"))!;
+    };
+    const wide = strip(160);
+    expect(wide).toContain("24%");
+    expect(wide).toContain("Fix context rows");
+    expect(wide.indexOf("24%")).toBeLessThan(wide.indexOf("Fix context rows"));
+    const mid = strip(120);
+    expect(mid).toContain("24%");
+    expect(mid.indexOf("24%")).toBeLessThan(mid.indexOf("Fix context rows"));
+    const narrow = strip(47);
+    expect(narrow).toContain("Fix context rows");
+    expect(narrow).not.toContain("%");
+    expect(narrow).not.toContain("1M");
+    for (const width of [85, 94, 120, 160]) {
+      const lines = render(width);
+      const row = stripRows(lines)[0]!;
+      expect(visibleWidth(inner(lines)[row]!)).toBe(width);
+    }
+  });
+
+  test("the top border right-aligns the selected thread's next-update countdown", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const status = () => ({
+      cwd: "/tmp/viboard",
+      sessionName: "Fix context rows",
+      contextPercent: 23.7,
+      contextTokens: 237_000,
+      contextWindow: 1_000_000,
+      git: { branch: "main", staged: 0, unstaged: 0, untracked: 0 },
+    });
+    const render = (countdown: (threadId: string) => number | undefined, width = 120): readonly string[] =>
+      harness({
+        board,
+        initialThreadId: id,
+        initialFocus: "input",
+        status,
+        updateCountdown: countdown,
+      }).view.render(width);
+    const lines = render(() => 599_000);
+    const top = plain(lines[0]!);
+    expect(top).toContain("next update 09:59");
+    expect(top.indexOf("📁")).toBeLessThan(top.indexOf("next update 09:59"));
+    expect(top.indexOf("⑂")).toBeLessThan(top.indexOf("next update 09:59"));
+    expect(rightText(lines)).not.toContain("next update");
+    const ending = (ms: number): string => {
+      const top = plain(render(() => ms)[0]!);
+      return top.slice(top.indexOf("next update")).replace(/[─╮\s]+$/u, "");
+    };
+    expect(ending(1)).toBe("next update 00:01");
+    expect(ending(6_000_000)).toBe("next update 99:59");
+    expect(render(() => undefined).join("\n")).not.toContain("next update");
+    // At 85 path and countdown still fit; at 55 path leaves before the countdown.
+    expect(plain(render(() => 599_000, 85)[0]!)).toContain("📁");
+    const narrow = plain(render(() => 599_000, 55)[0]!);
+    expect(narrow).toContain("next update");
+    expect(narrow).not.toContain("📁");
+    expect(narrow).not.toContain("⑂");
+    expect(narrow).not.toContain("main");
+  });
+
+  test("Input strip keeps the session name when context is off or absent", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const input = (status: BoardStatusFacts, contextLine: "embedded" | "off"): string => {
+      const lines = harness({
+        board,
+        initialThreadId: id,
+        initialFocus: "input",
+        status: () => status,
+        statusSettings: { ...DEFAULT_STATUS_SETTINGS, contextLine },
+      }).view.render(120);
+      const divider = dividerColumn(lines);
+      return plain(inner(lines)[stripRows(lines)[0]!]!).slice(divider + 1, -1);
+    };
+    const off = input(
+      { cwd: "/tmp/viboard", sessionName: "Fix context rows", contextPercent: 42, contextWindow: 200_000 },
+      "off",
+    );
+    expect(off).toContain("Fix context rows");
+    expect(off).not.toContain("42%");
+    const noReading = input({ cwd: "/tmp/viboard", sessionName: "Fix context rows" }, "embedded");
+    expect(noReading).toContain("Fix context rows");
+    const neither = input({ cwd: "/tmp/viboard" }, "embedded");
+    expect(neither).not.toContain("%");
+    expect(plain(neither)).toMatch(/^[─ ]+$/);
+  });
+
+  test("Input strip keeps configured extras after the session name", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const status = () => ({
+      cwd: "/tmp/viboard",
+      sessionName: "Fix context rows",
+      usage: {
+        input: 1_200,
+        output: 300,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 1_500,
+        orchestrationInput: 0,
+        orchestrationOutput: 0,
+        orchestrationCacheRead: 0,
+        premiumRequests: 0,
+        cost: 0,
+        subagentCost: 0,
+      },
+    });
+    const text = rightText(
+      harness({
+        board,
+        initialThreadId: id,
+        status,
+        statusSettings: { ...DEFAULT_STATUS_SETTINGS, input: ["token_in"] },
+      }).view.render(160),
+    )
+      .split("\n")
+      .find(row => row.includes("Fix context rows"))!;
+    expect(text).toContain("Fix context rows");
+    expect(text).toContain("⤵");
+    expect(text.indexOf("Fix context rows")).toBeLessThan(text.indexOf("⤵"));
+  });
+
+  test("input context follows the configured form and disappears at off", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const facts = () => ({
+      cwd: "/tmp/viboard",
+      contextPercent: 42,
+      contextWindow: 200_000,
+      contextTokens: 84_000,
+    });
+    const input = (contextLine: "embedded" | "percentage" | "off"): string =>
+      rightText(
+        harness({
+          board,
+          status: facts,
+          statusSettings: { ...DEFAULT_STATUS_SETTINGS, contextLine },
+        }).view.render(120),
+      );
+    expect(input("embedded")).toContain("42%");
+    expect(input("embedded")).toContain("200K");
+    expect(input("embedded")).toContain("❯");
+    expect(input("percentage")).toContain(SYMBOL_PRESETS.unicode["boxRound.horizontal"]);
+    expect(input("percentage")).not.toContain("42%");
+    expect(input("percentage")).not.toContain("200K");
+    expect(input("off")).toContain("❯");
+    expect(input("off")).not.toContain("42%");
+  });
+
+  test("the prompt line starts with the pip regardless of context facts", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const long = "x".repeat(200);
+    const firstInputRow = (withContext: boolean): string => {
+      const lines = harness({
+        board,
+        initialThreadId: id,
+        initialFocus: "input",
+        drafts: new Map([[id, long]]),
+        status: () =>
+          withContext
+            ? { cwd: "/tmp/viboard", contextPercent: 42, contextWindow: 200_000, contextTokens: 84_000 }
+            : { cwd: "/tmp/viboard" },
+      }).view.render(120);
+      const divider = dividerColumn(lines);
+      return inner(lines)
+        .map(line => plain(line).slice(divider + 1, -1))
+        .find(row => row.includes("❯"))!;
+    };
+    const bare = firstInputRow(false);
+    const withContext = firstInputRow(true);
+    expect(bare.startsWith("❯ x")).toBe(true);
+    expect(withContext.startsWith("❯ x")).toBe(true);
+    expect(withContext).not.toContain("42%");
+    expect(bare.match(/x/g)!.length).toBe(withContext.match(/x/g)!.length);
+    expect(visibleWidth(bare)).toBe(visibleWidth(withContext));
+  });
+
+  test("the input cursor stays visible at the start of the composer line", () => {
+    const board = createBoard();
+    create(board, "Fresh", 10);
+    const h = harness({
+      board,
+      initialThreadId: "t1",
+      initialFocus: "input",
+      drafts: new Map([["t1", "hello"]]),
+    });
+    h.view.render(120);
+    h.view.handleInput("\x1b[H");
+    const divider = dividerColumn(h.view.render(120));
+    const composerRow = (): string =>
+      inner(h.view.render(120)).find(line => plain(line).slice(divider + 1, -1).includes("❯ hello"))!;
+    // Software cursor: the first letter under the caret keeps the reverse-video cell after the pip.
+    expect(composerRow().replace(/\x1b_pi:c\x07/g, "")).toMatch(/❯ .*?\x1b\[7mh/);
+    // Hardware cursor: the marker sits before the text it edits.
+    h.view.setUseTerminalCursor(true);
+    const hardware = composerRow();
+    expect(hardware).toContain("\x1b_pi:c\x07");
+    expect(hardware.indexOf("\x1b_pi:c\x07")).toBeLessThan(hardware.indexOf("hello"));
+  });
+
+  test("open forms never leak markup into the Conversation pane", () => {
+    const ask = createBoard();
+    const askId = open(ask, "Ask", "question", 10, FORM_HTML);
+    const askView = harness({ board: ask, initialThreadId: askId, initialFocus: "threads" }).view.render(120);
+    const plan = createBoard();
+    const planId = open(plan, "Plan", "plan it", 10);
+    applyEvent(plan, buildProposeEvent(planId, "local://auth-plan.md", "body", planChoiceHtml(), 20));
+    const planView = harness({ board: plan, initialThreadId: planId, initialFocus: "threads" }).view.render(120);
+    const both = createBoard();
+    const bothId = open(
+      both,
+      "Both",
+      '<form><label><input name="a"> A</label></form>Plain question',
+      10,
+      '<form><label><input name="a"> A</label></form>',
+    );
+    const bothView = harness({ board: both, initialThreadId: bothId, initialFocus: "threads" }).view.render(120);
+    const fragment = createBoard();
+    const fragmentId = open(
+      fragment,
+      "Fragment",
+      'Question <label>Pick</label><input name="a"><option>x</option>',
+      10,
+      FORM_HTML,
+    );
+    const fragmentView = harness({ board: fragment, initialThreadId: fragmentId, initialFocus: "threads" }).view.render(120);
+    for (const lines of [askView, planView, bothView, fragmentView]) {
+      const conversation = rightText(lines);
+      for (const markup of ["<form", "<label", "<input", "<option", "</"]) {
+        expect(conversation).not.toContain(markup);
+      }
+    }
+  });
+
+  test("the stream keeps its newest row in a one-row pane across resize", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const stream = () => ({
+      blocks: [{ id: 1, kind: "text" as const, text: "first line\nlast line" }],
+      active: true,
+      updatedAt: 1,
+    });
+    const h = harness({ board, rows: 20, stream, initialThreadId: "t1" });
+    expect(leftText(h.view.render(120))).toContain("first line");
+    h.setRows(4);
+    expect(leftText(h.view.render(120))).toContain("last line");
+    h.setRows(20);
+    expect(leftText(h.view.render(120))).toContain("last line");
+  });
+
+  test("a streaming turn with no blocks still says no output yet", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const h = harness({
+      board,
+      rows: 4,
+      initialThreadId: "t1",
+      stream: () => ({ blocks: [], active: true, updatedAt: 1 }),
+    });
+    expect(leftText(h.view.render(120))).toContain("no output yet");
+  });
+
+  test("the empty composer draws its caret on the first text cell", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const h = harness({ board, rows: 20, initialThreadId: "t1", initialFocus: "input" });
+    const composer = (): string => h.view.render(120).find(line => plain(line).includes("❯"))!;
+    expect(plain(composer())).toContain("❯ ▏");
+    h.view.setUseTerminalCursor(true);
+    const hardware = composer();
+    expect(hardware.indexOf("\x1b_pi:c\x07")).toBeGreaterThan(hardware.indexOf("❯"));
+    expect(plain(hardware)).toContain("❯ ");
+  });
+
+  test("ctr-u requests an update from the selected board thread and names the hint", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 1_000);
+    const updates: string[] = [];
+    const h = harness({
+      board,
+      rows: 30,
+      initialThreadId: t1,
+      initialFocus: "input",
+      requestUpdate: id => updates.push(id),
+    });
+    expect(plain(h.view.render(200).at(-1)!)).toContain("ctrl-u request update");
+    h.view.handleInput("\x15");
+    expect(updates).toEqual([t1]);
+  });
+
+  test("ctr-u stays inert on an IRC mirror and its hint is absent", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const irc: Thread[] = [
+      {
+        id: "0-Explore",
+        title: "Explore #1",
+        status: "open",
+        createdAt: 5_000,
+        messages: [{ author: "operator", text: "Audit", at: 5_000, label: "Director" }],
+        kind: "irc",
+        agentId: "0-Explore",
+        agentName: "Explore",
+      },
+    ];
+    const updates: string[] = [];
+    const h = harness({
+      board,
+      ircThreads: () => irc,
+      initialThreadId: "0-Explore",
+      initialFocus: "input",
+      requestUpdate: id => updates.push(id),
+      updateCountdown: () => 599_000,
+    });
+    expect(plain(h.view.render(120).at(-1)!)).not.toContain("ctrl-u request update");
+    expect(plain(h.view.render(120)[0]!)).not.toContain("next update");
+    h.view.handleInput("\x15");
+    expect(updates).toEqual([]);
+  });
+
+  test("a mirror's facts override model and context but never its session identity", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const irc: Thread[] = [
+      {
+        id: "0-Explore",
+        title: "Explore #1",
+        status: "open",
+        createdAt: 5_000,
+        messages: [{ author: "operator", text: "Audit", at: 5_000, label: "Director" }],
+        kind: "irc",
+        agentId: "0-Explore",
+        agentName: "Explore",
+      },
+    ];
+    const facts: BoardStatusFacts = {
+      cwd: "/worker",
+      model: "worker-model",
+      contextPercent: 12,
+      contextTokens: 1_200,
+      contextWindow: 10_000,
+      sessionName: "Worker session",
+      git: { branch: "worker", staged: 0, unstaged: 0, untracked: 0 },
+    };
+    const h = harness({
+      board,
+      ircThreads: () => irc,
+      initialThreadId: "0-Explore",
+      initialFocus: "input",
+      factsForThread: id => (id === "0-Explore" ? facts : undefined),
+      status: () => ({
+        cwd: "/tmp/session",
+        model: "session-model",
+        contextPercent: 80,
+        contextTokens: 8_000,
+        contextWindow: 10_000,
+        sessionName: "Main session",
+        git: { branch: "main", staged: 0, unstaged: 0, untracked: 0 },
+      }),
+    });
+    const lines = h.view.render(160);
+    expect(leftText(lines)).toContain("worker-model");
+    expect(leftText(lines)).not.toContain("session-model");
+    expect(rightText(lines)).toContain("12%");
+    expect(rightText(lines)).not.toContain("80%");
+    expect(rightText(lines)).toContain("Main session");
+    expect(rightText(lines)).not.toContain("Worker session");
+    const top = plain(lines[0]!);
+    expect(top).toContain("/tmp/session");
+    expect(top).toContain("main");
+    expect(top).not.toContain("/worker");
+    expect(top).not.toContain("worker");
+  });
+
+  test("the form's Other row keeps its software caret and hides the host marker", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input" });
+    h.view.setUseTerminalCursor(true);
+    h.view.render(120);
+    tabToForm(h.view);
+    let row = "";
+    for (let step = 0; step < 8; step += 1) {
+      const lines = h.view.render(120);
+      const line = lines.find(candidate => plain(candidate).includes("Other:"))!;
+      if (plain(line).includes("❯")) {
+        row = line;
+        break;
+      }
+      h.view.handleInput("\x1b[B");
+    }
+    expect(row).not.toBe("");
+    expect(row).toContain("\x1b[7m");
+    expect(row).not.toContain("\x1b_pi:c\x07");
+    h.view.handleInput("x");
+    const typed = h.view.render(120).find(line => plain(line).includes("Other: x"))!;
+    expect(typed).toContain("\x1b[7m");
+    expect(typed).not.toContain("\x1b_pi:c\x07");
+  });
+
+  test("submitting compact hides the review form on the same frame and restores it on failure", async () => {
+    const board = createBoard();
+    const opened = buildOpenEvent(board, "Plan", "plan it", undefined, 10, { path: "local://auth-plan.md" });
+    applyEvent(board, opened);
+    const t1 = opened.id;
+    const html =
+      '<form><label><input type="radio" name="decision" value="compact"> Compact context, then execute</label></form>';
+    applyEvent(board, buildProposeEvent(t1, "local://auth-plan.md", "body", html, 20));
+    const deferred = Promise.withResolvers<{ ok: true } | { ok: false; error: string }>();
+    const h = harness({
+      board,
+      rows: 63,
+      initialThreadId: t1,
+      initialFocus: "input",
+      sendForm: () => deferred.promise,
+    });
+    h.view.render(120);
+    tabToForm(h.view);
+    clickText(h.view, "Compact context, then execute");
+    clickText(h.view, "Submit");
+    const hidden = h.view.render(120);
+    expect(rightText(hidden)).not.toContain("Compact context, then execute");
+    expect(leftText(hidden)).toContain("body");
+    expect(plain(hidden.at(-1)!)).toContain("compacting…");
+    deferred.resolve({ ok: false, error: "compaction exploded" });
+    await Promise.resolve();
+    await Promise.resolve();
+    const restored = h.view.render(120);
+    expect(rightText(restored)).toContain("Compact context, then execute");
+    expect(plain(restored.at(-1)!)).toContain("compaction exploded");
+  });
+
+  test("ctrl-s flips the thread order and the frame tracks it", () => {
+    const board = createBoard();
+    open(board, "Old", "first", 10);
+    open(board, "New", "second", 20);
+    const h = harness({ board });
+    const initial = h.view.render(200);
+    expect(plain(initial[0]!)).toContain("sort created");
+    expect(leftText(initial).indexOf("Old")).toBeLessThan(leftText(initial).indexOf("New"));
+    // Wide footer carries the sort toggle until the notice takes the left segment.
+    expect(plain(initial.at(-1)!)).toContain("ctrl-s sort");
+    h.view.handleInput("\x13");
+    const toggled = h.view.render(200);
+    // The notice owns the bottom-left segment and the hints hide behind it.
+    expect(plain(toggled.at(-1)!)).toContain("ViBoard: thread order: activity");
+    expect(plain(toggled.at(-1)!)).not.toContain("ctrl-s sort");
+    expect(plain(toggled[0]!)).toContain("sort activity");
+    expect(leftText(toggled).indexOf("New")).toBeLessThan(leftText(toggled).indexOf("Old"));
+  });
+
+  test("the threadSort dep starts the board in that mode", () => {
+    const board = createBoard();
+    open(board, "Old", "first", 10);
+    open(board, "New", "second", 20);
+    const h = harness({ board, threadSort: "activity" });
+    const lines = h.view.render(120);
+    expect(plain(lines[0]!)).toContain("sort activity");
+    expect(leftText(lines).indexOf("New")).toBeLessThan(leftText(lines).indexOf("Old"));
+  });
+
   test("six threads: five downs reveal the last card and a click selects it", () => {
     const board = createBoard();
     for (let index = 1; index <= 6; index++) open(board, `T${index}`, `message ${index}`, 9 + index);
     const h = harness({ board });
     h.view.render(120);
     for (let index = 0; index < 5; index++) h.view.handleInput("\x1b[B");
-    expect(h.view.selectedThreadId).toBe("t1");
+    expect(h.view.selectedThreadId).toBe("t6");
     const lines = h.view.render(120);
-    expect(lines.join("\n")).toContain("▸ T1");
-    h.view.handleInput("\x1b[<0;4;19M");
+    expect(lines.join("\n")).toContain("▸ [t6] T6");
+    const card = lines.findIndex(line => plain(line).includes("▸ [t6] T6"));
+    h.view.handleInput(`\x1b[<0;4;${card + 1}M`);
+    expect(h.view.selectedThreadId).toBe("t6");
+  });
+});
+
+describe("card labels", () => {
+  const thread = (kind: Thread["kind"], id = "t1", title = "Auth"): Thread => ({
+    id,
+    title,
+    status: "open",
+    createdAt: 10,
+    messages: [{ author: "operator", text: title, at: 10 }],
+    kind,
+    ...(kind === "plan" ? { planPath: "local://auth-plan.md", planStage: "review" as const } : {}),
+    ...(kind === "irc" ? { agentId: id } : {}),
+  });
+  const row = (item: Thread, theme = frameTheme, selected = false): string =>
+    cardLines(item, selected, 40, theme.fg, 30)[0]!;
+
+  test("title parts compose to the one title cards and border share", () => {
+    const cases: Thread[] = [
+      thread("ask", "t1", "Auth"),
+      thread("plan", "t1", "Auth"),
+      thread("oversight", "t2", "Oversight"),
+      thread("irc", "0-Explore", "Explore #1"),
+      { ...thread("irc", "0-Scout", "Scout #2"), agentName: "pane-spacer" },
+    ];
+    for (const item of cases) {
+      const { id, label, agent, title } = threadTitleParts(item);
+      expect(`${id} ${label}${agent}${title}`).toBe(threadTitle(item));
+    }
+    expect(threadTitleParts(cases[4]!).agent).toBe("pane-spacer · ");
+    expect(threadTitleParts(cases[0]!).agent).toBe("");
+  });
+
+  test("each special kind paints its own tag and color; ask carries none", () => {
+    const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
+    const success = `\x1b[38;5;${FRAME_COLORS.success!}m`;
+    const warning = `\x1b[38;5;${FRAME_COLORS.warning!}m`;
+    expect(row(thread("plan"))).toContain(`${accent}PLAN · review · \x1b[39m`);
+    expect(row(thread("irc", "0-Explore", "Explore #1"))).toContain(`${success}IRC · \x1b[39m`);
+    expect(row(thread("irc", "0-Explore", "Explore #1"))).not.toContain(accent);
+    expect(row(thread("oversight", "t2", "Oversight"))).toContain(`${warning}OVERSIGHT · \x1b[39m`);
+    expect(row(thread("oversight", "t2", "Oversight"))).toContain(`${warning}Oversight\x1b[39m`);
+    const ask = row(thread("ask"));
+    for (const tag of ["PLAN · ", "IRC · ", "OVERSIGHT · "]) expect(ask).not.toContain(tag);
+    for (const color of [accent, success, warning]) expect(ask).not.toContain(color);
+  });
+
+  test("identity themes render every kind plain", () => {
+    for (const kind of ["plan", "irc", "oversight", "ask"] as const) {
+      expect(row(thread(kind, kind === "irc" ? "0-Explore" : "t1"), identityTheme)).not.toContain("\x1b[");
+    }
+  });
+});
+
+describe("card cost", () => {
+  const ask = (title = "Auth"): Thread => ({
+    id: "t1",
+    title,
+    status: "open",
+    createdAt: 10,
+    messages: [{ author: "operator", text: title, at: 10 }],
+    kind: "ask",
+  });
+  const plan = (): Thread => ({
+    ...ask(),
+    kind: "plan",
+    planPath: "local://auth-plan.md",
+    planStage: "review",
+  });
+  const irc = (): Thread => ({
+    id: "t9",
+    title: "Explore #1",
+    status: "open",
+    createdAt: 10,
+    messages: [{ author: "operator", text: "Explore #1", at: 10 }],
+    kind: "irc",
+    agentId: "t9",
+    agentName: "pane-spacer",
+  });
+
+  test("spend sits between the id and the kind label", () => {
+    const spend = threadCostText(0.42, identityTheme);
+    expect(spend).toBe("$0.42 ");
+    expect(threadTitle(ask(), spend)).toBe("[t1] $0.42 Auth");
+    expect(threadTitle(plan(), spend)).toBe("[t1] $0.42 PLAN · review · Auth");
+    expect(threadTitle(irc(), threadCostText(0.11, identityTheme))).toBe("[t9] $0.11 IRC · pane-spacer · Explore #1");
+    expect(cardLines(ask(), false, 40, identityTheme.fg, 30, spend)[0]).toContain("[t1] $0.42 Auth");
+  });
+
+  test("absent, zero, and sub-cent spend draw no segment", () => {
+    expect(threadCostText(undefined, identityTheme)).toBe("");
+    expect(threadCostText(0, identityTheme)).toBe("");
+    expect(threadCostText(0.004, identityTheme)).toBe("");
+    expect(threadCostText(Number.NaN, identityTheme)).toBe("");
+    expect(threadTitle(ask(), "")).toBe("[t1] Auth");
+    const row = cardLines(ask(), false, 40, identityTheme.fg, 30)[0]!;
+    expect(row).not.toContain("$");
+    // Rounding half a cent up is the formatter's call, not the card's.
+    expect(threadCostText(0.005, identityTheme)).toBe("$0.01 ");
+  });
+
+  test("spend paints the strip's own cost color and stays plain under an identity theme", () => {
+    const costColor = `\x1b[38;5;${FRAME_COLORS.statusLineCost!}m`;
+    expect(cardLines(ask(), false, 40, frameTheme.fg, 30, "$0.42 ")[0]).toContain(`${costColor}$0.42 \x1b[39m`);
+    expect(cardLines(ask(), false, 40, identityTheme.fg, 30, "$0.42 ")[0]).not.toContain("\x1b[");
+  });
+
+  test("cost holds its place at 120 and 85 columns", () => {
+    for (const width of [120, 85]) {
+      const row = cardLines(plan(), false, width, identityTheme.fg, 30, "$0.42 ")[0]!;
+      expect(row).toContain("[t1] $0.42 PLAN · review · Auth");
+      expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+    }
+  });
+
+  test("a long title loses its tail and keeps the cost", () => {
+    const long = "Audit".repeat(20);
+    const row = cardLines(ask(long), false, 40, identityTheme.fg, 30, "$0.42 ")[0]!;
+    expect(row).toContain("[t1] $0.42 ");
+    expect(row).not.toContain(long);
+    expect(visibleWidth(row)).toBeLessThanOrEqual(40);
+  });
+});
+
+describe("oversight thread", () => {
+  function oversightBoard(secondAt = 20): BoardState {
+    const board = createBoard();
+    applyEvent(board, buildCreateEvent(board, "Oversight", 10, undefined, true));
+    open(board, "One", "first", secondAt);
+    return board;
+  }
+
+  test("the pinned card leads even when another thread is newer, and opens selected", () => {
+    const board = oversightBoard(500);
+    const h = harness({ board });
+    const lines = h.view.render(120);
     expect(h.view.selectedThreadId).toBe("t1");
+    const cards = leftText(lines).split("\n");
+    const pinnedAt = cards.findIndex(line => line.includes("Oversight"));
+    const newerAt = cards.findIndex(line => line.includes("One"));
+    expect(pinnedAt).toBeGreaterThan(-1);
+    expect(pinnedAt).toBeLessThan(newerAt);
+    expect(cards[pinnedAt]).toContain("▸ [t1] OVERSIGHT · Oversight");
+    // Frame count treats it as an ordinary open thread.
+    expect(plain(lines[0]!)).toContain("2 open");
+  });
+
+  test("the card title is warning-colored and the time stays muted", () => {
+    const board = oversightBoard();
+    const thread = board.threads.get("t1")!;
+    const warning = `\x1b[38;5;${FRAME_COLORS.warning!}m`;
+    const muted = `\x1b[38;5;${FRAME_COLORS.muted!}m`;
+    const row = cardLines(thread, false, 40, frameTheme.fg, 30)[0]!;
+    expect(row).toContain(`${warning}Oversight\x1b[39m`);
+    expect(row).toContain(muted);
+    expect(row).not.toContain(`\x1b[38;5;${FRAME_COLORS.accent!}mOversight`);
+    // Identity themes render the title plain.
+    const plainRow = cardLines(thread, false, 40, identityTheme.fg, 30)[0]!;
+    expect(plainRow).toContain("Oversight");
+    expect(plainRow).not.toContain("\x1b[");
+  });
+});
+
+describe("irc threads", () => {
+  function ircThread(messages: Thread["messages"] = []): Thread {
+    return {
+      id: "0-Explore",
+      title: "Explore #1",
+      status: "open",
+      createdAt: 5_000,
+      messages,
+      kind: "irc",
+      agentId: "0-Explore",
+    };
+  }
+
+  test("the card carries the IRC tag and an empty thread reads as starting", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const irc = [ircThread()];
+    const h = harness({
+      board,
+      ircThreads: () => irc,
+      initialThreadId: "0-Explore",
+      updateCountdown: () => 599_000,
+    });
+    const lines = h.view.render(120);
+    expect(leftText(lines)).toContain("IRC · Explore #1");
+    expect(plain(lines[0]!)).toContain("1 open");
+    expect(plain(lines[0]!)).toContain("1 irc");
+    // Mirrors sit after the board groups; the harness pins the selection.
+    expect(h.view.selectedThreadId).toBe("0-Explore");
+    // The card carries the IRC tag; the top border carries only path and git.
+    expect(plain(h.view.render(120)[0]!)).not.toContain("0-Explore");
+    expect(leftText(h.view.render(120))).toContain("▸ [0-Explore] IRC · Explore #1");
+    expect(leftText(h.view.render(120))).toContain("starting…");
+    expect(leftText(h.view.render(120))).not.toContain("next update");
+  });
+
+  test("the Stream pane follows the selected mirror's own feed", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const director = {
+      blocks: [{ id: 1, kind: "text" as const, text: "DIRECTOR-ONLY" }],
+      active: false,
+      updatedAt: 1_000,
+    };
+    const worker = {
+      blocks: [{ id: 1, kind: "text" as const, text: "WORKER-ONLY" }],
+      active: true,
+      updatedAt: 2_000,
+      rate: 12.3,
+    };
+    const h = harness({
+      board,
+      ircThreads: () => [ircThread()],
+      ircStream: () => worker,
+      stream: () => director,
+      status: () => ({ cwd: "/tmp/viboard", model: "demo-model" }),
+    });
+    expect(leftText(h.view.render(120))).toContain("DIRECTOR-ONLY");
+    h.view.handleInput("\x1b[B");
+    expect(h.view.selectedThreadId).toBe("0-Explore");
+    const mirror = leftText(h.view.render(120));
+    expect(mirror).toContain("WORKER-ONLY");
+    expect(mirror).not.toContain("DIRECTOR-ONLY");
+    // The rate follows the shown stream in the Stream strip; model stays the session's own fact.
+    expect(mirror).toContain("demo-model › 12.3 tok/s");
+    h.view.handleInput("\x1b[A");
+    const back = leftText(h.view.render(120));
+    expect(back).toContain("DIRECTOR-ONLY");
+    expect(back).not.toContain("WORKER-ONLY");
+    expect(back).not.toContain("12.3 tok/s");
+    expect(back).toContain("demo-model");
+  });
+
+  test("an empty mirror feed shows the empty state, never the director's blocks", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const h = harness({
+      board,
+      ircThreads: () => [ircThread()],
+      ircStream: () => ({ blocks: [], active: false, updatedAt: undefined }),
+      stream: () => ({
+        blocks: [{ id: 7, kind: "text" as const, text: "DIRECTOR-ONLY" }],
+        active: false,
+        updatedAt: 1,
+      }),
+      initialThreadId: "0-Explore",
+    });
+    const left = leftText(h.view.render(120));
+    expect(left).toContain("no output yet");
+    expect(left).not.toContain("DIRECTOR-ONLY");
+  });
+
+  test("two mirrors reusing block ids never paint into each other", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const alpha: Thread = { ...ircThread(), id: "0-Alpha", title: "Alpha", agentId: "0-Alpha" };
+    const beta: Thread = { ...ircThread(), id: "0-Beta", title: "Beta", agentId: "0-Beta" };
+    const snapshot = (text: string) => ({
+      blocks: [{ id: 1, kind: "text" as const, text }],
+      active: true,
+      updatedAt: 1,
+    });
+    const h = harness({
+      board,
+      ircThreads: () => [alpha, beta],
+      ircStream: id => snapshot(id === "0-Alpha" ? "ALPHA-TEXT" : "BETA-TEXT"),
+      stream: () => snapshot("DIRECTOR-TEXT"),
+      initialThreadId: "0-Alpha",
+    });
+    expect(leftText(h.view.render(120))).toContain("ALPHA-TEXT");
+    h.view.handleInput("\x1b[B");
+    expect(h.view.selectedThreadId).toBe("0-Beta");
+    const second = leftText(h.view.render(120));
+    expect(second).toContain("BETA-TEXT");
+    expect(second).not.toContain("ALPHA-TEXT");
+    h.view.handleInput("\x1b[A");
+    const again = leftText(h.view.render(120));
+    expect(again).toContain("ALPHA-TEXT");
+    expect(again).not.toContain("BETA-TEXT");
+  });
+
+  test("conversation labels each side", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const irc = [
+      ircThread([
+        { author: "operator", text: "Audit the auth flow", at: 2_000, label: "Director" },
+        { author: "operator", text: "Reading it now.", at: 2_200, label: "pane-spacer" },
+      ]),
+    ];
+    const h = harness({ board, ircThreads: () => irc, theme: frameTheme, initialThreadId: "0-Explore" });
+    h.view.render(120);
+    expect(h.view.selectedThreadId).toBe("0-Explore");
+    const lines = h.view.render(120);
+    const text = rightText(lines);
+    expect(text).toContain("Director");
+    expect(text).toContain("Audit the auth flow");
+    expect(text).toContain("pane-spacer");
+    // Tool calls reach the Stream pane only, never the conversation.
+    expect(text).not.toContain("▸");
+  });
+
+  test("an IRC thread hides review and reply hints but keeps its steering input", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const irc = [ircThread([{ author: "operator", text: "hi", at: 2_000, label: "Director" }])];
+    const h = harness({ board, ircThreads: () => irc, createThread: () => ({ ok: true, id: "t9" }), initialThreadId: "0-Explore" });
+    h.view.render(120);
+    expect(h.view.selectedThreadId).toBe("0-Explore");
+    const lines = h.view.render(120);
+    expect(plain(lines[0]!)).not.toContain("ctrl-");
+    const footer = plain(lines.at(-1)!);
+    expect(footer).not.toContain("ctrl-r review & close");
+    expect(footer).toContain("ctrl-n new");
+    expect(footer).not.toContain("enter or type reply");
+    expect(footer).toContain("enter or type to steer");
+    expect(footer).toContain("esc exit");
+    expect(plain(lines[0]!)).not.toContain("0-Explore");
+  });
+
+  test("typing and enter on an IRC thread steer the worker through the seam", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const irc = [ircThread([{ author: "operator", text: "hi", at: 2_000, label: "Director" }])];
+    const h = harness({ board, ircThreads: () => irc, initialThreadId: "0-Explore" });
+    h.view.render(120);
+    for (const char of "tighten it") h.view.handleInput(char);
+    expect(h.view.focus).toBe("input");
+    h.view.handleInput("\r");
+    expect(h.steers).toEqual([["0-Explore", "tighten it"]]);
+    expect(h.sent).toEqual([]);
+    expect(h.saved).toEqual([]);
+    // The editor cleared and the placeholder is back.
+    const lines = h.view.render(120).join("\n");
+    expect(lines).toContain("Steer this worker (via the director)");
+    expect(lines).not.toContain("tighten it");
+  });
+
+  test("a failed steer restores the text and shows the error", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const irc = [ircThread([{ author: "operator", text: "hi", at: 2_000, label: "Director" }])];
+    const h = harness({
+      board,
+      ircThreads: () => irc,
+      initialThreadId: "0-Explore",
+      sendIrcSteer: () => ({ ok: false, error: "ViBoard: IRC thread 0-Explore is gone; nothing was sent." }),
+    });
+    h.view.render(120);
+    for (const char of "steer this") h.view.handleInput(char);
+    h.view.handleInput("\r");
+    const lines = h.view.render(120).join("\n");
+    expect(lines).toContain("steer this");
+    // The footer clips the notice to the pane width.
+    expect(lines).toContain("ViBoard: IRC thread 0-Explore is gone");
+  });
+
+  test("enter and tab reach the steering input on an IRC thread", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const irc = [ircThread([{ author: "operator", text: "hi", at: 2_000, label: "Director" }])];
+    const h = harness({ board, ircThreads: () => irc, initialThreadId: "0-Explore" });
+    h.view.render(120);
+    expect(h.view.focus).toBe("threads");
+    h.view.handleInput("\r");
+    expect(h.view.focus).toBe("input");
+    h.view.handleInput("\t");
+    expect(h.view.focus).toBe("threads");
+    h.view.handleInput("\t");
+    expect(h.view.focus).toBe("conversation");
+    h.view.handleInput("\t");
+    expect(h.view.focus).toBe("input");
+    h.view.handleInput("\t");
+    expect(h.view.focus).toBe("threads");
+  });
+
+  test("ctrl-r is inert and a removed IRC thread reselects a board thread", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 1_000);
+    const irc = [ircThread([{ author: "operator", text: "hi", at: 2_000, label: "Director" }])];
+    const h = harness({ board, ircThreads: () => irc, initialThreadId: "0-Explore" });
+    h.view.render(120);
+    expect(h.view.selectedThreadId).toBe("0-Explore");
+    h.view.handleInput("\x12");
+    expect(h.sent).toEqual([]);
+    // The run ends: the mirror disappears and the board falls back to its own thread.
+    irc.length = 0;
+    h.view.render(120);
+    expect(h.view.selectedThreadId).toBe(t1);
+  });
+});
+
+describe("plan threads", () => {
+  const planPath = "local://auth-refresh-plan.md";
+
+  function planBoard(): BoardState {
+    const board = createBoard();
+    applyEvent(board, buildOpenEvent(board, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
+    return board;
+  }
+
+  function reviewBoard(): BoardState {
+    const board = planBoard();
+    applyEvent(board, buildProposeEvent("t1", planPath, "Plan: body", '<form><input name="a"></form>', 20));
+    return board;
+  }
+
+  test("a plan thread shows the round since the revision landed, an ask thread every message", () => {
+    const planHtml = '<form><input name="a"></form>';
+    const board = createBoard();
+    applyEvent(board, buildOpenEvent(board, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
+    applyEvent(board, buildProposeEvent("t1", planPath, "Plan: v1\n\nOLD-PLAN-BODY", planHtml, 20));
+    const h = harness({ board });
+    const rounds = (): string => rightText(h.view.render(120));
+    const refinements = (text: string): number => (text.match(/decision: refine/g) ?? []).length;
+    const before = rounds();
+    expect(before).toContain("OLD-PLAN-BODY");
+    expect(before).toContain("plan it");
+    // A refinement resets nothing while its revision is still being drafted.
+    applyEvent(board, buildReplyEvent("t1", "Add a rollback step.", 30, { decision: "refine" }));
+    const drafting = rounds();
+    expect(drafting).toContain("OLD-PLAN-BODY");
+    expect(refinements(drafting)).toBe(1);
+    // The posted revision snaps the window to that refinement: the earlier round is gone.
+    applyEvent(board, buildProposeEvent("t1", planPath, "Plan: v2\n\nNEW-PLAN-BODY", planHtml, 40));
+    const after = rounds();
+    expect(after).toContain("NEW-PLAN-BODY");
+    // The refinement keeps its message, rendered as answers rather than prose.
+    expect(after).toContain("decision: refine");
+    expect(after).not.toContain("OLD-PLAN-BODY");
+    expect(after).not.toContain("plan it");
+    // A second refinement still awaiting its revision leaves the last round's start in place.
+    applyEvent(board, buildReplyEvent("t1", "Also cover the token refresh.", 50, { decision: "refine" }));
+    const redrafting = rounds();
+    expect(redrafting).toContain("NEW-PLAN-BODY");
+    expect(refinements(redrafting)).toBe(2);
+    // Its revision moves the window forward: only the newer refinement round remains.
+    applyEvent(board, buildProposeEvent("t1", planPath, "Plan: v3\n\nTHIRD-PLAN-BODY", planHtml, 60));
+    const next = rounds();
+    expect(next).toContain("THIRD-PLAN-BODY");
+    expect(refinements(next)).toBe(1);
+    expect(next).not.toContain("NEW-PLAN-BODY");
+    // A non-refine operator reply never moves the window.
+    applyEvent(board, buildReplyEvent("t1", "go ahead", 70, { decision: "execute" }));
+    const decided = rounds();
+    expect(decided).toContain("THIRD-PLAN-BODY");
+    expect(decided).toContain("decision: execute");
+    expect(refinements(decided)).toBe(1);
+    expect(decided).not.toContain("NEW-PLAN-BODY");
+    const askBoard = createBoard();
+    const t1 = open(askBoard, "Ask", "FIRST-MESSAGE", 10);
+    post(askBoard, t1, "SECOND-MESSAGE", 20);
+    applyEvent(askBoard, buildReplyEvent(t1, "MY-ANSWER", 30));
+    post(askBoard, t1, "THIRD-MESSAGE", 40);
+    const ask = rightText(harness({ board: askBoard }).view.render(120));
+    for (const text of ["FIRST-MESSAGE", "MY-ANSWER", "THIRD-MESSAGE"]) expect(ask).toContain(text);
+  });
+
+  test("plan card paints the PLAN tag accent and keeps the rest muted", () => {
+    const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
+    const muted = `\x1b[38;5;${FRAME_COLORS.muted!}m`;
+    const now = 30;
+    const drafting = cardLines(planBoard().threads.get("t1")!, false, 45, frameTheme.fg, now)[0]!;
+    expect(drafting).toContain(`${muted}  \x1b[39m${muted}[t1] \x1b[39m${accent}PLAN · drafting · \x1b[39m${muted}Auth refresh`);
+    const reviewing = cardLines(reviewBoard().threads.get("t1")!, false, 45, frameTheme.fg, now)[0]!;
+    expect(reviewing).toContain(`${muted}  \x1b[39m${muted}[t1] \x1b[39m${accent}PLAN · review · \x1b[39m${muted}Auth refresh`);
+    // Selected: the marker and the tag are separate accent spans, the title stays muted.
+    const selected = cardLines(planBoard().threads.get("t1")!, true, 45, frameTheme.fg, now)[0]!;
+    expect(selected.match(/\x1b\[38;5;33m/g)).toHaveLength(2);
+    expect(selected).toContain(`${muted}Auth refresh`);
+    const askBoard = createBoard();
+    const askId = open(askBoard, "Ask", "question", 20);
+    const ask = cardLines(askBoard.threads.get(askId)!, false, 40, frameTheme.fg, now)[0]!;
+    expect(ask).not.toContain("PLAN");
+    expect(ask.startsWith(`${muted} `)).toBe(true);
+  });
+
+test("a plan thread card carries the PLAN prefix", () => {
+    const h = harness({ board: planBoard() });
+    const lines = h.view.render(120);
+    expect(leftText(lines)).toContain("▸ [t1] PLAN · drafting · Auth refr…");
+  });
+
+  test("plan review shows its form title and hides review action", () => {
+    const h = harness({ board: reviewBoard(), createThread: () => ({ ok: true, id: "t9" }) });
+    const lines = h.view.render(200);
+    expect(leftText(lines)).toContain("● plan review");
+    expect(plain(lines[0]!)).not.toContain("ctrl-");
+    expect(plain(lines.at(-1)!)).toContain("ctrl-n new");
+    expect(plain(lines.at(-1)!)).not.toContain("ctrl-r review & close");
+  });
+
+  test("the footer hint names the plan review", () => {
+    const h = harness({ board: reviewBoard() });
+    h.view.render(120);
+    h.view.handleInput("\x1b");
+    const lines = h.view.render(120);
+    expect(plain(lines.at(-1)!)).toContain("ctrl-f plan review");
+  });
+
+test("an ask form still uses the ask title and the review action", () => {
+    const board = createBoard();
+    open(board, "Ask", "question", 10, '<form><input name="a"></form>');
+    const h = harness({ board });
+    const lines = h.view.render(200);
+    expect(leftText(lines)).toContain("● ask form");
+    expect(plain(lines[0]!)).not.toContain("ctrl-");
+    expect(plain(lines.at(-1)!)).toContain("ctrl-r review & close");
   });
 });

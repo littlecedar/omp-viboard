@@ -4,23 +4,30 @@ import {
   getContextUsageLevel,
   getContextUsageThemeColor,
 } from "@oh-my-pi/pi-tui/chrome/context-thresholds";
-import { formatBillingSummary, getPreset } from "@oh-my-pi/pi-tui/status-line";
+import { formatBillingSummary, getPreset, getSeparator } from "@oh-my-pi/pi-tui/status-line";
+import { getSessionAccentAnsi } from "@oh-my-pi/pi-tui/theme/session-color";
+import { SYMBOL_PRESETS } from "@oh-my-pi/pi-tui/theme/symbols";
+import { adjustHsv } from "@oh-my-pi/pi-utils/color";
 import { formatDuration, formatNumber, shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui";
-import type { StatusLineSegmentId } from "@oh-my-pi/pi-tui/status-line";
+import { thinkingLevelToken } from "@oh-my-pi/pi-tui/theme/theme-class";
+import { Ellipsis, truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui";
+import type { ContextLineMode, StatusLineSegmentId, StatusLineSeparatorStyle } from "@oh-my-pi/pi-tui/status-line";
 import { findScopedSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
   cfgGitEnabled,
+  cfgStatusLineCompactThinkingLevel,
+  cfgStatusLineContextLine,
   cfgStatusLineLeftSegments,
   cfgStatusLinePreset,
   cfgStatusLineRightSegments,
   cfgStatusLineSegmentOptions,
+  cfgStatusLineSeparator,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
 export type StyleFn = (color: ThemeColor, text: string) => string;
 
 export type StripSegmentId =
-  | "status"
+  | "form"
   | "model"
   | "context_pct"
   | "context_total"
@@ -59,19 +66,39 @@ export interface BoardGit {
 export interface BoardStatusFacts {
   cwd: string;
   model?: string;
+  /** Session's live thinking level; absent or unknown levels add no glyph. */
+  thinkingLevel?: string;
+  /** Whether advisors are configured for the session; drives the model-segment icon only. */
+  advisor?: boolean;
+  /** Host working-message text while a turn streams; the footer shimmers it. */
+  working?: string;
   contextPercent?: number;
   contextTokens?: number;
   contextWindow?: number;
+  /** Host auto-compaction boundary as a window percentage; absent hides its marker. */
+  compactionPercent?: number;
+  /** Where background speculative compaction starts; absent hides the soft marker. */
+  speculationPercent?: number;
   usage?: BoardUsage;
   activeMs?: number;
   sessionName?: string;
   git?: BoardGit | null;
   subscription?: boolean;
+  /** Running subagents; 0 or undefined hides the frame badge. */
+  subagents?: number;
 }
 
 export interface StatusSettings {
   stream: readonly StripSegmentId[];
   input: readonly StripSegmentId[];
+  /** Status-line separator style shared by strips, frame status, and key hints. */
+  separator: StatusLineSeparatorStyle;
+  /** Host `statusLine.contextLine`: how the Input pane's inline context reading narrows. */
+  contextLine: ContextLineMode;
+  /** Host segment option `model.showThinkingLevel` (preset default): whether the strip names the level. */
+  showThinkingLevel: boolean;
+  /** Host `statusLine.compactThinkingLevel`: effort as one leading glyph instead of the ` · label` tail. */
+  compactThinkingLevel: boolean;
   path: { abbreviate: boolean; maxLength: number };
   git: {
     enabled: boolean;
@@ -85,12 +112,16 @@ export interface StatusSettings {
 export const DEFAULT_STATUS_SETTINGS: StatusSettings = {
   stream: [],
   input: [],
+  separator: "powerline-thin",
+  contextLine: "embedded",
+  showThinkingLevel: true,
+  compactThinkingLevel: true,
   path: { abbreviate: true, maxLength: 40 },
   git: { enabled: true, showBranch: true, showStaged: true, showUnstaged: true, showUntracked: true },
 };
 
-const STREAM_BASE: readonly StripSegmentId[] = ["status", "model", "context_pct"];
-const INPUT_BASE: readonly StripSegmentId[] = ["path", "git", "cost"];
+const STREAM_BASE: readonly StripSegmentId[] = ["form", "model"];
+const INPUT_BASE: readonly StripSegmentId[] = ["session_name"];
 const STREAM_EXTRAS: Partial<Record<StripSegmentId, true>> = {
   context_total: true,
   token_in: true,
@@ -137,10 +168,15 @@ export function statusSettingsFrom(settings: Settings): StatusSettings {
     };
   }
   const path = (raw.path ?? {}) as { abbreviate?: unknown; maxLength?: unknown };
-  const git = (raw.git ?? {}) as { showBranch?: unknown; showStaged?: unknown; showUnstaged?: unknown; showUntracked?: unknown };
+const git = (raw.git ?? {}) as { showBranch?: unknown; showStaged?: unknown; showUnstaged?: unknown; showUntracked?: unknown };
+  const model = (raw.model ?? {}) as { showThinkingLevel?: unknown };
   return {
     stream: extrasFrom(configured, STREAM_EXTRAS, STREAM_BASE),
     input: extrasFrom(configured, INPUT_EXTRAS, INPUT_BASE),
+    separator: cfgStatusLineSeparator.get(settings) ?? "powerline-thin",
+    contextLine: cfgStatusLineContextLine.get(settings) ?? "embedded",
+    showThinkingLevel: model.showThinkingLevel !== false,
+    compactThinkingLevel: cfgStatusLineCompactThinkingLevel.get(settings) !== false,
     path: {
       abbreviate: path.abbreviate !== false,
       maxLength:
@@ -166,14 +202,21 @@ export async function readStatusSettings(cwd: string): Promise<StatusSettings> {
 export interface StatusTextInput {
   facts: BoardStatusFacts;
   settings: StatusSettings;
-  streaming: boolean;
   form: boolean;
+  /** Active form flavor; ask when omitted. */
+  formKind?: "ask" | "plan";
   theme: Theme;
   style: StyleFn;
 }
 
 function withIcon(icon: string, text: string): string {
   return icon ? `${icon} ${text}` : text;
+}
+
+function contextIcon(theme: Theme): string {
+  // Operator-chosen overrides: bucket for unicode, Nerd Font glyph for nerd.
+  if (theme.icon.context === SYMBOL_PRESETS.unicode["icon.context"]) return "🪣";
+  return theme.icon.context === SYMBOL_PRESETS.nerd["icon.context"] ? "󰨾" : theme.icon.context;
 }
 
 function clampPathLength(pwd: string, maxLen: number): string {
@@ -205,30 +248,59 @@ function gitText(facts: BoardStatusFacts, settings: StatusSettings, input: Statu
   return input.style(dirty ? "statusLineGitDirty" : "statusLineGitClean", content);
 }
 
-function segment(id: StripSegmentId, input: StatusTextInput): string | undefined {
+function segment(id: StripSegmentId, input: StatusTextInput, contextLine: ContextLineMode): string | undefined {
   const { facts, settings, theme, style } = input;
   const usage = facts.usage;
   switch (id) {
-    case "status": {
-      const label = input.form ? "● ask form" : input.streaming ? "● streaming" : "○ idle";
-      return style(input.form || input.streaming ? "accent" : "muted", label);
+    case "form": {
+      if (!input.form) return undefined;
+      return style("accent", input.formKind === "plan" ? "● plan review" : "● ask form");
     }
-    case "model":
-      return facts.model ? style("statusLineModel", withIcon(theme.icon.model, facts.model)) : undefined;
+    case "model": {
+      if (!facts.model) return undefined;
+      // Host advisor icon: presence only, in the model's own token, with no status colour.
+      const advisor = facts.advisor && theme.icon.advisor ? ` ${style("statusLineModel", theme.icon.advisor)}` : "";
+      // Labels come from the resolved theme's symbol map, like the host's own model segment, so the
+      // user's symbol preset (unicode/nerd/ascii) shows through. Auto has no resolved level yet
+      // through the extension API, so it keeps the host's pending glyph + `auto` form.
+      const level = settings.showThinkingLevel ? facts.thinkingLevel : undefined;
+      const known = level === "off" || level === "auto" || (level !== undefined && level in theme.thinking);
+      if (level === undefined || !known) return `${style("statusLineModel", facts.model)}${advisor}`;
+      const label =
+        level === "auto"
+          ? `${theme.thinking.autoPending} auto`
+          : level === "off"
+            ? `${theme.status.disabled} off`
+            : theme.thinking[level as keyof Theme["thinking"]];
+      // Host compact form: the level's leading glyph replaces the model icon and the tail disappears.
+      if (settings.compactThinkingLevel) {
+        const space = label.indexOf(" ");
+        const glyph = space === -1 ? label : label.slice(0, space);
+        return `${style("statusLineModel", `${glyph} ${facts.model}`)}${advisor}`;
+      }
+      return `${style("statusLineModel", facts.model)}${advisor}${style("dim", " · ")}${style(
+        thinkingLevelToken(level),
+        label,
+      )}`;
+    }
     case "context_pct": {
-      if (!facts.contextWindow) return undefined;
-      const level = getContextUsageLevel(facts.contextPercent ?? 0, facts.contextWindow);
-      return style(
-        getContextUsageThemeColor(level),
-        withIcon(
-          theme.icon.context,
-          formatContextUsage(facts.contextPercent, facts.contextWindow, facts.contextTokens),
-        ),
-      );
+      if (!facts.contextWindow || contextLine === "off") return undefined;
+      const usage = formatContextUsage(facts.contextPercent, facts.contextWindow, facts.contextTokens);
+      // `percentage` is the host formatter's own percent head (`<percent>%/<window>`), not a second formatter.
+      const cut = usage.indexOf("/");
+      const text =
+        contextLine === "percentage"
+          ? cut < 0
+            ? usage
+            : usage.slice(0, cut)
+          : contextLine === "embedded"
+            ? withIcon(contextIcon(theme), usage)
+            : usage;
+      return style(getContextUsageThemeColor(getContextUsageLevel(facts.contextPercent ?? 0, facts.contextWindow)), text);
     }
     case "context_total":
       return facts.contextWindow
-        ? style("statusLineContext", withIcon(theme.icon.context, formatNumber(facts.contextWindow)))
+        ? style("statusLineContext", withIcon(contextIcon(theme), formatNumber(facts.contextWindow)))
         : undefined;
     case "token_in":
       return usage ? style("statusLineSpend", withIcon(theme.icon.input, formatNumber(usage.input))) : undefined;
@@ -283,27 +355,249 @@ function segment(id: StripSegmentId, input: StatusTextInput): string | undefined
   }
 }
 
-function renderSegments(ids: readonly StripSegmentId[], input: StatusTextInput): string {
+/** Styled join string for status segments: ` glyph `, or a single space when the glyph trims empty. */
+export function statusSeparator(settings: StatusSettings, theme: Theme, style: StyleFn): string {
+  let glyph = "";
+  try {
+    const left = getSeparator(settings.separator, theme).left;
+    glyph = typeof left === "string" ? left.trim() : "";
+  } catch {
+    // A theme without `sep` glyphs still renders: segments join with a space.
+  }
+  return glyph === "" ? " " : ` ${style("statusLineSep", glyph)} `;
+}
+
+function renderSegments(
+  ids: readonly StripSegmentId[],
+  input: StatusTextInput,
+  contextLine: ContextLineMode,
+): string {
   const parts: string[] = [];
   for (const id of ids) {
-    const text = segment(id, input);
+    const text = segment(id, input, contextLine);
     if (text) parts.push(text);
   }
-  return parts.join(` ${input.style("statusLineSep", "·")} `);
+  return parts.join(statusSeparator(input.settings, input.theme, input.style));
 }
 
 export function streamStatusText(input: StatusTextInput): string {
-  return renderSegments([...STREAM_BASE, ...input.settings.stream], input);
+  return renderSegments([...STREAM_BASE, ...input.settings.stream], input, input.settings.contextLine);
+}
+
+/** Prefix cells for the host-style gauge; the old reading used the same footprint and text keeps the rest. */
+const CONTEXT_GAUGE_CELLS = 40;
+/** Host marker guard (`component.ts` ≈3440): no boundary ticks below eight cells. */
+const CONTEXT_GAUGE_MIN_CELLS = 8;
+/** The strip has no editor to starve: once the reading has this much room, draw the gauge. */
+const CONTEXT_STRIP_GAUGE_MIN_CELLS = 15;
+
+function embeddedContextPercent(percent: number): string {
+  return `${percent > 0 && percent < 1 ? percent.toFixed(1) : Math.round(percent)}%`;
+}
+
+function contextGaugeMinWidth(percent: number | undefined, contextWindow: number): number {
+  const percentWidth = percent === undefined ? 0 : embeddedContextPercent(percent).length + 2;
+  return percentWidth + formatNumber(contextWindow).length + 2;
+}
+
+/** Plain fallback when the pane is too narrow for a gauge: percent/window, then percent, then nothing. */
+function plainContextText(facts: BoardStatusFacts, width: number): string {
+  const maxWidth = Math.max(0, Math.floor(width));
+  if (!facts.contextWindow || facts.contextWindow <= 0) return "";
+  const reading = formatContextUsage(facts.contextPercent, facts.contextWindow, facts.contextTokens);
+  if (visibleWidth(reading) <= maxWidth) return reading;
+  if (facts.contextPercent === undefined) return "";
+  const percent = `${facts.contextPercent.toFixed(1)}%`;
+  return visibleWidth(percent) <= maxWidth ? percent : "";
+}
+
+/**
+ * Mirrors pi-tui `status-line/component.ts` `#buildContextGaugeFill` (≈3378–3525): embedded labels,
+ * used/unused runs, and speculation/compaction ticks at the host's own percentages.
+ */
+function contextGaugeText(input: StatusTextInput, width: number): string {
+  const { facts, theme, style } = input;
+  const mode = input.settings.contextLine;
+  if (mode === "off" || !facts.contextWindow || facts.contextWindow <= 0) return "";
+  const maxWidth = Math.max(0, Math.floor(width));
+  if (maxWidth < CONTEXT_STRIP_GAUGE_MIN_CELLS) return plainContextText(facts, maxWidth);
+  const gaugeWidth = Math.min(maxWidth, CONTEXT_GAUGE_CELLS);
+  if (gaugeWidth < CONTEXT_GAUGE_MIN_CELLS) return plainContextText(facts, maxWidth);
+
+  let horizontal = "";
+  try {
+    horizontal = theme.boxRound?.horizontal ?? theme.symbol?.("boxRound.horizontal") ?? "";
+  } catch {
+    horizontal = "";
+  }
+  if (horizontal === "") return plainContextText(facts, maxWidth);
+
+  const usedPaint = (text: string): string => style("borderAccent", text);
+  const unusedPaint = (text: string): string => style("border", text);
+  const speculationPaint = (text: string): string => style("muted", text);
+  const overflowPaint = (text: string): string => style("error", text);
+  const thresholdPaint = (text: string): string => {
+    try {
+      const hex = theme.getColorHex?.("borderAccent");
+      const ansi = hex === undefined ? undefined : getSessionAccentAnsi(adjustHsv(hex, { s: 0.7, v: 0.75 }));
+      if (ansi !== undefined) return `${ansi}${text}\x1b[39m`;
+    } catch {
+      // A theme without hex/ANSI helpers still draws the gauge in borderAccent.
+    }
+    return style("borderAccent", text);
+  };
+
+  const contextWindow = facts.contextWindow;
+  const percent = facts.contextPercent;
+  const clampedPct = percent === undefined ? 0 : Math.min(100, Math.max(0, percent));
+  const percentOverflow = percent !== undefined && percent > 100;
+  let percentLabel = "";
+  let windowLabel = "";
+  let percentStart = -1;
+  let windowStart = -1;
+  let scaleWidth = gaugeWidth;
+
+  if (mode === "embedded") {
+    const candidatePercent = percent === undefined ? "" : embeddedContextPercent(percentOverflow ? percent : clampedPct);
+    const candidateWindow = formatNumber(contextWindow);
+    if (gaugeWidth >= contextGaugeMinWidth(percent, contextWindow)) {
+      percentLabel = candidatePercent;
+      windowLabel = candidateWindow;
+      if (percentOverflow) {
+        percentStart = gaugeWidth - percentLabel.length;
+        windowStart = percentStart - 1 - windowLabel.length;
+      } else {
+        windowStart = gaugeWidth - windowLabel.length - 1;
+      }
+      scaleWidth = windowStart;
+    }
+  }
+
+  const usedCount = Math.min(scaleWidth, Math.max(1, Math.round((clampedPct / 100) * scaleWidth)));
+  const thresholdPercent = facts.compactionPercent;
+  let speculationIdx = -1;
+  let thresholdIdx = -1;
+  if ((mode === "annotated" || mode === "embedded") && thresholdPercent !== undefined && gaugeWidth >= 8) {
+    const cellFor = (value: number): number =>
+      Math.min(scaleWidth - 1, Math.max(0, Math.round((value / 100) * scaleWidth)));
+    thresholdIdx = cellFor(thresholdPercent);
+    if (facts.speculationPercent !== undefined) speculationIdx = cellFor(facts.speculationPercent);
+    if (speculationIdx === thresholdIdx) speculationIdx = -1;
+  }
+
+  if (percentLabel && percentStart < 0) {
+    const maxStart = scaleWidth - percentLabel.length - 1;
+    const preferredStart = Math.min(maxStart, Math.max(1, usedCount));
+    const overlapsBoundary = (start: number): boolean => {
+      const end = start + percentLabel.length;
+      return (
+        (speculationIdx >= start && speculationIdx < end) || (thresholdIdx >= start && thresholdIdx < end)
+      );
+    };
+    for (let distance = 0; distance <= maxStart; distance++) {
+      const left = preferredStart - distance;
+      if (left >= 1 && !overlapsBoundary(left)) {
+        percentStart = left;
+        break;
+      }
+      const right = preferredStart + distance;
+      if (right <= maxStart && !overlapsBoundary(right)) {
+        percentStart = right;
+        break;
+      }
+    }
+  }
+
+  const speculationGlyph = (() => {
+    try {
+      return theme.symbol?.("context.speculation") ?? "";
+    } catch {
+      return "";
+    }
+  })();
+  const thresholdGlyph = (() => {
+    try {
+      return theme.symbol?.("context.compaction") ?? "";
+    } catch {
+      return "";
+    }
+  })();
+  const percentEnd = percentStart >= 0 ? percentStart + percentLabel.length : -1;
+  const windowEnd = windowStart >= 0 ? windowStart + windowLabel.length : -1;
+  let out = "";
+  let i = 0;
+  while (i < gaugeWidth) {
+    let paint: (text: string) => string;
+    let text: string;
+    if (i >= percentStart && i < percentEnd) {
+      const end = Math.min(percentEnd, gaugeWidth);
+      paint = percentOverflow ? overflowPaint : usedPaint;
+      text = percentLabel.slice(i - percentStart, end - percentStart);
+      i = end;
+    } else if (i === thresholdIdx) {
+      paint = thresholdPaint;
+      text = thresholdGlyph;
+      i++;
+    } else if (i === speculationIdx) {
+      paint = speculationPaint;
+      text = speculationGlyph;
+      i++;
+    } else {
+      const inWindow = i >= windowStart && i < windowEnd;
+      let end = Math.min(inWindow ? windowEnd : i < usedCount ? usedCount : gaugeWidth, gaugeWidth);
+      if (percentStart > i && percentStart < end) end = percentStart;
+      if (thresholdIdx > i && thresholdIdx < end) end = thresholdIdx;
+      if (speculationIdx > i && speculationIdx < end) end = speculationIdx;
+      if (!inWindow && windowStart > i && windowStart < end) end = windowStart;
+      if (inWindow) {
+        paint = thresholdPaint;
+        text = windowLabel.slice(i - windowStart, end - windowStart);
+      } else {
+        paint = i < usedCount ? usedPaint : unusedPaint;
+        text = horizontal.repeat(end - i);
+      }
+      i = end;
+    }
+    out += paint(text);
+  }
+  return out;
+}
+
+/** Styled inline context gauge for the Input strip; empty at `off` or with no window. */
+export function inlineContextText(input: StatusTextInput, width: number): string {
+  return contextGaugeText(input, width);
 }
 
 export function inputStatusText(input: StatusTextInput): string {
-  return renderSegments([...INPUT_BASE, ...input.settings.input], input);
+  return renderSegments([...INPUT_BASE, ...input.settings.input], input, input.settings.contextLine);
 }
 
-export function statusStripLine(text: string, width: number, style: StyleFn, horizontal: string): string {
+/** The Input strip's own path and git segments, reused verbatim by the top border. */
+export function statusPathText(input: StatusTextInput): string | undefined {
+  return segment("path", input, "embedded");
+}
+
+export function statusGitText(input: StatusTextInput): string | undefined {
+  return segment("git", input, "embedded");
+}
+
+export function statusStripLine(
+  text: string,
+  width: number,
+  style: StyleFn,
+  horizontal: string,
+  flush = false,
+): string {
   const safeWidth = Math.max(0, Math.floor(width));
   if (safeWidth < 4) return truncateToWidth(horizontal.repeat(safeWidth), safeWidth);
-  const body = truncateToWidth(text, safeWidth - 3);
+  if (flush) {
+    // The Input strip starts on its gauge cell, flush against the frame edge.
+    const body = truncateToWidth(text, Math.max(0, safeWidth - 1), Ellipsis.Omit);
+    if (body === "") return style("borderMuted", horizontal.repeat(safeWidth));
+    const fill = Math.max(0, safeWidth - 1 - visibleWidth(body));
+    return `${body} ${style("borderMuted", horizontal.repeat(fill))}`;
+  }
+  const body = truncateToWidth(text, safeWidth - 3, Ellipsis.Omit);
   const fill = Math.max(0, safeWidth - 3 - visibleWidth(body));
   return `${style("borderMuted", `${horizontal} `)}${body} ${style("borderMuted", horizontal.repeat(fill))}`;
 }
