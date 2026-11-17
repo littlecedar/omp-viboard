@@ -499,24 +499,44 @@ export function authorLabel(author: Author): "Director" | "Operator" {
 
 const FORM_BLOCK = /<form\b[\s\S]*?<\/form>/i;
 const FORM_BLOCKS = /<form\b[\s\S]*?<\/form>/gi;
+const FORM_TAG =
+  /<\/?(?:form|label|input|select|option|optgroup|textarea|fieldset|legend|button|datalist)\b[^>]*>/gi;
+/** Fenced code is prose, never protocol markup; keep it byte-for-byte. */
+const FENCED = /(```[\s\S]*?```|~~~[\s\S]*?~~~)/g;
+
+/** Run `transform` only outside fenced code blocks. */
+function outsideFences(text: string, transform: (part: string) => string): string {
+  return text
+    .split(FENCED)
+    .map((part, index) => (index % 2 === 1 ? part : transform(part)))
+    .join("");
+}
+
+/** First form block outside fenced code. */
+function messageForm(text: string): string | undefined {
+  for (const [index, part] of text.split(FENCED).entries()) {
+    if (index % 2 === 1) continue;
+    const match = part.match(FORM_BLOCK);
+    if (match) return match[0];
+  }
+  return undefined;
+}
 
 /** A director message's form: its `html` field, else the first named <form> block in its text. */
 export function formHtml(message: Message): string | undefined {
   if (message.author !== "director") return undefined;
   if (message.html) return message.html;
-  const match = message.text.match(FORM_BLOCK);
-  if (!match) return undefined;
-  const html = match[0];
+  const html = messageForm(message.text);
+  if (html === undefined) return undefined;
   if (html.length > MAX_HTML || !/\bname\s*=/i.test(html)) return undefined;
   return html;
 }
 
-/** The message body with any embedded form markup removed; empty when the form was the whole message. */
+/** The message body with form markup removed outside fenced code; empty when the form was all of it. */
 export function messageText(message: Message): string {
-  if (message.author !== "director") return message.text;
-  if (!formHtml(message)) return message.text;
-  // A form-carrying message may carry bare field fragments outside the form block; tags never show.
-  return message.text.replace(FORM_BLOCKS, "").replace(/<\/?[A-Za-z][^>]*>/g, "").trim();
+  // A form fragment without an accepted <form> still must not paint labels/inputs; prose and
+  // fenced HTML examples stay as they are.
+  return outsideFences(message.text, part => part.replace(FORM_BLOCKS, "").replace(FORM_TAG, "")).trim();
 }
 
 export function latestFormMessage(thread: Thread): Message | undefined {

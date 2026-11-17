@@ -196,12 +196,12 @@ describe("events", () => {
     expect(activeFormMessage(thread)!.at).toBe(30);
   });
 
-  test("invalid embedded forms stay visible as text", () => {
+  test("invalid embedded forms do not paint markup as text", () => {
     const state = createBoard();
     open(state, "One", "Before <form><input></form> after", 10);
     const message = state.threads.get("t1")!.messages[0]!;
     expect(formHtml(message)).toBeUndefined();
-    expect(messageText(message)).toBe("Before <form><input></form> after");
+    expect(messageText(message)).toBe("Before  after");
   });
 
   test("form input helper and review request are exact enough", () => {

@@ -95,6 +95,10 @@ const NEW_ACTION = "ctrl-n new";
 const PLAN_ACTION = "ctrl-p plan";
 const UPDATE_ACTION = "ctrl-u request update";
 const COMPACTING_NOTICE = "compacting…";
+/** Form dialogs get most of the right column; the previous split returns when the form closes. */
+const FORM_CONVERSATION_RATIO = 0.2;
+/** Extra dialog rows so a form that fits the grown pane lays out on one page instead of paging. */
+const FORM_ROW_MARGIN = 12;
 /** Shown when a selected mirror has no live feed left; never the director's blocks. */
 const EMPTY_STREAM: StreamSnapshot = { blocks: [], active: false, updatedAt: undefined };
 
@@ -953,10 +957,11 @@ export class BoardView implements Component {
       { content: this.#leftStrip, height: 1 },
       { content: this.#streamPane, grow: (1 - this.#threadsRatio) * 100, minHeight: 1 },
     ]);
+    const conversation = this.#formVisible && this.#form ? Math.min(this.#conversationRatio, FORM_CONVERSATION_RATIO) : this.#conversationRatio;
     this.#right.setChildren([
-      { content: this.#conversationPane, grow: this.#conversationRatio * 100 },
+      { content: this.#conversationPane, grow: conversation * 100 },
       { content: this.#rightStrip, height: 1 },
-      { content: this.#inputPane, grow: (1 - this.#conversationRatio) * 100, minHeight: 1 },
+      { content: this.#inputPane, grow: (1 - conversation) * 100, minHeight: 1 },
     ]);
   }
 
@@ -1001,6 +1006,7 @@ export class BoardView implements Component {
   render(width: number): readonly string[] {
     this.#resolveSelection();
     this.#syncForm();
+    this.#applyLayout();
     this.#editor.focused = this.focused && this.#focus === "input" && !this.#titlePrompt;
     this.#titleEditor.focused = this.focused && this.#titlePrompt !== false;
     if (this.#form) this.#form.focused = this.focused && this.#focus === "form" && !this.#titlePrompt;
@@ -1425,7 +1431,8 @@ export class BoardView implements Component {
     const formHost = {
       terminal: {
         get rows() {
-          return Math.max(1, owner.#formBodyHeight || owner.#deps.host.terminal.rows);
+          // A small margin stops the dialog paginating a form that still fits the grown pane.
+          return Math.max(1, owner.#formBodyHeight ? owner.#formBodyHeight + FORM_ROW_MARGIN : owner.#deps.host.terminal.rows);
         },
       },
       requestRender: () => this.#deps.host.requestRender(),

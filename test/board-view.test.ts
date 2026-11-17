@@ -24,6 +24,7 @@ import {
   buildReplyEvent,
   createBoard,
   formatFormInput,
+  MAX_HTML,
   REVIEW_REQUEST,
   type BoardState,
   type Thread,
@@ -2040,7 +2041,26 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(lines[0]).not.toContain("demo-model");
   });
 
-  test("orch plus Tab completes a magic keyword in the editor", async () => {
+  test("the flush Input strip starts on its gauge while Stream keeps rule plus space", () => {
+  const board = createBoard();
+  create(board, "Fresh", 10);
+  const h = harness({
+    board,
+    initialFocus: "input",
+    status: () => ({ cwd: "/tmp/viboard", model: "demo-model", contextPercent: 42, contextWindow: 200_000 }),
+  });
+  const lines = h.view.render(120);
+  const [stripRow] = stripRows(lines);
+  const divider = dividerColumn(lines);
+  const strip = plain(inner(lines)[stripRow!]!);
+  const stream = strip.slice(1, divider);
+  const input = strip.slice(divider + 1, -1);
+  expect(stream.startsWith("─ ")).toBe(true);
+  expect(input.charAt(0)).toBe("─");
+  expect(input.charAt(1)).not.toBe(" ");
+});
+
+test("orch plus Tab completes a magic keyword in the editor", async () => {
     const board = createBoard();
     create(board, "Fresh", 10);
     const h = harness({ board, initialFocus: "input" });
@@ -2976,6 +2996,35 @@ test("Input strip widens the reading to the room left by the session name", () =
     }
   });
 
+  test("rejected form markup is removed unless it is fenced prose", () => {
+    const cases = [
+      ["unclosed", 'Intro <form><label>Pick</label><input name="a">'],
+      ["no-name", '<form><label>Pick</label><input></form>'],
+      ["oversized", `<form><label>Pick</label><input name="a">${"x".repeat(MAX_HTML)}</form>`],
+    ] as const;
+    for (const [name, text] of cases) {
+      const board = createBoard();
+      const id = open(board, name, text, 10);
+      const conversation = rightText(harness({ board, initialThreadId: id, rows: 80 }).view.render(120));
+      for (const tag of ["<form", "<label", "<input", "</"]) expect(conversation).not.toContain(tag);
+    }
+    const operator = createBoard();
+    const operatorId = open(operator, "One", "first", 10);
+    applyEvent(operator, buildReplyEvent(operatorId, "<label>Operator pick</label>", 20));
+    const operatorConversation = rightText(
+      harness({ board: operator, initialThreadId: operatorId, rows: 40 }).view.render(120),
+    );
+    expect(operatorConversation).not.toContain("<label");
+    expect(operatorConversation).toContain("Operator pick");
+    const fenced = createBoard();
+    const fencedId = open(fenced, "Code", 'Example:\n```html\n<form><input name="a"></form>\n```', 10);
+    const fencedLines = harness({ board: fenced, initialThreadId: fencedId, rows: 40 }).view.render(120);
+    const fencedConversation = rightText(fencedLines);
+    expect(fencedConversation).toContain("form");
+    expect(fencedConversation).toContain("input");
+    expect(leftText(fencedLines)).not.toContain("● ask form");
+  });
+
   test("the stream keeps its newest row in a one-row pane across resize", () => {
     const board = createBoard();
     open(board, "One", "first", 1_000);
@@ -3727,4 +3776,46 @@ test("an ask form still uses the ask title and the review action", () => {
     expect(plain(lines[0]!)).not.toContain("ctrl-");
     expect(plain(lines.at(-1)!)).toContain("ctrl-r review & close");
   });
+});
+
+test("ask and plan controls fit the grown Input pane at the operator's sizes", () => {
+  const ask = createBoard();
+  const askId = open(ask, "Ask", "question", 10, FORM_HTML);
+  const plan = createBoard();
+  const planOpen = buildOpenEvent(plan, "Plan", "plan it", undefined, 10, { path: "local://auth-plan.md" });
+  applyEvent(plan, planOpen);
+  applyEvent(plan, buildProposeEvent(planOpen.id, "local://auth-plan.md", "body", planChoiceHtml(), 20));
+  const cases = [
+    ["ask", ask, askId, ["Which database?", "SQLite", "Postgres", "Other:", "Submit"]],
+    ["plan", plan, planOpen.id, ["Execute the plan now", "Compact context, then execute", "Refine the plan", "Save the plan and stop", "Other:", "Feedback for refine", "Submit"]],
+  ] as const;
+  for (const [name, board, id, controls] of cases) {
+    for (const [width, rows] of [[85, 27], [120, 40]] as const) {
+      const h = harness({
+        board,
+        rows,
+        drafts: new Map([[id, "saved draft"]]),
+        initialThreadId: id,
+        initialFocus: "threads",
+        stream: () => ({
+          blocks: [{ id: 1, kind: "text" as const, text: "stream stays visible" }],
+          active: true,
+          updatedAt: 1,
+        }),
+      });
+      const lines = h.view.render(width);
+      const right = rightText(lines);
+      for (const control of controls) expect(right, `${name} ${width}x${rows}: ${control}`).toContain(control);
+      expect(right).toContain("↑/↓ move");
+      expect(right).not.toContain("Reply to this thread");
+      expect(leftText(lines)).toContain("stream stays visible");
+      for (const line of lines) expect(visibleWidth(line)).toBe(width);
+      // Leaving the form restores the composer and its saved text; the split returns with it.
+      h.view.handleInput("\x1b");
+      const restored = h.view.render(width);
+      expect(rightText(restored)).toContain("saved draft");
+      expect(rightText(restored)).toContain("❯");
+      expect(leftText(restored)).toContain("stream stays visible");
+    }
+  }
 });
