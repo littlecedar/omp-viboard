@@ -1,5 +1,5 @@
 import type { Theme } from "@oh-my-pi/pi-tui";
-import type { ColorMode } from "@oh-my-pi/pi-tui/theme/schema";
+import type { ColorMode, ThemeColor } from "@oh-my-pi/pi-tui/theme/schema";
 import { colorToAnsi, FG_RESET } from "@oh-my-pi/pi-tui/theme/color";
 
 /** Gradient start: saturated magenta. End is the theme's borderMuted. */
@@ -34,6 +34,19 @@ export function blendHex(from: string, to: string, t: number): string | undefine
   ]);
 }
 
+/** Per-letter truecolor across `from` → `to`; plain letters where a color will not blend. */
+function paintGradient(word: string, from: string, to: string, mode: ColorMode, capBoost: number): string {
+  const letters = [...word];
+  return letters
+    .map((letter, index) => {
+      let hex = blendHex(from, to, letters.length === 1 ? 0 : index / (letters.length - 1));
+      if (hex === undefined) return letter;
+      if (letter !== letter.toLowerCase()) hex = blendHex(hex, "#ffffff", capBoost) ?? hex;
+      return `${colorToAnsi(hex, mode)}${letter}${FG_RESET}`;
+    })
+    .join("");
+}
+
 /** Theme-colored gradient word; plain text when the theme cannot resolve colors. */
 export function brandWord(
   theme: Theme | undefined,
@@ -49,15 +62,27 @@ export function brandWord(
   } catch {
     return word;
   }
-  const from = brand?.from ?? BRAND_FROM;
-  const capBoost = brand?.capBoost ?? CAP_BOOST;
-  const letters = [...word];
-  return letters
-    .map((letter, index) => {
-      let hex = blendHex(from, end, letters.length === 1 ? 0 : index / (letters.length - 1));
-      if (hex === undefined) return letter;
-      if (letter !== letter.toLowerCase()) hex = blendHex(hex, "#ffffff", capBoost) ?? hex;
-      return `${colorToAnsi(hex, mode)}${letter}${FG_RESET}`;
-    })
-    .join("");
+  return paintGradient(word, brand?.from ?? BRAND_FROM, end, mode, brand?.capBoost ?? CAP_BOOST);
+}
+
+/** Per-letter gradient between two theme tokens; undefined when either is not a real hex color. */
+export function gradientWord(
+  theme: Theme | undefined,
+  word: string,
+  from: ThemeColor,
+  to: ThemeColor,
+): string | undefined {
+  if (!theme || typeof theme.getColorHex !== "function" || typeof theme.getColorMode !== "function") return undefined;
+  let start: string;
+  let end: string;
+  let mode: ColorMode;
+  try {
+    start = theme.getColorHex(from);
+    end = theme.getColorHex(to);
+    mode = theme.getColorMode();
+  } catch {
+    return undefined;
+  }
+  if (!parseHex(start) || !parseHex(end)) return undefined;
+  return paintGradient(word, start, end, mode, 0);
 }

@@ -51,6 +51,17 @@ function messageText(message: unknown): string {
 function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
+/** A successful `yield`'s answer text: a string as-is, else the task result's pretty JSON; empty when absent. */
+function yieldText(result: unknown): string {
+  const data = field(field(result, "details"), "data");
+  if (typeof data === "string") return data.trim();
+  if (data === undefined || data === null) return "";
+  try {
+    return (JSON.stringify(data, null, 2) ?? "").trim();
+  } catch {
+    return "";
+  }
+}
 
 export interface IrcThreadsOptions {
   /** Next board id; absent keeps the run id, which the standalone tests use. */
@@ -295,7 +306,14 @@ export class IrcThreads {
       if (blockId === undefined) return false;
       blocks!.delete(callId);
       const isError = field(event, "isError") === true;
-      return feed?.toolResult(blockId, toolSummary(field(event, "result"), isError), isError) ?? false;
+      const result = field(event, "result");
+      const tail = feed?.toolResult(blockId, toolSummary(result, isError), isError) ?? false;
+      // A yield carries the worker's answer, so it is the one tool call that also lands in the conversation.
+      if (field(event, "toolName") !== "yield" || isError) return tail;
+      const text = yieldText(result);
+      if (text === "" || thread.messages.at(-1)?.text.trim() === text) return tail;
+      this.#append(thread, { author: "operator", text, at: Date.now(), label: workerName });
+      return true;
     }
     return false;
   }

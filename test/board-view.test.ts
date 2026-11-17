@@ -347,6 +347,24 @@ function sgrAt(line: string, col: number): string {
   return sgr;
 }
 
+/** SGR active at each visible cell of `label`; a per-letter gradient repeats no color. */
+function labelSgrs(line: string, label: string): string[] {
+  const at = plain(line).indexOf(label);
+  const out: string[] = [];
+  let sgr = "";
+  let col = 0;
+  for (const token of line.matchAll(/\x1b\[([0-9;]*)m|([\s\S])/gu)) {
+    if (token[1] !== undefined) {
+      sgr = token[0];
+      continue;
+    }
+    if (col >= at && col < at + label.length) out.push(sgr);
+    col += visibleWidth(token[2]!);
+    if (col >= at + label.length) break;
+  }
+  return out;
+}
+
 const SGR_ATTRS: Record<number, string> = { 1: "bold", 3: "italic", 4: "underline", 7: "inverse" };
 const SGR_ATTR_OFF: Record<number, string> = { 22: "bold", 23: "italic", 24: "underline", 27: "inverse" };
 
@@ -3621,12 +3639,20 @@ describe("irc threads", () => {
     expect(text).toContain("Explore · ");
     expect(text).toContain("fixer · ");
     const directorLine = lines.find(row => plain(row).includes("Director · "))!;
+    expect(labelSgrs(directorLine, "Director")).toHaveLength(8);
+    expect(new Set(labelSgrs(directorLine, "Director")).size).toBe(8);
+    expect(labelSgrs(directorLine, "Director").every(sgr => sgr.startsWith("\x1b[38;2;"))).toBe(true);
+    const operatorLine = lines.find(row => plain(row).includes("Operator · "))!;
+    expect(labelSgrs(operatorLine, "Operator")).toHaveLength(8);
+    expect(new Set(labelSgrs(operatorLine, "Operator")).size).toBe(8);
     expect(sgrAt(directorLine, plain(directorLine).indexOf(" · "))).toBe("\x1b[38;5;240m");
     // A theme swap while the board is open repaints labels; nothing is captured at mount.
     h.deps.theme = {
       ...speakerTheme,
       fg: (color: string, text: string) =>
         `\x1b[38;5;${color === "accent" ? 34 : color === "userMessageText" ? 46 : color === "muted" ? 241 : 251}m${text}\x1b[39m`,
+      getColorHex: (color: string) =>
+        color === "accent" ? "#00ff00" : color === "border" ? "#101010" : color === "customMessageLabel" ? "#ff0000" : "#e5e5e7",
       sessionAccentInputs: {
         accentHex: "#00ff00",
         colorHexes: ["#ff2fd6", "#3b82f6"],
@@ -3635,11 +3661,43 @@ describe("irc threads", () => {
     } as unknown as Theme;
     const changed = h.view.render(120);
     expect(line(changed, "Director")).not.toBe(director);
+    expect(line(changed, "Operator")).not.toBe(operator);
     expect(line(changed, "Explore")).not.toBe(explore);
     // The identity theme still renders plain labels without throwing.
     const identity = harness({ board, ircThreads: () => irc, initialThreadId: "0-Explore" });
     expect(rightText(identity.view.render(120))).toContain("Director · ");
     expect(rightText(identity.view.render(120))).toContain("Explore · ");
+  });
+
+  test("speaker gradient falls back to single-color labels when the theme cannot resolve hexes", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const irc = [
+      ircThread([
+        { author: "operator", text: "one", at: 2_000, label: "Director" },
+        { author: "operator", text: "two", at: 2_100, label: "Operator" },
+      ]),
+    ];
+    const accent = "\x1b[38;5;33m";
+    const userMessage = "\x1b[38;5;45m";
+    const unset = { ...speakerTheme, getColorHex: () => "" } as unknown as Theme;
+    const lines = harness({ board, ircThreads: () => irc, theme: unset, initialThreadId: "0-Explore" }).view.render(120);
+    const directorLine = lines.find(row => plain(row).includes("Director · "))!;
+    const operatorLine = lines.find(row => plain(row).includes("Operator · "))!;
+    expect(labelSgrs(directorLine, "Director")).toEqual(Array(8).fill(accent));
+    expect(labelSgrs(operatorLine, "Operator")).toEqual(Array(8).fill(userMessage));
+    expect(rightText(lines)).toContain("Director · ");
+    const broken = {
+      ...speakerTheme,
+      getColorHex: () => {
+        throw new Error("no theme");
+      },
+    } as unknown as Theme;
+    const brokenLines = harness({ board, ircThreads: () => irc, theme: broken, initialThreadId: "0-Explore" }).view.render(120);
+    expect(labelSgrs(brokenLines.find(row => plain(row).includes("Director · "))!, "Director")).toEqual(Array(8).fill(accent));
+    expect(labelSgrs(brokenLines.find(row => plain(row).includes("Operator · "))!, "Operator")).toEqual(
+      Array(8).fill(userMessage),
+    );
   });
 
   test("speaker paint falls back to the accent when a role token or name color throws", () => {
@@ -3655,6 +3713,7 @@ describe("irc threads", () => {
     const accent = "\x1b[38;5;33m";
     const throwing = {
       ...speakerTheme,
+      getColorHex: () => "",
       fg: (color: string, text: string) => {
         if (color === "userMessageText") throw new Error("unknown color");
         return `\x1b[38;5;${color === "accent" ? 33 : color === "muted" ? 240 : 250}m${text}\x1b[39m`;

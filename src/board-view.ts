@@ -59,7 +59,7 @@ import {
 import { composerAutocomplete, DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "./composer";
 import { DEFAULT_PANE_LAYOUT, type PaneLayout } from "./settings";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "./style";
-import { blendHex, brandWord } from "./brand";
+import { blendHex, brandWord, gradientWord } from "./brand";
 import {
   DEFAULT_STATUS_SETTINGS,
   inlineContextText,
@@ -369,10 +369,11 @@ function tokenLabel(color: ThemeColor, label: string, style: StyleFn): string {
   }
 }
 
-/** Director is the bright accent; Operator is the host's user chat-role token; worker names hash quietly. */
+/** Director and Operator names fade between theme tokens; worker names hash quietly. */
 function speakerPaint(label: string, style: StyleFn, theme?: Theme): string {
-  if (label === "Director") return tokenLabel("accent", label, style);
-  if (label === "Operator") return tokenLabel("userMessageText", label, style);
+  if (label === "Director") return gradientWord(theme, label, "accent", "border") ?? tokenLabel("accent", label, style);
+  if (label === "Operator")
+    return gradientWord(theme, label, "customMessageLabel", "accent") ?? tokenLabel("userMessageText", label, style);
   if (theme === undefined) return accentLabel(label, style);
   try {
     const ansi = getSessionAccentAnsi(getSessionAccentHex(label, theme.sessionAccentInputs));

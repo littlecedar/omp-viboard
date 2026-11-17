@@ -592,6 +592,83 @@ describe("irc threads", () => {
     ]);
   });
 
+  test("a successful yield appends the worker's answer as a conversation row", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    irc.event("0-Explore", {
+      type: "tool_execution_start",
+      toolName: "yield",
+      toolCallId: "y1",
+      args: { data: "Found the leaked token in src/auth.ts." },
+    });
+    irc.event("0-Explore", {
+      type: "tool_execution_end",
+      toolName: "yield",
+      toolCallId: "y1",
+      result: {
+        content: [{ type: "text", text: "Result submitted." }],
+        details: { data: "Found the leaked token in src/auth.ts.", status: "success" },
+      },
+    });
+    expect(irc.threads()[0]!.messages).toEqual([
+      {
+        author: "operator",
+        text: "Found the leaked token in src/auth.ts.",
+        at: expect.any(Number),
+        label: "Explore",
+      },
+    ]);
+  });
+
+  test("a yield repeating the assistant's last message appends only one row", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    irc.event("0-Explore", assistant("Done."));
+    irc.event("0-Explore", {
+      type: "tool_execution_start",
+      toolName: "yield",
+      toolCallId: "y1",
+      args: { data: "Done." },
+    });
+    irc.event("0-Explore", {
+      type: "tool_execution_end",
+      toolName: "yield",
+      toolCallId: "y1",
+      result: { content: [{ type: "text", text: "Result submitted." }], details: { data: "Done.", status: "success" } },
+    });
+    expect(irc.threads()[0]!.messages.map(message => message.text)).toEqual(["Done."]);
+  });
+
+  test("a failed or empty yield appends nothing while its tool row stays in the stream", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    irc.event("0-Explore", {
+      type: "tool_execution_start",
+      toolName: "yield",
+      toolCallId: "y1",
+      args: { data: "not the right shape" },
+    });
+    irc.event("0-Explore", {
+      type: "tool_execution_end",
+      toolName: "yield",
+      toolCallId: "y1",
+      isError: true,
+      result: { content: [{ type: "text", text: "Output does not match schema: bad" }], details: {} },
+    });
+    irc.event("0-Explore", { type: "tool_execution_start", toolName: "yield", toolCallId: "y2", args: {} });
+    irc.event("0-Explore", {
+      type: "tool_execution_end",
+      toolName: "yield",
+      toolCallId: "y2",
+      result: { content: [{ type: "text", text: "Result submitted." }], details: { status: "success" } },
+    });
+    expect(irc.threads()[0]!.messages).toEqual([]);
+    expect(irc.stream("0-Explore")!.blocks.map(block => [block.kind, block.text.startsWith("yield")])).toEqual([
+      ["tool", true],
+      ["tool", true],
+    ]);
+  });
+
   test("a tool result for a call the mirror never saw is inert", () => {
     const irc = new IrcThreads();
     irc.start({ id: "0-Explore", agent: "Explore" }, null);
