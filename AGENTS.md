@@ -437,7 +437,7 @@ rule run, `─ ` when it starts with text — then `leftRoom = dividerCol - 2` c
 the corners and any shortfall pad. The left segment begins at frame column 3; the chrome is rule when
 idle, so an idle left segment's rule stays unbroken. That left segment under Stream carries no hints: an
 `error`-colored notice or `sending…` renders there alone (right segment empty), otherwise the
-shimmering activity status clipped to `leftRoom - 1` cells, with nothing once the turn ends. The junction column `dividerCol + 1` stays
+shimmering activity status clipped to `leftRoom - 1` cells, with nothing once nothing works. The line follows the selected thread's owner: the session's own intent while its turn streams, or a selected IRC mirror's `AgentRef.activity` from the registry (`running <tool>` fallback, `Working…` when a running run has none, undefined once it stops or the handle throws — a mirror never inherits the session's line), which is why the shimmer gate arms on `feed.active` **or** a selected mirror's own `working` and `bump` re-arms it. The junction column `dividerCol + 1` stays
 blank for `#patchJunctions` to write `┴`, and the one hints indicator packs focus hints and actions into
 `rightRoom = inner - dividerCol - 1` cells from column `dividerCol + 2`, so
 `leftRoom + 1 + rightRoom = inner - 2`. That right run reserves its own ` ─` tail (two cells) against
@@ -481,7 +481,8 @@ close, and `reload`/`agent_end` re-evaluate it.
 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts` and
  the extension's deadline describe, the only group using `beforeEach`/`afterEach`).
- 13 files, 542 tests, 3670 `expect()` calls, 0 failures, measured 2026-11-17 after speaker name colors (marker
+ 13 files, 547 tests, 3679 `expect()` calls, 0 failures, measured 2026-11-17 after the mirror activity line (a selected
+ mirror's own run activity, never the session's), speaker name colors (marker
  attribution, settle deltas, Oversight total, in-flight overlay not persisted, resume, 120/85-column
  titles), the plan drafting gate and
  the removed Stream cost, kind-grouped thread

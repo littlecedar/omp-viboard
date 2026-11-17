@@ -3036,6 +3036,132 @@ expect(selected).toBe("t2");
     expect(pi.entries).toHaveLength(0);
   });
 
+  describe("mirror activity line", () => {
+    const registry = AgentRegistry.global();
+    const refs: string[] = [];
+    /** A running registry ref for the mirror's run id; the session handle stays the fake bus. */
+    function runRef(id: string, activity?: string): void {
+      refs.push(id);
+      registry.register({ id, displayName: id, kind: "sub", status: "running", session: null, activity });
+    }
+    afterEach(() => {
+      for (const id of refs.splice(0)) registry.unregister(id);
+    });
+
+    test("a selected mirror shows its own run's activity, never the session's", async () => {
+      const bus = fakeIrcSession();
+      const { pi, fake, command } = setup({ ircSession: () => bus.session });
+      runRef("0-Explore", "  running read  ");
+      let footer = "";
+      fake.actions.push(async ({ view }) => {
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+        // The director's own line exists at the same time: a live turn carrying an intent.
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        pi.handlers.get("tool_execution_start")!(
+          {
+            type: "tool_execution_start",
+            toolCallId: "call-read",
+            toolName: "read",
+            args: { path: "src/auth.ts" },
+            intent: "fixing the pane gap",
+          },
+          fake.ctx,
+        );
+        selectMirror(view);
+        footer = plain(view.render(120).join("\n"));
+        return undefined;
+      });
+      await command.handler("Fresh", fake.ctx);
+      expect(footer).toContain("running read");
+      expect(footer).not.toContain("fixing the pane gap");
+    });
+
+    test("a stopped run keeps no activity line on its mirror", async () => {
+      const bus = fakeIrcSession();
+      const { pi, fake, command } = setup({ ircSession: () => bus.session });
+      runRef("0-Explore", "running read");
+      let footer = "";
+      fake.actions.push(async ({ view }) => {
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+        registry.setStatus("0-Explore", "idle");
+        selectMirror(view);
+        footer = plain(view.render(120).join("\n"));
+        return undefined;
+      });
+      await command.handler("Fresh", fake.ctx);
+      expect(footer).not.toContain("running read");
+      expect(footer).not.toContain("Working\u2026");
+    });
+
+    test("a running mirror with no intent yet falls back to the host's label", async () => {
+      const bus = fakeIrcSession();
+      const { pi, fake, command } = setup({ ircSession: () => bus.session });
+      runRef("0-Explore");
+      let footer = "";
+      fake.actions.push(async ({ view }) => {
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+        selectMirror(view);
+        footer = plain(view.render(120).join("\n"));
+        return undefined;
+      });
+      await command.handler("Fresh", fake.ctx);
+      expect(footer).toContain("Working\u2026");
+    });
+
+    test("a throwing handle leaves the mirror without an activity line", async () => {
+      const bus = fakeIrcSession();
+      const { pi, fake, command } = setup({ ircSession: () => bus.session });
+      runRef("0-Explore", "running read");
+      // The registry read is guarded: a handle that throws on its activity is a missing line.
+      Object.defineProperty(registry.get("0-Explore")!, "activity", {
+        get() {
+          throw new Error("parked");
+        },
+      });
+      let footer = "";
+      fake.actions.push(async ({ view }) => {
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+        selectMirror(view);
+        footer = plain(view.render(120).join("\n"));
+        return undefined;
+      });
+      await command.handler("Fresh", fake.ctx);
+      expect(footer).not.toContain("running read");
+      expect(footer).not.toContain("Working\u2026");
+    });
+
+    test("the shimmer runs for a selected working mirror and stops when nothing works", async () => {
+      vi.useFakeTimers();
+      try {
+        const bus = fakeIrcSession();
+        const { pi, fake, command } = setup({ ircSession: () => bus.session });
+        runRef("0-Explore", "running read");
+        let mirrored = 0;
+        let idle = 0;
+        fake.actions.push(async ({ view }) => {
+          pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+          selectMirror(view);
+          // The director's feed is idle: only the mirror's own line is on screen.
+          bus.send(mainMessage("Audit the auth flow"));
+          const before = fake.renders;
+          vi.advanceTimersByTime(300);
+          mirrored = fake.renders - before;
+          registry.setStatus("0-Explore", "idle");
+          vi.advanceTimersByTime(300);
+          const settled = fake.renders;
+          vi.advanceTimersByTime(1_000);
+          idle = fake.renders - settled;
+          return undefined;
+        });
+        await command.handler("Fresh", fake.ctx);
+        expect(mirrored).toBeGreaterThan(0);
+        expect(idle).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe("mirror expiry", () => {
     beforeEach(() => {
       vi.useFakeTimers();

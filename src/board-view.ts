@@ -1674,6 +1674,16 @@ export class BoardView implements Component {
     this.#deps.onConversationSizeChange?.(this.#conversationSize);
   }
 
+  /**
+   * The footer's activity line belongs to the selected thread's owner: an IRC mirror shows its own
+   * run's line (or none once it stops), never this session's.
+   */
+  #threadWorking(): string | undefined {
+    const thread = this.#thread();
+    if (thread?.kind !== "irc") return this.#deps.status?.().working;
+    return this.#deps.factsForThread?.(thread.id)?.working;
+  }
+
   /** A mirror's own model and context facts; path, git and session name stay the session's. */
   #stripFacts(): BoardStatusFacts {
     const session = this.#deps.status?.() ?? { cwd: this.#deps.cwd };
@@ -2063,7 +2073,7 @@ export class BoardView implements Component {
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
     const separatorWidth = visibleWidth(separator);
     const join = (parts: readonly string[]): string => parts.map(part => this.#style("dim", part)).join(separator);
-    const working = this.#deps.status?.().working;
+    const working = this.#threadWorking();
     // Left segment carries no hints: error notice wins, then the send marker, then activity.
     const single = this.#notice !== undefined || this.#sending;
     let leftText = "";

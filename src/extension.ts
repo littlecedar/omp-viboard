@@ -300,6 +300,9 @@ function titleKey(title: string): string {
 /** The name rides the status line, so the first reply line is trimmed to this many characters. */
 const MAX_SESSION_TITLE = 80;
 
+/** The host's own working-message fallback, shared by the session and mirror activity lines. */
+const WORKING_LABEL = "Working…";
+
 /**
  * First non-empty reply line with everything before its first letter or digit dropped, then trailing
  * quotes, markdown markers, and a period trimmed. A name starts with a word: the model leads its
@@ -399,7 +402,7 @@ export interface ViboardExtensionOptions {
   subagents?: () => number;
   /** Whether advisors are configured; default probes the main session's registry handle. */
   advisor?: () => boolean;
-  /** Working text override; the default shows the host's streamed tool intent, then `Working…`. */
+  /** The host's own activity label, shown when a working agent has no intent to name. */
   activity?: () => string | undefined;
   roles?: (ctx: ExtensionContext) => Promise<ResolvedRoleModel[] | undefined>;
   applyRole?: (ctx: ExtensionContext, role: string) => Promise<boolean>;
@@ -596,11 +599,13 @@ contextPercent: context?.percent,
       subagents: subagentCount(),
       advisor: advisorFor(),
       // The host's live intent sentence while a turn streams; its default label when there is none.
-      working: feed.active ? (activityNow() ?? "Working…") : undefined,
+      working: feed.active ? (activityNow() ?? WORKING_LABEL) : undefined,
     };
   };
   const bump = (): void => {
     openView?.invalidate();
+    // A mirror's own frames also decide the footer's activity line, so they re-evaluate the shimmer.
+    if (shimmerCtx !== undefined) armShimmer(shimmerCtx);
   };
   // Reply deadlines: one host timer for the earliest nudge, one anchor per thread.
   let deadlineTimer: Timer | undefined;
@@ -835,6 +840,7 @@ const last = lastMessage(thread);
       contextTokens: reading.tokens,
       contextWindow: reading.contextWindow,
       ...compactionBoundaryFacts(reading.contextWindow),
+      working: runActivity(runId),
     };
   };
 
@@ -860,6 +866,22 @@ const last = lastMessage(thread);
     if (typeof value !== "object" || value === null) return undefined;
     const text = Reflect.get(value, key);
     return typeof text === "string" && text !== "" ? text : undefined;
+  };
+
+  /**
+   * A run's own activity line for its mirror: the registry's last intent, the same `Working…`
+   * fallback the session path uses, and nothing once it stops — a parked, missing, or throwing
+   * handle means no line, never the session's.
+   */
+  const runActivity = (runId: string): string | undefined => {
+    try {
+      const ref = AgentRegistry.global().get(runId);
+      if (ref?.status !== "running") return undefined;
+      const activity = typeof ref.activity === "string" ? ref.activity.trim() : "";
+      return activity === "" ? WORKING_LABEL : activity;
+    } catch {
+      return undefined;
+    }
   };
 
   const readRunCost = (id: string): number | undefined => {
@@ -1074,16 +1096,27 @@ const last = lastMessage(thread);
   const SHIMMER_REPAINT_MS = 66;
   let shimmerTimer: Timer | undefined;
   let shimmerCtx: ExtensionContext | undefined;
-  /** One timer while a turn streams and the board is open; cleared the moment either stops. */
+  /**
+   * Whether any visible activity line is animating: the main session's streaming turn, or a selected
+   * mirror's own line while its run works. A quiet director feed with a working mirror must shimmer.
+   */
+  const shimmerWorking = (ctx: ExtensionContext): boolean => {
+    if (openView === undefined) return false;
+    if (feed.active) return true;
+    const selected = openView.selectedThreadId;
+    return selected !== undefined && mirrorFacts(selected, ctx)?.working !== undefined;
+  };
+
+  /** One timer while a displayed activity line animates and the board is open; cleared the moment neither holds. */
   const armShimmer = (ctx: ExtensionContext): void => {
     shimmerCtx = ctx;
     if (shimmerTimer !== undefined) ctx.clearTimer(shimmerTimer);
     shimmerTimer = undefined;
-    if (openView === undefined || !feed.active) return;
+    if (!shimmerWorking(ctx)) return;
     const tick = (): void => {
       shimmerTimer = undefined;
-      if (openView === undefined || !feed.active) return;
-      openView.invalidate();
+      if (!shimmerWorking(ctx)) return;
+      openView?.invalidate();
       armShimmer(ctx);
     };
     shimmerTimer = ctx.setTimeout(tick, SHIMMER_REPAINT_MS);
