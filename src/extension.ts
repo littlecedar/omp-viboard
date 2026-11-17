@@ -817,8 +817,9 @@ const last = lastMessage(thread);
     }
   };
   /**
-   * The selected mirror's own model and context reading over the session's other facts. Only the
-   * mirror's model and context fields change; name, git, spend, and the rest stay the session's own.
+   * The selected mirror's own model, context and activity reading over the session's other facts.
+   * The mirror's model, context fields and activity line change; name, git, spend, and the rest stay
+   * the session's own.
    * A non-mirror thread, a pruned mirror, or a handle that throws all read as `undefined`.
    */
   const mirrorFacts = (threadId: string, ctx: ExtensionContext): BoardStatusFacts | undefined => {
