@@ -162,6 +162,17 @@ const frameTheme = {
   getColorHex: (color: string) => FRAME_HEX[color] ?? "#e5e5e7",
   getColorMode: () => "truecolor",
 } as unknown as Theme;
+/** Colour-capable theme with distinct role tokens and session-accent inputs for name hashing. */
+const speakerTheme = {
+  ...frameTheme,
+  fg: (color: string, text: string) =>
+    `\x1b[38;5;${color === "accent" ? 33 : color === "userMessageText" ? 45 : color === "muted" ? 240 : 250}m${text}\x1b[39m`,
+  sessionAccentInputs: {
+    accentHex: "#3b82f6",
+    colorHexes: ["#ff2fd6", "#3b82f6"],
+    surfaceLuminance: undefined,
+  },
+} as unknown as Theme;
 // HtmlFormDialog draws with pi-tui's global theme; the board supplies only its own panes.
 ensureThemeSync();
 
@@ -220,6 +231,7 @@ interface HarnessOptions {
 
 interface Harness {
   view: BoardView;
+  deps: BoardViewDeps;
   host: BoardViewHost;
   results: BoardViewResult[];
   saved: Array<[string, string]>;
@@ -290,6 +302,7 @@ function harness(options: HarnessOptions): Harness {
   view.focused = true;
   return {
     view,
+    deps,
     host,
     results,
     saved,
@@ -3567,6 +3580,110 @@ describe("irc threads", () => {
     expect(text).toContain("pane-spacer");
     // Tool calls reach the Stream pane only, never the conversation.
     expect(text).not.toContain("▸");
+  });
+
+  test("speaker colors separate the bright roles from quiet worker names and survive a theme swap", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const labels: Thread["messages"] = [
+      { author: "operator", text: "one", at: 2_000, label: "Director" },
+      { author: "operator", text: "two", at: 2_100, label: "Operator" },
+      { author: "operator", text: "three", at: 2_200, label: "Explore" },
+      { author: "operator", text: "four", at: 2_300, label: "fixer" },
+    ];
+    const irc = [ircThread(labels)];
+    const h = harness({
+      board,
+      ircThreads: () => irc,
+      theme: speakerTheme,
+      initialThreadId: "0-Explore",
+    });
+    const line = (lines: readonly string[], label: string): string => {
+      const found = lines.find(row => plain(row).includes(`${label} · `));
+      expect(found).toBeDefined();
+      return sgrAt(found!, plain(found!).indexOf(label));
+    };
+    const lines = h.view.render(120);
+    const director = line(lines, "Director");
+    const operator = line(lines, "Operator");
+    const explore = line(lines, "Explore");
+    const fixer = line(lines, "fixer");
+    expect(new Set([director, operator, explore]).size).toBe(3);
+    expect(director).not.toBe(operator);
+    expect(director).not.toBe(explore);
+    expect(operator).not.toBe(explore);
+    expect(explore).not.toBe(fixer);
+    // Same worker name yields the same SGR on a second render.
+    expect(line(h.view.render(120), "Explore")).toBe(explore);
+    const text = rightText(lines);
+    expect(text).toContain("Director · ");
+    expect(text).toContain("Operator · ");
+    expect(text).toContain("Explore · ");
+    expect(text).toContain("fixer · ");
+    const directorLine = lines.find(row => plain(row).includes("Director · "))!;
+    expect(sgrAt(directorLine, plain(directorLine).indexOf(" · "))).toBe("\x1b[38;5;240m");
+    // A theme swap while the board is open repaints labels; nothing is captured at mount.
+    h.deps.theme = {
+      ...speakerTheme,
+      fg: (color: string, text: string) =>
+        `\x1b[38;5;${color === "accent" ? 34 : color === "userMessageText" ? 46 : color === "muted" ? 241 : 251}m${text}\x1b[39m`,
+      sessionAccentInputs: {
+        accentHex: "#00ff00",
+        colorHexes: ["#ff2fd6", "#3b82f6"],
+        surfaceLuminance: undefined,
+      },
+    } as unknown as Theme;
+    const changed = h.view.render(120);
+    expect(line(changed, "Director")).not.toBe(director);
+    expect(line(changed, "Explore")).not.toBe(explore);
+    // The identity theme still renders plain labels without throwing.
+    const identity = harness({ board, ircThreads: () => irc, initialThreadId: "0-Explore" });
+    expect(rightText(identity.view.render(120))).toContain("Director · ");
+    expect(rightText(identity.view.render(120))).toContain("Explore · ");
+  });
+
+  test("speaker paint falls back to the accent when a role token or name color throws", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const irc = [
+      ircThread([
+        { author: "operator", text: "one", at: 2_000, label: "Director" },
+        { author: "operator", text: "two", at: 2_100, label: "Operator" },
+        { author: "operator", text: "three", at: 2_200, label: "Explore" },
+      ]),
+    ];
+    const accent = "\x1b[38;5;33m";
+    const throwing = {
+      ...speakerTheme,
+      fg: (color: string, text: string) => {
+        if (color === "userMessageText") throw new Error("unknown color");
+        return `\x1b[38;5;${color === "accent" ? 33 : color === "muted" ? 240 : 250}m${text}\x1b[39m`;
+      },
+    } as unknown as Theme;
+    const withThrowing = harness({
+      board,
+      ircThreads: () => irc,
+      theme: throwing,
+      initialThreadId: "0-Explore",
+    });
+    const fallback = withThrowing.view.render(120);
+    const operatorLine = fallback.find(row => plain(row).includes("Operator · "))!;
+    expect(sgrAt(operatorLine, plain(operatorLine).indexOf("Operator"))).toBe(accent);
+    const noAccent = {
+      ...speakerTheme,
+      get sessionAccentInputs(): never {
+        throw new Error("theme unavailable");
+      },
+    } as unknown as Theme;
+    const withNoAccent = harness({
+      board,
+      ircThreads: () => irc,
+      theme: noAccent,
+      initialThreadId: "0-Explore",
+    });
+    const noAccentLines = withNoAccent.view.render(120);
+    const exploreLine = noAccentLines.find(row => plain(row).includes("Explore · "))!;
+    expect(sgrAt(exploreLine, plain(exploreLine).indexOf("Explore"))).toBe(accent);
   });
 
   test("an IRC thread hides review and reply hints but keeps its steering input", () => {

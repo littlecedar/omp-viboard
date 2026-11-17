@@ -481,7 +481,7 @@ close, and `reload`/`agent_end` re-evaluate it.
 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts` and
  the extension's deadline describe, the only group using `beforeEach`/`afterEach`).
- 13 files, 527 tests, 3403 `expect()` calls, 0 failures, measured 2026-11-16 after moving forms into the Input pane (marker
+ 13 files, 542 tests, 3670 `expect()` calls, 0 failures, measured 2026-11-17 after speaker name colors (marker
  attribution, settle deltas, Oversight total, in-flight overlay not persisted, resume, 120/85-column
  titles), the plan drafting gate and
  the removed Stream cost, kind-grouped thread
@@ -547,7 +547,8 @@ and unsubscribe paths.
   (`▸ read src/state.ts`, one `dim` line, ` · 3 lines` or ` · ✗ exit 1` result tail), the
   `formatList`/`formatReadThread`/`formatFormAnswer` strings, `Director`/`Operator` labels (never
   `director`/`operator` or the old `Agent`/`You`) so IRC conversations label rows `Director`/`<worker name>` and show a worker's tool calls only in that run's
-Stream pane (one dim `▸ read src/auth.ts` row with its result tail), never as conversation rows, the `▸` selection
+Stream pane (one dim `▸ read src/auth.ts` row with its result tail), never as conversation rows; speaker paint is
+`Director` accent, `Operator` the user-message token, every other name a stable session-accent hue derived from the name, timestamp muted, the `▸` selection
   marker, the per-kind card labels (plan `PLAN · <stage> · ` accent with muted title, `IRC · ` success,
   `OVERSIGHT · ` warning with its title also warning; ask none) and the `starting…` summary for an empty mirror,
   the frame's `sort created` / `sort activity` segment (the only carrier of the mode; every pane has

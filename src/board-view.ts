@@ -29,8 +29,9 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { colorToAnsi } from "@oh-my-pi/pi-tui/theme/color";
 import { DEFAULT_SHIMMER_PALETTE, shimmerText } from "@oh-my-pi/pi-tui/theme/shimmer";
-import { theme as activeTheme } from "@oh-my-pi/pi-tui/theme/theme";
-import type { ColorMode } from "@oh-my-pi/pi-tui/theme/schema";
+import { getSessionAccentAnsi, getSessionAccentHex } from "@oh-my-pi/pi-tui/theme/session-color";
+import { getThemeEpoch, theme as activeTheme } from "@oh-my-pi/pi-tui/theme/theme";
+import type { ColorMode, ThemeColor } from "@oh-my-pi/pi-tui/theme/schema";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { setMagicKeywords } from "@oh-my-pi/pi-tui/prompt/magic-keywords";
 import { HtmlFormDialog } from "@oh-my-pi/pi-tui/html-form/dialog";
@@ -351,6 +352,37 @@ function turnStart(thread: Thread): number {
   return 0;
 }
 
+/** Current accent paint, used when a role token or a resolved name color cannot be applied. */
+function accentLabel(label: string, style: StyleFn): string {
+  try {
+    return style("accent", label);
+  } catch {
+    return label;
+  }
+}
+
+function tokenLabel(color: ThemeColor, label: string, style: StyleFn): string {
+  try {
+    return style(color, label);
+  } catch {
+    return accentLabel(label, style);
+  }
+}
+
+/** Director is the bright accent; Operator is the host's user chat-role token; worker names hash quietly. */
+function speakerPaint(label: string, style: StyleFn, theme?: Theme): string {
+  if (label === "Director") return tokenLabel("accent", label, style);
+  if (label === "Operator") return tokenLabel("userMessageText", label, style);
+  if (theme === undefined) return accentLabel(label, style);
+  try {
+    const ansi = getSessionAccentAnsi(getSessionAccentHex(label, theme.sessionAccentInputs));
+    if (ansi !== undefined) return `${ansi}${label}\x1b[39m`;
+  } catch {
+    // A partial or throwing theme (or an unsupported hex) keeps the old accent label.
+  }
+  return accentLabel(label, style);
+}
+
 export function conversationLines(
   thread: Thread,
   width: number,
@@ -358,6 +390,7 @@ export function conversationLines(
   markdownTheme: MarkdownTheme,
   marks: Map<string, Markdown>,
   now: number,
+  theme?: Theme,
 ): string[] {
   const lines: string[] = [];
   const bodyWidth = Math.max(1, width - 2);
@@ -368,7 +401,7 @@ export function conversationLines(
     const name = speakerLabel(message);
     const label = truncateToWidth(name, 32);
     const answered = message.author === "operator" && message.data && Object.keys(message.data).length > 0;
-    lines.push(`${style("accent", label)}${style("muted", ` · ${stamp(message.at, now)}`)}`);
+    lines.push(`${speakerPaint(label, style, theme)}${style("muted", ` · ${stamp(message.at, now)}`)}`);
     if (answered) {
       lines.push(style("muted", "  answers:"));
       for (const [key, value] of Object.entries(message.data!)) {
@@ -757,7 +790,7 @@ export class BoardView implements Component {
   #conversationHeight = 1;
   #conversationSize: ConversationSize | undefined;
   #pendingScroll: "bottom" | number | undefined;
-  #conversationCache: { key: string; lines: string[] } | undefined;
+  #conversationCache: { key: string; theme: Theme; epoch: number; lines: string[] } | undefined;
   #marks = new Map<string, Markdown>();
   #streamMarks = new Map<number, Markdown>();
   #streamSource = "";
@@ -1607,9 +1640,12 @@ export class BoardView implements Component {
 
   #conversationContent(width: number, thread: Thread): string[] {
     const key = `${thread.id}|${turnStart(thread)}|${thread.messages.length}|${thread.messages.at(-1)?.at ?? thread.createdAt}|${width}`;
-    if (this.#conversationCache?.key === key) return this.#conversationCache.lines;
-    const lines = conversationLines(thread, width, this.#style, this.#markdownTheme, this.#marks, Date.now());
-    this.#conversationCache = { key, lines };
+    const theme = this.#deps.theme;
+    const epoch = getThemeEpoch();
+    const cache = this.#conversationCache;
+    if (cache?.key === key && cache.theme === theme && cache.epoch === epoch) return cache.lines;
+    const lines = conversationLines(thread, width, this.#style, this.#markdownTheme, this.#marks, Date.now(), theme);
+    this.#conversationCache = { key, theme, epoch, lines };
     return lines;
   }
 
