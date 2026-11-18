@@ -470,6 +470,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let turnOutputTokens: number | undefined;
   /** This turn's assistant prose, in message order; Oversight mirrors it at `agent_end`. */
   let turnProse: string[] = [];
+  /** Prose the mirror already appended this turn; posting that same text to Oversight would repeat it. */
+  const mirroredProse = new Set<string>();
   let statusSettings: StatusSettings = DEFAULT_STATUS_SETTINGS;
   let styleSettings: StyleSettings = DEFAULT_STYLE_SETTINGS;
   let activeMs = 0;
@@ -1166,6 +1168,7 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
         continue;
       }
       applyEvent(board, event);
+      mirroredProse.add(body);
       appended = true;
     }
     if (!appended) return;
@@ -1562,6 +1565,14 @@ Worker spend lands on the card named by the brief's first words: start every bri
         const formOnly = html.html !== undefined && (params.text ?? "").trim() === "";
         if (!text.ok && !formOnly) {
           return textResult(text.error, { action: "post", id: threadId, error: text.error, open: openThreads(board).length });
+        }
+        // The mirror already recorded this text in Oversight this turn; posting it again would repeat it there.
+        // A post carrying a form always appends: the form is the content, and skipping it would drop it.
+        if (thread.kind === "oversight" && html.html === undefined && text.ok && mirroredProse.has(text.text)) {
+          return textResult(
+            `${formatPostResult(threadId, conversationSize())} Already recorded in Oversight by this turn's prose mirror; not posted again.`,
+            { action: "post", id: threadId, open: openThreads(board).length },
+          );
         }
         const event = buildPostEvent(threadId, text.ok ? text.text : "", html.html, Date.now());
         try {
@@ -2189,7 +2200,10 @@ Worker spend lands on the card named by the brief's first words: start every bri
     workingIntent = undefined;
     const now = Date.now();
     turnStartedAt = now;
-    if (ctx.agent.kind === "main") turnProse = [];
+    if (ctx.agent.kind === "main") {
+      turnProse = [];
+      mirroredProse.clear();
+    }
     void reloadDeadlines(ctx);
     activeSince ??= now;
     turnOutputTokens = undefined;

@@ -2259,6 +2259,73 @@ describe("Oversight prose mirror", () => {
     expect(read.content[0]!.text).toContain("(open, oversight, 1 message)");
   });
 
+  test("prose mirrored at message_end is not posted again to Oversight", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart("Round one.")], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "Round one." });
+    const rows = pi.entries.length;
+    const post = await tool.execute("1", { action: "post", thread: "t1", text: "Round one." }, undefined, undefined, fake.ctx);
+    expect(pi.entries).toHaveLength(rows);
+    expect(post.details).toMatchObject({ action: "post", id: "t1" });
+    expect(post.content[0]!.text).toContain("Already recorded in Oversight");
+    const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect((read.content[0]!.text.match(/Round one\./g) ?? []).length).toBe(1);
+  });
+
+  test("the same post to an ask thread still appends there", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t2", title: "Panes", text: "Fix gap", at: 2 } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart("Round one.")], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    const post = await tool.execute("1", { action: "post", thread: "t2", text: "Round one." }, undefined, undefined, fake.ctx);
+    expect(post.details).toMatchObject({ action: "post", id: "t2" });
+    const oversight = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect((oversight.content[0]!.text.match(/Round one\./g) ?? []).length).toBe(1);
+    const ask = await tool.execute("3", { action: "read", thread: "t2" }, undefined, undefined, fake.ctx);
+    expect((ask.content[0]!.text.match(/Round one\./g) ?? []).length).toBe(1);
+  });
+
+  test("a post carrying a form always appends, even with mirrored prose text", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart("Round one.")], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    const rows = pi.entries.length;
+    const form = "<form><input name=when></form>";
+    await tool.execute("1", { action: "post", thread: "t1", text: "Round one.", html: form }, undefined, undefined, fake.ctx);
+    expect(pi.entries).toHaveLength(rows + 1);
+    expect(stored(pi, rows)).toMatchObject({ kind: "post", id: "t1", text: "Round one.", html: form });
+    const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain("[3] Director: Round one. [form]");
+  });
+
+  test("a post of different text to Oversight still appends", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart("Round one.")], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    const rows = pi.entries.length;
+    await tool.execute("1", { action: "post", thread: "t1", text: "A different word." }, undefined, undefined, fake.ctx);
+    expect(pi.entries).toHaveLength(rows + 1);
+    expect(stored(pi, rows)).toMatchObject({ kind: "post", id: "t1", text: "A different word." });
+  });
+
   test("a tool-only or empty-prose turn appends nothing", async () => {
     const { pi, fake } = setup();
     await seedOversight(pi, fake);

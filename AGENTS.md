@@ -65,11 +65,16 @@ flowchart LR
   re-flush dedupes to nothing. The mirror builds its dedupe set from every director row with `at >=
   turnStartedAt`, so text already posted to any open thread by a tool call in the same turn is skipped
   (that post is the explicit thread tie), the earlier messages of the turn are not repeated, and an
-  identical paragraph repeated inside one turn collapses to one row. A failed append logs one
-  `pi.logger.warn` and skips that row; only when it appended does the mirror call `reloadDeadlines`,
-  `refreshWidget`, and `bump`. Thinking blocks and tool calls never leave the Stream pane, a turn with no
-  prose appends nothing, no open Oversight thread appends nothing, and a subagent `message_end` or
-  `agent_end` appends nothing.
+  identical paragraph repeated inside one turn collapses to one row. The dedupe is bidirectional: the
+  mirror records each body it appends in a module-level `mirroredProse` set, cleared at main-session
+  `agent_start`, and a `viboard` `post` of that same text with no `html` to the Oversight thread makes no
+  second row — it returns the ordinary post result plus a note that the text is already recorded. A post
+  carrying a form always appends, because the form is the content, and the same text posted to any other
+  thread still appends there, because that post is that thread's answer. A failed
+  append logs one `pi.logger.warn` and skips that row; only when it appended does the mirror call
+  `reloadDeadlines`, `refreshWidget`, and `bump`. Thinking blocks and tool calls never leave the Stream
+  pane, a turn with no prose appends nothing, no open Oversight thread appends nothing, and a subagent
+  `message_end` or `agent_end` appends nothing.
   A committed compaction (`session_compact`, manual or auto) appends one director row labelled
   `Compaction` to every open non-IRC thread — `📦 context compacted: <before> → <after> tokens`, or
   `📦 context compacted: <before> tokens before` when the entry carries no `tokensAfter`, tokens
@@ -681,11 +686,15 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
   the only groups using `beforeEach`/`afterEach`).
-  13 files, 640 tests, 4312 `expect()` calls, 0 failures, measured 2026-11-18 after the
+  13 files, 644 tests, 4325 `expect()` calls, 0 failures, measured 2026-11-18 after the
   per-message prose flush (a mid-turn `message_end` mirrors into Oversight before `agent_end`, the open
   board holds the row, the `agent_end` backstop adds no second row, a missed `agent_end` keeps its
   paragraph, an identical paragraph repeated in one turn collapses to one row, and the acknowledgment
   reminder names the post path),
+  the bidirectional prose dedupe (a post of already-mirrored text with no form to Oversight makes no
+  second row and still returns the post result, a post carrying a form always appends with the form
+  active, the same text posted to an ask thread appends there, and different text posted to Oversight
+  still appends),
   the whole-card reveal (keyboard and wheel past the fold bring the last card's title, status row and
   trailing blank on screen without a snap-back, and a card cut off by the fold is revealed whole once
   it is clicked),
