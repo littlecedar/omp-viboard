@@ -499,10 +499,13 @@ glyph with the frame reset), while a light or unclassifiable theme and a dark th
 will not resolve keep the host default glyphs and bytes.
 Cards are exactly four content rows plus a blank row: the title line, two summary rows, then a status
 row (`cardIndexAt` hardcodes `/ 5`, and `#revealSelection` steps `index * 5`, so hit-testing, scrolling
-and reveal all use the five-row stride). The reveal is one-shot: it sets that active row and then clears
-it (`setActiveRow(undefined)`, the host's own `revealRange` pattern), because a pinned active row
-re-applies its offset on every `setLines`/`setHeight` and would undo any scroll that is not a selection
-change. The wheel over the list keeps stepping the selection, so passing the fold scrolls through the
+and reveal all use the five-row stride). The reveal covers the whole card: `#revealSelection` calls
+`ScrollView.revealRange({ id, start: index * 5, end: index * 5 + 4, mode: "once" }, width)` with the
+width the Threads pane last rendered at, so a card at the fold is scrolled until its status row and
+trailing blank are on screen, not just its title. It is one-shot — the host releases the range itself and
+the reveal forgets its previous anchor first so an explicit selection always re-reveals — because a pinned
+active row re-applies its offset on every `setLines`/`setHeight` and would undo any scroll that is not a
+selection change. The wheel over the list keeps stepping the selection, so passing the fold scrolls through the
 reveal; `pgup`/`pgdn`/`home`/`end` act on the focused pane's view (`#threadsView` under Threads focus,
 else `#conversationView`) and clamp at both ends. `threadStatus(thread, activity)` is the pure fourth-row mapper:
 the Oversight card shows the session's own `working` line and an IRC mirror its worker's
@@ -615,8 +618,11 @@ host's advances ~1.
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
   the only groups using `beforeEach`/`afterEach`).
-  13 files, 630 tests, 4282 `expect()` calls, 0 failures, measured 2026-11-18 after the
-  dark scrollbar pair (thumb #333333 from a tinted `borderMuted`, track #212121, content columns
+  13 files, 633 tests, 4295 `expect()` calls, 0 failures, measured 2026-11-18 after the
+  whole-card reveal (keyboard and wheel past the fold bring the last card's title, status row and
+  trailing blank on screen without a snap-back, and a card cut off by the fold is revealed whole once
+  it is clicked),
+  the dark scrollbar pair (thumb #333333 from a tinted `borderMuted`, track #212121, content columns
   untouched, light and unclassifiable themes byte-identical, and a theme swap repainting the cell),
   the session accent (frame rules ramped bright to quiet — a dark theme ends on an untinted neutral gray from
   `borderMuted`'s luma, light keeps the tinted blend, and a dark theme without `borderMuted` ends on

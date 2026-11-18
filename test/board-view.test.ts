@@ -440,6 +440,19 @@ function cardIds(lines: readonly string[]): string[] {
   return [...leftText(lines).matchAll(/\[(t\d+)\]/g)].map(match => match[1]!);
 }
 
+/** Threads pane body height: rows above its strip row and the strip's trailing blank row. */
+function threadsBodyHeight(lines: readonly string[]): number {
+  const strip = inner(lines).findIndex(line => (plain(line)[0] ?? "").match(/[├+]/) !== null);
+  return strip < 0 ? 0 : strip - 1;
+}
+
+/** A card's five rows (title, two summaries, status, blank), or undefined when one is below the fold. */
+function visibleCardRows(lines: readonly string[], id: string): string[] | undefined {
+  const rows = leftText(lines).split("\n");
+  const at = rows.findIndex(row => row.includes(`[${id}]`));
+  return at >= 0 && at + 4 < threadsBodyHeight(lines) ? rows.slice(at, at + 5) : undefined;
+}
+
 /** Screen row of the right column's strip: its right side is a pure rule run. */
 function conversationBoundary(lines: readonly string[]): number {
   const divider = dividerColumn(lines);
@@ -2756,6 +2769,54 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     expect(h.view.selectedThreadId).toBe("t14");
     expect(after).not.toEqual(before);
     expect(after.at(-1)).toBe("t14");
+  });
+
+  test("keyboard past the fold brings the whole last card into view, trailing blank included", () => {
+    const board = createBoard();
+    for (let index = 1; index <= 14; index += 1) open(board, `T${index}`, `body ${index}`, 1_000 + index);
+    const h = harness({ board });
+    h.view.render(120);
+    for (let step = 1; step < 14; step += 1) h.view.handleInput("\x1b[B");
+    expect(h.view.selectedThreadId).toBe("t14");
+    const lines1 = h.view.render(120);
+    const rows = visibleCardRows(lines1, "t14");
+    expect(rows).toBeDefined();
+    // Title and status rows both on screen, the card's trailing blank row included.
+    expect(rows![0]).toContain("[t14]");
+    expect(rows![3]!.trim()).toBe("waiting for you");
+    expect(rows![4]!.trim()).toBe("");
+    // One-shot: nothing re-pins on the next render, so the window it revealed stays.
+    expect(visibleCardRows(h.view.render(120), "t14")).toEqual(rows);
+  });
+
+  test("wheel past the fold brings the whole last card into view", () => {
+    const board = createBoard();
+    for (let index = 1; index <= 14; index += 1) open(board, `T${index}`, `body ${index}`, 1_000 + index);
+    const h = harness({ board });
+    h.view.render(120);
+    for (let step = 0; step < 13; step += 1) h.view.handleInput("\x1b[<65;4;5M");
+    expect(h.view.selectedThreadId).toBe("t14");
+    const rows = visibleCardRows(h.view.render(120), "t14");
+    expect(rows).toBeDefined();
+    expect(rows![4]!.trim()).toBe("");
+  });
+
+  test("clicking a card cut off by the fold selects it and reveals the whole card", () => {
+    const board = createBoard();
+    for (let index = 1; index <= 14; index += 1) open(board, `T${index}`, `body ${index}`, 1_000 + index);
+    const h = harness({ board });
+    h.view.render(120);
+    h.view.handleInput("\x1b[6~");
+    const lines = h.view.render(120);
+    expect(h.view.selectedThreadId).toBe("t1");
+    const body = leftText(lines).split("\n").slice(0, threadsBodyHeight(lines));
+    const titles = body.flatMap((row, index) => (/\[t\d+\]/.test(row) ? [index] : []));
+    const clipped = titles.at(-1)!;
+    const id = body[clipped]!.match(/\[(t\d+)\]/)![1]!;
+    expect(visibleCardRows(lines, id)).toBeUndefined();
+    h.view.handleInput(`\x1b[<0;4;${clipped + 2}M`);
+    expect(h.view.selectedThreadId).toBe(id);
+    expect(visibleCardRows(h.view.render(120), id)).toBeDefined();
   });
 
   test("wheel over the thread list steps the selection and scrolls once it passes the fold", () => {

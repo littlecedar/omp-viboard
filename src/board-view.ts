@@ -904,6 +904,8 @@ export class BoardView implements Component {
   #drag: "columns" | "threads" | "conversation" | "cross" | undefined;
   #lastWidth = 0;
   #lastHeight = 0;
+  /** Threads content width from the last render; the reveal runs before the next one. */
+  #threadsWidth = 1;
   /** This render's session accent stops; absent leaves every gradient on today's tokens. */
   #accent: SessionAccentStops | undefined;
 
@@ -1536,10 +1538,15 @@ export class BoardView implements Component {
 
   #revealSelection(): void {
     const index = this.#indexOfSelected();
-    this.#threadsView.setActiveRow(index < 0 ? undefined : index * 5);
-    // Reveal once: a pinned active row re-applies its offset on every setLines/setHeight,
-    // which would undo a wheel or page-key scroll. The host's own revealRange does the same.
-    this.#threadsView.setActiveRow(undefined);
+    const thread = index < 0 ? undefined : this.#threads()[index];
+    // Forget the last anchor so an explicit selection always re-reveals, as the pinned row did.
+    this.#threadsView.revealRange(undefined, this.#threadsWidth);
+    if (!thread) return;
+    // Whole five-row card, not just its title, and once: a pinned row would undo a manual scroll.
+    this.#threadsView.revealRange(
+      { id: thread.id, start: index * 5, end: index * 5 + 4, mode: "once" },
+      this.#threadsWidth,
+    );
   }
 
   #loadText(text: string): void {
@@ -1844,8 +1851,9 @@ export class BoardView implements Component {
   }
 
   #renderThreads(width: number, height: number): readonly string[] {
-    // Reserve the auto-scrollbar column so content never hits ScrollView's truncation.
+    // Reserve auto-scrollbar column so content never hits ScrollView's truncation.
     const contentWidth = Math.max(1, width - 1);
+    this.#threadsWidth = contentWidth;
     const lines: string[] = [];
     const now = Date.now();
     for (const thread of this.#threads()) {
