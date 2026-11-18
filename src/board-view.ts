@@ -173,6 +173,18 @@ function replaceCell(line: string, col: number, text: string): string {
   return after === "" ? `${before}${text}` : `${before}${text}\x1b[0m${after}`;
 }
 
+/** Replace `texts.length` cells at once: one segment extraction instead of one per cell. */
+function replaceCells(line: string, start: number, texts: readonly string[]): string {
+  const count = texts.length;
+  if (count === 0) return line;
+  const width = visibleWidth(line);
+  if (start < 0 || start >= width) return line;
+  const end = Math.min(width, start + count);
+  const { before, after } = extractSegments(line, start, end, width - end, true);
+  const body = texts.join("");
+  return after === "" ? `${before}${body}` : `${before}${body}\x1b[0m${after}`;
+}
+
 function formatValue(value: unknown): string {
   if (typeof value === "string") return collapse(sanitizeText(value));
   if (Array.isArray(value)) return value.map(formatValue).join(", ");
@@ -925,6 +937,9 @@ export class BoardView implements Component {
   #conversationSize: ConversationSize | undefined;
   #pendingScroll: "bottom" | number | undefined;
   #conversationCache: { key: string; theme: Theme; epoch: number; lines: string[] } | undefined;
+  /** The thread list, its counts and status facts for the frame being rendered: all die with it. */
+  #threadsCache: { list: Thread[]; board: number; irc: number } | undefined;
+  #statusCache: BoardStatusFacts | undefined;
   #marks = new Map<string, Markdown>();
   #streamMarks = new Map<number, Markdown>();
   #streamSource = "";
@@ -1131,12 +1146,16 @@ export class BoardView implements Component {
 
   /** This render's session accent stops; the theme, name and opened status settings stay live. */
   #accentStops(): SessionAccentStops | undefined {
-    return sessionAccentStops(this.#deps.theme, this.#deps.status?.()?.sessionName, this.#statusSettings.sessionAccent);
+    return sessionAccentStops(this.#deps.theme, this.#status().sessionName, this.#statusSettings.sessionAccent);
   }
 
-  /** Frame ramp hex at a cell, banded to eight steps; corners follow the horizontal formula. */
-  #ruleHex(
+  /** The ramp's eight banded SGR strings for this render; rebuilt only when the stops or mode change. */
+  #bandTable: { key: string; ansi: (string | undefined)[] } = { key: "", ansi: [] };
+
+  /** A band with no ANSI string means an unblendable color there: the cell keeps its own paint. */
+  #bandAnsi(
     stops: SessionAccentStops,
+    mode: ColorMode,
     row: number,
     col: number,
     vertical: boolean,
@@ -1144,7 +1163,17 @@ export class BoardView implements Component {
     height: number,
   ): string | undefined {
     const t = vertical ? row / Math.max(1, height - 1) : col / Math.max(1, width - 1);
-    return blendHex(stops.accent, stops.quiet, Math.min(7, Math.floor(t * 8)) / 7);
+    const band = Math.min(7, Math.floor(t * 8));
+    const key = `${stops.accent}|${stops.quiet}|${mode}`;
+    if (this.#bandTable.key !== key) {
+      const ansi: (string | undefined)[] = [];
+      for (let step = 0; step <= 7; step += 1) {
+        const hex = blendHex(stops.accent, stops.quiet, step / 7);
+        ansi.push(hex === undefined ? undefined : colorToAnsi(hex, mode));
+      }
+      this.#bandTable = { key, ansi };
+    }
+    return this.#bandTable.ansi[band];
   }
 
   /** Repaint the frame's own rule cells from the accent ramp; text and the gauge keep their tokens. */
@@ -1181,26 +1210,39 @@ export class BoardView implements Component {
     const muted = styledMuted.slice(0, Math.max(0, styledMuted.indexOf(sentinel)));
     const height = lines.length;
     for (let row = 0; row < height; row += 1) {
+      const line = lines[row]!;
       let out = "";
       let col = 0;
       let sgr = "";
-      let band: string | undefined;
+      let paint: string | undefined;
       let run = "";
       let cells = 0;
       const flush = (): void => {
-        if (band !== undefined) out += `${band}${run.repeat(cells)}\x1b[39m`;
-        band = undefined;
+        if (paint !== undefined) out += `${paint}${run.repeat(cells)}\x1b[39m`;
+        paint = undefined;
         run = "";
         cells = 0;
       };
-      for (const token of lines[row]!.matchAll(/\x1b\[([0-9;]*)m|([\s\S])/gu)) {
-        if (token[1] !== undefined) {
-          flush();
-          out += token[0]!;
-          sgr = token[0]!;
-          continue;
+      let at = 0;
+      while (at < line.length) {
+        const code = line.charCodeAt(at);
+        // One SGR token skips straight to the next glyph: no token object per character.
+        if (code === 0x1b && line.charCodeAt(at + 1) === 0x5b) {
+          let end = at + 2;
+          while (end < line.length && "0123456789;".includes(line[end]!)) end += 1;
+          if (end < line.length && line[end] === "m") {
+            const token = line.slice(at, end + 1);
+            flush();
+            out += token;
+            sgr = token;
+            at = end + 1;
+            continue;
+          }
         }
-        const glyph = token[2]!;
+        const pair = code >= 0xd800 && code <= 0xdbff;
+        const glyph = pair ? line.slice(at, at + 2) : line[at]!;
+        at += pair ? 2 : 1;
+        const cellsWide = pair || code >= 0x80 ? visibleWidth(glyph) : 1;
         // Corners sit after nested style resets, so they never carry the muted run's SGR.
         const corner =
           glyph === glyphs.topLeft ||
@@ -1209,24 +1251,25 @@ export class BoardView implements Component {
           glyph === glyphs.bottomRight;
         const repaint = rules.has(glyph) && (corner || sgr === muted);
         if (repaint) {
-          const hex =
-            mode === undefined ? undefined : this.#ruleHex(stops, row, col, glyph === glyphs.vertical, width, height);
-          const ansi = mode !== undefined && hex !== undefined ? colorToAnsi(hex, mode) : flat;
+          const ansi =
+            mode === undefined
+              ? flat
+              : this.#bandAnsi(stops, mode, row, col, glyph === glyphs.vertical, width, height);
           if (ansi !== undefined) {
-            if (band === ansi && run === glyph) cells += 1;
+            if (paint === ansi && run === glyph) cells += 1;
             else {
               flush();
-              band = ansi;
+              paint = ansi;
               run = glyph;
               cells = 1;
             }
-            col += visibleWidth(glyph);
+            col += cellsWide;
             continue;
           }
         }
         flush();
         out += glyph;
-        col += visibleWidth(glyph);
+        col += cellsWide;
       }
       flush();
       lines[row] = out;
@@ -1287,6 +1330,9 @@ export class BoardView implements Component {
   }
 
   render(width: number): readonly string[] {
+    // Both memos belong to one frame: a selection or board change inside a render refills them.
+    this.#threadsCache = undefined;
+    this.#statusCache = undefined;
     this.#resolveSelection();
     this.#syncForm();
     this.#applyLayout();
@@ -1471,8 +1517,30 @@ export class BoardView implements Component {
     this.#focus = "input";
   }
 
+  /**
+   * The frame's thread list and the counts its borders show. Rebuilt once per render: callers ask
+   * a dozen times (selection, panes, strips), and the extension's mirrors are not free to list.
+   */
+  #frameThreads(): { list: Thread[]; board: number; irc: number } {
+    const cached = this.#threadsCache;
+    if (cached !== undefined) return cached;
+    const board = openThreads(this.#deps.board());
+    const mirrors = this.#deps.ircThreads?.() ?? [];
+    this.#threadsCache = {
+      list: orderedThreads([...board, ...mirrors], this.#sort),
+      board: board.length,
+      irc: mirrors.length,
+    };
+    return this.#threadsCache;
+  }
+
   #threads(): Thread[] {
-    return orderedThreads([...openThreads(this.#deps.board()), ...(this.#deps.ircThreads?.() ?? [])], this.#sort);
+    return this.#frameThreads().list;
+  }
+
+  /** The session's status facts once per frame; the extension rebuilds them on every call. */
+  #status(): BoardStatusFacts {
+    return (this.#statusCache ??= this.#deps.status?.() ?? { cwd: this.#deps.cwd });
   }
 
   #thread(): Thread | undefined {
@@ -1490,11 +1558,11 @@ export class BoardView implements Component {
 
   /** Board threads only; IRC mirrors count as their own frame part. */
   #boardCount(): number {
-    return openThreads(this.#deps.board()).length;
+    return this.#frameThreads().board;
   }
 
   #ircCount(): number {
-    return this.#deps.ircThreads?.().length ?? 0;
+    return this.#frameThreads().irc;
   }
 
   #resolveSelection(): void {
@@ -1525,6 +1593,7 @@ export class BoardView implements Component {
     }
     this.#flushDraft();
     this.#selected = id;
+    this.#threadsCache = undefined;
     this.#marks.clear();
     this.#conversationCache = undefined;
     this.#notice = undefined;
@@ -1862,7 +1931,7 @@ export class BoardView implements Component {
       // Only the owner's own card carries activity: the Oversight card the session's, a mirror its worker's.
       const activity =
         thread.kind === "oversight"
-          ? this.#deps.status?.().working
+          ? this.#status().working
           : thread.kind === "irc"
             ? this.#deps.factsForThread?.(thread.id)?.working
             : undefined;
@@ -1955,7 +2024,7 @@ export class BoardView implements Component {
 
   /** A mirror's own model and context facts; path, git and session name stay session's. */
   #stripFacts(): BoardStatusFacts {
-    const session = this.#deps.status?.() ?? { cwd: this.#deps.cwd };
+    const session = this.#status();
     const thread = this.#thread();
     if (thread?.kind !== "irc") return session;
     const own = this.#deps.factsForThread?.(thread.id);
@@ -2160,15 +2229,23 @@ export class BoardView implements Component {
       return sliceWithWidth(plain, at, 1).text;
     };
     const glow = (row: number, from: number, step: 1 | -1): void => {
+      const texts: string[] = [];
       for (let distance = 1; distance <= cells; distance += 1) {
         const at = from + step * distance;
-        if (glyphAt(row, at) !== horizontal) return;
-        const hex = stops
-          ? this.#ruleHex(stops, row, at, false, width, lines.length)
-          : blendHex(hot, far, distance / (cells + 1));
-        if (hex === undefined) return;
-        lines[row] = replaceCell(lines[row]!, at, `${colorToAnsi(hex, mode)}${horizontal}`);
+        if (glyphAt(row, at) !== horizontal) break;
+        // No session accent: fade from the theme's hot/far hexes with the same bands.
+        const hex = stops ? undefined : blendHex(hot, far, distance / (cells + 1));
+        const ansi = stops
+          ? this.#bandAnsi(stops, mode, row, at, false, width, lines.length)
+          : hex === undefined
+            ? undefined
+            : colorToAnsi(hex, mode);
+        if (ansi === undefined) break;
+        texts.push(`${ansi}${horizontal}`);
       }
+      if (texts.length === 0) return;
+      if (step === -1) texts.reverse();
+      lines[row] = replaceCells(lines[row]!, step === 1 ? from + 1 : from - texts.length, texts);
     };
     // Vertical runs from a junction row: walk up or down the same border column over half the cells.
     const verticalCells = Math.max(1, Math.ceil(cells / 2));
@@ -2176,11 +2253,14 @@ export class BoardView implements Component {
       for (let distance = 1; distance <= verticalCells; distance += 1) {
         const row = from + step * distance;
         if (glyphAt(row, at) !== vertical) return;
-        const hex = stops
-          ? this.#ruleHex(stops, row, at, true, width, lines.length)
-          : blendHex(hot, far, distance / (verticalCells + 1));
-        if (hex === undefined) return;
-        lines[row] = replaceCell(lines[row]!, at, `${colorToAnsi(hex, mode)}${vertical}`);
+        const hex = stops ? undefined : blendHex(hot, far, distance / (verticalCells + 1));
+        const ansi = stops
+          ? this.#bandAnsi(stops, mode, row, at, true, width, lines.length)
+          : hex === undefined
+            ? undefined
+            : colorToAnsi(hex, mode);
+        if (ansi === undefined) return;
+        lines[row] = replaceCell(lines[row]!, at, `${ansi}${vertical}`);
       }
     };
     const last = lines.length - 1;
@@ -2237,7 +2317,7 @@ export class BoardView implements Component {
     const leftLimit = split ? Math.max(0, divider - 2) : runWidth;
     const rightLimit = split ? Math.max(0, total - divider - 5 - TOP_RIGHT_INSET) : 0;
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
-    const facts = this.#deps.status?.() ?? { cwd: this.#deps.cwd };
+    const facts = this.#status();
     type FramePart = { key: "brand" | "open" | "irc" | "sort" | "badge"; text: string };
     const brand = {
       key: "brand" as const,

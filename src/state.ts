@@ -559,14 +559,17 @@ function messageForm(text: string): string | undefined {
   return undefined;
 }
 
+/** A message is immutable once appended, so its form scan is computed once. */
+const FORM_HTML_CACHE = new WeakMap<Message, string | undefined>();
+
 /** A director message's form: its `html` field, else the first named <form> block in its text. */
 export function formHtml(message: Message): string | undefined {
   if (message.author !== "director") return undefined;
-  if (message.html) return message.html;
-  const html = messageForm(message.text);
-  if (html === undefined) return undefined;
-  if (html.length > MAX_HTML || !/\bname\s*=/i.test(html)) return undefined;
-  return html;
+  if (FORM_HTML_CACHE.has(message)) return FORM_HTML_CACHE.get(message);
+  const html = message.html || messageForm(message.text);
+  const accepted = html === undefined || html.length > MAX_HTML || !/\bname\s*=/i.test(html) ? undefined : html;
+  FORM_HTML_CACHE.set(message, accepted);
+  return accepted;
 }
 
 /** The message body with form markup removed outside fenced code; empty when the form was all of it. */
@@ -584,8 +587,21 @@ export function latestFormMessage(thread: Thread): Message | undefined {
   return undefined;
 }
 
+/** Keyed on the thread's message count and newest stamp, so a new message re-scans once. */
+const ACTIVE_FORM_CACHE = new WeakMap<Thread, { length: number; last: number; value: Message | undefined }>();
+
 /** Latest director form that has no operator form answer after it. */
 export function activeFormMessage(thread: Thread): Message | undefined {
+  const length = thread.messages.length;
+  const last = thread.messages.at(-1)?.at ?? 0;
+  const cached = ACTIVE_FORM_CACHE.get(thread);
+  if (cached !== undefined && cached.length === length && cached.last === last) return cached.value;
+  const value = scanActiveFormMessage(thread);
+  ACTIVE_FORM_CACHE.set(thread, { length, last, value });
+  return value;
+}
+
+function scanActiveFormMessage(thread: Thread): Message | undefined {
   for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
     const message = thread.messages[i]!;
     if (message.author !== "director" || !formHtml(message)) continue;

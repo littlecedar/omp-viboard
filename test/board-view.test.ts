@@ -247,6 +247,9 @@ interface Harness {
   sentForms: Array<[string, Record<string, unknown>]>;
   sizes: Array<{ width: number; height: number }>;
   renders: () => number;
+  /** Per-render memo probes: the board list and the status facts a frame asks for. */
+  boardCalls: () => number;
+  statusCalls: () => number;
   setRows: (rows: number) => void;
 }
 
@@ -258,6 +261,8 @@ function harness(options: HarnessOptions): Harness {
   const steers: Array<[string, string]> = [];
   const sentForms: Array<[string, Record<string, unknown>]> = [];
   const sizes: Array<{ width: number; height: number }> = [];
+  let boardCalls = 0;
+  let statusCalls = 0;
   const terminal = { rows: options.rows ?? 40, columns: 120 };
   const host: BoardViewHost = {
     terminal,
@@ -268,7 +273,10 @@ function harness(options: HarnessOptions): Harness {
   const deps: BoardViewDeps = {
     host,
     theme: options.theme ?? identityTheme,
-    board: () => options.board,
+    board: () => {
+      boardCalls += 1;
+      return options.board;
+    },
     ircThreads: options.ircThreads,
     ircStream: options.ircStream,
     updateCountdown: options.updateCountdown,
@@ -295,7 +303,13 @@ function harness(options: HarnessOptions): Harness {
     cwd: options.cwd ?? "/tmp/viboard",
     composer: options.composer ?? DEFAULT_COMPOSER_SETTINGS,
     layout: options.layout,
-    status: options.status,
+    status:
+      options.status === undefined
+        ? undefined
+        : () => {
+            statusCalls += 1;
+            return options.status!();
+          },
     statusSettings: options.statusSettings,
     style: options.style,
     done: result => results.push(result),
@@ -318,6 +332,8 @@ function harness(options: HarnessOptions): Harness {
     sentForms,
     sizes,
     renders: () => renders,
+    boardCalls: () => boardCalls,
+    statusCalls: () => statusCalls,
     setRows: rows => {
       terminal.rows = rows;
     },
@@ -2117,6 +2133,41 @@ test("row 0 puts path in the right segment after muted counts", () => {
     const after = sgrAt(h.view.render(120)[0]!, 0);
     expect(after).not.toBe(before);
     expect(after).toBe(colorToAnsi(getSessionAccentHex(name, ACCENT_INPUTS), "truecolor"));
+  });
+
+  test("one frame reads the board list and the status facts once", () => {
+    const board = createBoard();
+    for (let index = 1; index <= 6; index += 1) open(board, `T${index}`, `body ${index}`, 1_000 + index);
+    const h = harness({ board, status: () => ({ cwd: "/tmp/viboard", sessionName: "memo" }) });
+    h.view.render(120);
+    const boards = h.boardCalls();
+    const statuses = h.statusCalls();
+    h.view.render(120);
+    expect(h.boardCalls() - boards).toBe(1);
+    expect(h.statusCalls() - statuses).toBe(1);
+    // The memo dies with its frame, so the count the border shows follows the live board.
+    open(board, "Late arrival", "opened between frames", 9_000);
+    expect(plain(h.view.render(120).join("\n"))).toContain("7 open");
+  });
+
+  test("status facts are re-read every frame, never carried across one", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    let model = "first-model";
+    const h = harness({ board, rows: 40, status: () => ({ cwd: "/tmp/viboard", model }) });
+    expect(h.view.render(120).join("")).toContain("first-model");
+    model = "second-model";
+    expect(h.view.render(120).join("")).toContain("second-model");
+  });
+
+  test("a form posted after a frame flips the card status on the next one", () => {
+    const board = createBoard();
+    const id = open(board, "Pick", "which one?", 10);
+    const h = harness({ board, rows: 40 });
+    h.view.render(120);
+    post(board, id, '<form><label><input type="radio" name="a" value="1">one</label></form>', 20);
+    // The form scan memo keys on the message count and stamp, so the new row is re-scanned.
+    expect(plain(h.view.render(120).join("\n"))).toContain("waiting for you");
   });
 
   test("an unnamed session or a theme without accent inputs keeps today's paint", () => {
