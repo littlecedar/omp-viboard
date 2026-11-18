@@ -776,7 +776,7 @@ describe("board view", () => {
     expect(h.view.selectedThreadId).toBe("t1");
     h.view.handleInput("\x1b[B");
     expect(h.view.selectedThreadId).toBe("t2");
-    expect(h.view.render(120).some(line => line.includes("▸ [t2] ASK Two"))).toBe(true);
+    expect(h.view.render(120).some(line => line.includes("▌ [t2] ASK Two"))).toBe(true);
   });
 
   test("each thread keeps its own draft and switching flushes the previous one", () => {
@@ -2834,7 +2834,8 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     expect(rows).toBeDefined();
     // Title and status rows both on screen, the card's trailing blank row included.
     expect(rows![0]).toContain("[t14]");
-    expect(rows![3]!.trim()).toBe("waiting for you");
+    // The selected card's status row starts with its gutter bar.
+    expect(rows![3]!.trim()).toBe("▌waiting for you");
     expect(rows![4]!.trim()).toBe("");
     // One-shot: nothing re-pins on the next render, so the window it revealed stays.
     expect(visibleCardRows(h.view.render(120), "t14")).toEqual(rows);
@@ -3975,8 +3976,8 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     for (let index = 0; index < 5; index++) h.view.handleInput("\x1b[B");
     expect(h.view.selectedThreadId).toBe("t6");
     const lines = h.view.render(120);
-    expect(lines.join("\n")).toContain("▸ [t6] ASK T6");
-    const card = lines.findIndex(line => plain(line).includes("▸ [t6] T6"));
+    expect(lines.join("\n")).toContain("▌ [t6] ASK T6");
+    const card = lines.findIndex(line => plain(line).includes("▌ [t6] T6"));
     h.view.handleInput(`\x1b[<0;4;${card + 1}M`);
     expect(h.view.selectedThreadId).toBe("t6");
   });
@@ -4025,21 +4026,21 @@ describe("card labels", () => {
     expect(threadTitleParts(cases[0]!).flavor).toBe("");
   });
 
-  test("each kind paints its own TYPE token and every subject wears text", () => {
+  test("each kind paints its own TYPE token and the selected subject wears text", () => {
     const purple = `\x1b[38;5;${FRAME_COLORS.customMessageLabel!}m`;
     const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
     const success = `\x1b[38;5;${FRAME_COLORS.success!}m`;
     const warning = `\x1b[38;5;${FRAME_COLORS.warning!}m`;
-    const text = `\x1b[38;5;${FRAME_COLORS.text!}m`;
+    const muted = `\x1b[38;5;${FRAME_COLORS.muted!}m`;
     expect(row(thread("ask"))).toContain(`${purple}ASK\x1b[39m`);
     expect(row(thread("plan"))).toContain(`${accent}PLAN\x1b[39m`);
     expect(row(thread("irc", "0-Explore", "Explore #1"))).toContain(`${success}IRC\x1b[39m`);
     expect(row(thread("irc", "0-Explore", "Explore #1"))).not.toContain(accent);
     expect(row(thread("oversight", "t2", "Oversight"))).toContain(`${warning}OVERSIGHT\x1b[39m`);
-    // The plan stage never joins the type token, and the subject is plain `text` for every kind.
+    // A plan stage never joins the type token, and an unselected subject stays muted.
     expect(row(thread("plan"))).not.toContain("review");
     for (const item of [thread("ask"), thread("plan"), thread("oversight", "t2", "Oversight")]) {
-      expect(row(item)).toContain(`${text}${item.title}\x1b[39m`);
+      expect(row(item)).toContain(`${muted}${item.title}\x1b[39m`);
     }
     const ask = row(thread("ask"));
     for (const tag of ["PLAN", "IRC", "OVERSIGHT"]) expect(ask).not.toContain(tag);
@@ -4066,17 +4067,17 @@ describe("card labels", () => {
     }
   });
 
-  test("an IRC card paints its session name model, its flavor dim, and its subject text", () => {
+  test("an IRC card paints its session name model, flavor dim, and subject muted", () => {
     const item = { ...thread("irc", "0-Scout", "Scout #2"), agentName: "pane-spacer", agentType: "task" };
     const row = cardLines(item, false, 60, frameTheme.fg, 30, "", "", undefined, undefined, frameTheme)[0]!;
     const model = `\x1b[38;5;${FRAME_COLORS.statusLineModel!}m`;
     const dim = `\x1b[38;5;${FRAME_COLORS.dim!}m`;
-    const text = `\x1b[38;5;${FRAME_COLORS.text!}m`;
+    const muted = `\x1b[38;5;${FRAME_COLORS.muted!}m`;
     const success = `\x1b[38;5;${FRAME_COLORS.success!}m`;
     expect(row).toContain(`${success}IRC\x1b[39m`);
     expect(row).toContain(`${model}pane-spacer\x1b[39m`);
     expect(row).toContain(`${dim}task\x1b[39m`);
-    expect(row).toContain(`${text}Scout #2\x1b[39m`);
+    expect(row).toContain(`${muted}Scout #2\x1b[39m`);
   });
 
   test("an IRC subject caps at 32 visible characters with the stored title unchanged", () => {
@@ -4234,10 +4235,9 @@ describe("card countdown", () => {
     const muted = `\x1b[38;5;${FRAME_COLORS.muted!}m`;
     const money = "\x1b[38;2;89;255;89m";
     const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
-    const text = `\x1b[38;5;${FRAME_COLORS.text!}m`;
     const row = cardLines(plan(), false, 120, frameTheme.fg, 30, "$0.42 ", "04:59", undefined, undefined, frameTheme)[0]!;
     expect(row).toContain(
-      `${muted}[t1]\x1b[39m ${muted}04:59\x1b[39m ${money}$0.42\x1b[39m ${accent}PLAN\x1b[39m ${text}Auth\x1b[39m`,
+      `${muted}[t1]\x1b[39m ${muted}04:59\x1b[39m ${money}$0.42\x1b[39m ${accent}PLAN\x1b[39m ${muted}Auth\x1b[39m`,
     );
   });
 
@@ -4423,6 +4423,120 @@ describe("card status row", () => {
   });
 });
 
+describe("selected card gutter", () => {
+  const ask: Thread = {
+    id: "t1",
+    title: "Auth",
+    status: "open",
+    createdAt: 10,
+    messages: [{ author: "director", text: "Which?", at: 10 }],
+    kind: "ask",
+  };
+  const accentBar = `\x1b[38;5;${FRAME_COLORS.accent!}m▌ \x1b[39m`;
+  const mutedBar = `\x1b[38;5;${FRAME_COLORS.muted!}m▌ \x1b[39m`;
+  const muted = `\x1b[38;5;${FRAME_COLORS.muted!}m`;
+  const text = `\x1b[38;5;${FRAME_COLORS.text!}m`;
+
+  test("the selected card carries a bar on its four content rows and a blank spacer", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    open(board, "Two", "second", 11);
+    const lines = harness({ board }).view.render(120);
+    const rows = leftText(lines).split("\n");
+    const at = rows.findIndex(row => row.includes("[t1]"));
+    expect(at).toBeGreaterThan(-1);
+    // Title and both summary rows keep the gutter's trailing space; the status row starts at the bar.
+    for (const row of rows.slice(at, at + 3)) expect(row.startsWith("▌ ")).toBe(true);
+    expect(rows[at + 3]!.startsWith("▌waiting for you")).toBe(true);
+    // The card's trailing blank row is the pane-padding contract, never painted.
+    expect(rows[at + 4]!.trim()).toBe("");
+    // The unselected card keeps its one-cell indent and no glyph anywhere on its five rows.
+    const other = rows.findIndex(row => row.includes("[t2]"));
+    for (const row of rows.slice(other, other + 5)) expect(row).not.toContain("▌");
+    for (const line of lines) expect(visibleWidth(line)).toBe(120);
+  });
+
+  test("the bar softens when Threads loses focus and never stays bright", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({ board, theme: frameTheme });
+    const lifted = `\x1b[38;5;${FRAME_COLORS.text!}mOne\x1b[39m`;
+    const title = (): string => h.view.render(120).find(line => line.includes("[t1]"))!;
+    expect(title()).toContain(accentBar);
+    expect(title()).toContain(lifted);
+    h.view.handleInput("\t");
+    expect(h.view.focus).not.toBe("threads");
+    expect(title()).not.toContain(accentBar);
+    expect(title()).toContain(mutedBar);
+    // The lifted subject survives the soft echo, so the selected card stays readable.
+    expect(title()).toContain(lifted);
+    h.view.focused = false;
+    expect(title()).not.toContain(accentBar);
+    expect(title()).toContain(mutedBar);
+  });
+
+  test("a selected card still paints no ANSI under an identity theme", () => {
+    const row = cardLines(ask, true, 40, identityTheme.fg, 30)[0]!;
+    expect(row).toContain("▌ [t1] ASK Auth");
+    expect(row).not.toContain("\x1b[");
+  });
+
+  test("the selected live row keeps its shimmer while static words lift", () => {
+    const irc: Thread = { ...ask, kind: "irc", agentId: "0-Explore", agentName: "Explore" };
+    const live = cardLines(
+      irc,
+      true,
+      40,
+      frameTheme.fg,
+      30,
+      "",
+      "",
+      threadStatus(irc, "running read"),
+      word => `<live>${word}</live>`,
+    )[3]!;
+    expect(live).toContain("▌");
+    expect(live).toContain("<live>running read</live>");
+    const selectedStill = cardLines(ask, true, 40, frameTheme.fg, 30, "", "", threadStatus(ask, undefined))[3]!;
+    expect(selectedStill).toContain(`${text}waiting for you\x1b[39m`);
+    const plainStill = cardLines(ask, false, 40, frameTheme.fg, 30, "", "", threadStatus(ask, undefined))[3]!;
+    expect(plainStill).toContain(`${muted}waiting for you\x1b[39m`);
+    expect(plainStill).not.toContain("▌");
+  });
+
+  test("the gutter holds at 85, 120 and 160 columns in both presets", () => {
+    const ascii = {
+      fg: (_color: string, value: string) => value,
+      symbol: (key: string) =>
+        key === "nav.cursor" ? ">" : key.includes("horizontal") ? "-" : key.includes("vertical") ? "|" : "+",
+      icon: ICONS,
+    } as unknown as Theme;
+    for (const theme of [identityTheme, ascii]) {
+      for (const width of [85, 120, 160]) {
+        const board = createBoard();
+        open(board, "One", "first", 10);
+        open(board, "Two", "second", 11);
+        const lines = harness({ board, theme }).view.render(width);
+        const rows = leftText(lines).split("\n");
+        const at = rows.findIndex(row => row.includes("[t1]"));
+        expect(at).toBeGreaterThan(-1);
+        expect(rows[at]!.startsWith("▌ ")).toBe(true);
+        expect(rows[at + 4]!.trim()).toBe("");
+        for (const row of rows.slice(at + 5)) expect(row).not.toContain("▌");
+        expect(dividerColumn(lines)).toBeGreaterThan(0);
+        for (const line of lines) expect(visibleWidth(line)).toBe(width);
+      }
+    }
+  });
+
+  test("nothing is drawn when nothing is selected and the stride is untouched", () => {
+    const empty = harness({ board: createBoard() }).view.render(120);
+    expect(leftText(empty)).not.toContain("▌");
+    expect(cardLines(ask, false, 40, identityTheme.fg, 30).join("\n")).not.toContain("▌");
+    expect(cardIndexAt(4, 0)).toBe(0);
+    expect(cardIndexAt(5, 0)).toBe(1);
+  });
+});
+
 describe("oversight thread", () => {
   function oversightBoard(secondAt = 20): BoardState {
     const board = createBoard();
@@ -4441,20 +4555,19 @@ describe("oversight thread", () => {
     const newerAt = cards.findIndex(line => line.includes("One"));
     expect(pinnedAt).toBeGreaterThan(-1);
     expect(pinnedAt).toBeLessThan(newerAt);
-    expect(cards[pinnedAt]).toContain("▸ [t1] OVERSIGHT Oversight");
+    expect(cards[pinnedAt]).toContain("▌ [t1] OVERSIGHT Oversight");
     // Frame count treats it as an ordinary open thread.
     expect(plain(lines[0]!)).toContain("2 open");
   });
 
-  test("the OVERSIGHT token is warning, the subject text, and the time muted", () => {
+  test("the OVERSIGHT token warning, subject muted, and time muted", () => {
     const board = oversightBoard();
     const thread = board.threads.get("t1")!;
     const warning = `\x1b[38;5;${FRAME_COLORS.warning!}m`;
     const muted = `\x1b[38;5;${FRAME_COLORS.muted!}m`;
-    const text = `\x1b[38;5;${FRAME_COLORS.text!}m`;
     const row = cardLines(thread, false, 40, frameTheme.fg, 30)[0]!;
     expect(row).toContain(`${warning}OVERSIGHT\x1b[39m`);
-    expect(row).toContain(`${text}Oversight\x1b[39m`);
+    expect(row).toContain(`${muted}Oversight\x1b[39m`);
     expect(row).toContain(muted);
     expect(row).not.toContain(`\x1b[38;5;${FRAME_COLORS.warning!}mOversight`);
     // Identity themes render the title plain.
@@ -4495,7 +4608,7 @@ describe("irc threads", () => {
     expect(h.view.selectedThreadId).toBe("0-Explore");
     // The card carries the IRC tag; the top border carries only path and git.
     expect(plain(h.view.render(120)[0]!)).not.toContain("0-Explore");
-    expect(leftText(h.view.render(120))).toContain("▸ [0-Explore] IRC Explore #1");
+    expect(leftText(h.view.render(120))).toContain("▌ [0-Explore] IRC Explore #1");
     expect(leftText(h.view.render(120))).toContain("starting…");
     const ircCard = leftText(h.view.render(120))
       .split("\n")
@@ -4957,9 +5070,9 @@ describe("plan threads", () => {
     const text = `\x1b[38;5;${FRAME_COLORS.text!}m`;
     const now = 30;
     const drafting = cardLines(planBoard().threads.get("t1")!, false, 45, frameTheme.fg, now)[0]!;
-    expect(drafting).toContain(`${muted}  \x1b[39m${muted}[t1]\x1b[39m ${accent}PLAN\x1b[39m ${text}Auth refresh\x1b[39m`);
+    expect(drafting).toContain(`${muted}  \x1b[39m${muted}[t1]\x1b[39m ${accent}PLAN\x1b[39m ${muted}Auth refresh\x1b[39m`);
     const reviewing = cardLines(reviewBoard().threads.get("t1")!, false, 45, frameTheme.fg, now)[0]!;
-    expect(reviewing).toContain(`${muted}  \x1b[39m${muted}[t1]\x1b[39m ${accent}PLAN\x1b[39m ${text}Auth refresh\x1b[39m`);
+    expect(reviewing).toContain(`${muted}  \x1b[39m${muted}[t1]\x1b[39m ${accent}PLAN\x1b[39m ${muted}Auth refresh\x1b[39m`);
     // The stage stays off the first line: drafting and review draw the same title text.
     expect(reviewing).not.toContain("review");
     // Selected: the marker and the type token are separate accent spans.
@@ -4976,7 +5089,7 @@ describe("plan threads", () => {
   test("a plan thread card carries the PLAN type token", () => {
     const h = harness({ board: planBoard() });
     const lines = h.view.render(120);
-    expect(leftText(lines)).toContain("▸ [t1] PLAN Auth refresh");
+    expect(leftText(lines)).toContain("▌ [t1] PLAN Auth refresh");
   });
 
   test("plan review shows its form title and hides review action", () => {

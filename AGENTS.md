@@ -516,7 +516,12 @@ glyph with the frame reset), while a light or unclassifiable theme and a dark th
 will not resolve keep the host default glyphs and bytes.
 Cards are exactly four content rows plus a blank row: the title line, two summary rows, then a status
 row (`cardIndexAt` hardcodes `/ 5`, and `#revealSelection` steps `index * 5`, so hit-testing, scrolling
-and reveal all use the five-row stride). The reveal covers the whole card: `#revealSelection` calls
+and reveal all use the five-row stride). A selected card paints an `accent` `▌` gutter in column 0 of
+its four content rows (never the trailing blank row, which stays the pane-padding contract), lifts its
+subject to `text`, and leaves unselected cards a muted two-space gutter with muted subjects; the bar and
+the subject soften to `muted` whenever the board or the Threads pane is not focused, so the highlighted
+card never stays bright. `cardLines` takes a trailing `focused = true` argument for that echo, and
+`#renderThreads` passes `this.focused && this.#focus === "threads"`. The reveal covers the whole card: `#revealSelection` calls
 `ScrollView.revealRange({ id, start: index * 5, end: index * 5 + 4, mode: "once" }, width)` with the
 width the Threads pane last rendered at, so a card at the fold is scrolled until its status row and
 trailing blank are on screen, not just its title. It is one-shot — the host releases the range itself and
@@ -531,7 +536,8 @@ the Oversight card shows the session's own `working` line and an IRC mirror its 
 while an active form is open or `lastReplyMessage(thread)` is the director's (a compaction notice on
 top is skipped), else `waiting for agent`. A live row
 is shimmered through `#workingText` (the host `shimmerText` under `DEFAULT_SHIMMER_PALETTE`), a static
-word wears `muted`, and the row is truncated to the card width with the template's one-space indent (the
+word wears `muted` (on the selected card its `▌` gutter replaces the indent and the word lifts to `text`),
+and the row is truncated to the card width with the template's one-cell indent (the
 summary rows' indent) and never wraps. The top border carries no
 key hints and splits into two segments sharing the row, like the strips. The left segment starts at
 frame column 3 and spans the left column: `ViBoard` (brand gradient), `N open` (+ `M irc` only while
@@ -550,7 +556,7 @@ while the thread has an armed deadline), spend (host `formatBillingSummary`, pai
 theme's `success` hex blended 35% toward `#ffffff`, falling back to the `success` token — only when the thread has
 spend), the TYPE token, the IRC session name, the IRC flavor, the subject, and the muted stamp. Each TYPE token
 has its own color: `ASK` `customMessageLabel`, `PLAN` `accent`, `IRC` `success`, `OVERSIGHT` `warning`. The subject is
-`thread.title` in the theme's `text` color; for an IRC card the session name is `Thread.agentName` (the run id) in
+`thread.title` in the theme's `text` color when selected and `muted` when not; for an IRC card the session name is `Thread.agentName` (the run id) in
 `statusLineModel`, the optional flavor is the agent definition label (`Thread.agentType`, e.g. `task`) in
 `dim` and is omitted when absent or identical to the name, and the LLM subject is capped at 32 visible characters
 with an ellipsis (the stored title never changes). A plan's stage stays on its status row, never in the type token, so
@@ -686,8 +692,12 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
   the only groups using `beforeEach`/`afterEach`).
-  13 files, 644 tests, 4325 `expect()` calls, 0 failures, measured 2026-11-18 after the
-  per-message prose flush (a mid-turn `message_end` mirrors into Oversight before `agent_end`, the open
+  13 files, 650 tests, 4857 `expect()` calls, 0 failures, measured 2026-11-18 after the
+  selected-card gutter (the `▌` bar on four content rows and never the trailing blank, the muted soft
+  echo once the board or the Threads pane loses focus, the muted unselected subject, the lifted static
+  status word beside an unchanged live shimmer, and full-width frames at 85/120/160 columns in the
+  unicode and ascii presets),
+  the per-message prose flush (a mid-turn `message_end` mirrors into Oversight before `agent_end`, the open
   board holds the row, the `agent_end` backstop adds no second row, a missed `agent_end` keeps its
   paragraph, an identical paragraph repeated in one turn collapses to one row, and the acknowledgment
   reminder names the post path),
@@ -746,7 +756,10 @@ form) and the settled-thread
  deadline gate (a director post's backstop dies with its turn: the stamp rule and the host idle oracle
  both withhold it, so idle time, a missed `agent_end`, and unrelated later turns leave a settled thread silent), the four-row cards (a status row per kind — Oversight activity and
  `idle`, IRC worker activity and `idle`, the three plan stages, ask waiting words — clipped but never
- wrapped at 85 and 120 columns, with the five-row `cardIndexAt`, selection and scroll stride), the card
+ wrapped at 85 and 120 columns, with the five-row `cardIndexAt`, selection and scroll stride, and a
+ selected card's `accent` `▌` gutter down its four content rows that softens to `muted` when the board
+ or the Threads pane is not focused, never touching its trailing blank row, with the selected subject
+ lifted to `text` and unselected subjects muted), the card
  shimmer gate (an unselected working mirror arms the 66 ms timer, an idle Main still animates that
  mirror, a disabled host shimmer mode keeps it off while the text still renders, and the host idle
  oracle stops only the session's own stale run flag), the mirror activity line (every

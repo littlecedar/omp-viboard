@@ -10,7 +10,7 @@ A plain vibe-mode session is one stream — a question stops everything until yo
 
 ```text
 ╭─ ViBoard · 4 open · sort created ──┬─ ~/src/app › ⑂ main › Auth refresh ─╮
-│ ▸ [t1] $0.42 ASK Auth refresh      │ Conversation: the selected thread,  │
+│ ▌ [t1] $0.42 ASK Auth refresh      │ Conversation: the selected thread,  │
 │   [t2] 04:59 $0.42 PLAN Auth ...   │ rendered as markdown                │
 │   [t3] $0.11 IRC pane-spacer ...   │                                     │
 │   [t4] $2.00 OVERSIGHT General     ├─────────────────────────────────────┤
@@ -19,10 +19,11 @@ A plain vibe-mode session is one stream — a question stops everything until yo
 ╰────────────────────────────────────┴─ ctrl-u request update · ctrl-r … ─╯
 ```
 
-The thread list at 120 columns — one title line per card:
+The thread list at 120 columns — one title line per card. The selected card wears an accent `▌` down its
+four rows and softens while another pane has focus; its subject lifts while unselected subjects dim:
 
 ```text
-▸ [t1] $0.42 ASK Auth refresh                                                                                      12:30
+▌ [t1] $0.42 ASK Auth refresh                                                                                      12:30
   [t2] 04:59 $0.42 PLAN Auth refresh                                                                               12:30
   [t3] $0.11 IRC pane-spacer task Audit the auth flow                                                              12:30
   [t4] $2.00 OVERSIGHT General                                                                                     12:30

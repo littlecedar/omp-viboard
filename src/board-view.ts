@@ -363,10 +363,12 @@ function statusRowLine(
   width: number,
   style: StyleFn,
   paintLive?: (text: string) => string,
+  gutter?: string,
+  staticPaint: ThemeColor = "muted",
 ): string {
   const text = truncateToWidth(collapse(status.text), Math.max(1, width - 1));
-  const painted = status.live && paintLive !== undefined ? paintLive(text) : style("muted", text);
-  return truncateToWidth(` ${painted}`, Math.max(1, width));
+  const painted = status.live && paintLive !== undefined ? paintLive(text) : style(staticPaint, text);
+  return truncateToWidth(`${gutter ?? " "}${painted}`, Math.max(1, width));
 }
 
 /**
@@ -390,12 +392,15 @@ export function cardLines(
   status?: ThreadStatus,
   paintLive?: (text: string) => string,
   theme?: Theme,
+  focused = true,
 ): string[] {
   const safeWidth = Math.max(1, width);
   const time = stamp(thread.messages.at(-1)?.at ?? thread.createdAt, now);
-  const markerText = selected ? "▸ " : "  ";
+  const paint = selected && focused ? "accent" : "muted";
+  const gutter = selected ? style(paint, "▌") : undefined;
+  const markerText = selected ? "▌ " : "  ";
   const parts = threadTitleParts(thread, cost, countdown);
-  const markerStyle = selected ? "accent" : "muted";
+  const markerStyle = paint;
   const timeWidth = visibleWidth(time);
   let idPart = parts.id;
   let waitPart = parts.countdown;
@@ -439,7 +444,7 @@ export function cardLines(
     ...(typePart === "" ? [] : [style(threadKindColor(thread), typePart)]),
     ...(sessionPart === "" ? [] : [style("statusLineModel", sessionPart)]),
     ...(flavorPart === "" ? [] : [style("dim", flavorPart)]),
-    ...(subject === "" ? [] : [style("text", subject)]),
+    ...(subject === "" ? [] : [style(selected ? "text" : "muted", subject)]),
   ];
   const first =
     gap >= 1
@@ -453,10 +458,11 @@ export function cardLines(
   }
   const rows = [
     first,
-    style("muted", ` ${body[0] ?? ""}`),
-    style("muted", ` ${body[1] ?? ""}`),
+    selected ? `${gutter}${style("text", ` ${body[0] ?? ""}`)}` : style("muted", ` ${body[0] ?? ""}`),
+    selected ? `${gutter}${style("text", ` ${body[1] ?? ""}`)}` : style("muted", ` ${body[1] ?? ""}`),
   ];
-  if (status !== undefined) rows.push(statusRowLine(status, safeWidth, style, paintLive));
+  if (status !== undefined)
+    rows.push(statusRowLine(status, safeWidth, style, paintLive, gutter, selected ? "text" : "muted"));
   return rows;
 }
 
@@ -1925,6 +1931,7 @@ export class BoardView implements Component {
     this.#threadsWidth = contentWidth;
     const lines: string[] = [];
     const now = Date.now();
+    const threadsFocus = this.focused && this.#focus === "threads";
     for (const thread of this.#threads()) {
       const delay = thread.kind === "irc" ? undefined : this.#deps.updateCountdown?.(thread.id);
       const countdown = typeof delay === "number" && Number.isFinite(delay) ? nextUpdateLabel(delay) : "";
@@ -1947,6 +1954,7 @@ export class BoardView implements Component {
           threadStatus(thread, activity),
           text => this.#workingText(text),
           this.#deps.theme,
+          threadsFocus,
         ),
       );
       lines.push("");
