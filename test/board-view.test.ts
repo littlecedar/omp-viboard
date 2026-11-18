@@ -1776,6 +1776,46 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(quietBottom.slice(quietJunction - 1, quietJunction + 2)).toBe("─┴─");
   });
 
+  test("dark theme paints the scrollbars neutral and light keeps the host bytes", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    for (let i = 0; i < 40; i += 1) applyEvent(board, buildPostEvent(id, `line ${i}`, undefined, 20 + i));
+    const hex = (color: string): string => (color === "borderMuted" ? "#2b3440" : (FRAME_HEX[color] ?? "#e5e5e7"));
+    const base = { ...speakerTheme, getColorHex: hex } as unknown as Theme;
+    const dark = { ...base, isLight: false } as unknown as Theme;
+    const light = { ...base, isLight: true } as unknown as Theme;
+    const h = harness({ board, theme: dark });
+    const lines = h.view.render(120);
+    const rows = lines.map(plain);
+    const junction = rows.at(-1)!.indexOf("┴");
+    const thumbRow = rows.findIndex(
+      (row, index) => index > 0 && index < lines.length - 1 && row.lastIndexOf("█") > junction,
+    );
+    expect(thumbRow).toBeGreaterThan(0);
+    const col = rows[thumbRow]!.lastIndexOf("█");
+    const thumb = sgrAt(lines[thumbRow]!, col);
+    const trackRow = rows.findIndex(
+      (row, index) => index > 0 && index !== thumbRow && index < lines.length - 1 && cellAt(row, col) === "│",
+    );
+    expect(trackRow).toBeGreaterThan(0);
+    // Thumb at the theme's rule brightness (#333333), track 35% darker (#212121); both neutral.
+    const channels = (sgr: string): number[] => {
+      const match = /^\x1b\[38;2;(\d+);(\d+);(\d+)m$/.exec(sgr);
+      expect(match).not.toBeNull();
+      return match!.slice(1).map(Number);
+    };
+    expect(channels(thumb)).toEqual([51, 51, 51]);
+    expect(channels(sgrAt(lines[trackRow]!, col))).toEqual([33, 33, 33]);
+    // Content cells keep their own paint.
+    expect(sgrAt(lines[thumbRow]!, junction + 3)).not.toBe(thumb);
+    // A light theme keeps the host bytes and never sees the neutral pair; a swap repaints the cell.
+    const lightLines = harness({ board, theme: light }).view.render(120);
+    expect(lightLines.join("")).not.toContain("\x1b[38;2;51;51;51m");
+    expect(harness({ board, theme: base }).view.render(120)).toEqual(lightLines);
+    h.deps.theme = light;
+    expect(sgrAt(h.view.render(120)[thumbRow]!, col)).not.toBe(thumb);
+  });
+
   test("the idle bottom border leaves the Stream-side rule run unbroken", () => {
     for (const width of [120, 85]) {
       const board = createBoard();

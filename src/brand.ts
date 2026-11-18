@@ -139,3 +139,25 @@ export function gradientWord(
   if (!parseHex(start) || !parseHex(end)) return undefined;
   return paintGradient(word, palette?.from ?? start, palette?.to ?? end, mode, 0);
 }
+
+/**
+ * ScrollView glyph paints for a dark theme: the thumb is a neutral gray at the theme's rule
+ * brightness and the track 35% darker; undefined keeps the host look.
+ */
+export function scrollbarPaints(
+  theme: Theme | undefined,
+): { track: (text: string) => string; thumb: (text: string) => string } | undefined {
+  if (!theme || typeof theme.getColorHex !== "function" || !isDarkTheme(theme)) return undefined;
+  let thumb: string | undefined;
+  let mode: ColorMode;
+  try {
+    thumb = neutralGray(theme.getColorHex("borderMuted"));
+    mode = theme.getColorMode();
+  } catch {
+    return undefined;
+  }
+  if (thumb === undefined) return undefined;
+  const track = blendHex(thumb, "#000000", 0.35)!;
+  const wrap = (hex: string) => (text: string): string => `${colorToAnsi(hex, mode)}${text}${FG_RESET}`;
+  return { track: wrap(track), thumb: wrap(thumb) };
+}

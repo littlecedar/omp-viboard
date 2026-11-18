@@ -59,7 +59,7 @@ import {
 import { composerAutocomplete, DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "./composer";
 import { DEFAULT_PANE_LAYOUT, type PaneLayout } from "./settings";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "./style";
-import { blendHex, brandWord, gradientWord, sessionAccentStops, type SessionAccentStops } from "./brand";
+import { blendHex, brandWord, gradientWord, scrollbarPaints, sessionAccentStops, type SessionAccentStops } from "./brand";
 import {
   DEFAULT_STATUS_SETTINGS,
   inlineContextText,
@@ -993,19 +993,31 @@ export class BoardView implements Component {
     this.#titleEditor.placeholder = () => "Thread title";
     this.#titleEditor.onSubmit = text => this.#submitTitle(text);
 
-    this.#threadsView = new ScrollView([], { height: 1, scrollbar: "auto", ellipsis: Ellipsis.Omit });
+    // Resolved per render from the live theme, so a theme swap repaints the scrollbars.
+    const scrollbarTheme = {
+      track: (text: string) => scrollbarPaints(this.#deps.theme)?.track(text) ?? text,
+      thumb: (text: string) => scrollbarPaints(this.#deps.theme)?.thumb(text) ?? text,
+    };
+    this.#threadsView = new ScrollView([], {
+      height: 1,
+      scrollbar: "auto",
+      ellipsis: Ellipsis.Omit,
+      theme: scrollbarTheme,
+    });
     // Always-on scrollbar owns the gutter, keeping the Markdown width stable when content overflows.
     this.#conversationView = new ScrollView([], {
       height: 1,
       scrollbar: "always",
       anchor: "end",
       ellipsis: Ellipsis.Omit,
+      theme: scrollbarTheme,
     });
     this.#streamView = new ScrollView([], {
       height: 1,
       scrollbar: "auto",
       followTail: true,
       ellipsis: Ellipsis.Omit,
+      theme: scrollbarTheme,
     });
 
     this.#threadsPane = new Pane({
