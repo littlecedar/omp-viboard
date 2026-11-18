@@ -220,13 +220,20 @@ export class IrcThreads {
     }
     this.#parked.delete(id);
     const workerName = thread.agentName ?? "Worker";
-    // Stream blocks follow the director feed's own sequence: begin, deltas, tool row, end.
+    // Blocks follow the director feed's own sequence: begin, deltas, tool row, end.
+    // `clear` + `turnBegin` rather than `begin`: the run starts with no meter window open,
+    // so an idle worker never accrues the modelled hidden-token rate.
     if (kind === "agent_start") {
-      feed?.begin(Date.now());
+      feed?.clear();
+      feed?.turnBegin(Date.now());
       return false;
     }
     if (kind === "message_start") {
-      if (field(field(event, "message"), "role") === "assistant") feed?.generationBegin(Date.now());
+      const message = field(event, "message");
+      if (field(message, "role") === "assistant") {
+        const timestamp = field(message, "timestamp");
+        feed?.generationBegin(typeof timestamp === "number" ? timestamp : Date.now());
+      }
       return false;
     }
     if (kind === "message_update") {
@@ -263,7 +270,12 @@ export class IrcThreads {
       const label = role === "assistant" ? workerName : role === "user" || role === "custom" ? "Director" : undefined;
       if (role === "assistant") {
         const output = field(field(message, "usage"), "output");
-        feed?.generationEnd(Date.now(), typeof output === "number" ? output : undefined);
+        const timestamp = field(message, "timestamp");
+        const duration = field(message, "duration");
+        // The message's own request span, exactly as the board's feed measures it.
+        const at =
+          typeof duration === "number" && typeof timestamp === "number" ? timestamp + duration : Date.now();
+        feed?.generationEnd(at, typeof output === "number" ? output : undefined);
       }
       if (text === "" || label === undefined) return false;
       if (label === "Director" && !this.#retitled.has(id)) {

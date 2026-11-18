@@ -2202,7 +2202,9 @@ Worker spend lands on the card named by the brief's first words: start every bri
   });
 
   pi.on("message_start", event => {
-    if (event.message.role === "assistant") feed.generationBegin(Date.now());
+    // The message's own request start, not the first streamed frame: a buffered or non-streamed
+    // reply would otherwise divide its whole billed output by the delivery window.
+    if (event.message.role === "assistant") feed.generationBegin(event.message.timestamp ?? Date.now());
   });
 
   pi.on("message_update", event => {
@@ -2244,7 +2246,12 @@ Worker spend lands on the card named by the brief's first words: start every bri
     if (ctx.agent.kind === "main") turnProse.push(...assistantProse(event.message));
     const summary = turnTally.add(event.message, turnStartedAt);
     if (summary) feed.setTurnSummary(formatTurnUsage(summary).text);
-    feed.generationEnd(Date.now(), event.message.usage.output);
+    // Same clock the host's own meter uses: request start plus the provider's request duration.
+    const { duration, timestamp } = event.message;
+    feed.generationEnd(
+      duration !== undefined && timestamp !== undefined ? timestamp + duration : Date.now(),
+      event.message.usage.output,
+    );
     bump();
   });
 
@@ -2269,7 +2276,8 @@ Worker spend lands on the card named by the brief's first words: start every bri
       activeMs += Date.now() - activeSince;
       activeSince = undefined;
     }
-    feed.end(Date.now(), turnOutputTokens);
+    // Per-message spans already fed the meter at each `message_end`; the turn total has no span.
+    feed.end();
     turnTally.reset();
     turnOutputTokens = undefined;
     mirrorTurnProse(ctx, turnStart, prose);

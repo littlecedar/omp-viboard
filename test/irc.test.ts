@@ -327,7 +327,24 @@ describe("irc threads", () => {
     expect(irc.threads()[0]!.title).toBe("y".repeat(120));
   });
 
-  test("a tool call lands in the run's stream and adds no conversation row", () => {
+  test("a mirror's live rate spans the message's request, not its delivery window", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    const startedAt = Date.now() - 8_000;
+    // The worker's whole answer bursts in at the end of an eight-second request.
+    irc.event("0-Explore", { type: "agent_start" });
+    irc.event("0-Explore", { type: "message_start", message: { role: "assistant", timestamp: startedAt } });
+    irc.event("0-Explore", update({ type: "text_delta", delta: "short answer" }));
+    irc.event("0-Explore", {
+      type: "message_end",
+      message: { role: "assistant", timestamp: startedAt, duration: 8_000, usage: { output: 2_400 } },
+    });
+    const rate = irc.stream("0-Explore")!.rate!;
+    expect(rate).toBeGreaterThan(150);
+    expect(rate).toBeLessThan(450);
+  });
+
+  test("a tool call lands in run's stream and adds no conversation row", () => {
     const irc = new IrcThreads();
     irc.start({ id: "0-Explore", agent: "Explore" }, null);
     irc.event("0-Explore", { type: "tool_execution_start", toolName: "read", args: { path: "src/state.ts" } });

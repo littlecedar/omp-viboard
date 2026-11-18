@@ -1785,6 +1785,133 @@ describe("stream pane", () => {
     for (let step = 0; step < 10; step += 1) await Promise.resolve();
   }
 
+  /** Assistant message whose whole answer bursts in at the end of `duration` ms. */
+  async function burstMessage(
+    pi: FakePi,
+    fake: FakeCtx,
+    startedAt: number,
+    duration: number,
+    output: number,
+  ): Promise<void> {
+    await pi.handlers.get("message_start")!({ message: { role: "assistant", timestamp: startedAt } }, fake.ctx);
+    await pi.handlers.get("message_update")!(
+      { message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", delta: "short answer" } },
+      fake.ctx,
+    );
+    await pi.handlers.get("message_end")!(
+      {
+        message: {
+          role: "assistant",
+          usage: { input: 10, output, cacheWrite: 0, cacheRead: 0, cost: { total: 0 }, reasoningTokens: 0 },
+          stopReason: "stop",
+          timestamp: startedAt,
+          duration,
+        },
+      },
+      fake.ctx,
+    );
+  }
+
+  test("live rate spans the message's request, not its delivery window", async () => {
+    const { pi, fake, deps, close } = await openBoard();
+    const update = (delta: string) =>
+      pi.handlers.get("message_update")!(
+        { message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", delta } },
+        fake.ctx,
+      );
+    vi.useFakeTimers();
+    try {
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      // First message streams normally, so the window holds real stream time.
+      const first = Date.now();
+      await pi.handlers.get("message_start")!({ message: { role: "assistant", timestamp: first } }, fake.ctx);
+      for (let step = 0; step < 8; step += 1) {
+        vi.advanceTimersByTime(1_000);
+        await update("answer text ".repeat(20));
+      }
+      await pi.handlers.get("message_end")!(
+        {
+          message: {
+            role: "assistant",
+            usage: { input: 10, output: 1_200, cacheWrite: 0, cacheRead: 0, cost: { total: 0 }, reasoningTokens: 0 },
+            stopReason: "stop",
+            timestamp: first,
+            duration: 8_000,
+          },
+        },
+        fake.ctx,
+      );
+      // Second request generates for eight seconds but its first frame only reaches the client
+      // after 7.7 s; its whole answer then lands inside the last 300 ms.
+      const second = Date.now();
+      vi.advanceTimersByTime(7_700);
+      await pi.handlers.get("message_start")!({ message: { role: "assistant", timestamp: second } }, fake.ctx);
+      for (let step = 0; step < 3; step += 1) {
+        vi.advanceTimersByTime(100);
+        await update("short answer");
+      }
+      await pi.handlers.get("message_end")!(
+        {
+          message: {
+            role: "assistant",
+            usage: { input: 10, output: 4_800, cacheWrite: 0, cacheRead: 0, cost: { total: 0 }, reasoningTokens: 0 },
+            stopReason: "stop",
+            timestamp: second,
+            duration: 8_000,
+          },
+        },
+        fake.ctx,
+      );
+      // 6000 billed tokens over sixteen seconds of request, not over the 300 ms delivery window.
+      expect(deps.stream!().rate).toBeGreaterThan(250);
+      expect(deps.stream!().rate).toBeLessThan(600);
+    } finally {
+      vi.useRealTimers();
+    }
+    await close();
+  });
+
+  test("agent_end leaves an open generation out of the meter", async () => {
+    const { pi, fake, deps, close } = await openBoard();
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await burstMessage(pi, fake, Date.now() - 8_000, 8_000, 2_400);
+    const settled = deps.stream!().rate!;
+    vi.useFakeTimers();
+    try {
+      // A second message opens, runs three seconds, and the turn ends before its `message_end`:
+      // the turn total has no span of its own and must not land in that one.
+      await pi.handlers.get("message_start")!({ message: { role: "assistant", timestamp: Date.now() } }, fake.ctx);
+      vi.advanceTimersByTime(3_000);
+      await pi.handlers.get("message_update")!(
+        { message: { role: "assistant" }, assistantMessageEvent: { type: "text_delta", delta: "ab" } },
+        fake.ctx,
+      );
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      expect(deps.stream!().rate!).toBeGreaterThan(settled * 0.8);
+      expect(deps.stream!().rate!).toBeLessThan(settled * 1.2);
+    } finally {
+      vi.useRealTimers();
+    }
+    await close();
+  });
+
+  test("a turn that begins and waits adds no modelled rate", async () => {
+    const { pi, fake, deps, close } = await openBoard();
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await burstMessage(pi, fake, Date.now() - 8_000, 8_000, 2_400);
+    const settled = deps.stream!().rate!;
+    // The next turn begins and then waits out a long tool loop with nothing in flight.
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    vi.useFakeTimers();
+    try {
+      vi.advanceTimersByTime(30_000);
+      expect(deps.stream!().rate!).toBeCloseTo(settled, 5);
+    } finally {
+      vi.useRealTimers();
+    }
+    await close();
+  });
+
   for (const threadSort of ["created", "activity"] as const) {
     test(`an operator reply keeps the stream's finished answer (${threadSort})`, async () => {
       const { pi, fake, command } = setup({ settings: async () => ({ threadSort }) });

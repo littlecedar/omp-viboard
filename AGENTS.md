@@ -190,7 +190,13 @@ flowchart LR
 returns its id, sharing the same trim budgets. The director feed starts each turn with `turnBegin`
 (earlier turns stay; only the live rate and the turn summary restart) and is emptied only by `clear()` on
 session reload/switch, so an operator reply — whose aside starts a turn — never blanks the pane;
-`begin()` still empties a feed that really is a new stream (an IRC mirror's own feed). `toolDetail(args)` in `src/stream.ts` condenses a call to the first of
+`begin()` still empties a feed that really is a new stream. Neither `turnBegin` nor an IRC mirror's
+`agent_start` opens a meter window (a mirror calls `clear()` then `turnBegin`): the host opens one only
+inside a message, so an idle turn never accrues its modelled hidden-token rate. The live rate spans the
+message's own request — `message_start`'s `timestamp` to `message_end`'s `timestamp + duration`, never
+the wall-clock delivery window, so a buffered or non-streamed reply cannot divide its whole billed
+output by the few milliseconds it took to arrive; an absent `timestamp`/`duration` fixture falls back to
+`Date.now()`, and the IRC mirror reads the same message fields. `toolDetail(args)` in `src/stream.ts` condenses a call to the first of
 `path`/`file_path`/`command`/`query`/`pattern`/`url`, whitespace collapsed, capped at 60 chars; the extension
 keeps a `toolCallId` block-id map and `IrcThreads` keeps its own per-run map so a worker's tool calls land
 in that run's stream with the same ` · 3 lines` / ` · ✗ exit 1` tail; the mirror's conversation pane carries
@@ -607,9 +613,9 @@ host's advances ~1.
 ## Testing & QA
 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
-  extension's deadline describe, and the Oversight prose mirror describe, the only groups using
-  `beforeEach`/`afterEach`).
-  13 files, 626 tests, 4275 `expect()` calls, 0 failures, measured 2026-11-18 after the
+  extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
+  the only groups using `beforeEach`/`afterEach`).
+  13 files, 630 tests, 4282 `expect()` calls, 0 failures, measured 2026-11-18 after the
   dark scrollbar pair (thumb #333333 from a tinted `borderMuted`, track #212121, content columns
   untouched, light and unclassifiable themes byte-identical, and a theme swap repainting the cell),
   the session accent (frame rules ramped bright to quiet — a dark theme ends on an untinted neutral gray from
@@ -620,6 +626,10 @@ host's advances ~1.
   then the name, and the name survives while both drop) and the Input strip's rate segment (the live
   `─┤ … tok/s ├─` leads the reading while streaming with no separator between them, a rate wide enough
   to starve the reading drops whole while the reading keeps the row, and an idle stream draws no segment), the
+  live rate's own span (a buffered reply reads its billed output over the message's `timestamp` →
+  `timestamp + duration` rather than the delivery window, a turn that begins and waits adds no modelled
+  rate, `agent_end` leaves an open generation out of the meter, and an IRC mirror's burst closes on the
+  same message span), the
   Stream strip's per-thread model/level indicator (a selected IRC mirror shows its own model and
   thinking-level glyph on the first render and across up/down selection, and a mirror whose handle is
   gone blanks model, level and context while path and session name stay), the

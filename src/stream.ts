@@ -119,7 +119,8 @@ export class StreamFeed {
   turnBegin(at: number = Date.now()): void {
     this.#active = true;
     this.#updatedAt = at;
-    this.generationBegin(at);
+    // No meter window: the host opens one only inside a message, so an idle turn never
+    // accrues the modelled hidden-token rate across its tool and subagent waits.
     this.#turn = undefined;
   }
 
