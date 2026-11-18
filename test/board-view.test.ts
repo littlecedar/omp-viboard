@@ -17,6 +17,7 @@ import {
   threadTitleParts,
   threadCostText,
   threadStatus,
+  summaryText,
 } from "../src/board-view";
 import {
   applyEvent,
@@ -4538,6 +4539,27 @@ describe("selected card gutter", () => {
         expect(dividerColumn(lines)).toBeGreaterThan(0);
         for (const line of lines) expect(visibleWidth(line)).toBe(width);
       }
+    }
+  });
+
+  test("a selected summary wraps two cells narrower and keeps its last cell", () => {
+    const long: Thread = { ...ask, messages: [{ author: "director", text: "w".repeat(400), at: 10 }] };
+    const source = summaryText(long);
+    for (const width of [85, 120]) {
+      const status = threadStatus(long, "w".repeat(300));
+      const rows = cardLines(long, true, width, identityTheme.fg, 30, "", "", status);
+      const plain = cardLines(long, false, width, identityTheme.fg, 30, "", "", status);
+      expect(rows).toHaveLength(4);
+      // The bar and its space cost two cells; no row ever spills past the card.
+      for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+      for (const row of rows) expect(row.startsWith("▌ ")).toBe(true);
+      // Text starts at column 2, exactly where the title's text starts.
+      expect(rows[1]!.slice(2)).toBe(source.slice(0, "Director:".length));
+      expect(rows[2]!.slice(2)).toBe(`${"w".repeat(width - 3)}…`);
+      expect(visibleWidth(rows[2]!)).toBe(width);
+      // Same body behind the unselected card's one-cell indent, each row one cell wider.
+      expect(plain[1]!.slice(1)).toBe(source.slice(0, "Director:".length));
+      expect(visibleWidth(plain[2]!)).toBe(width);
     }
   });
 

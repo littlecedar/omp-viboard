@@ -451,7 +451,7 @@ export function cardLines(
     gap >= 1
       ? `${styled.slice(0, 1).join("")}${styled.slice(1).join(" ")}${style("muted", `${" ".repeat(gap)}${time}`)}`
       : truncateToWidth(`${head} ${time}`, safeWidth);
-  const bodyWidth = Math.max(1, safeWidth - 1);
+  const bodyWidth = Math.max(1, safeWidth - (selected ? 2 : 1));
   const wrapped = wrapTextWithAnsi(summaryText(thread), bodyWidth);
   const body = wrapped.slice(0, 2);
   if (wrapped.length > 2 && body.length === 2) {
