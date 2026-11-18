@@ -490,11 +490,19 @@ function tokenLabel(color: ThemeColor, label: string, style: StyleFn): string {
   }
 }
 
-/** Director and Operator names fade between theme tokens; worker names hash quietly. */
+/** Fixed speaker palettes: warm light gold to deep gold, sky blue to deep blue. */
+const DIRECTOR_GOLD = { from: "#ffd75e", to: "#c9962b" };
+const OPERATOR_BLUE = { from: "#8fd3ff", to: "#2f6fd0" };
+
+/** Director and Operator names fade fixed palettes; worker names hash quietly. */
 function speakerPaint(label: string, style: StyleFn, theme?: Theme): string {
-  if (label === "Director") return gradientWord(theme, label, "accent", "border") ?? tokenLabel("accent", label, style);
+  if (label === "Director")
+    return gradientWord(theme, label, "accent", "border", DIRECTOR_GOLD) ?? tokenLabel("accent", label, style);
   if (label === "Operator")
-    return gradientWord(theme, label, "customMessageLabel", "accent") ?? tokenLabel("userMessageText", label, style);
+    return (
+      gradientWord(theme, label, "customMessageLabel", "accent", OPERATOR_BLUE) ??
+      tokenLabel("userMessageText", label, style)
+    );
   if (theme === undefined) return accentLabel(label, style);
   try {
     const ansi = getSessionAccentAnsi(getSessionAccentHex(label, theme.sessionAccentInputs));

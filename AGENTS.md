@@ -295,9 +295,12 @@ overridable through the `brand` argument from `StyleSettings` and the far stop t
 optional fourth argument (the board passes the accent's `quiet` stop); a theme without `getColorHex` /
 `getColorMode` keeps plain text. `sessionAccentStops(theme, name, enabled)` derives the two hex stops
 once per render — the host's own contrast-clamped `getSessionAccentHex(name, theme.sessionAccentInputs)`
-and `blendHex(accent, borderMuted, 0.55)`, or a flat accent when `borderMuted` will not resolve — and
-returns `undefined` when the setting is off, the session is unnamed, or the theme has no inputs or no
-ANSI conversion. `src/style.ts` resolves the optional `style.yaml` files (project
+and the quiet stop: a dark theme (`theme.isLight === false`, guarded by the usual `getColorMode`
+capability check and read in the same try/catch) ends on `borderMuted`'s own Rec.709 luma as one neutral
+gray with no tint, or the constant `#3a3a3a` when `borderMuted` will not resolve, while a light theme and
+a theme that cannot classify itself keep `blendHex(accent, borderMuted, 0.55)`, or a flat accent when
+`borderMuted` will not resolve — and returns `undefined` when the setting is off, the session is unnamed,
+or the theme has no inputs or no ANSI conversion. `src/style.ts` resolves the optional `style.yaml` files (project
 `.omp/omp-viboard/style.yaml` first, then user `~/.omp/agent/omp-viboard/style.yaml`), parses a two-level
 YAML subset, clamps `brand.capBoost` to 0..1 and `glow.cells` to 0..12, and keeps `DEFAULT_STYLE_SETTINGS`
 for missing, malformed, or unknown keys.
@@ -452,7 +455,7 @@ one bump for the series.
 | `src/host.ts` | Host roster readers: `readPlanRoles`/`applyPlanRole` (session role cycle plus every resolving configured role, applied with `applyRoleModel`) and `readAgentNames` (`discoverAgents` plus session agents) |
 | `src/board-view.ts` | Fullscreen four-pane component: `BoardFrame`, `Pane`, `StatusStrip`, `SplitPane`, focus/key/mouse model, composer editor, active form (ask or plan review) paging inside the Input pane while the Stream keeps streaming and the pane split never moving for it, with a click map (`formRowActions` pairs the dialog's rendered rows to the parsed fields/options and `#formClick` sends the same native events the host's native surface would — no key walks, so a textarea's caret is never touched), in-board `ctrl+n` / `ctrl+p` title prompt (`createThread` / `createPlanThread` deps), accent `PLAN` type token, the pure `threadStatus` helper for each card's fourth status row (`cardIndexAt` counts five rows per card), `threadCost` deps seam plus `threadCostText` (`$0.42 ` after the id, via the host's `formatBillingSummary`, nothing for zero or a sub-cent figure, and `cardLines(..., cost, countdown)` plus `threadTitle(thread, cost, countdown)` split out the countdown, spend, type and IRC name/flavor so each keeps its own color and truncation eats only the subject), stream styling from host text styles, dynamic pane ratios with draggable internal dividers. Focusable (`focused`, `setUseTerminalCursor`) so TUI forwards hardware-cursor mode; software-cursor fallback adds one cell before ghost text. `#threads()` merges board threads and `ircThreads()` through `orderedThreads(..., #sort)` with `#sort` from the `threadSort` dep (default `created`), `ctrl-s` on a Threads-focused board flips it for the session and the frame's `sort` segment names the mode and is clickable there via `#sortClick` (none when the segment dropped), the top border's right segment starts at the Conversation pane's first column and carries `statusPathText` then `statusGitText` (git drops first, then path), never the selected thread, whose `[t#] mm:ss spend TYPE <session name> flavor <subject>` composition stays on cards via `threadTitle`/`threadTitleParts` (IRC: `IRC <session name> <agent label> <subject>`, the flavor dropped when absent or equal to the name); the top border carries path then git only, the strip above Input starts flush with `<context reading><separator><session name>`, and the prompt line is `<pip>text`; the bottom border's single hints indicator carries the actions (including the seam-gated `ctrl-u request update`) and `#reviewClick` measures the review run on the bottom frame row, every pane is titleless; `cardLines` paints each kind's TYPE token (plan `PLAN` accent, IRC `IRC` success, oversight `OVERSIGHT` warning, ask `ASK` custom-message label) while the subject wears `text` and the marker, countdown and time keep `muted`. `kind: "irc"` threads are a looking glass with director-routed steering: `#readOnly()` drops form sync, reply/review, and the review action; the Input pane is a real `Steer` composer whose `#send` calls `sendIrcSteer` and whose drafts are never persisted; reply hints become the steer hint |
 | `src/status.ts` | Status-strip settings (`StatusSettings`, `DEFAULT_STATUS_SETTINGS`, `readStatusSettings`), separator join (`statusSeparator`), pure segment formatters Stream and Input strips (`INPUT_BASE` is `session_name`), `statusPathText`/`statusGitText` reused by the top border, and `inlineContextText` for the host-style Context-Reactive Line gauge in the Input strip |
-| `src/brand.ts` | `brandWord` magenta-to-`borderMuted` gradient for the `ViBoard` heading, `gradientWord` per-letter speaker-name gradient across two theme tokens, plus `blendHex` interpolation used by the junction glow |
+| `src/brand.ts` | `brandWord` magenta-to-`borderMuted` gradient for the `ViBoard` heading, `gradientWord` per-letter speaker-name gradient across two theme tokens or a fixed palette, `sessionAccentStops` (dark themes end neutral), plus `blendHex` interpolation used by the junction glow |
 | `src/style.ts` | `StyleSettings`, `DEFAULT_STYLE_SETTINGS`, `styleFrom` clamping, `parseStyleYaml` two-level subset, and `styleFilePaths` project-then-user `style.yaml` resolution |
 | `src/stream.ts` | `StreamFeed` block buffer of `text`/`thinking`/`tool` blocks plus `TokenRateMeter` delegation (`rate`, turn summary); also the shared tool-row helpers `toolDetail`, `resultText`, `toolSummary`/`MAX_TOOL_SUMMARY`, and the `toolResult` tail both the director feed and an IRC mirror use |
 | `src/settings.ts` | `PLUGIN_NAME`, `DEFAULT_KNOBS`, `DEFAULT_PANE_LAYOUT`, `readKnobs` clamping |
@@ -601,8 +604,10 @@ host's advances ~1.
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, and the Oversight prose mirror describe, the only groups using
   `beforeEach`/`afterEach`).
-  13 files, 623 tests, 4250 `expect()` calls, 0 failures, measured 2026-11-17 after the
-  session accent (frame rules ramped bright to quiet, accent junction tees, accented session name and
+  13 files, 625 tests, 4264 `expect()` calls, 0 failures, measured 2026-11-17 after the
+  session accent (frame rules ramped bright to quiet — a dark theme ends on an untinted neutral gray from
+  `borderMuted`'s luma, light keeps the tinted blend, and a dark theme without `borderMuted` ends on
+  `#3a3a3a` — accent junction tees, accented session name and
   context used-run bands, byte-identical output when the setting is off, the session unnamed, or the
   theme lacks accent inputs), the fenced structured yield, the top-border session name (the border carries path, git, then the name, dropping git first, then path,
   then the name, and the name survives while both drop) and the Input strip's rate segment (the live
@@ -643,8 +648,9 @@ form) and the settled-thread
  shimmer gate (an unselected working mirror arms the 66 ms timer, an idle Main still animates that
  mirror, a disabled host shimmer mode keeps it off while the text still renders, and the host idle
  oracle stops only the session's own stale run flag), the mirror activity line (every
- mirror card's own run activity, never the session's), speaker name colors (Director/Operator token gradients with a
- single-color fallback when the theme cannot resolve hexes, marker
+ mirror card's own run activity, never the session's), speaker name colors (fixed Director gold and
+ Operator blue gradients pinned at their first and last letter SGRs, the two palettes sharing no color,
+ unchanged by a theme token swap, with a single-color fallback when the theme cannot resolve hexes, marker
  attribution, settle deltas, Oversight total, in-flight overlay not persisted, resume, 120/85-column
  titles), the plan drafting gate and
  the removed Stream cost, kind-grouped thread
@@ -720,8 +726,9 @@ and unsubscribe paths.
   `formatList`/`formatReadThread`/`formatFormAnswer` strings, `Director`/`Operator` labels (never
   `director`/`operator` or the old `Agent`/`You`) so IRC conversations label rows `Director`/`<session name>` (the run id, never the agent label) and show a worker's tool calls only in that run's
 Stream pane (one dim `▸ read src/auth.ts` row with its result tail), never as conversation rows; speaker paint is
-`Director` an accent-to-border gradient, `Operator` a custom-message-label-to-accent gradient (each falling back to a
-single `accent` / `user-message` token when the theme cannot resolve hexes), every other name a stable session-accent hue derived from the name, timestamp muted, the `▸` selection
+`Director` a fixed gold gradient `#ffd75e`→`#c9962b`, `Operator` a fixed blue gradient `#8fd3ff`→`#2f6fd0`
+(each gated on the theme's own `accent`/`border` and `customMessageLabel`/`accent` hexes resolving, and falling
+back to a single `accent` / `user-message` token when they do not), every other name a stable session-accent hue derived from the name, timestamp muted, the `▸` selection
   marker, the per-kind TYPE tokens (ask `ASK` `customMessageLabel`, plan `PLAN` `accent`, IRC `IRC`
   `success`, oversight `OVERSIGHT` `warning`) over a `text`-colored subject, the muted
   `mm:ss`, the lifted-money-green spend, the dotted-free single-space separation, and the `starting…` summary for an empty mirror,

@@ -67,7 +67,28 @@ export function brandWord(
   return paintGradient(word, brand?.from ?? BRAND_FROM, far, mode, brand?.capBoost ?? CAP_BOOST);
 }
 
-/** Accent and its 55% settle toward the frame rule; both `#rrggbb`. */
+/** Dark themes end the ramp on a neutral gray; this one when borderMuted will not resolve. */
+const NEUTRAL_DARK_GRAY = "#3a3a3a";
+
+/** Rec.709 luma of a hex as one neutral gray, so a dark ramp ends untinted. */
+function neutralGray(hex: string): string | undefined {
+  const rgb = parseHex(hex);
+  if (!rgb) return undefined;
+  const luma = Math.round(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]);
+  const level = Math.max(0, Math.min(255, luma));
+  return toHex([level, level, level]);
+}
+
+/** True only when the theme classifies itself dark; a partial theme reads as light. */
+function isDarkTheme(theme: Theme): boolean {
+  try {
+    return typeof theme.getColorMode === "function" && theme.isLight === false;
+  } catch {
+    return false;
+  }
+}
+
+/** Accent and its settle toward frame rule; both `#rrggbb`. */
 export interface SessionAccentStops {
   accent: string;
   quiet: string;
@@ -83,18 +104,26 @@ export function sessionAccentStops(
   try {
     const accent = getSessionAccentHex(name, theme.sessionAccentInputs);
     if (getSessionAccentAnsi(accent) === undefined) return undefined;
-    return { accent, quiet: blendHex(accent, theme.getColorHex("borderMuted"), 0.55) ?? accent };
+    const borderMuted = theme.getColorHex("borderMuted");
+    const quiet = isDarkTheme(theme)
+      ? (neutralGray(borderMuted) ?? NEUTRAL_DARK_GRAY)
+      : (blendHex(accent, borderMuted, 0.55) ?? accent);
+    return { accent, quiet };
   } catch {
     return undefined;
   }
 }
 
-/** Per-letter gradient between two theme tokens; undefined when either is not a real hex color. */
+/**
+ * Per-letter gradient between two theme tokens; undefined when either is not a real hex color.
+ * A `palette` paints fixed stops instead, with the tokens only gating that fallback.
+ */
 export function gradientWord(
   theme: Theme | undefined,
   word: string,
   from: ThemeColor,
   to: ThemeColor,
+  palette?: { from: string; to: string },
 ): string | undefined {
   if (!theme || typeof theme.getColorHex !== "function" || typeof theme.getColorMode !== "function") return undefined;
   let start: string;
@@ -108,5 +137,5 @@ export function gradientWord(
     return undefined;
   }
   if (!parseHex(start) || !parseHex(end)) return undefined;
-  return paintGradient(word, start, end, mode, 0);
+  return paintGradient(word, palette?.from ?? start, palette?.to ?? end, mode, 0);
 }

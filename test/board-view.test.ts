@@ -2015,6 +2015,27 @@ test("row 0 puts path in the right segment after muted counts", () => {
     }
   });
 
+  test("dark theme frame ramp ends on a neutral gray", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const accent = getSessionAccentHex(ACCENT_NAME, ACCENT_INPUTS);
+    const dark = {
+      ...speakerTheme,
+      isLight: false,
+      getColorHex: (color: string) => (color === "borderMuted" ? "#2b3440" : (FRAME_HEX[color] ?? "#e5e5e7")),
+    } as unknown as Theme;
+    const status = () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME });
+    const lines = harness({ board, initialThreadId: t1, theme: dark, status }).view.render(120);
+    const bright = colorToAnsi(accent, "truecolor");
+    // Bright accent at the top-left, untinted gray at the bottom-right.
+    expect(sgrAt(lines[0]!, 0)).toBe(bright);
+    expect(sgrAt(lines.at(-1)!, 0)).toBe(bright);
+    expect(sgrAt(lines.at(-1)!, 119)).toBe(colorToAnsi("#333333", "truecolor"));
+    const light = { ...dark, isLight: true } as unknown as Theme;
+    const lightLines = harness({ board, initialThreadId: t1, theme: light, status }).view.render(120);
+    expect(sgrAt(lightLines.at(-1)!, 119)).toBe(colorToAnsi(blendHex(accent, "#2b3440", 0.55)!, "truecolor"));
+  });
+
   test("session accent off keeps today's border bytes", () => {
     const board = createBoard();
     open(board, "One", "first", 10);
@@ -4483,6 +4504,16 @@ describe("irc threads", () => {
     const operatorLine = lines.find(row => plain(row).includes("Operator · "))!;
     expect(labelSgrs(operatorLine, "Operator")).toHaveLength(8);
     expect(new Set(labelSgrs(operatorLine, "Operator")).size).toBe(8);
+    // Fixed palettes: Director gold #ffd75e → #c9962b, Operator blue #8fd3ff → #2f6fd0.
+    const ansi = (hex: string): string => colorToAnsi(hex, "truecolor")!;
+    expect(labelSgrs(directorLine, "Director")[0]!).toBe(ansi("#ffd75e"));
+    expect(labelSgrs(directorLine, "Director").at(-1)).toBe(ansi("#c9962b"));
+    expect(labelSgrs(operatorLine, "Operator")[0]!).toBe(ansi("#8fd3ff"));
+    expect(labelSgrs(operatorLine, "Operator").at(-1)).toBe(ansi("#2f6fd0"));
+    // The two roles never share a palette.
+    expect(
+      new Set([...labelSgrs(directorLine, "Director"), ...labelSgrs(operatorLine, "Operator")]).size,
+    ).toBe(16);
     expect(sgrAt(directorLine, plain(directorLine).indexOf(" · "))).toBe("\x1b[38;5;240m");
     // A theme swap while the board is open repaints labels; nothing is captured at mount.
     h.deps.theme = {
@@ -4498,8 +4529,9 @@ describe("irc threads", () => {
       },
     } as unknown as Theme;
     const changed = h.view.render(120);
-    expect(line(changed, "Director")).not.toBe(director);
-    expect(line(changed, "Operator")).not.toBe(operator);
+    // Fixed speaker palettes survive a token swap; the worker hash follows the new accent.
+    expect(line(changed, "Director")).toBe(director);
+    expect(line(changed, "Operator")).toBe(operator);
     expect(line(changed, "Explore")).not.toBe(explore);
     // The identity theme still renders plain labels without throwing.
     const identity = harness({ board, ircThreads: () => irc, initialThreadId: "0-Explore" });

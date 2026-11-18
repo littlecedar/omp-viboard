@@ -94,6 +94,36 @@ describe("brand word", () => {
     expect(flat).toEqual({ accent, quiet: accent });
   });
 
+  test("dark theme stops end neutral while light keeps the tinted blend", () => {
+    const inputs = { accentHex: "#3b82f6", colorHexes: ["#ff2fd6", "#3b82f6"], surfaceLuminance: undefined };
+    const accent = getSessionAccentHex("Fix context rows", inputs);
+    const dark = {
+      ...theme,
+      isLight: false,
+      getColorHex: (color: string) => (color === "borderMuted" ? "#2b3440" : "#e5e5e7"),
+      sessionAccentInputs: inputs,
+    } as unknown as Theme;
+    const stops = sessionAccentStops(dark, "Fix context rows", true)!;
+    // Rec.709 luma of #2b3440 is 51: same quiet brightness, no tint.
+    expect(stops).toEqual({ accent, quiet: "#333333" });
+    const [r, g, b] = [stops.quiet.slice(1, 3), stops.quiet.slice(3, 5), stops.quiet.slice(5, 7)];
+    expect(new Set([r, g, b]).size).toBe(1);
+    const luma = (hex: string): number => {
+      const value = Number.parseInt(hex.slice(1), 16);
+      return 0.2126 * ((value >> 16) & 0xff) + 0.7152 * ((value >> 8) & 0xff) + 0.0722 * (value & 0xff);
+    };
+    expect(luma(stops.quiet)).toBeLessThan(luma(accent));
+    // Light mode keeps today's blend byte for byte.
+    const light = { ...dark, isLight: true } as unknown as Theme;
+    expect(sessionAccentStops(light, "Fix context rows", true)).toEqual({
+      accent,
+      quiet: blendHex(accent, "#2b3440", 0.55)!,
+    });
+    // A dark theme without a resolvable borderMuted ends on the constant neutral.
+    const bare = { ...dark, getColorHex: () => "" } as unknown as Theme;
+    expect(sessionAccentStops(bare, "Fix context rows", true)).toEqual({ accent, quiet: "#3a3a3a" });
+  });
+
   test("session accent stops stay undefined when off, unnamed, or unresolvable", () => {
     const inputs = { accentHex: "#3b82f6", colorHexes: [], surfaceLuminance: undefined };
     const accentTheme = { ...theme, sessionAccentInputs: inputs } as unknown as Theme;
