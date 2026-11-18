@@ -592,6 +592,57 @@ close, and `reload`/`agent_end` re-evaluate it. The 66 ms cadence is unchanged f
 the host's own loader redraws at 33 ms, so the board's sweep advances ~2 cells per frame where the
 host's advances ~1.
 
+## Operator-facing contract notes
+
+Facts an operator or support reader relied on before the README was split; they have no better home.
+
+- Limits: thread title 120 characters, message 20000 characters, form 20000 characters.
+- Subagents never open threads; the board is top-level TUI only and the director relays worker questions.
+- A planning decision executes in the current session. A fresh session (native plan-mode `execute`/`save`)
+  is not reachable from an extension.
+- Only the latest active director form in a thread is rendered; older and answered forms are never
+  painted again, so posting a new form is how a stale one is replaced. Switching threads hides the
+  previous form and paints the newly selected thread's active form.
+- Form grammar is the `ask` tool's: named radio and checkbox groups, `<select>`, text inputs and
+  `<textarea>`; `checked`/`selected`/`value` preselect; no buttons, scripts or styles. Radio and checkbox
+  groups get an automatic free-text "Other" row. The first named `<form>…</form>` inside a message's text
+  is extracted and the surrounding prose stays readable; in the Conversation pane the form block and any
+  bare field fragments are removed while the plain prose remains. A form-only `open`/`post` may carry
+  empty text.
+- Typing and submitting in Input while a form is active sends a normal reply plus a note asking the
+  director to revise the form if the input changes a question; the form itself stays open.
+- Tall forms paginate and clip inside the Input pane; keep forms short.
+- Large-paste chips are live-only across thread switches (the draft keeps the expanded text). Images,
+  predictions and prompt execution are out of scope.
+- IRC steering is director-routed: no reply event, no form, no review action, and no persisted drafts.
+  The note shows as an `Operator` row in the card, reaches only the director, and is relayed with
+  `vibe_send`; the worker never receives the operator's message directly.
+- `ctrl-r` only requests a review; closing stays the director's decision and has no timeout.
+- `propose` without `text` posts the existing `local://<slug>-plan.md` as it stands. Its review form offers
+  Execute, Compact then execute, Refine (needs feedback) and Save and stop, plus the role picker
+  (the director's role cycle first, then every other configured chat role, `default` preselected, hidden
+  when only one role resolves); `save` closes the thread.
+- Plan-mode read-only behaviour and the pre-propose gate are prompt-enforced, not host-enforced, and
+  scoped to the worker drafting the plan: vibe mode and plan mode are mutually exclusive, so the
+  contract lives in the injected prompt while other work continues. The gate is prompt-level because
+  omp's per-tool veto (`pi.on("tool_call", …)` returning `block`) cannot tell a plan implementation
+  from unrelated work inside a `vibe_spawn` brief; the hard refusals stay ViBoard's own.
+- While a plan review is open the bottom hints read `ctrl-f plan review` and hide
+  `ctrl-r review & close`; a decision already ends that round.
+- Status-line indicators the board can source — token totals, cache reads/writes, active time — are
+  appended to the Stream strip (only under a `custom` preset); unsupported ones are skipped, and the
+  Input strip carries only the context reading.
+- `promptNudgeGap` counts quiet turns: 0 reminds on every turn, 2 on turns 1, 4, 7…
+- Settings application timing: layout and most knobs load on the next board open;
+  `promptNudgeGap`, `sessionRenameSeconds`, `ircMirrorIdleSeconds` and the four deadline knobs apply from
+  the next turn.
+- Legacy stored settings: `successiveReplyDeadlineMinutes` is read as minutes and multiplied by 60;
+  the older `responseDeadlineMinutes` still sets the successive deadline; a stored `draftSaveDelayMs` is
+  read as milliseconds. In each case the seconds key wins when both are present.
+- `style.yaml` is read when a session loads, so edits land on a new session or an omp restart.
+  Malformed values fall back to `DEFAULT_STYLE_SETTINGS`, out-of-range values are clamped
+  (`brand.capBoost` 0..1, `glow.cells` 0..12), and unknown keys are ignored.
+
 ## Runtime/Tooling Preferences
 
 - Bun is required for tooling: `bun test`, `bun:test` imports, `Bun.file()` in tests, `types: ["bun"]`

@@ -1,96 +1,25 @@
 # ViBoard
 
-Threaded, non-blocking conversations with the vibe-mode director. Each thread is one discussion topic; multiple threads refine in parallel while the director keeps working. A director message may carry an HTML form, answered inline in the board when the operator has time.
+Threaded, non-blocking conversations with the vibe-mode director: it asks in threads, you answer when you get a moment, and the work keeps moving.
 
-## Install
+A plain vibe-mode session is one stream — a question stops everything until you answer it. ViBoard gives that agent a four-pane board instead: each topic is a thread with its own history, questions can arrive as small forms, and nothing waits on you. Your answers reach the director as ordinary messages when it is next free.
 
-From this repository:
+**Status:** private omp extension, AGPL-3.0. TypeScript source, no build step.
 
-```sh
-bun install
-omp plugin link "$(pwd)"
+## At a glance
+
+```text
+╭─ ViBoard · 4 open · sort created ──┬─ ~/src/app › ⑂ main › Auth refresh ─╮
+│ ▸ [t1] $0.42 ASK Auth refresh      │ Conversation: the selected thread,  │
+│   [t2] 04:59 $0.42 PLAN Auth ...   │ rendered as markdown                │
+│   [t3] $0.11 IRC pane-spacer ...   │                                     │
+│   [t4] $2.00 OVERSIGHT General     ├─────────────────────────────────────┤
+│ Stream: live answer, thinking,     │ Input: your reply, or the selected  │
+│ tool calls, turn summary           │ thread's active form                │
+╰────────────────────────────────────┴─ ctrl-u request update · ctrl-r … ─╯
 ```
 
-Restart omp so it loads the plugin. For development without linking:
-
-```sh
-omp --extension ./src/extension.ts
-```
-
-Remove it with `omp plugin uninstall omp-viboard`.
-
-## Use
-
-Enter vibe mode (`/vibe`, or `/vibe <prompt>`). The director calls the `viboard` tool:
-
-- `open` starts a thread with a title, text, and optional HTML form. It returns immediately.
-- `post` adds a follow-up to the same thread.
-- `list` and `read` reorient after compaction.
-- `close` ends a resolved thread.
-- `plan` starts a planning thread with its own plan file (`local://<slug>-plan.md`).
-- `propose` takes the full plan markdown in `text`, has ViBoard write `local://<slug>-plan.md`, and posts it with the operator's decision form; without `text` it posts the file as it stands.
-
-Status and questions belong in the thread that owns the topic, one thread per topic, and settled threads get closed. That discipline is taught to the director by the agent skill the plugin ships (`viboard`, in `skills/viboard/SKILL.md`), discovered like the package's other skills: it ships from `skills/` with no manifest key (`files` carries it), `test/skill.test.ts` proves the host's resolver finds it, and the file itself is plain grammatical English whose frontmatter carries only `name` and `description`. In vibe mode the extension also rewrites the host's own vibe-directive toolset sentence, in the per-request copy only, to one fixed list of the vibe tools (the host's stored message is untouched), and keeps a one-line `Vibe toolset note:` fallback with the same fixed list for a host whose message it cannot identify, plus a reminder to delegate reading and implementation to vibe workers. Both use the one `VIBE_TOOLSET_TOOLS` constant and never a live enumeration, because the host's vibe context message sits early in the array and any per-request variation would invalidate the provider prompt cache for the whole conversation; the trade-off is that a host which changes its vibe toolset needs that constant updated.
-
-`/viboard [topic]` enters vibe mode when needed and opens the fullscreen board. With a topic it starts a new thread titled `[topic]`, records that turn as the thread's first operator message, and opens the board on it with the cursor in the input pane; without a topic it reopens the board where you left off, and while no thread is open it creates one titled `General` directly instead of prompting (its card reads `OVERSIGHT General`). `/viboard plan <topic>` opens the board on a new planning thread instead. Press `ctrl-n` in the board to open a new thread from a prompt, or `ctrl-p` for a new plan thread. The Threads pane lists open threads grouped by kind — oversight, plan, then ask, then IRC mirrors — with the sort mode always named in the frame (`sort created` / `sort activity`). Under `created` each group runs oldest first; `activity` runs the most recently active first, and `ctrl-s` on a Threads-focused board flips the mode for the session (the `threadSort` setting sets the default). `*` marks the thread whose last message is the director's. Cards color-code their type instead: `ASK` in the host's custom-message purple, `PLAN` accent, `IRC` green, and `OVERSIGHT` amber, always over a `text`-colored subject. A card is four content rows plus one blank row: the title line, two summary rows, and a status row — a live activity line on the Oversight and IRC cards (else `idle`), the plan stage (`drafting plan`, `waiting for you`, `approved`), or who an ask card waits on (`waiting for you` while a form is open or the director spoke last, `waiting for agent` otherwise). The status row is clipped to the card width and never wraps; activity words shimmer through the host's own shimmer mode and palette, while static words stay muted. A card with an armed reply deadline shows the remaining time as plain `mm:ss` immediately after its `[t#]` id (`04:59`, rounded up to whole seconds and capped at 99:59, muted like the id), and a thread with no armed deadline shows nothing there. The card also carries what its workers cost, after that countdown and before the type token, in a bright money green lifted from the theme's success color: `[t1] 04:59 $0.42 ASK Auth refresh`, `[t2] 04:59 $0.42 PLAN Auth refresh`, `[t5] $0.11 IRC pane-spacer task Audit the auth flow` (an IRC mirror never shows a countdown). An ask or plan card sums the runs whose brief opened with `[ViBoard thread <id>]` (or, for plan research, `[ViBoard plan <id> <slug>]`); an IRC card shows its own worker whatever thread that work served; and the Oversight card carries everything the session spent — its own turns plus every run it saw start, marked or not. A brief with no marker still costs money, so it is counted in Oversight only and never moves a thread card. Settled spend is written to the session as one event per run, so a resumed board shows the same sums; a run still working shows its live figure, which no event records twice. The Stream strip's own cost segment keeps showing the session's own spend, so it reads lower than Oversight whenever workers are running — that gap is intended. Board panes:
-
-| Pane | Shows |
-| --- | --- |
-| Threads (top left) | open threads, one card each; the selected card is marked `▸` |
-| Stream (bottom left) | the agent's live answer, thinking, and turn summary; it keeps streaming while a form is open |
-| Conversation (top right) | the selected thread as markdown, labelled `Director` / `Operator`; an IRC mirror's worker rows carry its name, and no title row means its body starts on the pane's first row |
-| Input (bottom right) | your reply, using omp's composer editor (first line starts with the large `❯` pip, drafts saved in the session), or the selected thread's active form in its place |
-
-Conversation speaker names are color-coded: `Director` fades letter by letter through a fixed gold palette (`#ffd75e` → `#c9962b`), `Operator` through a fixed blue one (`#8fd3ff` → `#2f6fd0`), while every other label (an IRC worker or subagent name) gets a stable, quiet color derived from the name; a theme that cannot resolve its own `accent`/`border` (or `customMessageLabel`/`accent`) hexes falls back to a single theme color per role. The timestamp stays muted, and the label text itself is never changed. When omp compacts the session, every open thread gains one `Compaction` row in its conversation — `📦 context compacted: 182.4k → 40k tokens`, or `📦 context compacted: 182.4k tokens before` when the host reports no post-compaction estimate — so the operator sees where the context shrank; a closed thread and an IRC mirror get none. The row is a marker, not a reply: a thread's status line and its reply reminders read the newest real message, so a compaction notice never makes a thread look unanswered or restarts its reminder.
-
-A fullscreen frame surrounds the board. The top border carries no key hints and splits at the column divider: its left segment shows the `ViBoard` heading, the open-thread count, the IRC mirror count while mirrors exist, the current thread order (`sort created` / `sort activity`), and the running subagent count (the theme's agents icon and the number) while any subagent runs, joined by the configured status-line separator glyph, with one cell of air between that run and the rule fill (a left segment that exactly fills its column meets the junction flush); its right segment starts one rule cell right of the `┬` junction and carries the working directory, the git branch with dirty markers, then the session name (`📁 ~/src/omp-viboard › ⑂ main *2 ?1 › Auth refresh`), joined by the configured status separator; a short right segment drops git first, then path, then the name, each as a whole part, and a run ending in text keeps the space and rule cell against the right corner as `… path ─╮`; clicking `sort <mode>` flips the order exactly like `ctrl-s`; a narrow frame drops whole runs from the left segment's tail in render order — subagent badge, then `sort`, then the IRC count, then the open count — before it squeezes the heading, and a dropped or clipped `sort` has no click target; layout and drawing share one width budget, so `sort` is clickable exactly where it is drawn; when the frame is too narrow for a right segment, the left group fills the single run; `ViBoard` is painted as a magenta-to-muted gradient with its capitals brightest, and when omp's `statusLine.sessionAccent` is on (the default) the session name's own contrast-clamped accent colors the frame: rule runs and corners ramp from that accent at the top left to a quiet stop at the bottom right — a neutral dark gray on a dark theme, the accent's blend toward the rule color on a light one — the brand gradient ends on the same quiet stop — junction tees take the bright accent, and the T-junctions glow from it back into the rule, horizontally and down the border verticals; with the setting off, no session name yet, or a theme that cannot resolve the accent, every one of those stays on the theme's own border colors. A one-row status strip above Stream leads with the active-form marker (`● ask form` / `● plan review`), then the model — carrying the advisor icon (`theme.icon.advisor`) when the session has advisors configured — with the host's compact effort glyph in front by default (`◒ model`), or with its thinking-level word after a dim ` · ` (`model · high`, `model · off`, `⟳ auto` while auto is unresolved) when the host's `statusLine.compactThinkingLevel` is off, unless the host segment option `model.showThinkingLevel` hides the level either way; cost is never drawn. The strip above Input starts flush against the frame with the live rate while a turn streams — a rule-inset `─┤ 12.3 tok/s ├─` segment drawn with the frame's rule and tees between the two strips' border style and a `dim` sentence, dropped whole when it would starve the reading — followed by the host's Context-Reactive Line in the style selected by `statusLine.contextLine`. The reading is a gauge of up to 40 cells with the used run in `borderAccent` (an accent-colored eight-band ramp when the session accent is on, its embedded percent label on the bright stop), the remainder in `border`, preset `context.speculation` / `context.compaction` ticks at the host's own boundary cells, and, in `embedded` mode, the rounded percent and window label inside the gauge (`────24%──╎──────┃──1M─`); `percentage` keeps the bar without labels or ticks, `annotated` adds ticks, and `off` removes it. The reading owns the row after the rate segment: the gauge from 15 cells up, otherwise the plain `23.7%/1M`, then `23.7%`, then nothing, and a rate that would shrink that to nothing disappears whole instead. Whatever the reading leaves is filled with the horizontal rule, so there is never a blank cell between it and the fill or the right frame. The 85-, 94-, 120- and 160-column boards give the gauge its 40-cell cap. Both strips use the theme's status-line colors and separator style, and every glyph follows the user's `symbolPreset` live: the frame draws `╭ ╮ ╰ ╯` corners with `├ ┤ ┬ ┴ ┼` junctions on unicode and nerd, all `+` with `-`/`|` rules on ascii, and the model's advisor and effort symbols come from the same preset (`◒ model 👁` by default, `model 👁 · ◒ high` with compact off; ascii `[high] model (adv)` or `model (adv) · [high]`), while the `context_total` strip extra's icon is `🪣` on unicode, the operator-chosen `󰨾` on nerd, and `ctx:` on ascii. Changing the preset repaints the open board without reopening it. The bottom border's left segment under Stream carries no hints or activity of its own: an error notice or `sending…` renders there alone (and the right side stays empty), and otherwise it is an unbroken rule run — a thread's activity lives on its card's status row, never here. The single right-aligned indicator under Input carries the focus hints and the actions — `ctrl-u request update` when the selected thread is a board thread and the request seam exists, then `ctrl-r review & close` when a non-oversight thread is selected and no plan review is open, then `ctrl-p plan`, then `ctrl-n new` — packed as whole parts and dropped from the tail on a narrow frame, with a space and rule cell reserved against the right corner (`… reply ─╯`); the review hint is clickable on that bottom row, and the rule runs unbroken under a pane's scrollbar column. The left column splits Threads/Stream and the right column splits Conversation/Input; the starting percentages come from settings and the internal dividers are mouse-draggable. Every pane keeps its last row blank, so one empty row separates its content from its bottom edge (its strip row above for the upper panes, the frame's bottom border for the lower ones). `open` and `post` results report the conversation's character width and visible rows; keep tables and code inside that width, and prefer lists when a table would be wider.
-
-| Key | Action |
-| --- | --- |
-| Tab / Shift+Tab | Move focus between threads, conversation, input, and active form; with text in Input, Tab reaches the composer's completion |
-| Ctrl-F | Focus the selected thread's active form (plan review or ask form), or the newest open thread with one |
-| Ctrl-R | Ask the director to review the selected thread and close it if settled; the bottom border's `ctrl-r review & close` is clickable and hidden while a plan review is open or the selected thread is the permanent oversight thread |
-| Ctrl-N | Open a new thread from a prompt |
-| Ctrl-P | Open a new plan thread from a prompt; inside the board it replaces the host's model-cycle binding |
-| Ctrl-U | Ask the director for a short status update on the selected thread: a visible `Operator` row (`Requested a status update for this thread.`) lands in the thread exactly like a review request, then one `ViBoard update request:` aside names it to the director; the stage is untouched and the thread's deadline clocks restart as if that reminder had fired |
-| Up/Down (also `k`/`j`) | Select a card, or scroll the conversation; move between form fields |
-| PgUp/PgDn | Page the focused pane: the thread list under Threads focus, the conversation from any other focus except the input |
-| Home/End | Jump to the start or end of the focused pane's view: the thread list under Threads focus, the conversation otherwise |
-| Enter | Focus the input; in the input, send the reply (Shift+Enter adds a newline); in the form, choose or advance, and submit from Submit |
-| Esc | Leave the form for the input, leave the input (the bottom border's `esc exit`), then close the board |
-
-The board stays mounted while replies and the director stream update in place; only Esc closes it. Selecting a thread snaps its conversation to the newest message and no scroll position is remembered per thread; a streaming turn leaves a viewport you scrolled up exactly where it was. Typing any character while a list pane has focus moves straight into the input. Wheel and click work in the board when the terminal reports mouse events; the wheel over the thread list steps the selected card, which scrolls the list once the selection passes the fold.
-
-Replies are delivered as user messages (`aside`: at the next step boundary while the director works, or a new turn when idle). A reply or form answer also arms a one-shot reminder on the director's next turn: post a brief acknowledgment in that thread if it seems appropriate, otherwise keep working.
-
-Input uses omp's composer editing: undo/redo, kill ring, multiline editing, large-paste chips, history, spelling, Vim mode, `@file`/path completion, magic-keyword completion, and magic-keyword highlighting. There is no editor border and no title row: the composer's first line starts with the accent `❯` prompt pip, then the text; the context reading lives in the strip above. Slash commands, `/skill:` mentions, `^` model mentions, and queue shorthand are intentionally absent. Word deletes come from the host editor and the board never intercepts them: `ctrl-backspace`, `ctrl-w`, and `alt-backspace` delete words, while a raw backspace byte stays a single-character delete by host design. Composer settings are read once when the board opens; changes apply on the next open.
-
-The Stream pane has no title row: its body is the live answer and ends with the turn summary (`12.4s · 19K tok · $0.02 this turn`); the summary clears when the next turn starts, but the earlier turns stay in the pane as a scrolling tail — replying in a thread starts a turn and never blanks what the agent just said. Only a session switch or reload empties it. It is the live view only: the Oversight thread records the director's prose, so that conversation survives a reload. The live rate rides the Input strip ahead of the context reading, shown only while a turn streams. An active ask or plan review form fills the Input pane in place of the composer, while the Stream pane keeps the live answer; the strip names the form (`● ask form`, or `● plan review` for a plan review). Each host tool call adds one dim condensed row (`▸ read src/state.ts`) and its result appends one tail (` · 3 lines`, or ` · ✗ exit 1` on error) without adding a row, truncated to the pane width; ViBoard's own tool calls are left out.
-
-No board key is a tmux `C-b` or byobu `C-a` prefix chord, so Tab, arrows, PgUp/PgDn and Esc reach ViBoard directly. Wheel support needs `set -g mouse on`; the keyboard covers every pane without it.
-
-The host's vibe directive names only `read` and the vibe tools, so ViBoard's every-turn reminder pushes investigation, audits, and implementation onto `vibe_spawn` workers and keeps the director's reads for verifying a claim; plan threads say the same for exploration.
-
-Two reply deadlines keep threads from stalling. After an operator message, the agent gets `initialReplyDeadlineSeconds` (30s by default) to answer; if it is still working on that thread, `successiveReplyDeadlineSeconds` (300s) spaces out reminders. Opening a thread is not an operator message: a thread ViBoard creates or the agent opens (`viboard` `open`, `/viboard`, `ctrl-n`, the `General` fallback) arms no deadline until you post in it for the first time. A director message only reminds while its turn still runs — the thread is settled once the turn ends. The reminder names every overdue thread — `t1 "Storage choice" (waiting 30s), t3 "Scope" (waiting 5m)` — in one `Vibe deadline:` aside and says to post an update or close if settled; it repeats until the agent updates the thread, and never names a thread waiting on the operator. Each deadline has its own delivery mode: `nudge` injects the reminder into the running turn, `turn` attaches it to the next turn's prompt only when the thread is already overdue (by default the initial deadline nudges and the successive one waits for the turn boundary; both are configurable). A deadline of 0 turns that reminder off. `hardUpdateDeadlineSeconds` is the ceiling on silence: when a thread has had no reminder for that long, one nudge fires regardless of its mode, so a `turn`-mode deadline still speaks when the director never starts another turn. Every reminder that reaches the director for a thread — a nudge, a `turn` block at a boundary, or a `ctrl-u` request — restarts both clocks, so the hard backstop only fires when nothing else could and never doubles a normal reminder; one aside names every thread due at that moment. Neither mode fires for IRC mirrors or for a thread with an open form, and the cadence stays separate from `promptNudgeGap`.
-
-While the board is closed, the heading above the editor still reports the board in one line: `ViBoard · 2 threads · 1 plan · 1 waiting · /viboard to open`, with `ViBoard` in the brand gradient. The three counts are open threads, open plan threads, and threads waiting on the operator (an open form the director is blocked on), always shown even at zero; the hint reopens the board. It lists no thread titles and no form markers.
-
-## Thread cards
-
-Each open thread is one card: four content rows plus a blank row. The first line is
-`<marker>[id] <countdown> <spend> <TYPE> <session> <flavor> <subject> <stamp>` — single spaces and no dot
-separators; the next two rows carry the newest message as `<author>: <text>`, and the fourth row is the status
-word or the shimmering activity line. The summary and activity rows use the template's one-space indent.
-
-Segments take their colors from the live theme, never a local glyph or color table: the marker (accent when
-selected, muted otherwise), the `[t#]` id, the plain `mm:ss` countdown, and the right-aligned timestamp
-are muted; the spend uses the theme's `success` green lifted 35% toward white, so it reads distinct from the
-IRC type token; the subject is the theme's `text`; and the TYPE token is `ASK` = custom-message label,
-`PLAN` = accent, `IRC` = success, `OVERSIGHT` = warning. An IRC card puts its session name (the run id) in
-`statusLineModel` and the agent definition label in `dim`, with no brackets, both omitted when absent; a plan's
-stage lives only on its status row, never in the type token.
-
-At 120 columns, one full example per kind:
+A thread card at 120 columns:
 
 ```text
 ▸ [t1] $0.42 ASK Auth refresh                                                                                      12:30
@@ -99,110 +28,126 @@ At 120 columns, one full example per kind:
   [t4] $2.00 OVERSIGHT General                                                                                     12:30
 ```
 
-The countdown appears only while the thread has an armed deadline (plain digits, no brackets), the spend only once
-the thread's workers spent something, and an IRC mirror never shows a countdown. Only the subject shortens: it
-takes the cells left after every whole segment and the stamp, and ellipsizes to one visible character before it
-disappears. At 85 and 120 columns every whole segment stays and the line fills exactly the card width; when even
-the fixed prefix and stamp cannot fit, whole segments drop in order — the countdown, the spend, the flavor, the
-session name, the type token, and finally the id. The timestamp always survives and no bracket or glyph is ever
-cut in half.
+The countdown only appears while the thread owes you a reply, and the spend only once its workers have cost something.
 
-## Forms
+## Install
 
-A director message may carry one `<form>`, using the same grammar as the `ask` tool: named radio/checkbox groups, `<select>`, text inputs, and `<textarea>`; `checked`/`selected`/`value` preselect; no buttons, scripts, or styles. Radio and checkbox groups get a free-text "Other" row automatically. A form may also arrive inside the message text; the first named `<form>…</form>` is extracted and the surrounding text stays readable. A form-carrying message never shows markup in the Conversation pane: the form block and any bare field fragments in its text are removed, while its plain prose remains.
+```sh
+bun install
+omp plugin link "$(pwd)"
+```
 
-The selected thread's latest active director form opens automatically in the Input pane, replacing the composer; the Stream pane keeps running behind it. Switching threads hides the previous thread's form and paints the newly selected thread's active form. Answered forms are never painted again. A form is active until an operator message with form answers follows it. Tab reaches the form from the panes, or press Ctrl-F; click an option row to pick it, the Other row to type there, or Submit to send; fill it with the usual form keys (Space toggles or opens a dropdown, arrows move between fields), and confirm on its Submit row. The submitted data is delivered as `User answers:` JSON and shown as key/value rows in the conversation; the board stays mounted. Esc leaves the form and returns to Input.
+Restart omp. For a one-off development run without linking: `omp --extension ./src/extension.ts`. Remove it with `omp plugin uninstall omp-viboard`.
 
-Typing and submitting in Input while a form is active sends a normal reply with a note asking the director to revise the form when the input changes a question; the form stays open until answered or replaced. A form-only `open` or `post` may carry empty text when the form itself is the question.
+## First run
 
-## Oversight thread
+1. Start omp in your project and enter vibe mode: `/vibe` (or `/vibe <prompt>`).
+2. Open the board: `/viboard`. On a fresh session this creates the `Oversight` thread, named `General`, and leaves you in the Input pane.
+3. The director opens threads as it has questions. Type in Input and press Enter to reply; the answer is delivered when the director next reaches a step boundary.
+4. `Esc` closes the board. `/viboard` reopens it where you left off, and a one-line heading above the editor shows `ViBoard · 2 threads · 1 plan · 1 waiting`.
 
-Running `/viboard` with no topic on an empty board creates the `Oversight` thread, titled `General` by default: a permanent thread for cross-cutting status and questions that do not belong to one topic. It is pinned above every other card in Threads, its card carries the warning-colored `OVERSIGHT` type token over a `text`-colored subject (muted time and the usual selection marker), and its card alone carries that `OVERSIGHT` token before the title. Otherwise it is an ordinary ask thread — forms, replies, the waiting count, and reply deadlines behave the same. Its card's spend is the session total: every turn the session itself ran plus every worker run it saw start, attributed to a thread or not, so unmarked work still shows somewhere. Its status row carries the director's live activity line while the session works (`Working…` when the streamed tool intent names nothing) and `idle` otherwise — the only place the director's own line appears. A resumed session created under the previous `Oversight` default has its pinned thread retitled `General`, so its card reads `OVERSIGHT General` there too. The thread records the director's prose: at the end of each main-session turn, every assistant message's text is appended there as a Director row, in message order, so the director's side of the conversation survives a reload. Thinking blocks and tool calls never land in it — they stay in the Stream pane, which remains the live view — and a turn with no prose appends nothing. Text already posted to a thread by a tool call in the same turn is not repeated on Oversight, so an explicit `post` stays the thread's only copy.
+`/viboard <topic>` opens a thread on that topic immediately; `/viboard plan <topic>` opens a planning thread.
 
-It is never removed: a `close` call is refused with `ViBoard: the Oversight thread is permanent; post to it instead.` (details `error: "permanent"`), and a close event in a resumed transcript is ignored, so the thread comes back open. `viboard` `list` tags it `[oversight]`, and `read` names the kind in its header. There is only one: creating another titled `Oversight` returns `ViBoard: the Oversight thread already exists (tN).` and appends nothing. Sessions from before the flag get theirs after replay: the newest still-open thread titled exactly `Oversight` is promoted (a long-closed one stays closed), so an old board upgrades in place. Once it exists, running `/viboard` with no topic reopens the board where the operator left off instead of creating another.
+## Core ideas
 
-## IRC looking-glass threads
+- **Threads.** One topic per thread. Several refine in parallel while the director works; settled ones get closed.
+- **Kinds.** `ASK` an ordinary question, `PLAN` a planning thread, `IRC` a read-only looking glass into a running subagent, `OVERSIGHT` the one permanent cross-cutting thread.
+- **Forms.** A message can carry a form — radios, checkboxes, selects, text fields. The selected thread's latest form takes over the Input pane; fill it when convenient and Submit.
+- **Replies arrive as asides.** Your reply is handed to the director at the next step boundary while it works, or as a new turn when it is idle. A form answer also asks it to acknowledge briefly.
+- **Stream is live, Conversation is the record.** Stream shows the current answer, thinking and tool calls; Conversation keeps the thread's messages and survives a reload.
 
-Each subagent that starts while ViBoard is loaded opens one runtime-only IRC thread: a read-only mirror of the director↔worker conversation, one card per run tagged with the green `IRC` type token. The mirror survives every turn of that run — a worker's settle frame is a turn boundary, not its end — and is removed when the worker is released or killed, or once it has sat parked for `ircMirrorIdleSeconds` after its last yield. Nothing here is written to the session — the transcript stays board threads only, and a resumed session starts with no mirrors, because worker sessions do not survive a resume. While a mirror is selected the Stream pane shows that worker's own stream (and its live `tok/s` in the Input strip), not the director's; the model segment — its model name and thinking-level glyph or word — and context reading come from the mirror's own facts when the extension supplies them, while the path, git branch and session name stay the session's own facts. A mirror whose worker handle is gone shows no model, level or context rather than the director's. A mirror with no feed left shows the empty `no output yet` state.
+## Everyday tasks
 
-The mirror follows the subagent's session: its messages appear with a label (`Director` for the director's brief, the worker's session name — the run id, for example `card-activity-rows` — for its answers, never the agent definition label), and the conversation pane carries only those real messages plus each successful `yield` — the worker's delivered answer, shown as its own reply row, a string as delivered and a structured payload as a fenced `json` code block — a worker's other tool calls stream into the run's own Stream pane as one dim `▸ read src/auth.ts` row with the same ` · 3 lines` / ` · ✗ exit 1` result tail the director's rows get. Each card reads `[t#] IRC <session name> <agent label> <subject>`, with `<t#>` allocated from the same board sequence as ordinary threads: `<session name>` is the run id itself (what `vibe_spawn`'s `name` argument became, so `pane-spacer`), painted `statusLineModel`, and `<agent label>` is the agent definition the run spawned as (`task`, `sonic`), drawn as the `dim` flavor and omitted when it is absent or the same as the session name; the subject starts as `starting…`, the first briefing line becomes an interim subject, and one model side turn names the thread within a 120-character cap. The card shows at most 32 visible characters of that subject with an ellipsis. A failed or absent side turn keeps the briefing line. History is capped at 200 rows / 40k characters, oldest first out. A mirror whose worker yielded stays for `ircMirrorIdleSeconds` (300s by default) after that idle turn and is then dropped with its card — its status row carries that run's own activity line (the registry's last intent, `Working…` when it has none) or `idle` once the run stops, whatever card is selected; a later turn of the same run opens a fresh card that starts at `starting…`. A running turn never expires — the clock starts at the yield. The sweep is one contained host timer sampled at a fifth of the idle window (floored at 1s, capped at 60s), so a quiet board still expires stale cards without a repaint to drive it.
+| I want to… | Do this |
+| --- | --- |
+| Open a thread | `ctrl-n` in the board, or `/viboard <topic>` outside it |
+| Answer a form | Select the thread; the form is in Input. Click an option, or `Tab`/arrows and `Space`, then Submit |
+| Ask for status | `ctrl-u` on the selected thread |
+| Ask for a review | `ctrl-r`; the director reviews the thread and closes it if settled |
+| Start planning | `ctrl-p`, or `/viboard plan <topic>` |
+| Approve or refine a plan | Answer the `Plan review` form: execute, compact then execute, refine with feedback, or save and stop |
+| Steer a worker | Select its `IRC` card, type, Enter; your note goes via the director |
+| Read the status strip | Top border: open threads, sort order, path/git, session name. Above Input: context usage and live tok/s |
+| Close a thread | `ctrl-r` and let the director decide, or ask it in the thread |
 
-IRC threads are a looking glass, but the operator can steer from the board: no reply event, no form, no review action, and no persisted drafts. The director's `viboard` `list`/`read` never name them, and the frame's waiting count ignores them (the Threads-pane count keeps board threads and adds a separate `1 irc` part). Selecting one leaves its `[t#] IRC <session name> <agent label> <subject>` title on the card (its card carries no countdown and the top border carries path, git, and the session name), points the status strips' model and context segments at that worker's own session (its model, thinking level, context usage and window; name, git, and spend stay the session's own), and turns the Input placeholder into `Steer this worker (via the director)`; tab reaches it like any input, the footer hint reads `enter or type to steer`, and the bottom border hides `ctrl-r review & close`. Typing and Enter send the note to the director only: the card adds an `Operator` row so the operator sees what was sent, the director gets one `ViBoard IRC steer:` aside naming the board thread and worker session and relays the note to that worker with `vibe_send`, and the worker never sees the operator's message directly. A dead mirror refuses the steer with a notice and keeps the text in the editor.
+## Keys
 
-## Planning threads
+| Key | Action |
+| --- | --- |
+| `Tab` / `Shift+Tab` | Move focus between Threads, Conversation, Input and an active form |
+| `Ctrl-F` | Focus the selected thread's active form |
+| `Ctrl-R` | Ask the director to review the thread and close it if settled |
+| `Ctrl-U` | Ask for a short status update on the thread |
+| `Ctrl-N` | New thread |
+| `Ctrl-P` | New planning thread |
+| `Ctrl-S` | Toggle thread order (`created` / `activity`) from the Threads pane |
+| `Up` / `Down` (`k` / `j`) | Select a thread, scroll the conversation, or move between form fields |
+| `PgUp` / `PgDn` | Page the focused pane |
+| `Home` / `End` | Jump to the start or end of the focused pane |
+| `Enter` | Focus Input; in Input, send (`Shift+Enter` for a newline); in a form, choose or advance |
+| `Esc` | Leave a form, then Input, then close the board |
 
-A planning thread runs the same contract as omp's plan mode without leaving vibe mode: the worker drafting the plan is read-only while the rest of the work continues, preference questions arrive as board forms, and once scope and your preferences are known a `good` vibe worker drafts the detailed plan (exact files and symbols, ordered steps, Verification, Assumptions, no repo edits) while the director keeps working. Until the plan is proposed, every director turn carries a `ViBoard plan gate:` block naming each plan thread still in `drafting` and saying plainly that the plan is not proposed — nothing implements it and nothing schedules its implementation, the plan is drafted and `propose`d, and the operator decides from the review form. `viboard` results name the thread's stage (`drafting`, `review`, `approved`), so a stale assumption is visible, and the gate block disappears once every plan thread is proposed, approved, or closed. Nothing is implemented while a plan waits in review, the plan thread cannot be closed until the operator decides, and the director must not steer the plan worker off the plan; the director-side protocol — the worker brief, what `propose` carries, the refine loop — is part of the shipped `viboard` skill, and the brief opens with the thread's `[ViBoard plan <id> <slug>]` marker so the researcher's spend lands on that card. Its card carries the accent `PLAN` type token (the stage lives on its status row, so the title line reads the same while drafting and in review), the subject is `text` and the time muted, and the card alone reads `[t#] mm:ss $0.42 PLAN <title>` (the countdown only while the thread has an armed deadline, `$0.42` only once that thread's workers have spent something); its status row reads the stage as `drafting plan`, `waiting for you` while review is open, or `approved`, and the conversation body shows only the current round — from the refinement whose revised plan has just landed — so a refinement stays reviewable while the revision is drafted and a refined plan replaces the old body instead of stacking under it. The director's own prompt internals (worker markers, the read-only research contract) stay out of the operator's way; they are part of the shipped skill.
-
-When the director calls `propose`, the plan file is posted on the board and painted as a `Plan review` form in the Input pane with four decisions: **Execute the plan now**, **Compact context, then execute**, **Refine the plan** (needs feedback), and **Save the plan and stop**. The form also offers every configured chat role from `/models` — the director's role cycle first, then every other configured chat role — with `default` preselected; the chosen role switches the session model when the plan is executed or compacted. A lone role hides the picker. `save` closes the thread.
-
-While a plan review is open the bottom border hides `ctrl-r review & close` (a decision already ends the round), and the footer hint reads `ctrl-f plan review`. When the board is closed at that moment, `propose` also raises a notice naming the waiting thread. The Input pane returns to the composer once the form is answered; the Stream pane never stops showing the live answer.
-
-## Limits
-
-- Top-level TUI only. Subagents cannot open threads; the director relays their questions.
-- The `Oversight` thread is permanent and single: `close` is refused, a close event is ignored on resume, a second create returns an error, and an old board upgrades by promoting its newest still-open `Oversight` thread after replay.
-- Plan-mode read-only behavior is prompt-enforced, not host-enforced, and scoped to the worker drafting the plan: vibe mode and plan mode are mutually exclusive, so the planning contract lives in the injected prompt while other work continues. The pre-propose gate is prompt-level too — a per-turn `ViBoard plan gate:` block plus the stage line in `viboard` results — because omp's own per-tool veto (`pi.on("tool_call", …)` returning `block`) has no way to tell a plan implementation from unrelated work inside a `vibe_spawn` brief, and the contract keeps the rest of the work running; the hard refusals stay ViBoard's own.
-- A plan thread with no decision cannot be closed: the tool refuses it (`error: "undecided"`) and a replayed close event is ignored until the operator decides, so an unapproved plan cannot vanish and the work carry on without one. The refusal names the way out — propose the plan and let the operator pick Save to close it unexecuted, or ask the operator to abandon the plan — and since the decision arrives through the form, retrying the close does nothing.
-- A plan decision executes in the current session. Starting a fresh session (native `execute`/`save` in a new session) is not available to an extension.
-- Title ≤120 characters, message ≤20000 characters, form ≤20000 characters.
-- Only the latest active director form in a thread is rendered; older or answered forms are not painted. Post a new form to make it current.
-- IRC mirrors are runtime-only: never written to the session transcript, so a resume starts with none. One card per worker run takes the next board thread id, so its `[t#]` never collides with an ordinary thread; removed when the worker is released or killed, or once it has sat parked for `ircMirrorIdleSeconds` after its last yield — never at a turn's settle frame; history keeps the newest 200 rows / 40k characters and drops the oldest.
-- IRC mirrors take no forms or review actions, `viboard` `list`/`read` never name them, and they are not counted as waiting. Steering goes through the director: the note shows as `Operator` in the card and reaches only the director, which relays it to the worker with `vibe_send`; the worker never receives the operator's message directly, and steer text is never persisted as a draft.
-- The operator can request a review; closing stays the director's decision. No timeout.
-- Tall forms use their own pagination and are clipped in the Input pane; keep forms short.
-- Large-paste chips are live-only across thread switches: the draft keeps the expanded text. Images, predictions, and prompt execution are out of scope.
-- Threads and reply drafts persist in the session branch through resume and branch switches.
+Typing a letter while the Threads pane has focus moves straight into Input. Replies use omp's own composer, so undo/redo, `@file` completion, paste chips and Vim mode all work.
 
 ## Settings
 
-Thirteen knobs live in the plugin runtime config and are editable in `/settings` → Plugins → omp-viboard. `threadSort` and the two deadline modes are declared enums with their allowed values, so the settings pane renders select lists and the CLI rejects a value outside the set; `mouse` is a boolean switch; the numeric knobs stay free text, and a `step` hint has no effect on the plugin settings path. All of them are listed below:
+All fourteen knobs live in `/settings` → Plugins → omp-viboard, or from the shell with `omp plugin config set omp-viboard <knob> <value>` (read one back with `… get`).
 
 | Knob | Default | Meaning |
 | --- | --- | --- |
-| `draftSaveDelaySeconds` | 0.8 | Reply draft delay — seconds of typing pause before a draft is saved; fractions are fine (0 saves on every keystroke) |
-| `promptNudgeGap` | 0 | ViBoard reminder gap — quiet turns between reminders: 0 reminds every turn, 2 reminds on turns 1, 4, 7… |
-| `sessionRenameSeconds` | 300 | Session rename interval — seconds since the last rename before the next turn boundary renames the session from its recent work (0 lets omp name the session instead; see the note below) |
-| `ircMirrorIdleSeconds` | 300 | IRC mirror idle — seconds a yielded worker's IRC card stays before ViBoard drops it (0 keeps every mirror) |
-| `initialReplyDeadlineSeconds` | 30 | Initial reply deadline — seconds to wait for the agent's first response to a new thread message before reminding it (0 turns it off) |
-| `successiveReplyDeadlineSeconds` | 300 | Successive reply deadline — seconds between later agent replies in the same turn before reminding it again (0 turns it off) |
-| `hardUpdateDeadlineSeconds` | 600 | Hard update deadline — seconds a thread may go without any reminder before a nudge fires even in `turn` mode, whose block only lands when a turn starts (0 turns it off) |
-| `initialReplyDeadlineMode` | `nudge` | Initial reply deadline delivery — `nudge` injects the reminder into the running turn; `turn` attaches it at the next turn boundary |
-| `successiveReplyDeadlineMode` | `turn` | Successive reply deadline delivery — `nudge` injects the reminder into the running turn; `turn` attaches it at the next turn boundary |
-| `mouse` | on | Mouse support — wheel and click in the board; off keeps the terminal's native text selection |
-| `leftColumnPercent` | 40 | Left column width — starting width of the left column as a percentage of the board (20–80) |
-| `threadsPercent` | 70 | Threads pane height — starting share of the left column used by Threads; Stream takes the rest (20–80) |
-| `conversationPercent` | 70 | Conversation pane height — starting share of the right column used by Conversation; Input takes the rest (20–80) |
-| `threadSort` | `created` | Thread order — `created` lists each kind group oldest first; `activity` lists the most recently active first |
+| `draftSaveDelaySeconds` | 0.8 | Seconds of typing pause before a draft is saved (0 saves on every keystroke) |
+| `promptNudgeGap` | 0 | Quiet turns between reminders: 0 reminds every turn, 2 reminds on turns 1, 4, 7… |
+| `sessionRenameSeconds` | 300 | Seconds between session renames from recent work (0 lets omp name it) |
+| `ircMirrorIdleSeconds` | 300 | Seconds a yielded worker's `IRC` card stays before it is dropped (0 keeps all) |
+| `initialReplyDeadlineSeconds` | 30 | Seconds to wait for the agent's first reply to a new message |
+| `successiveReplyDeadlineSeconds` | 300 | Seconds between later reminders while the agent works on a thread |
+| `hardUpdateDeadlineSeconds` | 600 | Ceiling on silence: one reminder after this long, whatever the delivery mode |
+| `initialReplyDeadlineMode` | `nudge` | `nudge` reminds inside the running turn; `turn` waits for the next turn |
+| `successiveReplyDeadlineMode` | `turn` | Same choice for later reminders |
+| `mouse` | on | Wheel and click in the board; off keeps the terminal's own text selection |
+| `leftColumnPercent` | 40 | Starting width of the left column (20–80) |
+| `threadsPercent` | 70 | Starting share of the left column taken by Threads (20–80) |
+| `conversationPercent` | 70 | Starting share of the right column taken by Conversation (20–80) |
+| `threadSort` | `created` | `created` runs each kind group oldest first; `activity` puts the busiest on top |
 
-Drag an internal divider in the open board to resize it for that session; grab the `┼` where all four panes meet and one diagonal drag resizes both splits together, keeping both strips on one rule. The settings above set the starting proportions on the next open.
+Drag any internal divider to resize for the session; grab the `┼` in the middle to move both splits together. The percentages set the starting layout on the next open. Most other settings also apply on the next board open — the nudge, rename, mirror and deadline knobs apply from the next turn.
 
-When `sessionRenameSeconds` (300s by default) has passed since the last rename, the next assistant turn that produced output asks the session's own model for a short title from the newest few messages and renames the session to it, so the name in the status line, the resume picker, and the session file tracks the current work — whatever name is there, an operator rename included, is overwritten while ViBoard is active. A title has to start with a letter or digit: leading card glyphs (the host's Private Use Area icons), emoji, quotes, and markdown markers are stripped, and the host's own status-card shape (`KEY: …`, `COMMIT: …`) is rejected instead of written. The ask carries that bounded recent slice (the newest ten messages, widened to twenty after an echo) and never the current title (a model handed its own old title copies it back); older titles already used are listed only as names to avoid. A title this session already carried is dropped as an echo: nothing is written, the interval is not spent, and the next boundary asks again with newer content — so the name keeps moving with the work instead of settling on one phrase. The check runs at every turn boundary as well as when the agent loop ends, so a session that keeps working through continuations, queued prompts, or long tool loops still refreshes its name; a timer would instead rewrite the same name while nothing happened. A rename lands on the first turn boundary after the interval, a turn with no assistant output never writes a name, and a host without side turns keeps the current name. The interval restarts only from a rename that actually landed — ViBoard reads the name back and compares it with the candidate, because it writes with the host's `user` title source (which also mutes the host's own auto-titler for that session while the plugin is active). A side turn that returns no title, an echoed title, a write the host did not apply, or a throw (one `pi.logger.warn`, not one per turn — a rate-limited deployment is the usual failure) is retried at the next turn boundary instead of spending another interval. A rename repaints the open board, so the top border shows the new name on the next frame; the session name is the border's last right part and appears even in a `custom` preset that names other parts. The single-line widget never shows the name.
-
-To let omp name sessions itself, set `sessionRenameSeconds` to 0 (`omp plugin config set omp-viboard sessionRenameSeconds 0`): ViBoard stops writing names and the host's own title generator is in charge again. Handing back an already-named session is not possible from an extension, and the host cannot do it either: ViBoard's write reaches the session manager with the host's `user` title source, `setSessionName` refuses an `auto` title once the source is `user`, and the host's refresh path requires `titleSource !== "user"`. Only a new session clears the name and its source, so after setting 0 start one with `/new` (or a fresh `omp` in the same directory) and that session is host-named, while the current one keeps the name it already carries. `/rename` still overrides the name by hand, but ViBoard's next interval takes it back while the plugin is running.
-
-From the shell: `omp plugin config set omp-viboard promptNudgeGap 2`, `omp plugin config get omp-viboard mouse`. New values apply on the next board open; `promptNudgeGap`, `sessionRenameSeconds`, `ircMirrorIdleSeconds`, and the four deadline settings apply on the next turn. Every time setting the manifest exposes is in seconds, fractional where sub-second precision matters (`draftSaveDelaySeconds: 0.8`, `hardUpdateDeadlineSeconds: 600`); the board's own draft field stays in milliseconds internally. Stored settings from the earlier eras still time the same way: `successiveReplyDeadlineMinutes` is read as minutes and multiplied by 60, the older `responseDeadlineMinutes` still sets the successive deadline (the seconds key wins when both are present), and a stored `draftSaveDelayMs` is read as that many milliseconds (the seconds key wins when both are present). Migrate with `omp plugin config set omp-viboard successiveReplyDeadlineSeconds 300` and `omp plugin config set omp-viboard draftSaveDelaySeconds 0.8`, then drop the old keys.
-
-The session name is the top border's last right part, after the path and git branch; indicators enabled in omp's status-line settings that the board can source — token totals, cache reads/writes, and active time — are appended to the Stream strip, and the Input strip carries only the context reading. Unsupported indicators are skipped. The status-line separator style (`statusLine.separator`) drives the glyph between strip segments, the top border's parts, and the border key hints; a style whose glyph is blank joins with a single space. omp's `statusLine.sessionAccent` (default on) turns the session name's contrast-clamped accent into the frame's colour source and the context gauge's used-run ramp; like every status-line setting it is read when the board opens, so a toggle applies on the next open.
+**Session renaming.** Once `sessionRenameSeconds` has passed, the next turn that produced output asks the session's own model for a short title and renames the session, so the status line and resume picker follow the actual work. This overwrites any name, including one you set with `/rename`. Set the knob to `0` to stop it — but a session already named by ViBoard stays named until you start a new one (`/new`, or a fresh `omp`), because the host will not take an `auto` title back.
 
 ## Styling
-Two optional `style.yaml` files tune the board's visual constants. The project file wins when both exist:
+
+Two optional files tune the visual constants; the project file wins:
+
 - `<project>/.omp/omp-viboard/style.yaml`
 - `~/.omp/agent/omp-viboard/style.yaml`
 
 ```yaml
 brand:
-  from: "#ff2fd6"   # gradient start; end is borderMuted, or the accent's quiet stop while session accent is on
+  from: "#ff2fd6"   # gradient start; it ends on the theme's border colour
   capBoost: 0.35    # 0..1, how far capitals lift toward white
 glow:
-  cells: 6          # 0..12 cells fading accent into muted beside each junction; verticals fade over half
+  cells: 6          # 0..12 cells of accent fading out beside each junction
   enabled: true
 ```
 
-Malformed values fall back to the defaults shown above, values outside the listed ranges are clamped into them, unknown keys are ignored, and `glow.cells: 0` or `glow.enabled: false` turns the junction fade off. Style is read on session load, so edits apply after a new session or omp restart.
+Malformed values fall back to these defaults, out-of-range values are clamped, unknown keys are ignored, and `cells: 0` or `enabled: false` turns the fade off. The file is read when a session loads, so edits land on a new session or an omp restart.
+
+## Troubleshooting
+
+- **Mouse does nothing.** Terminal mouse reporting must be on; in tmux run `set -g mouse on`. Keyboard reaches every pane without it.
+- **My reply seems ignored.** Asides land at the director's next step boundary, so a busy turn can take a while. `ctrl-u` asks for a status line; the `waiting` count in the heading means a form is blocking the director.
+- **The director keeps nagging me.** That is the reply deadlines. Raise `initialReplyDeadlineSeconds` / `successiveReplyDeadlineSeconds`, or set them to 0. `hardUpdateDeadlineSeconds` is the backstop that fires even in `turn` mode.
+- **A setting did nothing.** Layout and most knobs apply on the next board open; a code change needs a restart of omp to load.
+- **Keys conflict with tmux.** No board key uses tmux's `C-b` or byobu's `C-a` prefix, so `Tab`, arrows, `PgUp`/`PgDn` and `Esc` arrive directly.
+- **My form vanished.** Only the newest active form per thread is painted; an answered or superseded form does not come back. Ask the director to post it again.
+- **Threads are missing after a resume.** Ask, plan and Oversight threads persist in the session; `IRC` mirrors are runtime-only and start empty.
+- **The board feels slow to update while a worker runs.** Repaints ride the host's shimmer timer; a quiet board still expires stale `IRC` cards.
 
 ## Development
 
 ```sh
 bun install
-bun run check
+bun run check    # tsc --noEmit && bun test
 ```
+
+`bun run check` is the only gate. Architecture, file map, test layout and conventions live in [AGENTS.md](AGENTS.md).
