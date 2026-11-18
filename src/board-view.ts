@@ -2269,7 +2269,9 @@ export class BoardView implements Component {
     // Keep one breathing cell between the frame rule and the first directory character.
     const rightText = rightParts.length === 0 ? "" : ` ${rightParts.join(separator)}`;
     const rule = (cells: number): string => this.#style("borderMuted", this.#frameGlyphs().horizontal.repeat(Math.max(0, cells)));
-    const text = `${left.text}${rule(leftLimit - visibleWidth(left.text))}${rule(1 + TOP_RIGHT_INSET)}${rightText}`;
+    // One breathing cell after the left group; empty group keeps the pure rule run.
+    const air = left.text !== "" && visibleWidth(left.text) < leftLimit ? 1 : 0;
+    const text = `${left.text}${" ".repeat(air)}${rule(leftLimit - air - visibleWidth(left.text))}${rule(1 + TOP_RIGHT_INSET)}${rightText}`;
     return { text, sort: left.sort };
   }
 

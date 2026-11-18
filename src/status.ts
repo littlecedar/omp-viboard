@@ -637,8 +637,9 @@ export function statusStripLine(
     // The Input strip starts on its gauge cell, flush against the frame edge.
     const body = truncateToWidth(text, Math.max(0, safeWidth - 1), Ellipsis.Omit);
     if (body === "") return style("borderMuted", horizontal.repeat(safeWidth));
-    const fill = Math.max(0, safeWidth - 1 - visibleWidth(body));
-    return `${body} ${style("borderMuted", horizontal.repeat(fill))}`;
+    // continuation is rule: a blank cell would notch the run or break it at the frame
+    const fill = Math.max(0, safeWidth - visibleWidth(body));
+    return `${body}${style("borderMuted", horizontal.repeat(fill))}`;
   }
   const body = truncateToWidth(text, safeWidth - 3, Ellipsis.Omit);
   const fill = Math.max(0, safeWidth - 3 - visibleWidth(body));

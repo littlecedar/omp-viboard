@@ -257,7 +257,9 @@ bar without labels/ticks, `annotated` adds ticks, and `off` hides it. The strip 
 the rate segment and its separator, and the reading takes the widest form that fits: the gauge (up to 40
 cells) from 15 cells up, then `formatContextUsage`, then a plain percent, then nothing; a rate that would
 push it to nothing drops instead. The reading starts on the strip's first cell, flush against the frame,
-and the rate segment precedes it. The 85-, 94-, 120- and 160-column boards give the gauge its 40-cell cap. The countdown lives on the thread cards, never here. The host 8-cell marker
+and the rate segment precedes it. Whatever the reading leaves is filled with the horizontal rule to the
+last cell, so no blank cell ever sits between the gauge (or the rate segment) and the fill or the right
+frame. The 85-, 94-, 120- and 160-column boards give the gauge its 40-cell cap. The countdown lives on the thread cards, never here. The host 8-cell marker
 guard, label minimum width, and label placement remain in the gauge path. `contextIcon()` supplies the `context_total`
 strip extra's icon: matching `theme.icon.context` against `SYMBOL_PRESETS.unicode["icon.context"]`
 or `SYMBOL_PRESETS.nerd["icon.context"]` selects the operator-chosen `🪣` (unicode) or `󰨾` (nerd), while
@@ -499,7 +501,9 @@ word wears `muted`, and the row is truncated to the card width with the template
 summary rows' indent) and never wraps. The top border carries no
 key hints and splits into two segments sharing the row, like the strips. The left segment starts at
 frame column 3 and spans the left column: `ViBoard` (brand gradient), `N open` (+ `M irc` only while
-mirrors exist), `sort <created|activity>`, and the subagent badge, joined by the status separator. The
+mirrors exist), `sort <created|activity>`, and the subagent badge, joined by the status separator. One
+breathing cell separates that text from the rule fill that continues to the junction; a segment that
+exactly fills the column meets the junction flush, since there is no fill cell to space it from. The
 right segment starts one rule cell right of the `┬` junction (`dividerCol + 3`: pane edge
 `dividerCol + 2`, junction `dividerCol + 1`) and carries the working directory, then the git branch,
 then the session name, built by `statusPathText`/`statusGitText`/`statusSessionNameText`
@@ -597,7 +601,7 @@ host's advances ~1.
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, and the Oversight prose mirror describe, the only groups using
   `beforeEach`/`afterEach`).
-  13 files, 621 tests, 4211 `expect()` calls, 0 failures, measured 2026-11-17 after the
+  13 files, 623 tests, 4250 `expect()` calls, 0 failures, measured 2026-11-17 after the
   session accent (frame rules ramped bright to quiet, accent junction tees, accented session name and
   context used-run bands, byte-identical output when the setting is off, the session unnamed, or the
   theme lacks accent inputs), the fenced structured yield, the top-border session name (the border carries path, git, then the name, dropping git first, then path,
@@ -645,7 +649,7 @@ form) and the settled-thread
  titles), the plan drafting gate and
  the removed Stream cost, kind-grouped thread
 order (`created` default, `ctrl-s` toggle, per-kind TYPE tokens), the titleless Threads, Stream, Conversation and Input
-panes (first row is content; Input's first line starts with the accent `❯` pip and no context, Conversation's at its first message), the context reading flush at the strip's first cell before the session name (gauge from a 15-cell share up to the 40-cell cap: 27/33/38/38 at 85/94/120/160 with that name; embedded labels, preset speculation/compaction ticks, no-boundary and narrow-fallback cases in all three symbol presets), each armed thread card's plain `mm:ss` right after its `[t#]` id (per-thread values differ, unarmed threads and IRC mirrors draw none, a narrow card drops it whole, never a partial, 85/120-column widths stay exact), the top border dropping git then path with no countdown, the session name surviving while the reading drops, `off` and no-reading cases, configured extras after the name, the preset prompt pip (unicode `❯`, nerd chevron, ascii `>`), both border rows ending ` ─╮`/` ─╯` after reserving the space and rule against the corner, the two-segment top border whose right segment starts one rule cell right of the `┬` junction and carries path then git (git drops first, then path, no selected-thread title), the frame's
+panes (first row is content; Input's first line starts with the accent `❯` pip and no context, Conversation's at its first message), the context reading flush at the strip's first cell before the session name (gauge from a 15-cell share up to the 40-cell cap: 27/33/38/38 at 85/94/120/160 with that name; embedded labels, preset speculation/compaction ticks, no-boundary and narrow-fallback cases in all three symbol presets), the strip's fill running on as rule straight from the gauge (or the rate segment) to the right frame with no blank cell at 85 and 120, each armed thread card's plain `mm:ss` right after its `[t#]` id (per-thread values differ, unarmed threads and IRC mirrors draw none, a narrow card drops it whole, never a partial, 85/120-column widths stay exact), the top border dropping git then path with no countdown, the session name surviving while the reading drops, `off` and no-reading cases, configured extras after the name, the preset prompt pip (unicode `❯`, nerd chevron, ascii `>`), both border rows ending ` ─╮`/` ─╯` after reserving the space and rule against the corner, the two-segment top border whose left group takes one breathing cell before the rule fill (flush at 85, where it exactly fills the column) and whose right segment starts one rule cell right of the `┬` junction and carries path then git (git drops first, then path, no selected-thread title), the frame's
 `sort <mode>` carrier and its click target measured on the drawn run (dropped from the left segment's tail before the counts, no stale target when the segment is dropped or truncated), `┬` painted in split mode, the tiny-frame left-group fallback, the idle bottom border's unbroken left rule run at 120 and 85 columns, the consolidated bottom-border hints indicator
 (focus hints and actions in one right-aligned run, review clickable on the bottom row), the rate living in
 the Stream strip after the model and dropping whole on a narrow frame (absent when idle and under a notice or `sending…`), the

@@ -1983,8 +1983,9 @@ test("row 0 puts path in the right segment after muted counts", () => {
       style: { ...DEFAULT_STYLE_SETTINGS, glow: { cells: 6, enabled: false } },
     }).view.render(120);
     expect(lines.filter(line => /\x1b\[38;2;[\d;]+m─/.test(line))).toHaveLength(0);
-    // The junction glyph is still accent-patched, with muted fill immediately before it.
-    expect(lines[0]).toContain("\x1b[38;5;238m──────────────\x1b[38;5;33m┬\x1b[39m\x1b[0m");
+    // The junction glyph is still accent-patched, with muted fill immediately before it; the left
+    // group is followed by one breathing cell.
+    expect(lines[0]).toContain("\x1b[39m \x1b[38;5;238m─────────────\x1b[38;5;33m┬\x1b[39m\x1b[0m");
     expect(plain(lines[0]!)).toContain("┬");
   });
 
@@ -2190,6 +2191,29 @@ test("row 0 puts path in the right segment after muted counts", () => {
     tiny.view.handleInput("\x1b[<0;5;1M");
     expect(plain(tiny.view.render(23)[0]!)).toBe(hidden);
   });
+  test("top border keeps one breathing cell between the left group and the rule fill", () => {
+    const board = createBoard();
+    open(board, "First", "one", 10);
+    open(board, "Second", "two", 20);
+    for (const width of [120, 100]) {
+      const h = harness({ board, initialThreadId: "t2" });
+      const top = plain(h.view.render(width)[0]!);
+      expect(top).toContain("sort created ─");
+      expect(top).not.toContain("sort created─");
+      expect(top).not.toMatch(/─ ─| {2}─/);
+      expect(visibleWidth(h.view.render(width)[0]!)).toBe(width);
+    }
+    // At 85 the left group exactly fills its column, so there is no fill cell to breathe against and
+    // the run meets the junction; never a doubled blank.
+    const exact = plain(harness({ board, initialThreadId: "t2" }).view.render(85)[0]!);
+    expect(exact).toContain("sort created┬");
+    expect(exact).not.toMatch(/─ ─| {2}─/);
+    // Narrow frame: sort drops whole, and no stray blank is left behind it.
+    const narrow = plain(harness({ board, initialThreadId: "t2" }).view.render(47)[0]!);
+    expect(narrow).not.toContain("sort");
+    expect(narrow).not.toMatch(/─ ─| {2}─/);
+  });
+
   test("left segment drops sort before counts and tiny frames stay rule-only", () => {
     const board = createBoard();
     open(board, "One", "first", 10);
@@ -3119,21 +3143,20 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     });
     const render = (width: number): readonly string[] =>
       harness({ board, initialThreadId: id, initialFocus: "input", status }).view.render(width);
-    const widths: Record<number, number> = {};
     for (const width of [85, 94, 120, 160] as const) {
       const lines = render(width);
       const right = rightText(lines);
       expect(right).not.toContain("Fix context rows");
       const strip = right.split("\n").find(row => row.includes("%"))!;
-      const gauge = strip.slice(0, strip.indexOf(" "));
       expect(strip.startsWith("─")).toBe(true);
-      widths[width] = visibleWidth(gauge);
       expect(strip).not.toContain("23.7%/1M");
+      // No name sharing the row: the 40-cell gauge cap holds from 85 columns up, and the row
+      // continues as one unbroken rule run to the frame (no blank cell after the gauge).
+      expect(strip.slice(0, 40)).toContain("24%");
+      expect(strip.slice(40)).toBe("─".repeat(Math.max(0, strip.length - 40)));
+      expect(strip.endsWith("─")).toBe(true);
       expect(visibleWidth(inner(lines)[stripRows(lines)[0]!]!)).toBe(width);
     }
-    // No name sharing the row: the 40-cell gauge cap holds from 85 columns up (two tick cells are
-    // zero-width in the fake theme, so the visible run is 38).
-    expect(widths).toEqual({ 85: 38, 94: 38, 120: 38, 160: 38 });
   });
 
   test("the reading keeps the Input strip at every width and the name never returns to it", () => {
@@ -4845,3 +4868,4 @@ test("ask and plan forms page inside the Input pane at the operator's sizes", ()
     }
   }
 });
+

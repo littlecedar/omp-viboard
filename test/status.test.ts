@@ -635,4 +635,24 @@ expect(inline(80, "off")).toBe("");
     expect(line.startsWith("─ ")).toBe(true);
     expect(line.endsWith("─")).toBe(true);
   });
+
+  test("flush strip continues as rule so the gauge meets the right frame", () => {
+    const facts = { cwd: "/tmp/viboard", contextPercent: 42, contextTokens: 84_000, contextWindow: 200_000 };
+    const gauge = (width: number): string =>
+      inlineContextText({ facts, settings: DEFAULT_STATUS_SETTINGS, form: false, theme, style }, width);
+    const rate = "─┤ 1.0 tok/s ├─ › ";
+    for (const width of [85, 120]) {
+      for (const body of [gauge(width - 1), `${rate}${gauge(width - 1 - visibleWidth(rate))}`]) {
+        const line = statusStripLine(body, width, style, "─", true);
+        const plainLine = line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+        expect(visibleWidth(line)).toBe(width);
+        // The fill is rule, so the run reaches the frame instead of stopping on a blank cell.
+        expect(plainLine.endsWith("─")).toBe(true);
+        expect(plainLine).not.toContain("─ ─");
+      }
+      // A body that already fills the row still ends on rule, and the empty body stays pure rule.
+      expect(statusStripLine("─".repeat(width - 1), width, style, "─", true)).toBe("─".repeat(width));
+      expect(statusStripLine("", width, style, "─", true)).toBe("─".repeat(width));
+    }
+  });
 });
