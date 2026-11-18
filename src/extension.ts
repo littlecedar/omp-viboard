@@ -588,6 +588,18 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       return undefined;
     }
   };
+  /**
+   * Host's own idle oracle, capability guarded: a host that can miss a run's `agent_end`
+   * still says when no turn is in flight, and that word outranks our stale run flags.
+   */
+  const idleHost = (ctx: ExtensionContext | undefined): boolean => {
+    if (typeof ctx?.isIdle !== "function") return false;
+    try {
+      return ctx.isIdle();
+    } catch {
+      return false;
+    }
+  };
   const statusFacts = (ctx: ExtensionContext): BoardStatusFacts => {
     const usage = ctx.sessionManager.getUsageStatistics();
     const context = ctx.getContextUsage?.();
@@ -605,10 +617,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       cwd: ctx.cwd,
       model: model?.name ?? model?.id,
       thinkingLevel,
-contextPercent: context?.percent,
-    contextTokens: context?.tokens,
-    contextWindow: context?.contextWindow,
-    ...compactionBoundaryFacts(context?.contextWindow),
+      contextPercent: context?.percent,
+      contextTokens: context?.tokens,
+      contextWindow: context?.contextWindow,
+      ...compactionBoundaryFacts(context?.contextWindow),
       usage,
       activeMs: activeMs + (activeSince === undefined ? 0 : Date.now() - activeSince),
       sessionName: ctx.sessionManager.getSessionName(),
@@ -617,7 +629,8 @@ contextPercent: context?.percent,
       subagents: subagentCount(),
       advisor: advisorFor(),
       // The host's live intent sentence while a turn streams; its default label when there is none.
-      working: feed.active ? (activityNow() ?? WORKING_LABEL) : undefined,
+      // Its idle oracle wins over a stale run flag: the host can miss a run's `agent_end`.
+      working: !idleHost(ctx) && feed.active ? (activityNow() ?? WORKING_LABEL) : undefined,
     };
   };
   const bump = (): void => {
@@ -1178,7 +1191,9 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
     if (openView === undefined) return false;
     // A disabled mode (or reduced motion) paints the rows statically; our timer must not animate them.
     if (!shimmerEnabled()) return false;
-    if (feed.active) return true;
+    // The same oracle `statusFacts` reads, applied to the session's own line only: a missed run-end
+    // leaves `feed.active` set while the host reports idle. Mirrors below are unaffected.
+    if (feed.active && !idleHost(shimmerCtx)) return true;
     return irc.threads().some(thread => {
       const runId = irc.runId(thread.id);
       return runId !== undefined && runActivity(runId) !== undefined;
@@ -1193,9 +1208,10 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
     if (!shimmerWorking()) return;
     const tick = (): void => {
       shimmerTimer = undefined;
-      if (!shimmerWorking()) return;
+      // Paint before deciding: a gate that went quiet mid-run (missed run-end, ended mirror)
+      // still redraws once, so the idle frame replaces the last shimmer frame.
       openView?.invalidate();
-      armShimmer(ctx);
+      if (shimmerWorking()) armShimmer(ctx);
     };
     shimmerTimer = ctx.setTimeout(tick, SHIMMER_REPAINT_MS);
   };
@@ -1870,6 +1886,8 @@ Worker spend lands on the card named by the brief's first words: start every bri
       const knobs = await knobsFor(ctx);
       const composer = await composerFor(ctx);
       statusSettings = await statusSettingsFor(ctx);
+      // Snapshot for this board session: `statusLine.sessionAccent` (like every strip setting)
+      // applies on the next board open; the host emits no settings-change event.
       void refreshGit(ctx);
       try {
         await ctx.ui.custom<BoardViewResult | undefined>(

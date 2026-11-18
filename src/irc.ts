@@ -51,13 +51,14 @@ function messageText(message: unknown): string {
 function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
-/** A successful `yield`'s answer text: a string as-is, else the task result's pretty JSON; empty when absent. */
+/** A successful `yield`'s answer text: a string as-is, else task result's pretty JSON in a fenced block; empty when absent. */
 function yieldText(result: unknown): string {
   const data = field(field(result, "details"), "data");
   if (typeof data === "string") return data.trim();
   if (data === undefined || data === null) return "";
   try {
-    return (JSON.stringify(data, null, 2) ?? "").trim();
+    const body = (JSON.stringify(data, null, 2) ?? "").trim();
+    return body === "" ? "" : `\`\`\`json\n${body}\n\`\`\``;
   } catch {
     return "";
   }

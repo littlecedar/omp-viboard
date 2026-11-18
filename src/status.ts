@@ -6,6 +6,8 @@ import {
 } from "@oh-my-pi/pi-tui/chrome/context-thresholds";
 import { formatBillingSummary, getPreset, getSeparator } from "@oh-my-pi/pi-tui/status-line";
 import { getSessionAccentAnsi } from "@oh-my-pi/pi-tui/theme/session-color";
+import { colorToAnsi } from "@oh-my-pi/pi-tui/theme/color";
+import type { ColorMode } from "@oh-my-pi/pi-tui/theme/schema";
 import { SYMBOL_PRESETS } from "@oh-my-pi/pi-tui/theme/symbols";
 import { adjustHsv } from "@oh-my-pi/pi-utils/color";
 import { formatDuration, formatNumber, shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
@@ -13,6 +15,7 @@ import { thinkingLevelToken } from "@oh-my-pi/pi-tui/theme/theme-class";
 import { Ellipsis, truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui";
 import type { ContextLineMode, StatusLineSegmentId, StatusLineSeparatorStyle } from "@oh-my-pi/pi-tui/status-line";
 import { findScopedSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { blendHex, type SessionAccentStops } from "./brand";
 import {
   cfgGitEnabled,
   cfgStatusLineCompactThinkingLevel,
@@ -22,6 +25,7 @@ import {
   cfgStatusLineRightSegments,
   cfgStatusLineSegmentOptions,
   cfgStatusLineSeparator,
+  cfgStatusLineSessionAccent,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
 export type StyleFn = (color: ThemeColor, text: string) => string;
@@ -97,7 +101,9 @@ export interface StatusSettings {
   contextLine: ContextLineMode;
   /** Host segment option `model.showThinkingLevel` (preset default): whether the strip names the level. */
   showThinkingLevel: boolean;
-  /** Host `statusLine.compactThinkingLevel`: effort as one leading glyph instead of the ` · label` tail. */
+  /** Host `statusLine.sessionAccent`: paint the board from the name's contrast-clamped accent. */
+  sessionAccent: boolean;
+  /** Host `statusLine.compactThinkingLevel`: effort one leading glyph instead ` · label` tail. */
   compactThinkingLevel: boolean;
   path: { abbreviate: boolean; maxLength: number };
   git: {
@@ -115,13 +121,14 @@ export const DEFAULT_STATUS_SETTINGS: StatusSettings = {
   separator: "powerline-thin",
   contextLine: "embedded",
   showThinkingLevel: true,
+  sessionAccent: true,
   compactThinkingLevel: true,
   path: { abbreviate: true, maxLength: 40 },
   git: { enabled: true, showBranch: true, showStaged: true, showUnstaged: true, showUntracked: true },
 };
 
 const STREAM_BASE: readonly StripSegmentId[] = ["form", "model"];
-const INPUT_BASE: readonly StripSegmentId[] = ["session_name"];
+const INPUT_BASE: readonly StripSegmentId[] = [];
 const STREAM_EXTRAS: Partial<Record<StripSegmentId, true>> = {
   context_total: true,
   token_in: true,
@@ -131,7 +138,7 @@ const STREAM_EXTRAS: Partial<Record<StripSegmentId, true>> = {
   cache_write: true,
   time_spent: true,
 };
-const INPUT_EXTRAS: Partial<Record<StripSegmentId, true>> = { session_name: true };
+const INPUT_EXTRAS: Partial<Record<StripSegmentId, true>> = {};
 
 function extrasFrom(
   configured: readonly StatusLineSegmentId[],
@@ -176,6 +183,7 @@ const git = (raw.git ?? {}) as { showBranch?: unknown; showStaged?: unknown; sho
     separator: cfgStatusLineSeparator.get(settings) ?? "powerline-thin",
     contextLine: cfgStatusLineContextLine.get(settings) ?? "embedded",
     showThinkingLevel: model.showThinkingLevel !== false,
+    sessionAccent: cfgStatusLineSessionAccent.get(settings) !== false,
     compactThinkingLevel: cfgStatusLineCompactThinkingLevel.get(settings) !== false,
     path: {
       abbreviate: path.abbreviate !== false,
@@ -205,6 +213,8 @@ export interface StatusTextInput {
   form: boolean;
   /** Active form flavor; ask when omitted. */
   formKind?: "ask" | "plan";
+  /** Render's session accent stops; absent keeps today's flat tokens. */
+  accent?: SessionAccentStops;
   theme: Theme;
   style: StyleFn;
 }
@@ -350,8 +360,11 @@ function segment(id: StripSegmentId, input: StatusTextInput, contextLine: Contex
     }
     case "git":
       return gitText(facts, settings, input);
-    case "session_name":
-      return facts.sessionName ? style("accent", facts.sessionName) : undefined;
+    case "session_name": {
+      if (!facts.sessionName) return undefined;
+      const ansi = input.accent ? getSessionAccentAnsi(input.accent.accent) : undefined;
+      return ansi === undefined ? style("accent", facts.sessionName) : `${ansi}${facts.sessionName}\x1b[39m`;
+    }
   }
 }
 
@@ -411,6 +424,28 @@ function plainContextText(facts: BoardStatusFacts, width: number): string {
   return visibleWidth(percent) <= maxWidth ? percent : "";
 }
 
+/** Used-run accent bands (bright first) and the label stop; undefined without colour mode. */
+function gaugeAccentRamp(
+  accent: SessionAccentStops,
+  theme: Theme,
+  bands: number,
+): { bands: string[]; bright: string } | undefined {
+  if (typeof theme.getColorMode !== "function") return undefined;
+  let mode: ColorMode;
+  try {
+    mode = theme.getColorMode();
+  } catch {
+    return undefined;
+  }
+  const hexes = Array.from({ length: bands }, (_, band) => blendHex(accent.accent, accent.quiet, (band + 1) / bands));
+  if (hexes.some(hex => hex === undefined)) return undefined;
+  try {
+    return { bands: hexes.map(hex => colorToAnsi(hex!, mode)), bright: colorToAnsi(accent.accent, mode) };
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Mirrors pi-tui `status-line/component.ts` `#buildContextGaugeFill` (≈3378–3525): embedded labels,
  * used/unused runs, and speculation/compaction ticks at the host's own percentages.
@@ -436,6 +471,8 @@ function contextGaugeText(input: StatusTextInput, width: number): string {
   const unusedPaint = (text: string): string => style("border", text);
   const speculationPaint = (text: string): string => style("muted", text);
   const overflowPaint = (text: string): string => style("error", text);
+  const bands = 8;
+  const ramp = input.accent ? gaugeAccentRamp(input.accent, theme, bands) : undefined;
   const thresholdPaint = (text: string): string => {
     try {
       const hex = theme.getColorHex?.("borderAccent");
@@ -474,6 +511,7 @@ function contextGaugeText(input: StatusTextInput, width: number): string {
   }
 
   const usedCount = Math.min(scaleWidth, Math.max(1, Math.round((clampedPct / 100) * scaleWidth)));
+  const bandCells = Math.max(1, Math.ceil(usedCount / bands));
   const thresholdPercent = facts.compactionPercent;
   let speculationIdx = -1;
   let thresholdIdx = -1;
@@ -531,7 +569,7 @@ function contextGaugeText(input: StatusTextInput, width: number): string {
     let text: string;
     if (i >= percentStart && i < percentEnd) {
       const end = Math.min(percentEnd, gaugeWidth);
-      paint = percentOverflow ? overflowPaint : usedPaint;
+      paint = percentOverflow ? overflowPaint : ramp ? text => `${ramp.bright}${text}\x1b[39m` : usedPaint;
       text = percentLabel.slice(i - percentStart, end - percentStart);
       i = end;
     } else if (i === thresholdIdx) {
@@ -553,7 +591,11 @@ function contextGaugeText(input: StatusTextInput, width: number): string {
         paint = thresholdPaint;
         text = windowLabel.slice(i - windowStart, end - windowStart);
       } else {
-        paint = i < usedCount ? usedPaint : unusedPaint;
+        // One SGR per band keeps a full used run to a handful of escapes.
+        const band = ramp && i < usedCount ? Math.min(bands - 1, Math.floor(i / bandCells)) : -1;
+        if (band >= 0) end = Math.min(end, usedCount, (band + 1) * bandCells);
+        paint =
+          band >= 0 ? text => `${ramp!.bands[band]!}${text}\x1b[39m` : i < usedCount ? usedPaint : unusedPaint;
         text = horizontal.repeat(end - i);
       }
       i = end;
@@ -568,10 +610,6 @@ export function inlineContextText(input: StatusTextInput, width: number): string
   return contextGaugeText(input, width);
 }
 
-export function inputStatusText(input: StatusTextInput): string {
-  return renderSegments([...INPUT_BASE, ...input.settings.input], input, input.settings.contextLine);
-}
-
 /** The Input strip's own path and git segments, reused verbatim by the top border. */
 export function statusPathText(input: StatusTextInput): string | undefined {
   return segment("path", input, "embedded");
@@ -579,6 +617,11 @@ export function statusPathText(input: StatusTextInput): string | undefined {
 
 export function statusGitText(input: StatusTextInput): string | undefined {
   return segment("git", input, "embedded");
+}
+
+/** The session name as the top border's last right part, styled like the host's own name segment. */
+export function statusSessionNameText(input: StatusTextInput): string | undefined {
+  return segment("session_name", input, "embedded");
 }
 
 export function statusStripLine(

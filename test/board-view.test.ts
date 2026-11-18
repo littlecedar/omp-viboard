@@ -2,6 +2,8 @@ import { describe, expect, test, vi } from "bun:test";
 import type { MarkdownTheme, Theme } from "@oh-my-pi/pi-tui";
 import { ensureThemeSync, isFocusable, visibleWidth } from "@oh-my-pi/pi-tui";
 import { SYMBOL_PRESETS } from "@oh-my-pi/pi-tui/theme/symbols";
+import { colorToAnsi } from "@oh-my-pi/pi-tui/theme/color";
+import { getSessionAccentAnsi, getSessionAccentHex } from "@oh-my-pi/pi-tui/theme/session-color";
 import { setWordPredictionHost } from "@oh-my-pi/pi-tui/prompt/word-completion";
 import {
   BoardView,
@@ -31,6 +33,7 @@ import {
   type Thread,
   type ThreadSort,
 } from "../src/state";
+import { blendHex } from "../src/brand";
 import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "../src/composer";
 import { planChoiceHtml } from "../src/plan";
 import type { PaneLayout } from "../src/settings";
@@ -167,15 +170,13 @@ const frameTheme = {
   getColorMode: () => "truecolor",
 } as unknown as Theme;
 /** Colour-capable theme with distinct role tokens and session-accent inputs for name hashing. */
+const ACCENT_INPUTS = { accentHex: "#3b82f6", colorHexes: ["#ff2fd6", "#3b82f6"], surfaceLuminance: undefined };
+const ACCENT_NAME = "Fix context rows";
 const speakerTheme = {
   ...frameTheme,
   fg: (color: string, text: string) =>
     `\x1b[38;5;${color === "accent" ? 33 : color === "userMessageText" ? 45 : color === "muted" ? 240 : 250}m${text}\x1b[39m`,
-  sessionAccentInputs: {
-    accentHex: "#3b82f6",
-    colorHexes: ["#ff2fd6", "#3b82f6"],
-    surfaceLuminance: undefined,
-  },
+  sessionAccentInputs: ACCENT_INPUTS,
 } as unknown as Theme;
 // HtmlFormDialog draws with pi-tui's global theme; the board supplies only its own panes.
 ensureThemeSync();
@@ -432,9 +433,11 @@ function leftText(lines: readonly string[]): string {
     .join("\n");
 }
 
-/** Screen row of the right column's strip; the harness status gives it a session name to find. */
+/** Screen row of the right column's strip: its right side is a pure rule run. */
 function conversationBoundary(lines: readonly string[]): number {
-  return lines.findIndex(line => plain(line).includes("split-probe"));
+  const divider = dividerColumn(lines);
+  const row = inner(lines).findIndex(line => /^[─ ]+$/.test(plain(line).slice(divider + 1, -1)));
+  return row < 0 ? -1 : row + 1;
 }
 
 /** First screen row whose right column carries `needle`, or -1. */
@@ -1978,6 +1981,84 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(plain(lines[0]!)).toContain("┬");
   });
 
+  test("session accent ramps the frame rules bright to quiet", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const accent = getSessionAccentHex(ACCENT_NAME, ACCENT_INPUTS);
+    const bright = colorToAnsi(accent, "truecolor");
+    const quiet = colorToAnsi(blendHex(accent, FRAME_HEX.borderMuted!, 0.55)!, "truecolor");
+    for (const width of [120, 85]) {
+      const lines = harness({
+        board,
+        initialThreadId: t1,
+        theme: speakerTheme,
+        status: () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME }),
+      }).view.render(width);
+      expect(sgrAt(lines[0]!, 0)).toBe(bright);
+      expect(sgrAt(lines.at(-1)!, 0)).toBe(bright);
+      expect(sgrAt(lines.at(-1)!, width - 1)).toBe(quiet);
+      expect(sgrAt(lines[0]!, 0)).not.toBe(sgrAt(lines.at(-1)!, width - 1));
+      // Body frame verticals and the divider carry the vertical ramp.
+      expect(sgrAt(lines[5]!, 0)).toMatch(/^\x1b\[38;2;/);
+      // A junction tee takes the bright accent, not the old borderAccent token.
+      const tee = plain(lines[0]!).indexOf("┬");
+      expect(sgrAt(lines[0]!, tee)).toBe(getSessionAccentAnsi(accent)!);
+      expect(lines.every(line => visibleWidth(line) === width)).toBe(true);
+    }
+  });
+
+  test("session accent off keeps today's border bytes", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const status = () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME });
+    const off = harness({
+      board,
+      theme: speakerTheme,
+      status,
+      statusSettings: { ...DEFAULT_STATUS_SETTINGS, sessionAccent: false },
+    }).view.render(120);
+    const baseline = harness({
+      board,
+      theme: { ...speakerTheme, sessionAccentInputs: undefined } as unknown as Theme,
+      status,
+    }).view.render(120);
+    expect(off).toEqual(baseline);
+  });
+
+  test("a landed rename repaints the accent on the next frame", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    let name = ACCENT_NAME;
+    const h = harness({ board, theme: speakerTheme, status: () => ({ cwd: "/tmp/viboard", sessionName: name }) });
+    const before = sgrAt(h.view.render(120)[0]!, 0);
+    name = "another session title";
+    const after = sgrAt(h.view.render(120)[0]!, 0);
+    expect(after).not.toBe(before);
+    expect(after).toBe(colorToAnsi(getSessionAccentHex(name, ACCENT_INPUTS), "truecolor"));
+  });
+
+  test("an unnamed session or a theme without accent inputs keeps today's paint", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const muted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
+    const partial = harness({
+      board,
+      theme: frameTheme,
+      status: () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME }),
+    }).view.render(120);
+    expect(sgrAt(partial[0]!, 0)).toBe(muted);
+    expect(sgrAt(partial[0]!, plain(partial[0]!).indexOf("┬"))).toBe(`\x1b[38;5;${FRAME_COLORS.borderAccent!}m`);
+    const status = () => ({ cwd: "/tmp/viboard" });
+    const unnamed = harness({ board, theme: speakerTheme, status }).view.render(120);
+    const off = harness({
+      board,
+      theme: speakerTheme,
+      status,
+      statusSettings: { ...DEFAULT_STATUS_SETTINGS, sessionAccent: false },
+    }).view.render(120);
+    expect(unnamed).toEqual(off);
+  });
+
   test("bottom hints move whole parts right segment instead cutting words", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
@@ -2292,7 +2373,7 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     expect(h.saved.at(-1)?.[1]).toContain("line 11");
   });
 
-  test("Stream strip carries the live rate after the model; bottom-left keeps only its rule run", () => {
+  test("the Input strip leads with the live rate, then the context reading", () => {
     const board = createBoard();
     applyEvent(board, buildCreateEvent(board, "General", 10, undefined, true));
     const snapshot = {
@@ -2304,7 +2385,13 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
       board,
       initialFocus: "input",
       stream: () => ({ ...snapshot, active: true }),
-      status: () => ({ cwd: "/tmp/viboard", model: "m", working: "Working…" }),
+      status: () => ({
+        cwd: "/tmp/viboard",
+        model: "m",
+        working: "Working…",
+        contextPercent: 23.7,
+        contextWindow: 1_000_000,
+      }),
     });
     const lines = h.view.render(120);
     const bottom = plain(lines.at(-1)!);
@@ -2313,9 +2400,16 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     expect(bottomLeft).not.toContain("Working…");
     expect(bottomLeft).not.toContain("tok/s");
     expect(bottomLeft.slice(1)).toBe("─".repeat(bottomLeft.length - 1));
-    const strip = plain(inner(lines)[stripRows(lines)[0]!]!);
-    expect(strip).toContain("m › 42.5 tok/s");
-    expect(strip.indexOf("m")).toBeLessThan(strip.indexOf("42.5 tok/s"));
+    // The Stream strip is form + model only; the rate moved to the Input strip.
+    expect(leftText(lines)).toContain("m");
+    expect(leftText(lines)).not.toContain("tok/s");
+    const inputStrip = plain(
+      rightText(lines)
+        .split("\n")
+        .find(row => row.includes("tok/s"))!,
+    );
+    expect(inputStrip.startsWith("─┤ 42.5 tok/s ├─")).toBe(true);
+    expect(inputStrip.indexOf("tok/s")).toBeLessThan(inputStrip.indexOf("%"));
     // Idle prints no rate anywhere; the card row falls back to `idle`.
     const idleH = harness({
       board,
@@ -2328,7 +2422,7 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     expect(plain(idleLines.at(-1)!)).not.toContain("Working…");
   });
 
-  test("a long activity status truncates inside its card while the Stream strip keeps the whole rate", () => {
+  test("a long activity status truncates inside its card while the Input strip keeps the whole rate", () => {
     const board = createBoard();
     applyEvent(board, buildCreateEvent(board, "General", 10, undefined, true));
     const h = harness({
@@ -2348,23 +2442,34 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     expect(card).toContain("www");
     expect(card).not.toContain("w".repeat(50));
     for (const line of inner(lines)) expect(visibleWidth(line)).toBe(120);
-    expect(plain(inner(lines)[stripRows(lines)[0]!]!)).toContain("7.0 tok/s");
+    expect(rightText(lines)).toContain("─┤ 7.0 tok/s ├─");
   });
 
-  test("the Stream strip drops the whole rate before squeezing the model", () => {
+  test("a narrow Input strip drops the whole rate and keeps the context reading", () => {
     const board = createBoard();
     create(board, "Fresh", 10);
-    const h = harness({
-      board,
-      initialFocus: "input",
-      stream: () => ({ blocks: [], active: true, updatedAt: 1, rate: 42.5 }),
-      status: () => ({ cwd: "/tmp/viboard", model: "m".repeat(80) }),
+    const status = () => ({
+      cwd: "/tmp/viboard",
+      contextPercent: 23.7,
+      contextTokens: 237_000,
+      contextWindow: 1_000_000,
     });
-    const lines = h.view.render(120);
-    const strip = plain(inner(lines)[stripRows(lines)[0]!]!);
-    expect(strip).toContain("m".repeat(20));
-    expect(strip).not.toContain("tok/s");
-    expect(plain(lines.at(-1)!)).not.toContain("tok/s");
+    const streaming = (width: number): readonly string[] =>
+      harness({
+        board,
+        initialFocus: "input",
+        stream: () => ({ blocks: [], active: true, updatedAt: 1, rate: 42.5 }),
+        status,
+      }).view.render(width);
+    const wide = rightText(streaming(120));
+    expect(wide).toContain("─┤ 42.5 tok/s ├─");
+    expect(wide).toContain("%");
+    const narrow = rightText(streaming(50));
+    expect(narrow).not.toContain("tok/s");
+    expect(narrow).not.toContain("┤");
+    expect(narrow).not.toContain("├");
+    expect(narrow).toContain("24%");
+    for (const line of inner(streaming(50))) expect(visibleWidth(line)).toBe(50);
   });
 
   test("a notice or pending send shows alone, with no rate after it", async () => {
@@ -2907,7 +3012,7 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     expect(visibleWidth(inner(unicode)[stripRows(unicode)[0]!]!)).toBe(160);
   });
 
-test("Input strip widens the reading to the room left by the session name", () => {
+  test("Input strip gives the whole row to the reading now the name lives on the top border", () => {
     const board = createBoard();
     const id = open(board, "One", "first", 10);
     const status = () => ({
@@ -2924,17 +3029,21 @@ test("Input strip widens the reading to the room left by the session name", () =
     const widths: Record<number, number> = {};
     for (const width of [85, 94, 120, 160] as const) {
       const lines = render(width);
-      const strip = rightText(lines).split("\n").find(row => row.includes("Fix context rows"))!;
-      const gauge = strip.slice(0, strip.indexOf(" › Fix context rows"));
+      const right = rightText(lines);
+      expect(right).not.toContain("Fix context rows");
+      const strip = right.split("\n").find(row => row.includes("%"))!;
+      const gauge = strip.slice(0, strip.indexOf(" "));
       expect(strip.startsWith("─")).toBe(true);
       widths[width] = visibleWidth(gauge);
       expect(strip).not.toContain("23.7%/1M");
       expect(visibleWidth(inner(lines)[stripRows(lines)[0]!]!)).toBe(width);
     }
-    expect(widths).toEqual({ 85: 27, 94: 33, 120: 38, 160: 38 });
+    // No name sharing the row: the 40-cell gauge cap holds from 85 columns up (two tick cells are
+    // zero-width in the fake theme, so the visible run is 38).
+    expect(widths).toEqual({ 85: 38, 94: 38, 120: 38, 160: 38 });
   });
 
-  test("Input strip carries context before the session name and drops the reading first", () => {
+  test("the reading keeps the Input strip at every width and the name never returns to it", () => {
     const board = createBoard();
     const id = open(board, "One", "first", 10);
     const status = () => ({
@@ -2948,21 +3057,11 @@ test("Input strip widens the reading to the room left by the session name", () =
     });
     const render = (width: number): readonly string[] =>
       harness({ board, initialThreadId: id, initialFocus: "input", status }).view.render(width);
-    const strip = (width: number): string => {
-      const lines = render(width);
-      return rightText(lines).split("\n").find(row => row.includes("Fix context rows"))!;
-    };
-    const wide = strip(160);
-    expect(wide).toContain("24%");
-    expect(wide).toContain("Fix context rows");
-    expect(wide.indexOf("24%")).toBeLessThan(wide.indexOf("Fix context rows"));
-    const mid = strip(120);
-    expect(mid).toContain("24%");
-    expect(mid.indexOf("24%")).toBeLessThan(mid.indexOf("Fix context rows"));
-    const narrow = strip(47);
-    expect(narrow).toContain("Fix context rows");
-    expect(narrow).not.toContain("%");
-    expect(narrow).not.toContain("1M");
+    for (const width of [160, 120, 85, 47]) {
+      const right = rightText(render(width));
+      expect(right).toContain("%");
+      expect(right).not.toContain("Fix context rows");
+    }
     for (const width of [85, 94, 120, 160]) {
       const lines = render(width);
       const row = stripRows(lines)[0]!;
@@ -2970,7 +3069,7 @@ test("Input strip widens the reading to the room left by the session name", () =
     }
   });
 
-  test("the top border carries path then git and never a countdown", () => {
+  test("the top border carries path, git, then the session name and never a countdown", () => {
     const board = createBoard();
     const id = open(board, "One", "first", 10);
     const status = () => ({
@@ -2993,17 +3092,31 @@ test("Input strip widens the reading to the room left by the session name", () =
     const top = plain(lines[0]!);
     expect(top).toContain("📁");
     expect(top).toContain("⑂");
+    expect(top).toContain("Fix context rows");
+    expect(top.indexOf("📁")).toBeLessThan(top.indexOf("⑂"));
+    expect(top.indexOf("⑂")).toBeLessThan(top.indexOf("Fix context rows"));
     expect(top).not.toContain("next update");
     expect(top).not.toContain("09:59");
     // The selected thread's own card carries the countdown instead.
-    expect(leftText(lines)).toContain("[t1] [09:59] ");
-    // At 85 both still fit; narrower drops git first, then path.
+    expect(leftText(lines)).toContain("[t1] 09:59 ");
+    // At 85 all three fit; narrower drops git first, then path, and the name goes last.
     expect(plain(render(85)[0]!)).toContain("📁");
     expect(plain(render(85)[0]!)).toContain("⑂");
+    expect(plain(render(85)[0]!)).toContain("Fix context rows");
+    const dropGit = plain(render(80)[0]!);
+    expect(dropGit).not.toContain("⑂");
+    expect(dropGit).not.toContain("main");
+    expect(dropGit).toContain("📁");
+    expect(dropGit).toContain("Fix context rows");
+    const dropPath = plain(render(64)[0]!);
+    expect(dropPath).toContain("┬");
+    expect(dropPath).not.toContain("📁");
+    expect(dropPath).toContain("Fix context rows");
     const narrow = plain(render(50)[0]!);
     expect(narrow).not.toContain("⑂");
     expect(narrow).not.toContain("main");
-    expect(narrow).toContain("📁");
+    expect(narrow).not.toContain("📁");
+    expect(narrow).toContain("Fix context rows");
     // A path too long for the right segment drops whole too, leaving the split in place.
     const longPath = plain(
       harness({
@@ -3014,6 +3127,7 @@ test("Input strip widens the reading to the room left by the session name", () =
     );
     expect(longPath).toContain("┬");
     expect(longPath).not.toContain("📁");
+    expect(longPath).toContain("Fix context rows");
     expect(render().join("\n")).not.toContain("next update");
   });
 
@@ -3029,9 +3143,9 @@ test("Input strip widens the reading to the room left by the session name", () =
       updateCountdown: id => delays[id],
     }).view.render(120);
     const cards = leftText(lines);
-    expect(cards).toContain("[t1] [09:59] ");
-    expect(cards).toContain("[t2] [00:01] ");
-    expect(cards).toContain("[t3] [99:59] ");
+    expect(cards).toContain("[t1] 09:59 ");
+    expect(cards).toContain("[t2] 00:01 ");
+    expect(cards).toContain("[t3] 99:59 ");
     expect(cards).not.toContain("next update");
   });
 
@@ -3062,7 +3176,7 @@ test("Input strip widens the reading to the room left by the session name", () =
     expect(cards.find(line => line.includes("[0-Explore] IRC Explore"))).not.toContain("09:59");
   });
 
-  test("Input strip keeps the session name when context is off or absent", () => {
+  test("an off or absent context leaves the Input strip a pure rule run", () => {
     const board = createBoard();
     const id = open(board, "One", "first", 10);
     const input = (status: BoardStatusFacts, contextLine: "embedded" | "off"): string => {
@@ -3080,48 +3194,22 @@ test("Input strip widens the reading to the room left by the session name", () =
       { cwd: "/tmp/viboard", sessionName: "Fix context rows", contextPercent: 42, contextWindow: 200_000 },
       "off",
     );
-    expect(off).toContain("Fix context rows");
     expect(off).not.toContain("42%");
+    expect(off).toMatch(/^[─ ]+$/);
     const noReading = input({ cwd: "/tmp/viboard", sessionName: "Fix context rows" }, "embedded");
-    expect(noReading).toContain("Fix context rows");
+    expect(noReading).toMatch(/^[─ ]+$/);
     const neither = input({ cwd: "/tmp/viboard" }, "embedded");
     expect(neither).not.toContain("%");
     expect(plain(neither)).toMatch(/^[─ ]+$/);
-  });
-
-  test("Input strip keeps configured extras after the session name", () => {
-    const board = createBoard();
-    const id = open(board, "One", "first", 10);
-    const status = () => ({
-      cwd: "/tmp/viboard",
-      sessionName: "Fix context rows",
-      usage: {
-        input: 1_200,
-        output: 300,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 1_500,
-        orchestrationInput: 0,
-        orchestrationOutput: 0,
-        orchestrationCacheRead: 0,
-        premiumRequests: 0,
-        cost: 0,
-        subagentCost: 0,
-      },
-    });
-    const text = rightText(
-      harness({
-        board,
-        initialThreadId: id,
-        status,
-        statusSettings: { ...DEFAULT_STATUS_SETTINGS, input: ["token_in"] },
-      }).view.render(160),
-    )
-      .split("\n")
-      .find(row => row.includes("Fix context rows"))!;
-    expect(text).toContain("Fix context rows");
-    expect(text).toContain("⤵");
-    expect(text.indexOf("Fix context rows")).toBeLessThan(text.indexOf("⤵"));
+    // The name moved to the top border, which keeps it whatever the reading does.
+    const lines = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      status: () => ({ cwd: "/tmp/viboard", sessionName: "Fix context rows" }),
+      statusSettings: { ...DEFAULT_STATUS_SETTINGS, contextLine: "off" },
+    }).view.render(120);
+    expect(plain(lines[0]!)).toContain("Fix context rows");
   });
 
   test("input context follows the configured form and disappears at off", () => {
@@ -3406,8 +3494,9 @@ test("Input strip widens the reading to the room left by the session name", () =
     expect(leftText(lines)).not.toContain("session-model");
     expect(rightText(lines)).toContain("12%");
     expect(rightText(lines)).not.toContain("80%");
-    expect(rightText(lines)).toContain("Main session");
-    expect(rightText(lines)).not.toContain("Worker session");
+    // Session identity stays the director's, and the name rides the top border.
+    expect(plain(lines[0]!)).toContain("Main session");
+    expect(plain(lines[0]!)).not.toContain("Worker session");
     const top = plain(lines[0]!);
     expect(top).toContain("/tmp/session");
     expect(top).toContain("main");
@@ -3485,8 +3574,8 @@ test("Input strip widens the reading to the room left by the session name", () =
     expect(leftText(lines)).not.toContain("session-model");
     expect(leftText(lines)).not.toContain("◒");
     expect(rightText(lines)).not.toContain("80%");
-    // Identity facts stay the session's own.
-    expect(rightText(lines)).toContain("Main session");
+    // Identity facts stay the session's own; the name rides the top border.
+    expect(plain(lines[0]!)).toContain("Main session");
     expect(plain(lines[0]!)).toContain("/tmp/viboard");
   });
 
@@ -3627,8 +3716,8 @@ describe("card labels", () => {
     expect(threadTitle(cases[1]!)).toBe("[t1] PLAN Auth");
     expect(threadTitle(cases[2]!)).toBe("[t2] OVERSIGHT Oversight");
     expect(threadTitle(cases[3]!)).toBe("[0-Explore] IRC Explore #1");
-    expect(threadTitle(cases[4]!)).toBe("[0-Scout] IRC pane-spacer [task] Scout #2");
-    expect(threadTitleParts(cases[4]!).flavor).toBe("[task]");
+    expect(threadTitle(cases[4]!)).toBe("[0-Scout] IRC pane-spacer task Scout #2");
+    expect(threadTitleParts(cases[4]!).flavor).toBe("task");
     expect(threadTitle(cases[5]!)).toBe("[task] IRC task Audit");
     expect(threadTitle(cases[6]!)).toBe("[card-activity-rows] IRC card-activity-rows Audit");
     expect(threadTitleParts(cases[0]!).session).toBe("");
@@ -3667,7 +3756,7 @@ describe("card labels", () => {
       [thread("ask"), "[t1] ASK Auth"],
       [thread("plan"), "[t1] PLAN Auth"],
       [thread("oversight", "t2", "Oversight"), "[t2] OVERSIGHT Oversight"],
-      [{ ...thread("irc", "0-Scout", "Scout #2"), agentName: "pane-spacer", agentType: "task" }, "[0-Scout] IRC pane-spacer [task] Scout #2"],
+      [{ ...thread("irc", "0-Scout", "Scout #2"), agentName: "pane-spacer", agentType: "task" }, "[0-Scout] IRC pane-spacer task Scout #2"],
     ];
     for (const [item, line] of cases) {
       const rendered = cardLines(item, false, 120, identityTheme.fg, 30)[0]!;
@@ -3685,7 +3774,7 @@ describe("card labels", () => {
     const success = `\x1b[38;5;${FRAME_COLORS.success!}m`;
     expect(row).toContain(`${success}IRC\x1b[39m`);
     expect(row).toContain(`${model}pane-spacer\x1b[39m`);
-    expect(row).toContain(`${dim}[task]\x1b[39m`);
+    expect(row).toContain(`${dim}task\x1b[39m`);
     expect(row).toContain(`${text}Scout #2\x1b[39m`);
   });
 
@@ -3734,7 +3823,7 @@ describe("card cost", () => {
     expect(threadTitle(ask(), spend)).toBe("[t1] $0.42 ASK Auth");
     expect(threadTitle(plan(), spend)).toBe("[t1] $0.42 PLAN Auth");
     expect(threadTitle(irc(), threadCostText(0.11, identityTheme))).toBe(
-      "[t9] $0.11 IRC pane-spacer [task] Explore #1",
+      "[t9] $0.11 IRC pane-spacer task Explore #1",
     );
     expect(cardLines(ask(), false, 40, identityTheme.fg, 30, spend)[0]).toContain("[t1] $0.42 ASK Auth");
   });
@@ -3795,14 +3884,14 @@ describe("card cost", () => {
   test("an IRC card drops its spend before shortening the session name and flavor", () => {
     for (const width of [120, 85]) {
       const full = cardLines(irc(), false, width, identityTheme.fg, 30, "$0.11 ")[0]!;
-      expect(full).toContain("[t9] $0.11 IRC pane-spacer [task] Explore #1");
+      expect(full).toContain("[t9] $0.11 IRC pane-spacer task Explore #1");
       expect(visibleWidth(full)).toBe(width);
     }
     // Spend is a whole segment: it leaves before the fixed name and flavor are touched.
-    const narrow = cardLines(irc(), false, 40, identityTheme.fg, 30, "$0.11 ")[0]!;
-    expect(narrow).toContain("[t9] IRC pane-spacer [task] Exp…");
+    const narrow = cardLines(irc(), false, 38, identityTheme.fg, 30, "$0.11 ")[0]!;
+    expect(narrow).toContain("[t9] IRC pane-spacer task Exp…");
     expect(narrow).not.toContain("$0.11");
-    expect(visibleWidth(narrow)).toBe(40);
+    expect(visibleWidth(narrow)).toBe(38);
   });
 });
 
@@ -3821,22 +3910,22 @@ describe("card countdown", () => {
     planPath: "local://auth-plan.md",
     planStage: "review",
   });
-  test("the countdown brackets mm:ss right after the id", () => {
+  test("the countdown is plain mm:ss right after the id", () => {
     const spend = threadCostText(0.42, identityTheme);
     expect(threadTitleParts(ask(), spend).countdown).toBe("");
-    expect(threadTitleParts(ask(), spend, "04:59").countdown).toBe("[04:59]");
-    expect(threadTitle(ask(), spend, "04:59")).toBe("[t1] [04:59] $0.42 ASK Auth");
-    expect(threadTitle(plan(), spend, "04:59")).toBe("[t1] [04:59] $0.42 PLAN Auth");
+    expect(threadTitleParts(ask(), spend, "04:59").countdown).toBe("04:59");
+    expect(threadTitle(ask(), spend, "04:59")).toBe("[t1] 04:59 $0.42 ASK Auth");
+    expect(threadTitle(plan(), spend, "04:59")).toBe("[t1] 04:59 $0.42 PLAN Auth");
     expect(cardLines(ask(), false, 120, identityTheme.fg, 30, spend, "04:59")[0]).toContain(
-      "[t1] [04:59] $0.42 ASK Auth",
+      "[t1] 04:59 $0.42 ASK Auth",
     );
   });
 
-  test("the countdown paints muted with its brackets", () => {
+  test("the countdown paints muted and carries no bracket glyphs", () => {
     const muted = `\x1b[38;5;${FRAME_COLORS.muted!}m`;
-    expect(cardLines(ask(), false, 120, frameTheme.fg, 30, "", "04:59")[0]).toContain(
-      `${muted}[04:59]\x1b[39m`,
-    );
+    const row = cardLines(ask(), false, 120, frameTheme.fg, 30, "", "04:59")[0]!;
+    expect(row).toContain(`${muted}04:59\x1b[39m`);
+    expect(row).not.toContain("[04:59]");
     expect(cardLines(ask(), false, 120, identityTheme.fg, 30, "", "04:59")[0]).not.toContain("\x1b[");
   });
 
@@ -3847,7 +3936,7 @@ describe("card countdown", () => {
     const text = `\x1b[38;5;${FRAME_COLORS.text!}m`;
     const row = cardLines(plan(), false, 120, frameTheme.fg, 30, "$0.42 ", "04:59", undefined, undefined, frameTheme)[0]!;
     expect(row).toContain(
-      `${muted}[t1]\x1b[39m ${muted}[04:59]\x1b[39m ${money}$0.42\x1b[39m ${accent}PLAN\x1b[39m ${text}Auth\x1b[39m`,
+      `${muted}[t1]\x1b[39m ${muted}04:59\x1b[39m ${money}$0.42\x1b[39m ${accent}PLAN\x1b[39m ${text}Auth\x1b[39m`,
     );
   });
 
@@ -3855,17 +3944,17 @@ describe("card countdown", () => {
     for (const width of [8, 10, 12, 14, 16, 20]) {
       const row = cardLines(ask(), false, width, identityTheme.fg, 30, "", "04:59")[0]!;
       expect(visibleWidth(row)).toBe(width);
-      expect(row).not.toMatch(/04:5|04:|4:5|:59|\[04|59\]/);
+      expect(row).not.toMatch(/04:5|04:|4:5|:59/);
     }
     // Once its whole segment fits, the countdown returns and only the subject later ellipsizes.
-    expect(cardLines(ask(), false, 24, identityTheme.fg, 30, "", "04:59")[0]).toContain("[t1] [04:59] ASK");
-    expect(cardLines(ask(), false, 23, identityTheme.fg, 30, "", "04:59")[0]).toContain("[t1] ASK Auth");
-    expect(cardLines(ask(), false, 26, identityTheme.fg, 30, "", "04:59")[0]).toContain("[t1] [04:59] ASK …");
+    expect(cardLines(ask(), false, 22, identityTheme.fg, 30, "", "04:59")[0]).toContain("[t1] 04:59 ASK");
+    expect(cardLines(ask(), false, 21, identityTheme.fg, 30, "", "04:59")[0]).toContain("[t1] ASK Auth");
+    expect(cardLines(ask(), false, 24, identityTheme.fg, 30, "", "04:59")[0]).toContain("[t1] 04:59 ASK …");
   });
 
   test("a long title still ends in the ellipsis while the countdown stays whole", () => {
     const row = cardLines(ask("Audit".repeat(20)), false, 40, identityTheme.fg, 30, "", "04:59")[0]!;
-    expect(row).toContain("[t1] [04:59] ASK ");
+    expect(row).toContain("[t1] 04:59 ASK ");
     expect(row).toContain("…");
     expect(visibleWidth(row)).toBe(40);
   });
@@ -3873,7 +3962,7 @@ describe("card countdown", () => {
   test("the card width stays exact with a countdown at 120 and 85 columns", () => {
     for (const width of [120, 85]) {
       const row = cardLines(plan(), false, width, identityTheme.fg, 30, "$0.42 ", "04:59")[0]!;
-      expect(row).toContain("[t1] [04:59] $0.42 PLAN Auth");
+      expect(row).toContain("[t1] 04:59 $0.42 PLAN Auth");
       expect(visibleWidth(row)).toBe(width);
     }
   });
@@ -4122,14 +4211,14 @@ describe("irc threads", () => {
     const mirror = leftText(h.view.render(120));
     expect(mirror).toContain("WORKER-ONLY");
     expect(mirror).not.toContain("DIRECTOR-ONLY");
-    // rate follows shown stream in Stream strip; model blanked with no mirror facts.
-    expect(mirror).toContain("12.3 tok/s");
+    // The rate follows the shown stream into the Input strip; the model blanks with no mirror facts.
+    expect(rightText(h.view.render(120))).toContain("12.3 tok/s");
     expect(mirror).not.toContain("demo-model");
     h.view.handleInput("\x1b[A");
     const back = leftText(h.view.render(120));
     expect(back).toContain("DIRECTOR-ONLY");
     expect(back).not.toContain("WORKER-ONLY");
-    expect(back).not.toContain("12.3 tok/s");
+    expect(rightText(h.view.render(120))).not.toContain("12.3 tok/s");
     expect(back).toContain("demo-model");
   });
 
@@ -4198,8 +4287,20 @@ describe("irc threads", () => {
     expect(text).toContain("Director");
     expect(text).toContain("Audit the auth flow");
     expect(text).toContain("pane-spacer");
-    // Tool calls reach the Stream pane only, never the conversation.
+    // Tool calls reach Stream pane only, never conversation.
     expect(text).not.toContain("▸");
+  });
+
+  test("a fenced json yield keeps its code-block lines in the conversation pane", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const row = '```json\n{\n  "findings": [\n    "src/auth.ts"\n  ],\n  "count": 2\n}\n```';
+    const irc = [ircThread([{ author: "operator", text: row, at: 2_000, label: "0-Explore" }])];
+    const h = harness({ board, ircThreads: () => irc, initialThreadId: "0-Explore", rows: 60 });
+    const text = rightText(h.view.render(120));
+    expect(text).toContain("```json");
+    expect(text).toContain('"findings"');
+    expect(text).toContain('"count"');
   });
 
   test("speaker colors separate the bright roles from quiet worker names and survive a theme swap", () => {

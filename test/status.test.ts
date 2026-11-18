@@ -3,10 +3,12 @@ import { visibleWidth, type Theme } from "@oh-my-pi/pi-tui";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ContextLineMode } from "@oh-my-pi/pi-tui/status-line";
 import { SYMBOL_PRESETS } from "@oh-my-pi/pi-tui/theme/symbols";
+import { getSessionAccentAnsi } from "@oh-my-pi/pi-tui/theme/session-color";
+import { colorToAnsi } from "@oh-my-pi/pi-tui/theme/color";
 import {
   DEFAULT_STATUS_SETTINGS,
   inlineContextText,
-  inputStatusText,
+  statusSessionNameText,
   statusSettingsFrom,
   statusStripLine,
   streamStatusText,
@@ -76,6 +78,30 @@ const theme = {
 } as unknown as Theme;
 
 const style = (_color: string, text: string) => text;
+/** Colour-capable theme for the accent gauge ramp. */
+const accentTheme = {
+  ...theme,
+  getColorMode: () => "truecolor",
+  getColorHex: (color: string) => (color === "borderMuted" ? "#303030" : color === "borderAccent" ? "#3b82f6" : "#e5e5e7"),
+} as unknown as Theme;
+const ACCENT = { accent: "#22d3ee", quiet: "#2c4952" };
+/** SGR active at a visible cell of a single-line styled string. */
+function sgrAt(line: string, col: number): string {
+  let sgr = "";
+  let at = 0;
+  for (const token of line.matchAll(/\x1b\[([0-9;]*)m|([\s\S])/gu)) {
+    if (token[1] !== undefined) {
+      sgr = token[0]!;
+      continue;
+    }
+    if (at === col) return sgr;
+    at += visibleWidth(token[2]!);
+  }
+  return sgr;
+}
+function plain(line: string): string {
+  return line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+}
 
 /** Theme whose symbols come straight from the host's preset families, like a resolved host Theme. */
 function presetTheme(preset: keyof typeof SYMBOL_PRESETS): Theme {
@@ -136,10 +162,10 @@ function streamText(
 }
 
 describe("status settings", () => {
-  test("default preset keeps the session name in the input base", () => {
+  test("default preset appends no input extra: the top border owns the session name", () => {
     const settings = statusSettingsFrom(fakeSettings({}));
     expect(settings.stream).toEqual([]);
-    // `session_name` is base, so a preset that also lists it adds no duplicate extra.
+    // `session_name` moved to the top border, so no supported id can become an input extra.
     expect(settings.input).toEqual([]);
     expect(settings.separator).toBe("powerline-thin");
     expect(settings.path).toEqual({ abbreviate: true, maxLength: 40 });
@@ -194,6 +220,12 @@ describe("status settings", () => {
   test("separator setting passes through from host settings", () => {
     const settings = statusSettingsFrom(fakeSettings({ "statusLine.separator": "pipe" }));
     expect(settings.separator).toBe("pipe");
+  });
+
+  test("sessionAccent defaults on and follows the host off switch", () => {
+    expect(statusSettingsFrom(fakeSettings({})).sessionAccent).toBe(true);
+    expect(statusSettingsFrom(fakeSettings({ "statusLine.sessionAccent": false })).sessionAccent).toBe(false);
+    expect(statusSettingsFrom(fakeSettings({ "statusLine.sessionAccent": true })).sessionAccent).toBe(true);
   });
 
   test("segment options merge over the preset defaults", () => {
@@ -483,8 +515,8 @@ expect(inline(80, "off")).toBe("");
     ).toBe("");
   });
 
-  test("input strip shows the session name and no path or git", () => {
-    const text = inputStatusText({
+  test("the session name segment carries the name and no path or git", () => {
+    const text = statusSessionNameText({
       facts: {
         cwd: "/tmp/viboard",
         sessionName: "Fix context rows",
@@ -497,9 +529,60 @@ expect(inline(80, "off")).toBe("");
       style,
     });
     expect(text).toBe("Fix context rows");
-    expect(text).not.toContain("📁");
-    expect(text).not.toContain("⑂");
-    expect(text).not.toContain("main");
+  });
+
+  test("the session name paints the derived accent when stops are present", () => {
+    const input = {
+      facts: { cwd: "/tmp/viboard", sessionName: "Fix context rows" },
+      settings: DEFAULT_STATUS_SETTINGS,
+      form: false,
+      theme: accentTheme,
+      style,
+    };
+    const accent = getSessionAccentAnsi(ACCENT.accent);
+    expect(accent).toBeDefined();
+    expect(statusSessionNameText({ ...input, accent: ACCENT })).toBe(`${accent}Fix context rows\x1b[39m`);
+    // Without stops the name keeps today's themed style; an unnamed session paints nothing.
+    expect(statusSessionNameText(input)).toBe("Fix context rows");
+    expect(statusSessionNameText({ ...input, accent: ACCENT, facts: { cwd: "/tmp/viboard" } })).toBeUndefined();
+  });
+
+  test("the context used run ramps the accent and keeps its label bright", () => {
+    const facts = {
+      cwd: "/tmp/viboard",
+      contextPercent: 42,
+      contextTokens: 84_000,
+      contextWindow: 200_000,
+      compactionPercent: 85,
+      speculationPercent: 58,
+    };
+    const gauge = (accent?: typeof ACCENT): string =>
+      inlineContextText({ facts, settings: DEFAULT_STATUS_SETTINGS, form: false, theme: accentTheme, style, accent }, 80);
+    const accented = gauge(ACCENT);
+    const plainGauge = gauge();
+    // Same reading, one extra colour range: text and width are untouched.
+    expect(plain(accented)).toBe(plain(plainGauge));
+    expect(visibleWidth(accented)).toBe(40);
+    // Used run bands run bright to quiet: first and last used cells differ, both truecolor.
+    expect(sgrAt(accented, 0)).toMatch(/^\x1b\[38;2;/);
+    expect(sgrAt(accented, 0)).not.toBe(sgrAt(accented, 14));
+    // The embedded label carries the bright stop.
+    expect(sgrAt(accented, 15)).toBe(colorToAnsi(ACCENT.accent, "truecolor"));
+    // Remainder and boundary ticks keep today's paints (a band's reset reads as the default colour).
+    const tone = (sgr: string): string => (sgr === "\x1b[39m" || sgr === "\x1b[0m" ? "" : sgr);
+    expect(tone(sgrAt(accented, 18))).toBe(tone(sgrAt(plainGauge, 18)));
+    expect(tone(sgrAt(accented, 20))).toBe(tone(sgrAt(plainGauge, 20)));
+    expect(tone(sgrAt(accented, 30))).toBe(tone(sgrAt(plainGauge, 30)));
+    // A theme without a colour mode keeps the flat borderAccent run.
+    const noMode = { ...accentTheme } as Record<string, unknown>;
+    delete noMode.getColorMode;
+    const flat = inlineContextText(
+      { facts, settings: DEFAULT_STATUS_SETTINGS, form: false, theme: noMode as unknown as Theme, style, accent: ACCENT },
+      80,
+    );
+    expect(plain(flat)).toBe(plain(plainGauge));
+    expect(tone(sgrAt(flat, 0))).toBe(tone(sgrAt(plainGauge, 0)));
+    expect(tone(sgrAt(flat, 14))).toBe(tone(sgrAt(plainGauge, 14)));
   });
 
   test("extra tokens and time render from settings", () => {

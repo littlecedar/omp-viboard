@@ -1387,6 +1387,97 @@ describe("command", () => {
     expect(seen[2]).toContain("Working…");
   });
 
+  test("an idle host settles a stale activity line and stops its shimmer", async () => {
+    vi.useFakeTimers();
+    let working: string | undefined;
+    let card = "";
+    let animations = 0;
+    try {
+      let deps: BoardViewDeps | undefined;
+      const { pi, fake, command } = setup({
+        model: { name: "mock-model" },
+        boardDeps: value => {
+          deps = value;
+        },
+        actions: [
+          async ({ view }) => {
+            await pi.handlers.get("agent_start")!({}, fake.ctx);
+            pi.handlers.get("tool_execution_start")!(
+              {
+                type: "tool_execution_start",
+                toolCallId: "1",
+                toolName: "read",
+                args: {},
+                intent: "Killing finished audit worker.",
+              },
+              fake.ctx,
+            );
+            // Host drops this run's `agent_end`: only its idle oracle says the turn is over.
+            fake.idle = true;
+            working = deps!.status!().working;
+            card = plain(view.render(120).join("\n"));
+            vi.advanceTimersByTime(300);
+            const settled = fake.renders;
+            vi.advanceTimersByTime(1_000);
+            animations = fake.renders - settled;
+            return { kind: "close" };
+          },
+        ],
+      });
+      await command.handler("", fake.ctx);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(working).toBeUndefined();
+    expect(card).not.toContain("Killing finished audit worker");
+    expect(card).not.toContain("Working…");
+    expect(card).toContain("idle");
+    expect(animations).toBe(0);
+  });
+
+  test("a running host keeps the activity line and its shimmer", async () => {
+    vi.useFakeTimers();
+    let working: string | undefined;
+    let card = "";
+    let animations = 0;
+    try {
+      let deps: BoardViewDeps | undefined;
+      const { pi, fake, command } = setup({
+        model: { name: "mock-model" },
+        boardDeps: value => {
+          deps = value;
+        },
+        actions: [
+          async ({ view }) => {
+            await pi.handlers.get("agent_start")!({}, fake.ctx);
+            pi.handlers.get("tool_execution_start")!(
+              {
+                type: "tool_execution_start",
+                toolCallId: "1",
+                toolName: "read",
+                args: {},
+                intent: "Killing finished audit worker.",
+              },
+              fake.ctx,
+            );
+            working = deps!.status!().working;
+            card = plain(view.render(120).join("\n"));
+            const before = fake.renders;
+            vi.advanceTimersByTime(300);
+            animations = fake.renders - before;
+            return { kind: "close" };
+          },
+        ],
+      });
+      await command.handler("", fake.ctx);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(working).toBe("Killing finished audit worker");
+    expect(card).toContain("Killing finished audit worker");
+    expect(animations).toBeGreaterThan(0);
+  });
+
   test("the advisor probe tolerates every missing host surface", () => {
     const configured = (value: boolean) => ({
       session: { getAdvisorStatusOverview: () => ({ configured: value, advisors: [] }) },
@@ -3005,7 +3096,7 @@ expect(view.selectedThreadId).toBe("t2");
       return undefined;
     });
     await command.handler("Fresh", fake.ctx);
-    expect(card).toContain("IRC 0-Explore [Explore] Audi");
+    expect(card).toContain("IRC 0-Explore Explore Audi");
     expect(mirrored).toContain("Audit the auth flow");
     expect(mirrored).toContain("Reading src/auth.ts.");
     expect(mirrored).toContain("Director");
@@ -3037,8 +3128,8 @@ expect(view.selectedThreadId).toBe("t2");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(card).toContain("IRC pane-spacer [task] Fix");
-      expect(mirrored).toContain("IRC pane-spacer [task] Fix");
+      expect(card).toContain("IRC pane-spacer task Fix");
+      expect(mirrored).toContain("IRC pane-spacer task Fix");
       expect(card).not.toContain("Registry Display");
     } finally {
       registry.unregister("pane-spacer");
@@ -3067,7 +3158,7 @@ expect(view.selectedThreadId).toBe("t2");
     });
     await command.handler("Fresh", fake.ctx);
     expect(asked).toBe(1);
-    expect(card).toContain("[t2] IRC 0-Explore [Explore] Auth");
+    expect(card).toContain("[t2] IRC 0-Explore Explore Auth");
     expect(card).not.toContain("starting…");
   });
 
@@ -3092,7 +3183,7 @@ expect(view.selectedThreadId).toBe("t2");
     });
     await command.handler("Fresh", fake.ctx);
     expect(asked).toBe(1);
-    expect(card).toContain("IRC 0-Explore [Explore] Audi");
+    expect(card).toContain("IRC 0-Explore Explore Audi");
     expect(pi.logger.warn.filter(message => message.includes("could not name IRC thread"))).toHaveLength(1);
   });
 
@@ -3116,7 +3207,7 @@ expect(view.selectedThreadId).toBe("t2");
       });
       await command.handler("Fresh", fake.ctx);
 expect(selected).toBe("t2");
-    expect(after).toContain("[t2] IRC 0-Explore [Explore]");
+    expect(after).toContain("[t2] IRC 0-Explore Explore");
       expect(after).toContain("Read src/auth.ts first.");
       expect(pi.entries).toHaveLength(1);
     }
@@ -3360,6 +3451,34 @@ expect(selected).toBe("t2");
       }
     });
 
+    test("an idle Main still animates a working mirror", async () => {
+      vi.useFakeTimers();
+      try {
+        const bus = fakeIrcSession();
+        const { pi, fake, command } = setup({ ircSession: () => bus.session });
+        runRef("0-Explore", "running read");
+        let mirrored = 0;
+        let card = "";
+        fake.actions.push(async ({ view }) => {
+          // Main idles while the worker runs: the oracle must not take the mirror's animation away.
+          fake.idle = true;
+          pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+          bus.send(mainMessage("Audit the auth flow"));
+          const before = fake.renders;
+          vi.advanceTimersByTime(300);
+          mirrored = fake.renders - before;
+          card = plain(view.render(120).join("\n"));
+          return undefined;
+        });
+        await command.handler("Fresh", fake.ctx);
+        expect(mirrored).toBeGreaterThan(0);
+        expect(card).toContain("running read");
+        expect(card).not.toContain("Working\u2026");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     test("a disabled shimmer mode keeps the timer off while a mirror works", async () => {
       vi.useFakeTimers();
       setShimmerMode("disabled");
@@ -3417,9 +3536,9 @@ expect(selected).toBe("t2");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(before).toContain("IRC 0-Explore [Explore]");
+      expect(before).toContain("IRC 0-Explore Explore");
       expect(before).toContain("1 irc");
-      expect(after).not.toContain("IRC 0-Explore [Explore]");
+      expect(after).not.toContain("IRC 0-Explore Explore");
       expect(after).not.toContain("1 irc");
       // The prune repaints the open board and refreshes the widget line.
       expect(fake.widget.length).toBe(widgets + 1);
@@ -3442,7 +3561,7 @@ expect(selected).toBe("t2");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(after).toContain("IRC 0-Explore [Explore]");
+      expect(after).toContain("IRC 0-Explore Explore");
       expect(after).toContain("1 irc");
     });
 
@@ -3465,7 +3584,7 @@ expect(selected).toBe("t2");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(after).toContain("IRC 0-Explore [Explore]");
+      expect(after).toContain("IRC 0-Explore Explore");
       expect(after).toContain("Reading src/auth.ts.");
     });
 
@@ -3493,9 +3612,9 @@ expect(selected).toBe("t2");
           return undefined;
         });
         await command.handler("Fresh", fake.ctx);
-        expect(kept).toContain("IRC 0-Explore [Explore]");
+        expect(kept).toContain("IRC 0-Explore Explore");
         expect(kept).toContain("1 irc");
-        expect(gone).not.toContain("IRC 0-Explore [Explore]");
+        expect(gone).not.toContain("IRC 0-Explore Explore");
         expect(gone).not.toContain("1 irc");
       } finally {
         registry.unregister("0-Explore");

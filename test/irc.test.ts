@@ -650,6 +650,36 @@ describe("irc threads", () => {
     ]);
   });
 
+  test("a structured yield appends one conversation row as a fenced json block", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    const payload = { findings: ["src/auth.ts"], count: 2 };
+    irc.event("0-Explore", {
+      type: "tool_execution_start",
+      toolName: "yield",
+      toolCallId: "y1",
+      args: payload,
+    });
+    irc.event("0-Explore", {
+      type: "tool_execution_end",
+      toolName: "yield",
+      toolCallId: "y1",
+      result: {
+        content: [{ type: "text", text: "Result submitted." }],
+        details: { data: payload, status: "success" },
+      },
+    });
+    const rows = irc.threads()[0]!.messages;
+    expect(rows).toHaveLength(1);
+    const lines = rows[0]!.text.split("\n");
+    expect(lines[0]).toBe("```json");
+    expect(lines.at(-1)).toBe("```");
+    const body = lines.slice(1, -1).join("\n");
+    expect(body).toBe(JSON.stringify(payload, null, 2));
+    expect(body).toContain("\n");
+    expect(JSON.parse(body)).toEqual(payload);
+  });
+
   test("a yield repeating the assistant's last message appends only one row", () => {
     const irc = new IrcThreads();
     irc.start({ id: "0-Explore", agent: "Explore" }, null);

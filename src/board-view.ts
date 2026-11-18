@@ -59,14 +59,14 @@ import {
 import { composerAutocomplete, DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "./composer";
 import { DEFAULT_PANE_LAYOUT, type PaneLayout } from "./settings";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "./style";
-import { blendHex, brandWord, gradientWord } from "./brand";
+import { blendHex, brandWord, gradientWord, sessionAccentStops, type SessionAccentStops } from "./brand";
 import {
   DEFAULT_STATUS_SETTINGS,
   inlineContextText,
-  inputStatusText,
   statusGitText,
   statusPathText,
   statusSeparator,
+  statusSessionNameText,
   statusStripLine,
   streamStatusText,
   type BoardStatusFacts,
@@ -234,7 +234,7 @@ export function threadKindColor(thread: Thread): ThemeColor {
   return "customMessageLabel";
 }
 
-/** Card's first-line segments in template order: `[id] [countdown] spend TYPE session [flavor] subject`. */
+/** Card's first-line segments in template order: `[id] countdown spend TYPE session flavor subject`. */
 export interface ThreadTitleParts {
   id: string;
   countdown: string;
@@ -254,12 +254,12 @@ export function threadTitleParts(thread: Thread, cost = "", countdown = ""): Thr
     const label = collapse(sanitizeText(thread.agentType ?? ""));
     session = name === "" ? label : name;
     // The definition label rides beside the session name; identical or absent draws once.
-    if (name !== "" && label !== "" && label !== name) flavor = `[${label}]`;
+    if (name !== "" && label !== "" && label !== name) flavor = label;
   }
   const title = collapse(sanitizeText(thread.title));
   return {
     id: `[${thread.id}]`,
-    countdown: countdown === "" ? "" : `[${countdown}]`,
+    countdown,
     cost: cost.trim(),
     type: threadKindLabel(thread),
     session,
@@ -359,12 +359,12 @@ function statusRowLine(
 /**
  * Four rows per card when a status is supplied (title, two summary rows, status), else three.
  *
- * The title line is the template `marker [id] [countdown] spend TYPE session [flavor] subject`
+ * The title line is the template `marker [id] countdown spend TYPE session flavor subject`
  * with one space between segments and no dot glyphs. Only the subject shortens: it fills the cells
  * left after the whole segments and the stamp, ellipsizes to one visible character, then vanishes.
  * When even the fixed prefix plus stamp cannot fit, whole segments drop in order: the countdown, the
  * spend, the flavor, the session name, the type token, then the id. The right-aligned stamp always
- * survives, so the card never renders a partial bracket or glyph.
+ * survives, so the card never renders a partial segment or glyph.
  */
 export function cardLines(
   thread: Thread,
@@ -895,6 +895,8 @@ export class BoardView implements Component {
   #drag: "columns" | "threads" | "conversation" | "cross" | undefined;
   #lastWidth = 0;
   #lastHeight = 0;
+  /** This render's session accent stops; absent leaves every gradient on today's tokens. */
+  #accent: SessionAccentStops | undefined;
 
   #selected: string | undefined;
   #sort: ThreadSort;
@@ -1104,6 +1106,110 @@ export class BoardView implements Component {
     };
   }
 
+  /** This render's session accent stops; the theme, name and opened status settings stay live. */
+  #accentStops(): SessionAccentStops | undefined {
+    return sessionAccentStops(this.#deps.theme, this.#deps.status?.()?.sessionName, this.#statusSettings.sessionAccent);
+  }
+
+  /** Frame ramp hex at a cell, banded to eight steps; corners follow the horizontal formula. */
+  #ruleHex(
+    stops: SessionAccentStops,
+    row: number,
+    col: number,
+    vertical: boolean,
+    width: number,
+    height: number,
+  ): string | undefined {
+    const t = vertical ? row / Math.max(1, height - 1) : col / Math.max(1, width - 1);
+    return blendHex(stops.accent, stops.quiet, Math.min(7, Math.floor(t * 8)) / 7);
+  }
+
+  /** Repaint the frame's own rule cells from the accent ramp; text and the gauge keep their tokens. */
+  #paintFrame(lines: string[], width: number, stops: SessionAccentStops | undefined): void {
+    if (!stops) return;
+    const theme = this.#deps.theme;
+    let mode: ColorMode | undefined;
+    if (typeof theme.getColorMode === "function") {
+      try {
+        mode = theme.getColorMode();
+      } catch {
+        mode = undefined;
+      }
+    }
+    const flat = getSessionAccentAnsi(stops.accent);
+    if (mode === undefined && flat === undefined) return;
+    const glyphs = this.#frameGlyphs();
+    const rules = new Set([
+      glyphs.horizontal,
+      glyphs.vertical,
+      glyphs.topLeft,
+      glyphs.topRight,
+      glyphs.bottomLeft,
+      glyphs.bottomRight,
+      glyphs.teeDown,
+      glyphs.teeUp,
+      glyphs.teeLeft,
+      glyphs.teeRight,
+      glyphs.cross,
+    ]);
+    // Only borderMuted rule cells repaint: the gauge's used run and remainder carry their own paints.
+    const sentinel = "\u0000";
+    const styledMuted = this.#style("borderMuted", sentinel);
+    const muted = styledMuted.slice(0, Math.max(0, styledMuted.indexOf(sentinel)));
+    const height = lines.length;
+    for (let row = 0; row < height; row += 1) {
+      let out = "";
+      let col = 0;
+      let sgr = "";
+      let band: string | undefined;
+      let run = "";
+      let cells = 0;
+      const flush = (): void => {
+        if (band !== undefined) out += `${band}${run.repeat(cells)}\x1b[39m`;
+        band = undefined;
+        run = "";
+        cells = 0;
+      };
+      for (const token of lines[row]!.matchAll(/\x1b\[([0-9;]*)m|([\s\S])/gu)) {
+        if (token[1] !== undefined) {
+          flush();
+          out += token[0]!;
+          sgr = token[0]!;
+          continue;
+        }
+        const glyph = token[2]!;
+        // Corners sit after nested style resets, so they never carry the muted run's SGR.
+        const corner =
+          glyph === glyphs.topLeft ||
+          glyph === glyphs.topRight ||
+          glyph === glyphs.bottomLeft ||
+          glyph === glyphs.bottomRight;
+        const repaint = rules.has(glyph) && (corner || sgr === muted);
+        if (repaint) {
+          const hex =
+            mode === undefined ? undefined : this.#ruleHex(stops, row, col, glyph === glyphs.vertical, width, height);
+          const ansi = mode !== undefined && hex !== undefined ? colorToAnsi(hex, mode) : flat;
+          if (ansi !== undefined) {
+            if (band === ansi && run === glyph) cells += 1;
+            else {
+              flush();
+              band = ansi;
+              run = glyph;
+              cells = 1;
+            }
+            col += visibleWidth(glyph);
+            continue;
+          }
+        }
+        flush();
+        out += glyph;
+        col += visibleWidth(glyph);
+      }
+      flush();
+      lines[row] = out;
+    }
+  }
+
   #applyLayout(): void {
     this.#split.setLeftSize({ ratio: this.#leftRatio, min: 24 });
     this.#left.setChildren([
@@ -1168,7 +1274,10 @@ export class BoardView implements Component {
     const safeWidth = Math.max(1, width);
     this.#lastWidth = safeWidth;
     this.#lastHeight = Math.max(1, Math.floor(this.#deps.host.terminal.rows));
-    return this.#patchJunctions([...this.#root.render(safeWidth)], safeWidth);
+    this.#accent = this.#accentStops();
+    const lines = [...this.#root.render(safeWidth)];
+    this.#paintFrame(lines, safeWidth, this.#accent);
+    return this.#patchJunctions(lines, safeWidth);
   }
 
   handleInput(data: string): void {
@@ -1849,19 +1958,11 @@ export class BoardView implements Component {
       settings: this.#statusSettings,
       form: this.#formVisible && this.#form !== undefined,
       formKind: thread && activeFormMessage(thread)?.choice === "plan" ? "plan" : "ask",
+      accent: this.#accent,
       theme: this.#deps.theme,
       style: this.#style,
     });
-    const snapshot = this.#streamSnapshot();
-    const rate =
-      snapshot.active && snapshot.rate !== undefined
-        ? this.#style("dim", `${snapshot.rate.toFixed(1)} tok/s`)
-        : "";
-    const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
-    const joined = rate === "" ? base : base === "" ? rate : `${base}${separator}${rate}`;
-    // The rate is a whole droppable tail part: never ellipsize it, and never let it push the model.
-    const text = rate !== "" && visibleWidth(joined) > Math.max(0, width - 3) ? base : joined;
-    return statusStripLine(text, width, this.#style, this.#frameGlyphs().horizontal);
+    return statusStripLine(base, width, this.#style, this.#frameGlyphs().horizontal);
   }
 
   #inputStrip(width: number): string {
@@ -1869,19 +1970,36 @@ export class BoardView implements Component {
       facts: this.#stripFacts(),
       settings: this.#statusSettings,
       form: false,
+      accent: this.#accent,
       theme: this.#deps.theme,
       style: this.#style,
     };
-    const name = inputStatusText(input);
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
-    const separatorWidth = name === "" ? 0 : visibleWidth(separator);
-    const horizontal = this.#frameGlyphs().horizontal;
+    const separatorWidth = visibleWidth(separator);
+    const glyphs = this.#frameGlyphs();
     const safeWidth = Math.max(0, Math.floor(width));
     const contentWidth = Math.max(0, safeWidth - 1);
-    const contextWidth = Math.max(0, contentWidth - visibleWidth(name) - separatorWidth);
-    const context = inlineContextText(input, contextWidth);
-    const joined = context === "" ? name : name === "" ? context : `${context}${separator}${name}`;
-    return statusStripLine(joined, width, this.#style, horizontal, true);
+    const context = inlineContextText(input, contentWidth);
+    const snapshot = this.#streamSnapshot();
+    const rate = snapshot.active && snapshot.rate !== undefined ? snapshot.rate.toFixed(1) : undefined;
+    const rateText = rate === undefined ? "" : this.#rateSegment(rate, glyphs);
+    // The reading is privileged: a rate that would starve it drops whole, never partially.
+    const narrowed =
+      context === ""
+        ? ""
+        : inlineContextText(input, contentWidth - visibleWidth(rateText) - separatorWidth);
+    const keepRate = rateText !== "" && (context === "" || narrowed !== "");
+    const body =
+      keepRate && narrowed !== "" ? `${rateText}${separator}${narrowed}` : keepRate ? rateText : context;
+    return statusStripLine(body, width, this.#style, glyphs.horizontal, true);
+  }
+
+  /** Rule-inset live rate segment: `─┤ 12.3 tok/s ├─`, tees/rule in borderMuted, sentence dim. */
+  #rateSegment(rate: string, glyphs: FrameGlyphs): string {
+    return `${this.#style("borderMuted", `${glyphs.horizontal}${glyphs.teeLeft}`)} ${this.#style(
+      "dim",
+      `${rate} tok/s`,
+    )} ${this.#style("borderMuted", `${glyphs.teeRight}${glyphs.horizontal}`)}`;
   }
 
   #dividerAt(event: SgrMouseEvent): "columns" | "threads" | "conversation" | "cross" | undefined {
@@ -1946,6 +2064,7 @@ export class BoardView implements Component {
     if (geometry.mode !== "split" || geometry.dividerCol === undefined) return lines;
     const col = geometry.dividerCol + 1;
     const glyphs = this.#frameGlyphs();
+    const hot = this.#accent ? getSessionAccentAnsi(this.#accent.accent) : undefined;
     const patch = (row: number, at: number, glyph: string): void => {
       if (row < 0 || row >= lines.length) return;
       // Frame rows may carry status/hint text across the divider; only paint a rule cell.
@@ -1955,7 +2074,11 @@ export class BoardView implements Component {
         // its centre gap cell, which is a space.
         if (cell !== glyphs.horizontal && !(row !== 0 && cell === " ")) return;
       }
-      lines[row] = replaceCell(lines[row]!, at, this.#style("borderAccent", glyph));
+      lines[row] = replaceCell(
+        lines[row]!,
+        at,
+        hot === undefined ? this.#style("borderAccent", glyph) : `${hot}${glyph}\x1b[39m`,
+      );
     };
     patch(0, col, glyphs.teeDown);
     patch(lines.length - 1, col, glyphs.teeUp);
@@ -1981,12 +2104,13 @@ export class BoardView implements Component {
     if (!enabled || cells <= 0) return;
     const theme = this.#deps.theme;
     if (typeof theme.getColorHex !== "function" || typeof theme.getColorMode !== "function") return;
-    let accent: string;
-    let muted: string;
+    const stops = this.#accent;
+    let hot: string;
+    let far: string;
     let mode: ColorMode;
     try {
-      accent = theme.getColorHex("borderAccent");
-      muted = theme.getColorHex("borderMuted");
+      hot = stops?.accent ?? theme.getColorHex("borderAccent");
+      far = stops?.quiet ?? theme.getColorHex("borderMuted");
       mode = theme.getColorMode();
     } catch {
       return;
@@ -2008,7 +2132,9 @@ export class BoardView implements Component {
       for (let distance = 1; distance <= cells; distance += 1) {
         const at = from + step * distance;
         if (glyphAt(row, at) !== horizontal) return;
-        const hex = blendHex(accent, muted, distance / (cells + 1));
+        const hex = stops
+          ? this.#ruleHex(stops, row, at, false, width, lines.length)
+          : blendHex(hot, far, distance / (cells + 1));
         if (hex === undefined) return;
         lines[row] = replaceCell(lines[row]!, at, `${colorToAnsi(hex, mode)}${horizontal}`);
       }
@@ -2019,7 +2145,9 @@ export class BoardView implements Component {
       for (let distance = 1; distance <= verticalCells; distance += 1) {
         const row = from + step * distance;
         if (glyphAt(row, at) !== vertical) return;
-        const hex = blendHex(accent, muted, distance / (verticalCells + 1));
+        const hex = stops
+          ? this.#ruleHex(stops, row, at, true, width, lines.length)
+          : blendHex(hot, far, distance / (verticalCells + 1));
         if (hex === undefined) return;
         lines[row] = replaceCell(lines[row]!, at, `${colorToAnsi(hex, mode)}${vertical}`);
       }
@@ -2080,7 +2208,10 @@ export class BoardView implements Component {
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
     const facts = this.#deps.status?.() ?? { cwd: this.#deps.cwd };
     type FramePart = { key: "brand" | "open" | "irc" | "sort" | "badge"; text: string };
-    const brand = { key: "brand" as const, text: brandWord(this.#deps.theme, "ViBoard", this.#deps.style?.brand) };
+    const brand = {
+      key: "brand" as const,
+      text: brandWord(this.#deps.theme, "ViBoard", this.#deps.style?.brand, this.#accent?.quiet),
+    };
     const open = { key: "open" as const, text: this.#style("muted", `${this.#boardCount()} open`) };
     const irc = this.#ircCount();
     const ircPart = irc > 0 ? { key: "irc" as const, text: this.#style("muted", `${irc} irc`) } : undefined;
@@ -2110,19 +2241,24 @@ export class BoardView implements Component {
       facts,
       settings: this.#statusSettings,
       form: false,
+      accent: this.#accent,
       theme: this.#deps.theme,
       style: this.#style,
     };
     let path = statusPathText(statusInput);
     let git = statusGitText(statusInput);
-    // Path then git; git drops first, then path, each as a whole part.
+    let name = statusSessionNameText(statusInput);
+    // Path then git then session name; git drops first, then path, then the name last, each whole.
     const rightWidth = (): number => {
-      const parts = [path, git].filter((part): part is string => part !== undefined);
+      const parts = [path, git, name].filter((part): part is string => part !== undefined);
       return parts.length === 0 ? 0 : visibleWidth(parts.join(separator)) + 1;
     };
     if (rightWidth() > rightLimit) git = undefined;
     if (rightWidth() > rightLimit) path = undefined;
-    const rightParts = [path, git].filter((part): part is string => part !== undefined && part !== "");
+    if (rightWidth() > rightLimit) name = undefined;
+    const rightParts = [path, git, name].filter(
+      (part): part is string => part !== undefined && part !== "",
+    );
     // Keep one breathing cell between the frame rule and the first directory character.
     const rightText = rightParts.length === 0 ? "" : ` ${rightParts.join(separator)}`;
     const rule = (cells: number): string => this.#style("borderMuted", this.#frameGlyphs().horizontal.repeat(Math.max(0, cells)));

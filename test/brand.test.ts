@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Theme } from "@oh-my-pi/pi-tui";
-import { blendHex, brandWord } from "../src/brand";
+import { getSessionAccentHex } from "@oh-my-pi/pi-tui/theme/session-color";
+import { blendHex, brandWord, sessionAccentStops } from "../src/brand";
 
 const theme = {
   getColorHex: (color: string) => (color === "borderMuted" ? "#303030" : "#e5e5e7"),
@@ -76,5 +77,59 @@ describe("brand word", () => {
     expect(blendHex("#000000", "#ffffff", 0.5)).toBe("#808080");
     expect(blendHex("#ff0000", "#0000ff", 0)).toBe("#ff0000");
     expect(blendHex("red", "#ffffff", 0.5)).toBeUndefined();
+  });
+
+  test("session accent stops derive the host accent and settle it toward the rule", () => {
+    const inputs = { accentHex: "#3b82f6", colorHexes: ["#ff2fd6", "#3b82f6"], surfaceLuminance: undefined };
+    const accentTheme = { ...theme, sessionAccentInputs: inputs } as unknown as Theme;
+    const stops = sessionAccentStops(accentTheme, "Fix context rows", true);
+    const accent = getSessionAccentHex("Fix context rows", inputs);
+    expect(stops).toEqual({ accent, quiet: blendHex(accent, "#303030", 0.55)! });
+    // A theme that cannot resolve borderMuted keeps the accent flat.
+    const flat = sessionAccentStops(
+      { ...accentTheme, getColorHex: () => "" } as unknown as Theme,
+      "Fix context rows",
+      true,
+    );
+    expect(flat).toEqual({ accent, quiet: accent });
+  });
+
+  test("session accent stops stay undefined when off, unnamed, or unresolvable", () => {
+    const inputs = { accentHex: "#3b82f6", colorHexes: [], surfaceLuminance: undefined };
+    const accentTheme = { ...theme, sessionAccentInputs: inputs } as unknown as Theme;
+    expect(sessionAccentStops(accentTheme, "Fix context rows", false)).toBeUndefined();
+    expect(sessionAccentStops(accentTheme, undefined, true)).toBeUndefined();
+    expect(sessionAccentStops(accentTheme, "", true)).toBeUndefined();
+    expect(sessionAccentStops(theme, "Fix context rows", true)).toBeUndefined();
+    expect(sessionAccentStops(undefined, "Fix context rows", true)).toBeUndefined();
+    const throwing = {
+      ...theme,
+      get sessionAccentInputs(): never {
+        throw new Error("theme unavailable");
+      },
+    } as unknown as Theme;
+    expect(sessionAccentStops(throwing, "Fix context rows", true)).toBeUndefined();
+    expect(
+      sessionAccentStops(
+        {
+          ...accentTheme,
+          getColorHex: () => {
+            throw new Error("no theme");
+          },
+        } as unknown as Theme,
+        "Fix context rows",
+        true,
+      ),
+    ).toBeUndefined();
+  });
+
+  test("brandWord end argument moves only the tail", () => {
+    const base = letters(brandWord(theme)).map(entry => entry.luma);
+    const red = letters(brandWord(theme, "ViBoard", undefined, "#ff0000")).map(entry => entry.luma);
+    expect(red[0]).toBe(base[0]!);
+    expect(red.at(-1)).not.toBe(base.at(-1));
+    expect(red.at(-1)!).toBeCloseTo(0.2126 * 255, 5);
+    // The three-argument call stays byte-identical to the two-argument one.
+    expect(brandWord(theme, "ViBoard", undefined)).toBe(brandWord(theme));
   });
 });

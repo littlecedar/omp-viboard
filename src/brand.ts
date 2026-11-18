@@ -1,6 +1,7 @@
 import type { Theme } from "@oh-my-pi/pi-tui";
 import type { ColorMode, ThemeColor } from "@oh-my-pi/pi-tui/theme/schema";
 import { colorToAnsi, FG_RESET } from "@oh-my-pi/pi-tui/theme/color";
+import { getSessionAccentAnsi, getSessionAccentHex } from "@oh-my-pi/pi-tui/theme/session-color";
 
 /** Gradient start: saturated magenta. End is the theme's borderMuted. */
 const BRAND_FROM = "#ff2fd6";
@@ -52,17 +53,40 @@ export function brandWord(
   theme: Theme | undefined,
   word = "ViBoard",
   brand?: { from: string; capBoost: number },
+  end?: string,
 ): string {
   if (!theme || typeof theme.getColorHex !== "function" || typeof theme.getColorMode !== "function") return word;
-  let end: string;
+  let far: string;
   let mode: ColorMode;
   try {
-    end = theme.getColorHex("borderMuted");
+    far = end ?? theme.getColorHex("borderMuted");
     mode = theme.getColorMode();
   } catch {
     return word;
   }
-  return paintGradient(word, brand?.from ?? BRAND_FROM, end, mode, brand?.capBoost ?? CAP_BOOST);
+  return paintGradient(word, brand?.from ?? BRAND_FROM, far, mode, brand?.capBoost ?? CAP_BOOST);
+}
+
+/** Accent and its 55% settle toward the frame rule; both `#rrggbb`. */
+export interface SessionAccentStops {
+  accent: string;
+  quiet: string;
+}
+
+/** Session name's live accent stops; undefined when coloring is off, unnamed, or unresolved. */
+export function sessionAccentStops(
+  theme: Theme | undefined,
+  name: string | undefined,
+  enabled: boolean,
+): SessionAccentStops | undefined {
+  if (!enabled || !name || !theme || typeof theme.getColorHex !== "function") return undefined;
+  try {
+    const accent = getSessionAccentHex(name, theme.sessionAccentInputs);
+    if (getSessionAccentAnsi(accent) === undefined) return undefined;
+    return { accent, quiet: blendHex(accent, theme.getColorHex("borderMuted"), 0.55) ?? accent };
+  } catch {
+    return undefined;
+  }
 }
 
 /** Per-letter gradient between two theme tokens; undefined when either is not a real hex color. */
