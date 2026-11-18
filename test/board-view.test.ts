@@ -433,6 +433,11 @@ function leftText(lines: readonly string[]): string {
     .join("\n");
 }
 
+/** Card ids drawn in the Threads list, top to bottom. */
+function cardIds(lines: readonly string[]): string[] {
+  return [...leftText(lines).matchAll(/\[(t\d+)\]/g)].map(match => match[1]!);
+}
+
 /** Screen row of the right column's strip: its right side is a pure rule run. */
 function conversationBoundary(lines: readonly string[]): number {
   const divider = dividerColumn(lines);
@@ -2638,6 +2643,92 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     h.view.handleInput("\x1b[<64;81;6M");
     const after = h.view.render(120);
     expect(rightText(after)).not.toBe(conversationBefore);
+  });
+
+  test("keyboard selection past the fold scrolls the thread list and keeps the selected card visible", () => {
+    const board = createBoard();
+    for (let index = 1; index <= 14; index += 1) open(board, `T${index}`, `body ${index}`, 1_000 + index);
+    const h = harness({ board });
+    const before = cardIds(h.view.render(120));
+    expect(before[0]).toBe("t1");
+    expect(before).not.toContain("t14");
+    for (let step = 1; step < 14; step += 1) h.view.handleInput("\x1b[B");
+    const after = cardIds(h.view.render(120));
+    expect(h.view.selectedThreadId).toBe("t14");
+    expect(after).not.toEqual(before);
+    expect(after.at(-1)).toBe("t14");
+  });
+
+  test("wheel over the thread list steps the selection and scrolls once it passes the fold", () => {
+    const board = createBoard();
+    for (let index = 1; index <= 14; index += 1) open(board, `T${index}`, `body ${index}`, 1_000 + index);
+    const h = harness({ board });
+    const before = cardIds(h.view.render(120));
+    expect(before[0]).toBe("t1");
+    for (let step = 0; step < 5; step += 1) h.view.handleInput("\x1b[<65;4;5M");
+    const after = cardIds(h.view.render(120));
+    expect(h.view.selectedThreadId).toBe("t6");
+    expect(after).not.toEqual(before);
+    expect(after.at(-1)).toBe("t6");
+    // The reveal is one-shot: the next render keeps the scrolled window instead of snapping back.
+    expect(cardIds(h.view.render(120))).toEqual(after);
+  });
+
+  test("a thread-list scroll survives the next render and still selects the card under the cursor", () => {
+    const board = createBoard();
+    for (let index = 1; index <= 14; index += 1) open(board, `T${index}`, `body ${index}`, 1_000 + index);
+    const h = harness({ board });
+    h.view.render(120);
+    for (let step = 0; step < 6; step += 1) h.view.handleInput("\x1b[<65;4;5M");
+    const scrolled = cardIds(h.view.render(120));
+    for (let step = 0; step < 3; step += 1) expect(cardIds(h.view.render(120))).toEqual(scrolled);
+    const lines = h.view.render(120);
+    const row = lines.findIndex(line => plain(line).includes(`[${scrolled[1]}]`));
+    expect(row).toBeGreaterThan(0);
+    h.view.handleInput(`\x1b[<0;4;${row + 1}M`);
+    expect(h.view.selectedThreadId).toBe(scrolled[1]!);
+  });
+
+  test("page, home and end keys scroll the focused thread list and clamp at both ends", () => {
+    const board = createBoard();
+    for (let index = 1; index <= 14; index += 1) open(board, `T${index}`, `body ${index}`, 1_000 + index);
+    const h = harness({ board });
+    h.view.render(120);
+    h.view.handleInput("\x1b[6~");
+    expect(cardIds(h.view.render(120))[0]).not.toBe("t1");
+    h.view.handleInput("\x1b[F");
+    expect(cardIds(h.view.render(120)).at(-1)).toBe("t14");
+    // Paging past the bottom keeps the last card and does not overshoot.
+    h.view.handleInput("\x1b[6~");
+    expect(cardIds(h.view.render(120)).at(-1)).toBe("t14");
+    h.view.handleInput("\x1b[H");
+    expect(cardIds(h.view.render(120))[0]).toBe("t1");
+    h.view.handleInput("\x1b[5~");
+    expect(cardIds(h.view.render(120))[0]).toBe("t1");
+    // The keys never moved the selection: paging is a viewport action on the list.
+    expect(h.view.selectedThreadId).toBe("t1");
+  });
+
+  test("page and end keep scrolling the conversation when it holds focus", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    for (let index = 0; index < 60; index++) post(board, id, `line ${index}`, 11 + index);
+    const h = harness({ board, initialFocus: "conversation" });
+    const before = rightText(h.view.render(120));
+    h.view.handleInput("\x1b[5~");
+    expect(rightText(h.view.render(120))).not.toBe(before);
+    h.view.handleInput("\x1b[F");
+    expect(rightText(h.view.render(120))).toBe(before);
+  });
+
+  test("conversation wheel leaves the thread list untouched", () => {
+    const board = createBoard();
+    for (let index = 1; index <= 14; index += 1) open(board, `T${index}`, `body ${index}`, 1_000 + index);
+    const h = harness({ board });
+    const before = cardIds(h.view.render(120));
+    h.view.handleInput("\x1b[<65;81;6M");
+    expect(cardIds(h.view.render(120))).toEqual(before);
+    expect(h.view.selectedThreadId).toBe("t1");
   });
 
   test("dragging the column divider resizes both columns", () => {

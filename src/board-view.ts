@@ -1396,23 +1396,26 @@ export class BoardView implements Component {
       return;
     }
     if (matchesKey(data, "pageUp")) {
-      this.#conversationView.scroll(-this.#conversationHeight);
+      if (this.#focus === "threads") this.#threadsView.page(-1);
+      else this.#conversationView.scroll(-this.#conversationHeight);
       this.#deps.host.requestRender();
       return;
     }
     if (matchesKey(data, "pageDown")) {
-      this.#conversationView.scroll(this.#conversationHeight);
+      if (this.#focus === "threads") this.#threadsView.page(1);
+      else this.#conversationView.scroll(this.#conversationHeight);
       this.#deps.host.requestRender();
       return;
     }
-    if (this.#focus === "conversation") {
+    if (this.#focus === "threads" || this.#focus === "conversation") {
+      const view = this.#focus === "threads" ? this.#threadsView : this.#conversationView;
       if (matchesKey(data, "home")) {
-        this.#conversationView.scrollToTop();
+        view.scrollToTop();
         this.#deps.host.requestRender();
         return;
       }
       if (matchesKey(data, "end")) {
-        this.#conversationView.scrollToBottom();
+        view.scrollToBottom();
         this.#deps.host.requestRender();
         return;
       }
@@ -1513,6 +1516,9 @@ export class BoardView implements Component {
   #revealSelection(): void {
     const index = this.#indexOfSelected();
     this.#threadsView.setActiveRow(index < 0 ? undefined : index * 5);
+    // Reveal once: a pinned active row re-applies its offset on every setLines/setHeight,
+    // which would undo a wheel or page-key scroll. The host's own revealRange does the same.
+    this.#threadsView.setActiveRow(undefined);
   }
 
   #loadText(text: string): void {

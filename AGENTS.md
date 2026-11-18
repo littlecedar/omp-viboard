@@ -480,7 +480,12 @@ scrolled up stays where it was. The composer is the host editor: word deletes (`
 design.
 Cards are exactly four content rows plus a blank row: the title line, two summary rows, then a status
 row (`cardIndexAt` hardcodes `/ 5`, and `#revealSelection` steps `index * 5`, so hit-testing, scrolling
-and reveal all use the five-row stride). `threadStatus(thread, activity)` is the pure fourth-row mapper:
+and reveal all use the five-row stride). The reveal is one-shot: it sets that active row and then clears
+it (`setActiveRow(undefined)`, the host's own `revealRange` pattern), because a pinned active row
+re-applies its offset on every `setLines`/`setHeight` and would undo any scroll that is not a selection
+change. The wheel over the list keeps stepping the selection, so passing the fold scrolls through the
+reveal; `pgup`/`pgdn`/`home`/`end` act on the focused pane's view (`#threadsView` under Threads focus,
+else `#conversationView`) and clamp at both ends. `threadStatus(thread, activity)` is the pure fourth-row mapper:
 the Oversight card shows the session's own `working` line and an IRC mirror its worker's
 (`factsForThread(id)?.working`), each falling back to `idle` when nothing works; a plan card reads
 `drafting plan` / `waiting for you` / `approved` from `planStage`; an ask card reads `waiting for you`
@@ -588,7 +593,7 @@ host's advances ~1.
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, and the Oversight prose mirror describe, the only groups using
   `beforeEach`/`afterEach`).
-  13 files, 612 tests, 4179 `expect()` calls, 0 failures, measured 2026-11-17 after the
+  13 files, 618 tests, 4204 `expect()` calls, 0 failures, measured 2026-11-17 after the
   session accent (frame rules ramped bright to quiet, accent junction tees, accented session name and
   context used-run bands, byte-identical output when the setting is off, the session unnamed, or the
   theme lacks accent inputs), the fenced structured yield, the top-border session name (the border carries path, git, then the name, dropping git first, then path,
@@ -672,7 +677,11 @@ lifecycle path, a later turn's start healing both names, a card and worker rows 
 from the label, a 32-visible-character subject cap, a narrow card dropping spend before the fixed name and flavor, one model naming turn on success and one
 warn on failure), the reserved blank row at the bottom of every pane, the cross-cell drag
 moving both splits, the widget without the unread
-segment, 70% Threads default, half vertical glow, and form software-cursor changes. No `bunfig.toml`, no
+segment, 70% Threads default, half vertical glow, form software-cursor changes, and the thread-list
+scroll fix (keyboard selection past the fold scrolls the list and keeps the selected card visible,
+the wheel stepping selection and scrolling with no snap-back on the next render, `pgup`/`pgdn`/
+`home`/`end` acting on the focused pane's view and clamping at both ends, conversation paging
+unchanged, and the conversation wheel leaving the list untouched). No `bunfig.toml`, no
 preload, no snapshots; each other test builds its own state.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts`. Add new behavior tests to the matching file;
 `test/status.test.ts` covers strip settings resolution and formatting, `test/style.test.ts` the style file

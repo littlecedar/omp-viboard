@@ -54,12 +54,12 @@ A fullscreen frame surrounds the board. The top border carries no key hints and 
 | Ctrl-P | Open a new plan thread from a prompt; inside the board it replaces the host's model-cycle binding |
 | Ctrl-U | Ask the director for a short status update on the selected thread: a visible `Operator` row (`Requested a status update for this thread.`) lands in the thread exactly like a review request, then one `ViBoard update request:` aside names it to the director; the stage is untouched and the thread's deadline clocks restart as if that reminder had fired |
 | Up/Down (also `k`/`j`) | Select a card, or scroll the conversation; move between form fields |
-| PgUp/PgDn | Page the conversation from any focus except the input |
-| Home/End | Jump to the start or end of the conversation |
+| PgUp/PgDn | Page the focused pane: the thread list under Threads focus, the conversation from any other focus except the input |
+| Home/End | Jump to the start or end of the focused pane's view: the thread list under Threads focus, the conversation otherwise |
 | Enter | Focus the input; in the input, send the reply (Shift+Enter adds a newline); in the form, choose or advance, and submit from Submit |
 | Esc | Leave the form for the input, leave the input (the bottom border's `esc exit`), then close the board |
 
-The board stays mounted while replies and the director stream update in place; only Esc closes it. Selecting a thread snaps its conversation to the newest message and no scroll position is remembered per thread; a streaming turn leaves a viewport you scrolled up exactly where it was. Typing any character while a list pane has focus moves straight into the input. Wheel and click work in the board when the terminal reports mouse events.
+The board stays mounted while replies and the director stream update in place; only Esc closes it. Selecting a thread snaps its conversation to the newest message and no scroll position is remembered per thread; a streaming turn leaves a viewport you scrolled up exactly where it was. Typing any character while a list pane has focus moves straight into the input. Wheel and click work in the board when the terminal reports mouse events; the wheel over the thread list steps the selected card, which scrolls the list once the selection passes the fold.
 
 Replies are delivered as user messages (`aside`: at the next step boundary while the director works, or a new turn when idle). A reply or form answer also arms a one-shot reminder on the director's next turn: post a brief acknowledgment in that thread if it seems appropriate, otherwise keep working.
 
