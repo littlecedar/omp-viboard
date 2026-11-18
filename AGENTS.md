@@ -254,7 +254,8 @@ run in `borderAccent` (the accent ramp when stops resolve), the remainder in `bo
 (`formatEmbeddedContextPercent` + `formatNumber(window)` inside the bar), and `context.speculation` /
 `context.compaction` ticks at the facts' percentages when a hard boundary exists. `percentage` keeps the
 bar without labels/ticks, `annotated` adds ticks, and `off` hides it. The strip gives the reading the content width left after
-the rate segment and its separator, and the reading takes the widest form that fits: the gauge (up to 40
+the rate segment — no separator sits between them, since that segment ends in its own rule — and the
+reading takes the widest form that fits: the gauge (up to 40
 cells) from 15 cells up, then `formatContextUsage`, then a plain percent, then nothing; a rate that would
 push it to nothing drops instead. The reading starts on the strip's first cell, flush against the frame,
 and the rate segment precedes it. Whatever the reading leaves is filled with the horizontal rule to the
@@ -478,8 +479,8 @@ titleless. Threads and Stream start on content; Input's first line is `<pip>text
 lives in the strip above. The pip is `theme.symbol("nav.cursor")` plus one trailing space (`❯` unicode,
 nerd chevron, `>` ascii), and the editor renders at `width - visibleWidth(pip)`; Conversation's first row is
 its markdown. `#inputStrip` renders the optional rate segment then `<context reading>`; the context gets the strip
-content left after the rate and its separator, degrades through its own ladder, and the rate drops whole
-when it would leave no reading. `childRect(1)` still resolves to the strip row in both columns because the strips
+content left after the rate segment — its own closing rule is the only thing between them — degrades through its
+own ladder, and the rate drops whole when it would leave no reading. `childRect(1)` still resolves to the strip row in both columns because the strips
 are each stack's second child, not because Conversation kept a title row.
 Selecting a thread sets `#pendingScroll = "bottom"`, so its conversation snaps to the newest message and
 no per-thread scroll offset is remembered; a streaming turn only replaces the view's lines, so a viewport
@@ -608,7 +609,7 @@ host's advances ~1.
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, and the Oversight prose mirror describe, the only groups using
   `beforeEach`/`afterEach`).
-  13 files, 626 tests, 4274 `expect()` calls, 0 failures, measured 2026-11-18 after the
+  13 files, 626 tests, 4275 `expect()` calls, 0 failures, measured 2026-11-18 after the
   dark scrollbar pair (thumb #333333 from a tinted `borderMuted`, track #212121, content columns
   untouched, light and unclassifiable themes byte-identical, and a theme swap repainting the cell),
   the session accent (frame rules ramped bright to quiet — a dark theme ends on an untinted neutral gray from
@@ -617,8 +618,8 @@ host's advances ~1.
   context used-run bands, byte-identical output when the setting is off, the session unnamed, or the
   theme lacks accent inputs), the fenced structured yield, the top-border session name (the border carries path, git, then the name, dropping git first, then path,
   then the name, and the name survives while both drop) and the Input strip's rate segment (the live
-  `─┤ … tok/s ├─` leads the reading while streaming, a narrow strip drops it whole while keeping the
-  context at 50 columns, and an idle stream draws no segment), the
+  `─┤ … tok/s ├─` leads the reading while streaming with no separator between them, a rate wide enough
+  to starve the reading drops whole while the reading keeps the row, and an idle stream draws no segment), the
   Stream strip's per-thread model/level indicator (a selected IRC mirror shows its own model and
   thinking-level glyph on the first render and across up/down selection, and a mirror whose handle is
   gone blanks model, level and context while path and session name stay), the

@@ -2001,8 +2001,6 @@ export class BoardView implements Component {
       theme: this.#deps.theme,
       style: this.#style,
     };
-    const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
-    const separatorWidth = visibleWidth(separator);
     const glyphs = this.#frameGlyphs();
     const safeWidth = Math.max(0, Math.floor(width));
     const contentWidth = Math.max(0, safeWidth - 1);
@@ -2010,14 +2008,12 @@ export class BoardView implements Component {
     const snapshot = this.#streamSnapshot();
     const rate = snapshot.active && snapshot.rate !== undefined ? snapshot.rate.toFixed(1) : undefined;
     const rateText = rate === undefined ? "" : this.#rateSegment(rate, glyphs);
-    // The reading is privileged: a rate that would starve it drops whole, never partially.
+    // The reading is privileged: a rate that would starve it drops whole, never partially. The rate
+    // segment ends in its own rule, so no separator cell sits between it and the reading.
     const narrowed =
-      context === ""
-        ? ""
-        : inlineContextText(input, contentWidth - visibleWidth(rateText) - separatorWidth);
+      context === "" ? "" : inlineContextText(input, contentWidth - visibleWidth(rateText));
     const keepRate = rateText !== "" && (context === "" || narrowed !== "");
-    const body =
-      keepRate && narrowed !== "" ? `${rateText}${separator}${narrowed}` : keepRate ? rateText : context;
+    const body = keepRate && narrowed !== "" ? `${rateText}${narrowed}` : keepRate ? rateText : context;
     return statusStripLine(body, width, this.#style, glyphs.horizontal, true);
   }
 

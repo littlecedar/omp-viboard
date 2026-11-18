@@ -2556,12 +2556,24 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     const wide = rightText(streaming(120));
     expect(wide).toContain("─┤ 42.5 tok/s ├─");
     expect(wide).toContain("%");
-    const narrow = rightText(streaming(50));
+    // The rate segment ends in its own rule: no separator cell between it and the reading.
+    expect(wide).not.toContain("├─ ›");
+    // A rate wide enough to starve the reading drops whole; the reading keeps the row.
+    const squeezed: PaneLayout = { leftColumnPercent: 70, threadsPercent: 70, conversationPercent: 70 };
+    const wideRate = (): readonly string[] =>
+      harness({
+        board,
+        initialFocus: "input",
+        stream: () => ({ blocks: [], active: true, updatedAt: 1, rate: 123456.7 }),
+        status,
+        layout: squeezed,
+      }).view.render(85);
+    const narrow = rightText(wideRate());
     expect(narrow).not.toContain("tok/s");
     expect(narrow).not.toContain("┤");
     expect(narrow).not.toContain("├");
-    expect(narrow).toContain("24%");
-    for (const line of inner(streaming(50))) expect(visibleWidth(line)).toBe(50);
+    expect(narrow).toContain("%");
+    for (const line of inner(wideRate())) expect(visibleWidth(line)).toBe(85);
   });
 
   test("a notice or pending send shows alone, with no rate after it", async () => {

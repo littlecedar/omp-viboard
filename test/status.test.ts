@@ -640,7 +640,7 @@ expect(inline(80, "off")).toBe("");
     const facts = { cwd: "/tmp/viboard", contextPercent: 42, contextTokens: 84_000, contextWindow: 200_000 };
     const gauge = (width: number): string =>
       inlineContextText({ facts, settings: DEFAULT_STATUS_SETTINGS, form: false, theme, style }, width);
-    const rate = "─┤ 1.0 tok/s ├─ › ";
+    const rate = "─┤ 1.0 tok/s ├─";
     for (const width of [85, 120]) {
       for (const body of [gauge(width - 1), `${rate}${gauge(width - 1 - visibleWidth(rate))}`]) {
         const line = statusStripLine(body, width, style, "─", true);
