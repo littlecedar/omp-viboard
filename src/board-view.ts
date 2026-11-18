@@ -366,9 +366,10 @@ function statusRowLine(
   gutter?: string,
   staticPaint: ThemeColor = "muted",
 ): string {
-  const text = truncateToWidth(collapse(status.text), Math.max(1, width - 1));
+  const room = gutter === undefined ? width - 1 : width - 2;
+  const text = truncateToWidth(collapse(status.text), Math.max(1, room));
   const painted = status.live && paintLive !== undefined ? paintLive(text) : style(staticPaint, text);
-  return truncateToWidth(`${gutter ?? " "}${painted}`, Math.max(1, width));
+  return truncateToWidth(`${gutter ?? " "}${gutter === undefined ? "" : " "}${painted}`, Math.max(1, width));
 }
 
 /**

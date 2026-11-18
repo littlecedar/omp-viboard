@@ -536,7 +536,7 @@ the Oversight card shows the session's own `working` line and an IRC mirror its 
 while an active form is open or `lastReplyMessage(thread)` is the director's (a compaction notice on
 top is skipped), else `waiting for agent`. A live row
 is shimmered through `#workingText` (the host `shimmerText` under `DEFAULT_SHIMMER_PALETTE`), a static
-word wears `muted` (on the selected card its `▌` gutter replaces the indent and the word lifts to `text`),
+word wears `muted` (on the selected card the `▌` gutter and one space replace the indent and the word lifts to `text`),
 and the row is truncated to the card width with the template's one-cell indent (the
 summary rows' indent) and never wraps. The top border carries no
 key hints and splits into two segments sharing the row, like the strips. The left segment starts at
@@ -692,11 +692,12 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
   the only groups using `beforeEach`/`afterEach`).
-  13 files, 650 tests, 4857 `expect()` calls, 0 failures, measured 2026-11-18 after the
-  selected-card gutter (the `▌` bar on four content rows and never the trailing blank, the muted soft
-  echo once the board or the Threads pane loses focus, the muted unselected subject, the lifted static
-  status word beside an unchanged live shimmer, and full-width frames at 85/120/160 columns in the
-  unicode and ascii presets),
+  13 files, 651 tests, 4865 `expect()` calls, 0 failures, measured 2026-11-18 after the
+  selected-card gutter (the `▌` bar on four content rows and never the trailing blank, the bar and one
+  space on the status row so its word clips one cell earlier while the row still fills the card, the
+  muted soft echo once the board or the Threads pane loses focus, the muted unselected subject, the
+  lifted static status word beside an unchanged live shimmer, and full-width frames at 85/120/160
+  columns in the unicode and ascii presets),
   the per-message prose flush (a mid-turn `message_end` mirrors into Oversight before `agent_end`, the open
   board holds the row, the `agent_end` backstop adds no second row, a missed `agent_end` keeps its
   paragraph, an identical paragraph repeated in one turn collapses to one row, and the acknowledgment

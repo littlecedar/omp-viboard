@@ -2834,8 +2834,8 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     expect(rows).toBeDefined();
     // Title and status rows both on screen, the card's trailing blank row included.
     expect(rows![0]).toContain("[t14]");
-    // The selected card's status row starts with its gutter bar.
-    expect(rows![3]!.trim()).toBe("▌waiting for you");
+    // The selected card's status row starts with its gutter bar and a space.
+    expect(rows![3]!.trim()).toBe("▌ waiting for you");
     expect(rows![4]!.trim()).toBe("");
     // One-shot: nothing re-pins on the next render, so the window it revealed stays.
     expect(visibleCardRows(h.view.render(120), "t14")).toEqual(rows);
@@ -4447,7 +4447,7 @@ describe("selected card gutter", () => {
     expect(at).toBeGreaterThan(-1);
     // Title and both summary rows keep the gutter's trailing space; the status row starts at the bar.
     for (const row of rows.slice(at, at + 3)) expect(row.startsWith("▌ ")).toBe(true);
-    expect(rows[at + 3]!.startsWith("▌waiting for you")).toBe(true);
+    expect(rows[at + 3]!.startsWith("▌ waiting for you")).toBe(true);
     // The card's trailing blank row is the pane-padding contract, never painted.
     expect(rows[at + 4]!.trim()).toBe("");
     // The unselected card keeps its one-cell indent and no glyph anywhere on its five rows.
@@ -4501,6 +4501,19 @@ describe("selected card gutter", () => {
     const plainStill = cardLines(ask, false, 40, frameTheme.fg, 30, "", "", threadStatus(ask, undefined))[3]!;
     expect(plainStill).toContain(`${muted}waiting for you\x1b[39m`);
     expect(plainStill).not.toContain("▌");
+  });
+
+  test("the selected status row clips one cell earlier and still fills the card", () => {
+    const irc: Thread = { ...ask, kind: "irc", agentId: "0-Explore", agentName: "Explore" };
+    const long = threadStatus(irc, "w".repeat(300));
+    for (const width of [85, 120]) {
+      const row = cardLines(irc, true, width, identityTheme.fg, 30, "", "", long)[3]!;
+      expect(row.startsWith("▌ ")).toBe(true);
+      expect(visibleWidth(row)).toBe(width);
+      expect(row).toContain("…");
+      // The bar and its space cost two cells, so the word holds `width - 2`.
+      expect(row.slice(2, 5)).toBe("www");
+    }
   });
 
   test("the gutter holds at 85, 120 and 160 columns in both presets", () => {
