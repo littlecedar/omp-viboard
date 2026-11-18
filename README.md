@@ -19,7 +19,7 @@ A plain vibe-mode session is one stream — a question stops everything until yo
 ╰────────────────────────────────────┴─ ctrl-u request update · ctrl-r … ─╯
 ```
 
-A thread card at 120 columns:
+The thread list at 120 columns — one title line per card:
 
 ```text
 ▸ [t1] $0.42 ASK Auth refresh                                                                                      12:30
