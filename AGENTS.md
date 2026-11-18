@@ -58,15 +58,18 @@ flowchart LR
   `session_compact`, `mode_changed`, `context`, `before_agent_start`. Stream blocks come from
   `message_update` deltas; the turn
   summary comes from `message_end` usage; `agent_end` closes the block list.
-  The same `message_end` collects each main-session assistant message's text parts (trimmed, non-empty, in
-  order) into `turnProse`, reset by `agent_start`; at `agent_end`, after `turnStartedAt` clears, the open
-  Oversight thread gets each remaining part as a director row through `buildPostEvent` → `appendEntry` →
-  `applyEvent`. Text already posted to any open thread by a tool call in the same turn (`at >=
-  turnStartedAt`) is skipped — that post is the explicit thread tie — and the mirror's own rows are
-  appended after collection, so they never join the dedupe set. A failed append logs one
+  Each main-session assistant message's text parts (trimmed, non-empty, in order) go through
+  `mirrorTurnProse` at its own `message_end`, appended to `turnProse` first: a tool loop runs several
+  assistant messages before the run ends, and the operator reads each one in Oversight as it lands.
+  `agent_end`, after `turnStartedAt` clears, runs the same mirror once more as a backstop, and its
+  re-flush dedupes to nothing. The mirror builds its dedupe set from every director row with `at >=
+  turnStartedAt`, so text already posted to any open thread by a tool call in the same turn is skipped
+  (that post is the explicit thread tie), the earlier messages of the turn are not repeated, and an
+  identical paragraph repeated inside one turn collapses to one row. A failed append logs one
   `pi.logger.warn` and skips that row; only when it appended does the mirror call `reloadDeadlines`,
   `refreshWidget`, and `bump`. Thinking blocks and tool calls never leave the Stream pane, a turn with no
-  prose appends nothing, no open Oversight thread appends nothing, and a subagent turn appends nothing.
+  prose appends nothing, no open Oversight thread appends nothing, and a subagent `message_end` or
+  `agent_end` appends nothing.
   A committed compaction (`session_compact`, manual or auto) appends one director row labelled
   `Compaction` to every open non-IRC thread — `📦 context compacted: <before> → <after> tokens`, or
   `📦 context compacted: <before> tokens before` when the entry carries no `tokensAfter`, tokens
@@ -79,7 +82,8 @@ flowchart LR
   these rows through `lastReplyMessage` (the newest non-notice message, falling back to the opening
   message when every row is a notice): a notice marks the session, it never speaks for a side.
   The first `before_agent_start` after an operator reply or form answer appends a one-shot acknowledgment
-  reminder carrying that thread id, independent of the `promptNudgeGap` cadence. In vibe mode the
+  reminder carrying that thread id, independent of the `promptNudgeGap` cadence; it says to answer that
+  thread by posting, because the operator reads threads and not the stream. In vibe mode the
   `context` handler rewrites the host's own directive sentence (`customType: "vibe-mode-context"`) in
   the outgoing message copy to one fixed vibe tool list — the host's stored message stays
   untouched — and every vibe turn still appends `VIBE_TOOLSET_NOTE` (deduped on
@@ -677,8 +681,12 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
   the only groups using `beforeEach`/`afterEach`).
-  13 files, 633 tests, 4295 `expect()` calls, 0 failures, measured 2026-11-18 after the
-  whole-card reveal (keyboard and wheel past the fold bring the last card's title, status row and
+  13 files, 640 tests, 4312 `expect()` calls, 0 failures, measured 2026-11-18 after the
+  per-message prose flush (a mid-turn `message_end` mirrors into Oversight before `agent_end`, the open
+  board holds the row, the `agent_end` backstop adds no second row, a missed `agent_end` keeps its
+  paragraph, an identical paragraph repeated in one turn collapses to one row, and the acknowledgment
+  reminder names the post path),
+  the whole-card reveal (keyboard and wheel past the fold bring the last card's title, status row and
   trailing blank on screen without a snap-back, and a card cut off by the fold is revealed whole once
   it is clicked),
   the dark scrollbar pair (thumb #333333 from a tinted `borderMuted`, track #212121, content columns
@@ -709,9 +717,12 @@ Facts an operator or support reader relied on before the README was split; they 
   label equal to the name draws once, a blank session name degrades to the agent label, and a later turn's
   start rewrites both names so a card opened under the old display-name wiring heals) and after the Oversight prose
   mirror (two assistant messages in one turn land as ordered Oversight director rows with timestamps, a
+  same-turn paragraph is visible in Oversight before `agent_end`, the open board repaints onto it
+  mid-turn, the `agent_end` backstop adds no second row, a missed `agent_end` loses nothing when the
+  next run starts, an identical paragraph repeated in one turn collapses to one row, a
   same-turn tool `post` of the same text dedupes them, tool-only or empty prose appends nothing, a board
   without an Oversight thread appends nothing and logs nothing, mirrored rows arm no deadline after
-  `agent_end`, and a subagent `agent_end` appends nothing), the compaction notice (one labelled
+  `agent_end`, and a subagent `message_end` or `agent_end` appends nothing), the compaction notice (one labelled
   `Compaction` row lands in every open ask, plan, and Oversight thread with the long or short token
   text, a closed thread and an IRC mirror gain none, a subagent session and a non-finite
   `tokensBefore` append nothing, a failed append logs once and the other threads still get rows, the

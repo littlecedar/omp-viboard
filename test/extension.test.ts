@@ -2130,7 +2130,7 @@ describe("prompt", () => {
     expect(result.systemPrompt[0]).toBe(VIBOARD_PROMPT);
     expect(result.systemPrompt[1]).toContain(VIBOARD_ACK_PROMPT_MARKER);
     expect(result.systemPrompt[1]).toContain("t1");
-    expect(result.systemPrompt[1]).toContain("brief acknowledgment");
+    expect(result.systemPrompt[1]).toContain("the operator reads threads, not your stream");
     expect(result.systemPrompt[2]).toBe(VIBE_TOOLSET_NOTE);
     expect(result.systemPrompt[3]).toBe(VIBE_DELEGATE_NOTE);
     expect(await run([])).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
@@ -2182,6 +2182,7 @@ describe("prompt", () => {
     expect(result.systemPrompt[0]).toBe(VIBOARD_PROMPT);
     expect(result.systemPrompt[1]).toContain(VIBOARD_ACK_PROMPT_MARKER);
     expect(result.systemPrompt[1]).toContain("t1");
+    expect(result.systemPrompt[1]).toContain("the operator reads threads, not your stream");
   });
 });
 
@@ -2296,14 +2297,76 @@ describe("Oversight prose mirror", () => {
   test("a subagent agent_end appends nothing", async () => {
     const { pi, fake } = setup();
     await seedOversight(pi, fake);
+    const sub = fakeCtx(pi, { kind: "sub" });
     await pi.handlers.get("agent_start")!({}, fake.ctx);
     await pi.handlers.get("message_end")!(
       { message: { role: "assistant", content: [textPart("Main prose.")], usage: USAGE, stopReason: "stop" } },
-      fake.ctx,
+      sub.ctx,
     );
-    await pi.handlers.get("agent_end")!({}, fakeCtx(pi, { kind: "sub" }).ctx);
+    await pi.handlers.get("agent_end")!({}, sub.ctx);
     await drain();
     expect(pi.entries).toHaveLength(1);
+  });
+
+  test("mid-turn prose reaches Oversight before agent_end, and the backstop adds no second row", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart("Halfway report.")], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+
+    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "Halfway report." });
+    const midTurn = await tool.execute("1", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(midTurn.content[0]!.text).toContain("Halfway report.");
+
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await drain();
+    expect(pi.entries).toHaveLength(2);
+    const after = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect((after.content[0]!.text.match(/Halfway report\./g) ?? []).length).toBe(1);
+  });
+
+  test("the open board holds the row mid-turn, before agent_end", async () => {
+    const { pi, fake, deps, close } = await openBoard();
+    const oversight = [...deps.board().threads.values()].find(thread => thread.kind === "oversight")!;
+    const renders = fake.renders;
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart("Halfway report.")], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    await drain();
+
+    expect(fake.renders).toBeGreaterThan(renders);
+    const row = deps.board().threads.get(oversight.id)?.messages.at(-1);
+    expect(row).toMatchObject({ author: "director", text: "Halfway report." });
+    await close();
+  });
+
+  test("a missed agent_end loses nothing when the next run starts", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart("Words from the missed run.")], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    // The host drops that run's `agent_end`; the operator's next prompt starts a fresh run.
+    await proseTurn(pi, fake, [[textPart("Words from the next run.")]]);
+
+    const body = (await tool.execute("1", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx)).content[0]!.text;
+    expect(body).toContain("Words from the missed run.");
+    expect(body).toContain("Words from the next run.");
+  });
+
+  test("an identical paragraph repeated in one turn collapses to one row", async () => {
+    const { pi, fake } = setup();
+    await seedOversight(pi, fake);
+    await proseTurn(pi, fake, [[textPart("Same words.")], [textPart("Same words.")]]);
+    expect(pi.entries).toHaveLength(2);
+    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "Same words." });
   });
 });
 

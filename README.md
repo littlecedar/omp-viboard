@@ -53,8 +53,8 @@ Restart omp. For a one-off development run without linking: `omp --extension ./s
 - **Threads.** One topic per thread. Several refine in parallel while the director works; settled ones get closed.
 - **Kinds.** `ASK` an ordinary question, `PLAN` a planning thread, `IRC` a read-only looking glass into a running subagent, `OVERSIGHT` the one permanent cross-cutting thread.
 - **Forms.** A message can carry a form — radios, checkboxes, selects, text fields. The selected thread's latest form takes over the Input pane; fill it when convenient and Submit.
-- **Replies arrive as asides.** Your reply is handed to the director at the next step boundary while it works, or as a new turn when it is idle. A form answer also asks it to acknowledge briefly.
-- **Stream is live, Conversation is the record.** Stream shows the current answer, thinking and tool calls; Conversation keeps the thread's messages and survives a reload.
+- **Replies arrive as asides.** Your reply is handed to the director at the next step boundary while it works, or as a new turn when it is idle. A form answer also asks it to answer in that thread, since you read threads and not the stream.
+- **Stream is live, Conversation is the record.** Stream shows the current answer, thinking and tool calls; Conversation keeps the thread's messages and survives a reload. The director's prose lands in `Oversight` as each assistant message finishes, not only when the turn ends.
 
 ## Everyday tasks
 

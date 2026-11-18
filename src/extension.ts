@@ -219,7 +219,7 @@ export function updateRequestPrompt(thread: { id: string; title: string }): stri
 }
 
 function threadAckPrompt(threadId: string): string {
-  return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} thread ${threadId}. If a brief acknowledgment in that thread seems appropriate, post one with the \`viboard\` tool; otherwise keep working.\n</system-reminder>`;
+  return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} thread ${threadId}. Answer that thread by posting with the \`viboard\` tool: the operator reads threads, not your stream.\n</system-reminder>`;
 }
 
 /** Side-turn ask: the host keeps its title generator private, so the session names itself from its own history. */
@@ -2243,7 +2243,13 @@ Worker spend lands on the card named by the brief's first words: start every bri
       return;
     }
     turnOutputTokens = (turnOutputTokens ?? 0) + event.message.usage.output;
-    if (ctx.agent.kind === "main") turnProse.push(...assistantProse(event.message));
+    if (ctx.agent.kind === "main") {
+      const parts = assistantProse(event.message);
+      turnProse.push(...parts);
+      // A tool loop runs several assistant messages before `agent_end`; the operator reads each one
+      // in Oversight as it lands. `agent_end` stays the backstop and its re-flush dedupes to nothing.
+      mirrorTurnProse(ctx, turnStartedAt, parts);
+    }
     const summary = turnTally.add(event.message, turnStartedAt);
     if (summary) feed.setTurnSummary(formatTurnUsage(summary).text);
     // Same clock the host's own meter uses: request start plus the provider's request duration.
