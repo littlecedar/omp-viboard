@@ -4372,6 +4372,19 @@ describe("irc threads", () => {
     expect(rightText(identity.view.render(120))).toContain("Explore · ");
   });
 
+  test("a compaction notice renders its speaker and text in the conversation pane", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    applyEvent(board, buildPostEvent("t1", "📦 context compacted: 182.4k → 40k tokens", undefined, 2_000, "Compaction"));
+    const lines = harness({ board, theme: speakerTheme }).view.render(120);
+    const text = rightText(lines);
+    expect(text).toContain("Compaction · ");
+    expect(text).toContain("📦 context compacted: 182.4k → 40k tokens");
+    const row = lines.find(line => plain(line).includes("Compaction · "))!;
+    // Not the Director gradient: one stable session-accent SGR, the worker-name path.
+    expect(new Set(labelSgrs(row, "Compaction")).size).toBe(1);
+  });
+
   test("speaker gradient falls back to single-color labels when the theme cannot resolve hexes", () => {
     const board = createBoard();
     open(board, "One", "first", 1_000);

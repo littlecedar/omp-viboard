@@ -87,6 +87,7 @@ interface StoredEvent {
   title?: string;
   text?: string;
   html?: string;
+  label?: string;
   at?: number;
   data?: unknown;
 }
@@ -2176,6 +2177,128 @@ describe("Oversight prose mirror", () => {
     await pi.handlers.get("agent_end")!({}, fakeCtx(pi, { kind: "sub" }).ctx);
     await drain();
     expect(pi.entries).toHaveLength(1);
+  });
+});
+
+describe("compaction notice", () => {
+  const compact = (tokensBefore: number, tokensAfter?: number): unknown => ({
+    type: "session_compact",
+    compactionEntry: { type: "compaction", summary: "s", firstKeptEntryId: "x", tokensBefore, tokensAfter },
+    fromExtension: false,
+  });
+  const posts = (pi: FakePi): StoredEvent[] =>
+    pi.entries.map(entry => entry.data as StoredEvent).filter(data => data.kind === "post");
+
+  async function seedBoard(pi: FakePi, fake: FakeCtx): Promise<void> {
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t1", title: "Ask", text: "first", at: 1 } });
+    pi.entries.push({
+      customType: EVENT_TYPE,
+      data: { v: 1, kind: "open", id: "t2", title: "Plan", text: "plan it", at: 2, plan: { path: "local://x-plan.md" } },
+    });
+    pi.entries.push({
+      customType: EVENT_TYPE,
+      data: { v: 1, kind: "create", id: "t3", title: "General", oversight: true, at: 3 },
+    });
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t4", title: "Done", text: "x", at: 4 } });
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "close", id: "t4", at: 5 } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+  }
+
+  test("a compaction appends one labelled row to every open non-IRC thread", async () => {
+    const { pi, fake } = setup();
+    await seedBoard(pi, fake);
+    pi.handlers.get("session_compact")!(compact(182_400, 40_000), fake.ctx);
+    const rows = posts(pi);
+    expect(rows.map(row => row.id)).toEqual(["t1", "t2", "t3"]);
+    for (const row of rows) {
+      expect(row.label).toBe("Compaction");
+      expect(row.text).toBe("📦 context compacted: 182.4k → 40k tokens");
+    }
+  });
+
+  test("a compaction without tokensAfter renders the short form", async () => {
+    const { pi, fake } = setup();
+    await seedBoard(pi, fake);
+    pi.handlers.get("session_compact")!(compact(182_400), fake.ctx);
+    expect(posts(pi).map(row => row.text)).toEqual(Array(3).fill("📦 context compacted: 182.4k tokens before"));
+  });
+
+  test("a non-finite tokensBefore appends nothing", async () => {
+    const { pi, fake } = setup();
+    await seedBoard(pi, fake);
+    pi.handlers.get("session_compact")!(compact(Number.NaN, 10), fake.ctx);
+    expect(posts(pi)).toHaveLength(0);
+  });
+
+  test("a failed append logs once and the remaining threads still get their rows", async () => {
+    const { pi, fake } = setup();
+    await seedBoard(pi, fake);
+    const append = pi.api.appendEntry;
+    pi.api.appendEntry = ((customType: string, data: unknown) => {
+      if (typeof data === "object" && data !== null && "id" in data && data.id === "t1") throw new Error("disk full");
+      append(customType, data);
+    }) as ExtensionAPI["appendEntry"];
+    pi.handlers.get("session_compact")!(compact(100_000, 20_000), fake.ctx);
+    expect(pi.logger.warn.filter(line => line.includes("could not record compaction notice"))).toHaveLength(1);
+    expect(posts(pi).map(row => row.id)).toEqual(["t2", "t3"]);
+  });
+
+  test("a subagent session_compact appends nothing", async () => {
+    const { pi, fake } = setup();
+    await seedBoard(pi, fake);
+    pi.handlers.get("session_compact")!(compact(100_000, 20_000), fakeCtx(pi, { kind: "sub" }).ctx);
+    expect(posts(pi)).toHaveLength(0);
+  });
+
+  test("a compaction row survives replay and arms no deadline after agent_end", async () => {
+    vi.useFakeTimers();
+    try {
+      const { pi, fake, tool } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
+      await seedBoard(pi, fake);
+      pi.entries.push({
+        customType: EVENT_TYPE,
+        data: { v: 1, kind: "reply", id: "t1", text: "Status?", at: Date.now() },
+      });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      pi.handlers.get("session_compact")!(compact(100_000, 20_000), fake.ctx);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      for (let step = 0; step < 10; step += 1) await Promise.resolve();
+      expect(fake.timers.size).toBe(0);
+      vi.advanceTimersByTime(600_000 + 1_000);
+      for (let step = 0; step < 10; step += 1) await Promise.resolve();
+      expect(pi.sent.filter(entry => entry.text.includes(VIBE_DEADLINE_MARKER))).toHaveLength(0);
+      const read = await tool.execute("1", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(read.content[0]!.text).toContain("(open, 3 messages)");
+      expect(read.content[0]!.text).toContain("📦 context compacted: 100k → 20k tokens");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("an IRC mirror gains no compaction row", async () => {
+    const listeners = new Set<(event: AgentSessionEvent) => void>();
+    const bus: IrcSession = {
+      subscribe: listener => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const { pi, fake, deps } = await openBoard({ ircSession: () => bus });
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t1", title: "Ask", text: "first", at: 1 } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+      id: "0-Explore",
+      agent: "Explore",
+      agentSource: "user",
+      status: "started",
+      index: 0,
+    });
+    const mirror = deps.ircThreads?.().find(thread => thread.kind === "irc")!;
+    const before = mirror.messages.length;
+    pi.handlers.get("session_compact")!(compact(100_000, 20_000), fake.ctx);
+    expect(posts(pi).map(row => row.id)).toEqual(["t1"]);
+    expect(deps.ircThreads?.().find(thread => thread.kind === "irc")!.messages).toHaveLength(before);
   });
 });
 

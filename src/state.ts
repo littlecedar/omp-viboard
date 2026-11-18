@@ -35,7 +35,7 @@ export interface Message {
   html?: string;
   choice?: "plan";
   data?: Record<string, unknown>;
-  /** Who said it on an IRC thread (`<agent> #1`, `Main`); ask/plan threads leave it unset. */
+  /** Speaker override: IRC rows (`<agent> #1`, `Main`) and the `Compaction` notice; ask/plan rows leave it unset. */
   label?: string;
 }
 
@@ -80,6 +80,8 @@ export interface PostEvent {
   id: string;
   text: string;
   html?: string;
+  /** Speaker label for a notice row that is not the director's own words (`Compaction`). */
+  label?: string;
   at: number;
 }
 
@@ -225,7 +227,17 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       if (typeof value.text !== "string" || value.text.length > MAX_MESSAGE) return undefined;
       const html = optionalString(value.html, MAX_HTML);
       if (html === false) return undefined;
-      return { v: EVENT_VERSION, kind: "post", id, text: value.text, at, ...(html === undefined ? {} : { html }) };
+      const label = optionalString(value.label, MAX_TITLE);
+      if (label === false) return undefined;
+      return {
+        v: EVENT_VERSION,
+        kind: "post",
+        id,
+        text: value.text,
+        at,
+        ...(html === undefined ? {} : { html }),
+        ...(label === undefined ? {} : { label }),
+      };
     }
     case "reply": {
       if (typeof value.text !== "string" || value.text.length > MAX_MESSAGE) return undefined;
@@ -308,7 +320,13 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
     return true;
   }
   if (event.kind === "post") {
-    thread.messages.push({ author: "director", text: event.text, at: event.at, ...(event.html ? { html: event.html } : {}) });
+    thread.messages.push({
+      author: "director",
+      text: event.text,
+      at: event.at,
+      ...(event.html ? { html: event.html } : {}),
+      ...(event.label === undefined ? {} : { label: event.label }),
+    });
     return true;
   }
   if (event.kind === "reply") {
@@ -403,8 +421,14 @@ export function buildProposeEvent(id: string, path: string, text: string, html: 
   return { v: EVENT_VERSION, kind: "propose", id, path, text, html, at: now };
 }
 
-export function buildPostEvent(id: string, text: string, html: string | undefined, now: number): PostEvent {
-  return { v: EVENT_VERSION, kind: "post", id, text, at: now, ...(html ? { html } : {}) };
+export function buildPostEvent(
+  id: string,
+  text: string,
+  html: string | undefined,
+  now: number,
+  label?: string,
+): PostEvent {
+  return { v: EVENT_VERSION, kind: "post", id, text, at: now, ...(html ? { html } : {}), ...(label ? { label } : {}) };
 }
 
 export function buildReplyEvent(id: string, text: string, now: number, data?: Record<string, unknown>): ReplyEvent {

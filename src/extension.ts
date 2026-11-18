@@ -1173,6 +1173,46 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
     bump();
   };
 
+  /** `182.4k` token count: lowercase suffix, one decimal below a million. */
+  const formatTokens = (n: number): string => {
+    if (n < 1_000) return String(Math.round(n));
+    const unit = n < 1_000_000 ? 1_000 : 1_000_000;
+    const fixed = (n / unit).toFixed(1);
+    return `${fixed.endsWith(".0") ? fixed.slice(0, -2) : fixed}${unit === 1_000 ? "k" : "m"}`;
+  };
+
+  /**
+   * Compaction notice: one director row labelled `Compaction` in every open non-IRC thread, so the
+   * operator reads where the context shrank. IRC mirrors keep only real messages, and a closed
+   * thread gains none. Rows are appended before `applyEvent`, and a failed append skips its thread.
+   */
+  const mirrorCompaction = (ctx: ExtensionContext, before: unknown, after: unknown): void => {
+    if (ctx.agent.kind !== "main") return;
+    if (typeof before !== "number" || !Number.isFinite(before) || before <= 0) return;
+    const tokensAfter = typeof after === "number" && Number.isFinite(after) ? after : undefined;
+    const text =
+      tokensAfter === undefined
+        ? `📦 context compacted: ${formatTokens(before)} tokens before`
+        : `📦 context compacted: ${formatTokens(before)} → ${formatTokens(tokensAfter)} tokens`;
+    let appended = false;
+    for (const thread of openThreads(board)) {
+      if (thread.kind === "irc") continue;
+      const event = buildPostEvent(thread.id, text, undefined, Date.now(), "Compaction");
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not record compaction notice (${messageOf(error)}); row skipped.`);
+        continue;
+      }
+      applyEvent(board, event);
+      appended = true;
+    }
+    if (!appended) return;
+    void reloadDeadlines(ctx);
+    refreshWidget(ctx);
+    bump();
+  };
+
   // IRC mirrors expire in the background: a quiet board must still drop a yielded worker's card.
   let ircTimer: Timer | undefined;
   let ircCtx: ExtensionContext | undefined;
@@ -2249,6 +2289,10 @@ Worker spend lands on the card named by the brief's first words: start every bri
   });
   pi.on("session_tree", async (_event, ctx) => {
     await reload(ctx);
+  });
+  pi.on("session_compact", (event, ctx) => {
+    // Subagent sessions appends nothing; no UI still writes the entry because the board is event-sourced.
+    mirrorCompaction(ctx, event.compactionEntry.tokensBefore, event.compactionEntry.tokensAfter);
   });
   pi.on("mode_changed", async (_event, ctx) => {
     await syncTool(ctx);
