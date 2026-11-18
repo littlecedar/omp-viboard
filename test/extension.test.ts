@@ -2259,6 +2259,11 @@ describe("compaction notice", () => {
         customType: EVENT_TYPE,
         data: { v: 1, kind: "reply", id: "t1", text: "Status?", at: Date.now() },
       });
+      // The director answered, so the settled thread owns no deadline; the notice must add none.
+      pi.entries.push({
+        customType: EVENT_TYPE,
+        data: { v: 1, kind: "post", id: "t1", text: "On it.", at: Date.now() },
+      });
       await pi.handlers.get("session_start")!({}, fake.ctx);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       pi.handlers.get("session_compact")!(compact(100_000, 20_000), fake.ctx);
@@ -2269,7 +2274,7 @@ describe("compaction notice", () => {
       for (let step = 0; step < 10; step += 1) await Promise.resolve();
       expect(pi.sent.filter(entry => entry.text.includes(VIBE_DEADLINE_MARKER))).toHaveLength(0);
       const read = await tool.execute("1", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
-      expect(read.content[0]!.text).toContain("(open, 3 messages)");
+      expect(read.content[0]!.text).toContain("(open, 4 messages)");
       expect(read.content[0]!.text).toContain("📦 context compacted: 100k → 20k tokens");
     } finally {
       vi.useRealTimers();
@@ -2429,6 +2434,50 @@ describe("deadline", () => {
     await tick(10 * 60_000);
     expect(nudges(pi)).toHaveLength(1);
     expect(nudges(pi)[0]!.text).toContain('t1 "Storage choice" (waiting 10m)');
+  });
+
+  test("a compaction mid-turn does not move a replied thread's anchor", async () => {
+    // initial deadline disabled, so the first reminder is the successive one 300s after the reply.
+    const { pi, fake } = setup({
+      settings: async () => ({
+        initialReplyDeadlineSeconds: 0,
+        successiveReplyDeadlineMode: "nudge",
+      }),
+    });
+    await operatorThread(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await tick(100_000);
+    pi.handlers.get("session_compact")!(
+      {
+        type: "session_compact",
+        compactionEntry: { type: "compaction", summary: "s", firstKeptEntryId: "x", tokensBefore: 100_000, tokensAfter: 20_000 },
+        fromExtension: false,
+      },
+      fake.ctx,
+    );
+    await tick(200_000);
+    // The notice never re-anchors the operator's reply, so the successive nudge is due at T0+300s.
+    expect(nudges(pi)).toHaveLength(1);
+    expect(nudges(pi)[0]!.text).toContain('t1 "Storage choice" (waiting 5m)');
+    await tick(100_000);
+    expect(nudges(pi)).toHaveLength(1);
+  });
+
+  test("a compaction arms no deadline while the operator never replied", async () => {
+    const { pi, tool, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
+    await tool.execute("1", { action: "open", title: "Storage choice", text: "Pick one" }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    pi.handlers.get("session_compact")!(
+      {
+        type: "session_compact",
+        compactionEntry: { type: "compaction", summary: "s", firstKeptEntryId: "x", tokensBefore: 100_000, tokensAfter: 20_000 },
+        fromExtension: false,
+      },
+      fake.ctx,
+    );
+    expect(fake.timers.size).toBe(0);
+    await tick(30 * 60_000);
+    expect(nudges(pi)).toHaveLength(0);
   });
 
   test("an agent-opened thread arms no deadline", async () => {

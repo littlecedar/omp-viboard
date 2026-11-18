@@ -25,11 +25,13 @@ import {
   buildOpenEvent,
   buildPostEvent,
   buildReplyEvent,
+  COMPACTION_LABEL,
   createBoard,
   formatFormInput,
   MAX_HTML,
   REVIEW_REQUEST,
   type BoardState,
+  type Message,
   type Thread,
   type ThreadSort,
 } from "../src/state";
@@ -4096,10 +4098,29 @@ describe("card status row", () => {
     expect(threadStatus(thread("ask"), undefined)).toEqual({ text: "waiting for you", live: false });
     const answered = thread("ask", { messages: [{ author: "operator", text: "answer", at: 20 }] });
     expect(threadStatus(answered, undefined)).toEqual({ text: "waiting for agent", live: false });
-    // A form opened after an operator reply still blocks the director on the operator.
+    // A form opened after the operator reply still blocks the director on the operator.
     const formBoard = createBoard();
     const id = open(formBoard, "Ask", "Which?", 10, FORM_HTML);
     expect(threadStatus(formBoard.threads.get(id)!, undefined)).toEqual({ text: "waiting for you", live: false });
+  });
+
+  test("a compaction notice on top never speaks for a side", () => {
+    const notice: Message = {
+      author: "director",
+      text: "📦 context compacted: 100k → 20k tokens",
+      at: 30,
+      label: COMPACTION_LABEL,
+    };
+    const answered = thread("ask", {
+      messages: [
+        { author: "director", text: "Which?", at: 10 },
+        { author: "operator", text: "SATA", at: 20 },
+        notice,
+      ],
+    });
+    expect(threadStatus(answered, undefined)).toEqual({ text: "waiting for agent", live: false });
+    const asked = thread("ask", { messages: [{ author: "director", text: "Which?", at: 10 }, notice] });
+    expect(threadStatus(asked, undefined)).toEqual({ text: "waiting for you", live: false });
   });
 
   test("the card grows a fourth content row after the two summary rows", () => {

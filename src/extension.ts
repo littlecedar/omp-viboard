@@ -54,6 +54,7 @@ import {
 import { DEFAULT_KNOBS, loadRawSettings, readKnobs, type DeadlineMode, type ViboardKnobs } from "./settings";
 import { DEFAULT_STYLE_SETTINGS, parseStyleYaml, styleFilePaths, styleFrom, type StyleSettings } from "./style";
 import {
+  COMPACTION_LABEL,
   DRAFT_TYPE,
   EVENT_TYPE,
   MAX_MESSAGE,
@@ -81,7 +82,7 @@ import {
   formatReplyMessage,
   formatWidgetLines,
   isPlanDecision,
-  lastMessage,
+  lastReplyMessage,
   sanitizeText,
   normalizeHtml,
   normalizeMessage,
@@ -673,7 +674,7 @@ if (thread.kind === "irc" || activeFormMessage(thread) !== undefined) continue;
 // The opening message is the thread's own (title for `create`, director's question for `open`);
 // only a later operator reply means someone waits on the agent.
 if (!thread.messages.some((message, index) => index > 0 && message.author === "operator")) continue;
-      const last = lastMessage(thread);
+      const last = lastReplyMessage(thread);
       // A director post speaks only for the turn that made it: once that turn ends, or any later turn
       // starts, the thread is settled and its backstop must not be re-anchored on the old post. The
       // host's idle oracle settles it even when a missed `agent_end` left `turnStartedAt` stale.
@@ -1197,7 +1198,7 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
     let appended = false;
     for (const thread of openThreads(board)) {
       if (thread.kind === "irc") continue;
-      const event = buildPostEvent(thread.id, text, undefined, Date.now(), "Compaction");
+      const event = buildPostEvent(thread.id, text, undefined, Date.now(), COMPACTION_LABEL);
       try {
         pi.appendEntry(EVENT_TYPE, event);
       } catch (error) {

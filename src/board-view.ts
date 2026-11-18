@@ -43,7 +43,7 @@ import {
   activeFormMessage,
   formHtml,
   formatFormInput,
-  lastMessage,
+  lastReplyMessage,
   messageText,
   normalizeMessage,
   openThreads,
@@ -340,7 +340,8 @@ export function threadStatus(thread: Thread, activity: string | undefined): Thre
   }
   // An open form blocks the director, and so does a director message with no reply after it.
   if (activeFormMessage(thread) !== undefined) return { text: "waiting for you", live: false };
-  const waiting = thread.messages.at(-1)?.author === "director" ? "waiting for you" : "waiting for agent";
+  // A compaction notice is appended last without speaking for either side.
+  const waiting = lastReplyMessage(thread).author === "director" ? "waiting for you" : "waiting for agent";
   return { text: waiting, live: false };
 }
 

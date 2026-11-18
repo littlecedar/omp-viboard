@@ -6,6 +6,8 @@ export const MAX_HTML = 20_000;
 export const MAX_SLUG = 64;
 /** Cap on a run id a cost event may name; registry ids are short, so anything long is corrupt. */
 export const MAX_RUN_ID = 200;
+/** Speaker label of the compaction notice rows; they mark the session and never speak for a side. */
+export const COMPACTION_LABEL = "Compaction";
 export const PLAN_URL = new RegExp(`^local://[A-Za-z0-9_-]{1,${MAX_SLUG}}-plan\\.md$`);
 
 export type Author = "director" | "operator";
@@ -516,6 +518,15 @@ export function lastMessage(thread: Thread): Message {
 
 export function lastAuthor(thread: Thread): Author {
   return lastMessage(thread).author;
+}
+
+/** Newest message that is not a compaction notice; notices mark the session, they never speak for a side. */
+export function lastReplyMessage(thread: Thread): Message {
+  for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
+    const message = thread.messages[i];
+    if (message.label !== COMPACTION_LABEL) return message;
+  }
+  return thread.messages[0];
 }
 
 /** Human-facing speaker label, used by tool text and the conversation pane. */

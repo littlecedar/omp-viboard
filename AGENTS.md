@@ -75,7 +75,9 @@ flowchart LR
   event-sourced (`PostEvent.label`), one event per thread, and a failed append logs one
   `pi.logger.warn` and skips just that thread, while only an appended row runs `reloadDeadlines`,
   `refreshWidget`, and `bump`. `session_compact` does not replay on resume, so these rows are not
-  backfilled.
+  backfilled. The label is `COMPACTION_LABEL`, and both readers of a thread's newest speaker skip
+  these rows through `lastReplyMessage` (the newest non-notice message, falling back to the opening
+  message when every row is a notice): a notice marks the session, it never speaks for a side.
   The first `before_agent_start` after an operator reply or form answer appends a one-shot acknowledgment
   reminder carrying that thread id, independent of the `promptNudgeGap` cadence. In vibe mode the
   `context` handler rewrites the host's own directive sentence (`customType: "vibe-mode-context"`) in
@@ -135,7 +137,8 @@ flowchart LR
   Reply deadlines run on the host's contained timers (`ctx.setTimeout`/`ctx.clearTimer`, cleared by
   `reload`), not the prompt cadence: per-thread anchors `{anchorAt, nextAt, reminded}` are recomputed on
   every board mutation, `message_end` (user turns), `agent_start`/`agent_end`, and before each fire, and
-  a director-anchored thread is live only while the turn that made its last post still runs: the gate
+  a director-anchored thread is live only while the turn that made its last post still runs: the anchor
+  and both gates read `lastReplyMessage(thread)`, so a compaction notice is never that last post, and the gate
   first skips a director-last thread when the host's idle oracle on the stored main context
   (`ctx.isIdle()`, guarded by `typeof … === "function"`) reports the session idle — so a missed
   `agent_end` cannot keep a settled thread alive — and otherwise compares that post's `at` with the live
@@ -489,7 +492,8 @@ else `#conversationView`) and clamp at both ends. `threadStatus(thread, activity
 the Oversight card shows the session's own `working` line and an IRC mirror its worker's
 (`factsForThread(id)?.working`), each falling back to `idle` when nothing works; a plan card reads
 `drafting plan` / `waiting for you` / `approved` from `planStage`; an ask card reads `waiting for you`
-while an active form is open or the last message is the director's, else `waiting for agent`. A live row
+while an active form is open or `lastReplyMessage(thread)` is the director's (a compaction notice on
+top is skipped), else `waiting for agent`. A live row
 is shimmered through `#workingText` (the host `shimmerText` under `DEFAULT_SHIMMER_PALETTE`), a static
 word wears `muted`, and the row is truncated to the card width with the template's one-space indent (the
 summary rows' indent) and never wraps. The top border carries no
@@ -593,7 +597,7 @@ host's advances ~1.
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, and the Oversight prose mirror describe, the only groups using
   `beforeEach`/`afterEach`).
-  13 files, 618 tests, 4204 `expect()` calls, 0 failures, measured 2026-11-17 after the
+  13 files, 621 tests, 4211 `expect()` calls, 0 failures, measured 2026-11-17 after the
   session accent (frame rules ramped bright to quiet, accent junction tees, accented session name and
   context used-run bands, byte-identical output when the setting is off, the session unnamed, or the
   theme lacks accent inputs), the fenced structured yield, the top-border session name (the border carries path, git, then the name, dropping git first, then path,
@@ -620,7 +624,10 @@ host's advances ~1.
   `Compaction` row lands in every open ask, plan, and Oversight thread with the long or short token
   text, a closed thread and an IRC mirror gain none, a subagent session and a non-finite
   `tokensBefore` append nothing, a failed append logs once and the other threads still get rows, the
-  row survives replay, arms no deadline after `agent_end`, and renders its label through the stable
+  row survives replay, arms no deadline after `agent_end`, never changes an ask card's waiting word
+  when it sits on top, and a mid-turn compaction never moves an answered thread's anchor (the
+  successive reminder still lands at the operator reply's deadline) while a thread the operator never
+  replied in arms nothing, and renders its label through the stable
   speaker-color path), the form-layout
 rule (an ask or plan form never moves the Conversation/Input boundary, pages inside the normal Input
 pane with its page indicator and PgUp/PgDn, and renders correctly on a board mounted with an active
