@@ -14,9 +14,9 @@ export interface IrcSession {
 
 export interface IrcRun {
   id: string;
-  /** The worker's own name (registry display name), e.g. `pane-spacer`; absent when it has none. */
+  /** The run's session name, which is the run id itself (e.g. `card-activity-rows`); defaults to `id`. */
   name?: string;
-  /** The agent type/flavor the run spawned as, e.g. `task` or `sonic`. */
+  /** The agent definition label the run spawned as, e.g. `task` or `sonic`. */
   agent: string;
 }
 
@@ -96,9 +96,14 @@ export class IrcThreads {
   /** Open one thread per run; a later turn's start keeps the history and follows its new session. */
   start(run: IrcRun, session: IrcSession | null): boolean {
     this.#parked.delete(run.id);
+    // Session name is the run id; the agent label is only a last resort for a corrupt empty id.
+    const sessionName = oneLine(run.name ?? run.id) || oneLine(run.agent) || undefined;
+    const agentType = oneLine(run.agent) || undefined;
     const existing = this.#threads.get(run.id);
     if (existing) {
-      if (run.name !== undefined) existing.agentName = run.name;
+      // Both are final at `started`; setting them again heals a card opened under the old label.
+      existing.agentName = sessionName;
+      existing.agentType = agentType;
       if (session === null || this.#sessions.get(run.id) === session) return false;
       this.#subscriptions.get(run.id)?.();
       this.#sessions.set(run.id, session);
@@ -110,7 +115,6 @@ export class IrcThreads {
       );
       return true;
     }
-    const agentName = oneLine(run.name ?? run.agent) || undefined;
     const thread: Thread = {
       id: this.#options.nextId?.() ?? run.id,
       title: "starting…",
@@ -119,7 +123,8 @@ export class IrcThreads {
       messages: [],
       kind: "irc",
       agentId: run.id,
-      ...(agentName === undefined ? {} : { agentName }),
+      ...(sessionName === undefined ? {} : { agentName: sessionName }),
+      ...(agentType === undefined ? {} : { agentType }),
     };
     this.#threads.set(run.id, thread);
     this.#runByThread.set(thread.id, run.id);

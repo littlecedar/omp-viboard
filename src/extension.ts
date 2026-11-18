@@ -4,6 +4,7 @@ import { isAgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-sess
 import { getSessionCompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
 import { Text, ensureThemeSync, getThemeEpoch, theme, type Component } from "@oh-my-pi/pi-tui";
 import { getRunningSubagentBadgeAgentIds } from "@oh-my-pi/pi-tui/overlays/running-subagent-badge";
+import { shimmerEnabled } from "@oh-my-pi/pi-tui/theme/shimmer";
 import { thinkingLevelWord } from "@oh-my-pi/pi-tui/status-line/segments";
 import {
   TASK_SUBAGENT_LIFECYCLE_CHANNEL,
@@ -110,7 +111,7 @@ export const VIBOARD_PROMPT_MARKER = "`viboard` is active this turn";
 export const VIBOARD_PROMPT = `<system-reminder>
 Vibe mode: ${VIBOARD_PROMPT_MARKER}. It gives threaded, non-blocking conversations with the operator; each thread is one topic and several refine in parallel while you keep working.
 
-Open a new \`viboard\` thread with \`open\` for each topic or issue as soon as it arises — a decision, preference, or missing fact that genuinely changes the work — so the operator can answer each one asynchronously; never bundle unrelated questions in one thread. Never ask the operator what a worker can quickly establish. When the operator asks for a plan, open a planning thread with action \`plan\` and follow the plan-thread protocol instead. After \`open\`, keep working; do not wait or poll — operator replies arrive as user messages. Continue the same topic with \`post\`, and close a thread with \`close\` as soon as its question is answered or the discussion is settled; do not leave answered or moot threads open. When the operator asks you to review a thread, close it if it is settled, otherwise post the remaining question and keep it open. Ask forms open automatically over the stream pane; the operator answers them there. If the operator types a normal reply while a form is open, consider the new input and update the form with \`post\` plus \`html\` when it changes a question or option; otherwise use it as the reply. Use \`list\`/\`read\` to reorient after compaction. A message may carry one short HTML form for structured choices.
+Open a new \`viboard\` thread with \`open\` for each topic or issue as soon as it arises — a decision, preference, or missing fact that genuinely changes the work — so the operator can answer each one asynchronously; never bundle unrelated questions in one thread. Never ask the operator what a worker can quickly establish. When the operator asks for a plan, open a planning thread with action \`plan\` and follow the plan-thread protocol instead. After \`open\`, keep working; do not wait or poll — operator replies arrive as user messages. Continue the same topic with \`post\`, and close a thread with \`close\` as soon as its question is answered or the discussion is settled; do not leave answered or moot threads open. When the operator asks you to review a thread, close it if it is settled, otherwise post the remaining question and keep it open. Ask forms open automatically in the Input pane, replacing the composer; the Stream pane keeps running and the operator answers them there. If the operator types a normal reply while a form is open, consider the new input and update the form with \`post\` plus \`html\` when it changes a question or option; otherwise use it as the reply. Use \`list\`/\`read\` to reorient after compaction. A message may carry one short HTML form for structured choices.
 
 Check the open threads with \`list\` or \`read\` before posting. Put status and questions in the thread that owns the topic; never report another thread's work here. Open a new thread for a separate topic worth tracking, and keep only trivial or cross-cutting notes in a general thread.
 
@@ -394,6 +395,21 @@ function activityFromIntent(intent: unknown): string | undefined {
   return text === "" ? undefined : text;
 }
 
+/** Text parts of one assistant message in order, trimmed and non-empty; thinking and tool calls never qualify. */
+function assistantProse(message: unknown): string[] {
+  if (typeof message !== "object" || message === null || !("content" in message)) return [];
+  const { content } = message;
+  if (!Array.isArray(content)) return [];
+  const parts: string[] = [];
+  for (const part of content) {
+    if (typeof part !== "object" || part === null || !("type" in part) || !("text" in part)) continue;
+    if (part.type !== "text" || typeof part.text !== "string") continue;
+    const prose = part.text.trim();
+    if (prose !== "") parts.push(prose);
+  }
+  return parts;
+}
+
 export interface ViboardExtensionOptions {
   settings?: (cwd: string) => Promise<Record<string, unknown>>;
   composer?: (cwd: string) => Promise<ComposerSettings>;
@@ -451,6 +467,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const turnTally = new TurnUsageTally();
   let turnStartedAt: number | undefined;
   let turnOutputTokens: number | undefined;
+  /** This turn's assistant prose, in message order; Oversight mirrors it at `agent_end`. */
+  let turnProse: string[] = [];
   let statusSettings: StatusSettings = DEFAULT_STATUS_SETTINGS;
   let styleSettings: StyleSettings = DEFAULT_STYLE_SETTINGS;
   let activeMs = 0;
@@ -604,7 +622,7 @@ contextPercent: context?.percent,
   };
   const bump = (): void => {
     openView?.invalidate();
-    // A mirror's own frames also decide the footer's activity line, so they re-evaluate the shimmer.
+    // A mirror's own frames also decide a card's activity row, so re-evaluate the shimmer.
     if (shimmerCtx !== undefined) armShimmer(shimmerCtx);
   };
   // Reply deadlines: one host timer for the earliest nudge, one anchor per thread.
@@ -642,10 +660,14 @@ if (thread.kind === "irc" || activeFormMessage(thread) !== undefined) continue;
 // The opening message is the thread's own (title for `create`, director's question for `open`);
 // only a later operator reply means someone waits on the agent.
 if (!thread.messages.some((message, index) => index > 0 && message.author === "operator")) continue;
-const last = lastMessage(thread);
+      const last = lastMessage(thread);
       // A director post speaks only for the turn that made it: once that turn ends, or any later turn
-      // starts, the thread is settled and its backstop must not be re-anchored on the old post.
-      if (last.author === "director" && !(turnStartedAt !== undefined && last.at >= turnStartedAt)) continue;
+      // starts, the thread is settled and its backstop must not be re-anchored on the old post. The
+      // host's idle oracle settles it even when a missed `agent_end` left `turnStartedAt` stale.
+      if (last.author === "director") {
+        if (typeof deadlineCtx?.isIdle === "function" && deadlineCtx.isIdle()) continue;
+        if (!(turnStartedAt !== undefined && last.at >= turnStartedAt)) continue;
+      }
       let state = deadlineState.get(thread.id);
       if (state?.anchorAt !== last.at) {
         const ms = last.author === "operator" && config.initialMs > 0 ? config.initialMs : config.successiveMs;
@@ -788,9 +810,12 @@ const last = lastMessage(thread);
     options.ircSession ??
     ((id: string): IrcSession | null => AgentRegistry.global().get(id)?.session ?? null);
 
-  /** What a mirror's own handle can answer about its model and context; every read guarded. */
+  /** The strip's thinking-level adapter shape, reused for a mirror's own handle. */
+  type StripSession = Parameters<typeof thinkingLevelWord>[0];
+  /** What a mirror's own handle can answer about its model, level and context; every read guarded. */
   interface MirrorReading {
     model?: string;
+    thinkingLevel?: string;
     percent?: number;
     tokens?: number;
     contextWindow?: number;
@@ -800,13 +825,25 @@ const last = lastMessage(thread);
   const readMirror = (handle: unknown): MirrorReading => {
     try {
       if (typeof handle !== "object" || handle === null) return {};
-      const model = Reflect.get(handle, "model") as { name?: unknown; id?: unknown } | undefined;
+      const model = Reflect.get(handle, "model") as StripSession["state"]["model"];
       const named = model?.name ?? model?.id;
+      // The host's own word, same adapter as `statusFacts`: capability gate, `off` default.
+      const level = Reflect.get(handle, "thinkingLevel");
+      const thinkingLevel = thinkingLevelWord({
+        state: {
+          model,
+          thinkingLevel: (typeof level === "string" ? level : undefined) as StripSession["state"]["thinkingLevel"],
+          messages: [],
+        },
+        isAutoThinking: false,
+        autoResolvedThinkingLevel: () => undefined,
+      });
       let context: { percent?: unknown; tokens?: unknown; contextWindow?: unknown } | undefined;
       const read = Reflect.get(handle, "getContextUsage");
       if (typeof read === "function") context = Reflect.apply(read, handle, []) as typeof context;
       return {
         model: typeof named === "string" && named !== "" ? named : undefined,
+        thinkingLevel,
         percent: finite(context?.percent),
         tokens: finite(context?.tokens),
         contextWindow: finite(context?.contextWindow),
@@ -817,9 +854,9 @@ const last = lastMessage(thread);
     }
   };
   /**
-   * The selected mirror's own model, context and activity reading over the session's other facts.
-   * The mirror's model, context fields and activity line change; name, git, spend, and the rest stay
-   * the session's own.
+   * The selected mirror's own model, level, context and activity reading over the session's other facts.
+   * The mirror's model, level, context fields and activity line change; name, git, spend, and the rest
+   * stay the session's own.
    * A non-mirror thread, a pruned mirror, or a handle that throws all read as `undefined`.
    */
   const mirrorFacts = (threadId: string, ctx: ExtensionContext): BoardStatusFacts | undefined => {
@@ -837,6 +874,7 @@ const last = lastMessage(thread);
     return {
       ...statusFacts(ctx),
       model: reading.model,
+      thinkingLevel: reading.thinkingLevel,
       contextPercent: reading.percent,
       contextTokens: reading.tokens,
       contextWindow: reading.contextWindow,
@@ -982,10 +1020,9 @@ const last = lastMessage(thread);
       bump();
       return;
     }
-    // The registry's display name is the worker's own name (`pane-spacer`) for vibe spawns; an
-    // ordinary task spawn carries its agent type there, which the title dedupes.
-    const name = AgentRegistry.global().get(payload.id)?.displayName;
-    if (irc.start({ id: payload.id, agent: payload.agent, name }, ircSessionFor(payload.id))) {
+    // The run id is the subagent's session name (the `vibe_spawn` name, final before this frame);
+    // `payload.agent` is only the definition label (`task`, `sonic`) and rides beside it.
+    if (irc.start({ id: payload.id, agent: payload.agent, name: payload.id }, ircSessionFor(payload.id))) {
       armIrcSweep();
       bump();
     }
@@ -1087,25 +1124,65 @@ const last = lastMessage(thread);
     }
   };
 
+  /**
+   * The Oversight thread records the director's prose: every assistant text part from the turn that
+   * no tool call already posted in the same turn lands there as a director row. Thinking and tool
+   * calls stay in the Stream pane only, and the mirror's own rows never join the dedupe set.
+   */
+  const mirrorTurnProse = (ctx: ExtensionContext, turnStart: number | undefined, prose: readonly string[]): void => {
+    if (ctx.agent.kind !== "main" || turnStart === undefined || prose.length === 0) return;
+    const oversight = openThreads(board).find(thread => thread.kind === "oversight");
+    if (oversight === undefined) return;
+    const posted = new Set<string>();
+    for (const thread of openThreads(board)) {
+      for (const message of thread.messages) {
+        if (message.author === "director" && message.at >= turnStart) posted.add(message.text.trim());
+      }
+    }
+    let appended = false;
+    for (const text of prose) {
+      // shortcut: prose over one message row is truncated so the row survives replay validation
+      const body = text.slice(0, MAX_MESSAGE);
+      if (posted.has(body)) continue;
+      const event = buildPostEvent(oversight.id, body, undefined, Date.now());
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not record turn prose (${messageOf(error)}); row skipped.`);
+        continue;
+      }
+      applyEvent(board, event);
+      appended = true;
+    }
+    if (!appended) return;
+    void reloadDeadlines(ctx);
+    refreshWidget(ctx);
+    bump();
+  };
+
   // IRC mirrors expire in the background: a quiet board must still drop a yielded worker's card.
   let ircTimer: Timer | undefined;
   let ircCtx: ExtensionContext | undefined;
   let ircIdleMs = DEFAULT_KNOBS.ircMirrorIdleSeconds * 1_000;
 
-  // The footer shimmer animates on our own ticks: the board repaints only on host events otherwise.
-  // 15 fps cap (host's loader runs 30 fps); every tick is a whole-board render.
+  // The card activity shimmer animates on our own ticks: the board repaints only on host events otherwise.
+  // 15 fps cap (host's loader runs 33 ms); every tick is a whole-board render.
   const SHIMMER_REPAINT_MS = 66;
   let shimmerTimer: Timer | undefined;
   let shimmerCtx: ExtensionContext | undefined;
   /**
-   * Whether any visible activity line is animating: the main session's streaming turn, or a selected
-   * mirror's own line while its run works. A quiet director feed with a working mirror must shimmer.
+   * Whether any card's live activity line is animating: the main session's streaming turn, or a
+   * displayed mirror whose run still works — selected or not, since every mirror carries its own row.
    */
-  const shimmerWorking = (ctx: ExtensionContext): boolean => {
+  const shimmerWorking = (): boolean => {
     if (openView === undefined) return false;
+    // A disabled mode (or reduced motion) paints the rows statically; our timer must not animate them.
+    if (!shimmerEnabled()) return false;
     if (feed.active) return true;
-    const selected = openView.selectedThreadId;
-    return selected !== undefined && mirrorFacts(selected, ctx)?.working !== undefined;
+    return irc.threads().some(thread => {
+      const runId = irc.runId(thread.id);
+      return runId !== undefined && runActivity(runId) !== undefined;
+    });
   };
 
   /** One timer while a displayed activity line animates and the board is open; cleared the moment neither holds. */
@@ -1113,10 +1190,10 @@ const last = lastMessage(thread);
     shimmerCtx = ctx;
     if (shimmerTimer !== undefined) ctx.clearTimer(shimmerTimer);
     shimmerTimer = undefined;
-    if (!shimmerWorking(ctx)) return;
+    if (!shimmerWorking()) return;
     const tick = (): void => {
       shimmerTimer = undefined;
-      if (!shimmerWorking(ctx)) return;
+      if (!shimmerWorking()) return;
       openView?.invalidate();
       armShimmer(ctx);
     };
@@ -1314,7 +1391,7 @@ const last = lastMessage(thread);
     label: "ViBoard",
     description: `Run threaded, non-blocking conversations with the operator. Each thread is one topic; open one per topic so several lines of refinement accrue independently. \`open\` starts a thread and returns immediately; \`post\` adds your follow-up to the same thread; the operator replies when free and each reply arrives as a user message. Never wait, poll, or repeat a question; keep working meanwhile. Use \`list\` to reorient after compaction and \`read\` for a thread's full transcript. \`close\` ends a resolved thread.
 
-A message may carry one HTML form (\`html\`), the same grammar the ask tool uses: named radio/checkbox groups, <select>, text inputs, and <textarea>; checked/selected/value preselect; no <button>, <script>, or <style>. Radio and checkbox groups get a free-text "Other" row automatically. The latest form renders automatically over the board's stream pane; the operator answers it there. Open one thread per topic or issue so the operator can answer each asynchronously; never bundle unrelated questions. Put status and questions in the thread that owns the topic, and open a new thread for a separate topic worth tracking. Close a thread with \`close\` as soon as its question is answered or the discussion is settled, and leave no answered or moot threads open. When the operator asks you to review a thread, close it if settled; otherwise post the remaining question. Ask forms open automatically over the stream pane; if the operator types a normal reply while one is open, consider it and update the form with \`post\` plus \`html\` when it changes a question. Keep forms short. Example: <form><p>Storage for the migration?</p><label><input type="radio" name="store" value="sqlite" checked> SQLite</label> <label><input type="radio" name="store" value="redis"> Redis</label></form>
+A message may carry one HTML form (\`html\`), the same grammar the ask tool uses: named radio/checkbox groups, <select>, text inputs, and <textarea>; checked/selected/value preselect; no <button>, <script>, or <style>. Radio and checkbox groups get a free-text "Other" row automatically. The latest form renders automatically in the Input pane, replacing the composer; the Stream pane keeps running and the operator answers it there. Open one thread per topic or issue so the operator can answer each asynchronously; never bundle unrelated questions. Put status and questions in the thread that owns the topic, and open a new thread for a separate topic worth tracking. Close a thread with \`close\` as soon as its question is answered or the discussion is settled, and leave no answered or moot threads open. When the operator asks you to review a thread, close it if settled; otherwise post the remaining question. Ask forms open automatically in the Input pane; if the operator types a normal reply while one is open, consider it and update the form with \`post\` plus \`html\` when it changes a question. Keep forms short. Example: <form><p>Storage for the migration?</p><label><input type="radio" name="store" value="sqlite" checked> SQLite</label> <label><input type="radio" name="store" value="redis"> Redis</label></form>
 
 Write every thread message in plain, human language for a non-expert: short sentences, no internal jargon, file paths, symbol names, or tool chatter unless the choice needs them; state the question, the options, and what happens next.
 
@@ -2053,6 +2130,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     workingIntent = undefined;
     const now = Date.now();
     turnStartedAt = now;
+    if (ctx.agent.kind === "main") turnProse = [];
     void reloadDeadlines(ctx);
     activeSince ??= now;
     turnOutputTokens = undefined;
@@ -2104,6 +2182,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
       return;
     }
     turnOutputTokens = (turnOutputTokens ?? 0) + event.message.usage.output;
+    if (ctx.agent.kind === "main") turnProse.push(...assistantProse(event.message));
     const summary = turnTally.add(event.message, turnStartedAt);
     if (summary) feed.setTurnSummary(formatTurnUsage(summary).text);
     feed.generationEnd(Date.now(), event.message.usage.output);
@@ -2116,6 +2195,12 @@ Worker spend lands on the card named by the brief's first words: start every bri
     void renameWhenDue(ctx, event.message.role === "assistant" && event.message.usage.output > 0);
   });
   pi.on("agent_end", (_event, ctx) => {
+    // Capture this turn's prose before the turn clock clears; the mirror appends after it, so
+    // the new rows never read as the turn's own tool posts and arm no deadline.
+    const main = ctx.agent.kind === "main";
+    const turnStart = main ? turnStartedAt : undefined;
+    const prose = main ? turnProse : [];
+    if (main) turnProse = [];
     turnStartedAt = undefined;
     workingIntent = undefined;
     // Read the turn's own output before the counters reset: an empty turn never renames the session.
@@ -2128,6 +2213,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     feed.end(Date.now(), turnOutputTokens);
     turnTally.reset();
     turnOutputTokens = undefined;
+    mirrorTurnProse(ctx, turnStart, prose);
     void renameWhenDue(ctx, meaningful);
     bump();
     armShimmer(ctx);

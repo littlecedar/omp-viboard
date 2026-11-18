@@ -53,11 +53,20 @@ flowchart LR
   tail; the Oversight card instead sums the session's own spend
   (`usage.cost - usage.subagentCost`) plus every run it saw start, and an IRC card shows its own run
   whatever thread that work served.
-- Lifecycle wiring (`src/extension.ts:1700-1905`): `agent_start`, `message_start`, `message_update`,
+- Lifecycle wiring (`src/extension.ts:2109-2202`): `agent_start`, `message_start`, `message_update`,
   `message_end`, `agent_end`, `session_start`, `session_switch`, `session_branch`, `session_tree`,
   `mode_changed`, `context`, `before_agent_start`. Stream blocks come from `message_update` deltas; the turn
-  summary comes from `message_end` usage; `agent_end` closes the block list. The first
-  `before_agent_start` after an operator reply or form answer appends a one-shot acknowledgment
+  summary comes from `message_end` usage; `agent_end` closes the block list.
+  The same `message_end` collects each main-session assistant message's text parts (trimmed, non-empty, in
+  order) into `turnProse`, reset by `agent_start`; at `agent_end`, after `turnStartedAt` clears, the open
+  Oversight thread gets each remaining part as a director row through `buildPostEvent` → `appendEntry` →
+  `applyEvent`. Text already posted to any open thread by a tool call in the same turn (`at >=
+  turnStartedAt`) is skipped — that post is the explicit thread tie — and the mirror's own rows are
+  appended after collection, so they never join the dedupe set. A failed append logs one
+  `pi.logger.warn` and skips that row; only when it appended does the mirror call `reloadDeadlines`,
+  `refreshWidget`, and `bump`. Thinking blocks and tool calls never leave the Stream pane, a turn with no
+  prose appends nothing, no open Oversight thread appends nothing, and a subagent turn appends nothing.
+  The first `before_agent_start` after an operator reply or form answer appends a one-shot acknowledgment
   reminder carrying that thread id, independent of the `promptNudgeGap` cadence. In vibe mode the
   `context` handler rewrites the host's own directive sentence (`customType: "vibe-mode-context"`) in
   the outgoing message copy to one fixed vibe tool list — the host's stored message stays
@@ -117,8 +126,12 @@ flowchart LR
   `reload`), not the prompt cadence: per-thread anchors `{anchorAt, nextAt, reminded}` are recomputed on
   every board mutation, `message_end` (user turns), `agent_start`/`agent_end`, and before each fire, and
   a director-anchored thread is live only while the turn that made its last post still runs: the gate
-  compares that post's `at` with the live `turnStartedAt` (set by `agent_start`, cleared by `agent_end`),
-  so a settled thread never reminds and a later turn cannot re-anchor the old post's backstop. An operator
+  first skips a director-last thread when the host's idle oracle on the stored main context
+  (`ctx.isIdle()`, guarded by `typeof … === "function"`) reports the session idle — so a missed
+  `agent_end` cannot keep a settled thread alive — and otherwise compares that post's `at` with the live
+  `turnStartedAt` (set by `agent_start`, cleared by `agent_end`), so a settled thread never reminds and a
+  later turn cannot re-anchor the old post's backstop. A host without the oracle keeps the stamp rule
+  alone. An operator
   message gets `initialReplyDeadlineSeconds` (30) first, then `successiveReplyDeadlineSeconds` (300) between
   later reminders; a director message uses the successive deadline only while its turn runs. Threads with
   an open form and IRC mirrors never qualify, and neither does a thread the operator has not replied in
@@ -144,12 +157,18 @@ flowchart LR
   and then sends one `updateRequestPrompt` aside (`VIBOARD_UPDATE_MARKER`), leaving the stage alone;
   the row becomes the state's `anchorAt` and `restartDeadlines` runs, so the next reminder is the
   successive one rather than a fresh initial, and an append that throws is logged once while the
-  aside still goes out. Unknown, closed, and IRC ids are ignored (no row, no aside). `factsForThread(threadId)` gives a
-  selected IRC mirror the session facts with `model` and the context fields (`contextPercent`,
+  aside still goes out. Unknown, closed, and IRC ids are ignored (no row, no aside). `factsForThread(threadId)` gives an
+  IRC mirror the session facts with `model`, the host thinking-level word (`thinkingLevel`, built by the
+  strip's own `thinkingLevelWord` adapter from the worker handle's `model` + `thinkingLevel`), the context
+  fields (`contextPercent`,
   `contextTokens`, `contextWindow`, and the compaction/speculation boundaries derived from that
-  window) replaced by the worker's own handle; every handle read is guarded, so a non-mirror, a
+  window), and `working` replaced by the worker's own handle; the strips read it for the selected
+  mirror and every mirror card reads its `working` for its status row; every handle read is guarded, so a non-mirror, a
   pruned mirror, or a parked handle reads `undefined` (a handle that throws keeps the session facts
-  with unknown model/context). `ViboardExtensionOptions.boardDeps` observes the deps object for
+  with unknown model/level/context). A selected mirror with no facts reads the session facts with
+  `model`, `thinkingLevel`, and every context field blanked (path, cwd, session name, and git stay), so a
+  worker whose handle is gone shows no model or level rather than the director's.
+  `ViboardExtensionOptions.boardDeps` observes the deps object for
   tests, like `settings`.
 - Guards, in this order: subagent, then no UI, then not TUI mode, then vibe not active. The board
   belongs to the top-level session only.
@@ -168,7 +187,8 @@ result's pretty JSON) lands as the worker's reply row, deduped against the last 
 `toolResult(id, summary, isError)`: the error's first line, else the text part's line count (`3 lines`)
 or char count (`980 chars`), summary capped at 40 chars and the whole row kept at 60, so the call stays
 one row. The map clears on `agent_start` and reload, so a result after a cleared feed is dropped.
-`StreamSnapshot` copies blocks so readers cannot mutate the feed.
+`StreamSnapshot` copies blocks so readers cannot mutate the feed. The pane stays the live view; the
+Oversight thread is the record of the director's prose and outlives a reload.
 - Status strips replace the old rule rows. `BoardViewDeps.status` supplies model, the host thinking-level
 word (extension calls `thinkingLevelWord` from `@oh-my-pi/pi-tui/status-line/segments` per render over a
 `{ state: { model, thinkingLevel: pi.getThinkingLevel?.(), messages: [] }, isAutoThinking: false,
@@ -214,7 +234,7 @@ content width left before the session-name part and its separator, and the readi
 that fits: the gauge (up to 40 cells) from 15 cells up, then `formatContextUsage`, then a plain percent,
 then nothing. The reading starts on the strip's first cell, flush against the frame, and the session
 name follows its separator. With the session name `Fix context rows`, the 85-, 94-, 120- and
-160-column boards draw 27-, 33-, 38- and 38-cell gauges. The countdown lives on the top border, never here. The host 8-cell marker
+160-column boards draw 27-, 33-, 38- and 38-cell gauges. The countdown lives on the thread cards, never here. The host 8-cell marker
 guard, label minimum width, and label placement remain in the gauge path. `contextIcon()` supplies the `context_total`
 strip extra's icon: matching `theme.icon.context` against `SYMBOL_PRESETS.unicode["icon.context"]`
 or `SYMBOL_PRESETS.nerd["icon.context"]` selects the operator-chosen `🪣` (unicode) or `󰨾` (nerd), while
@@ -256,8 +276,11 @@ input behind the fullscreen overlay.
   and the posted revision snaps the window to that refinement plus the new plan; a refinement still
   awaiting its revision, and every non-refine reply, leave the window where it was (no pair → full
   history). `conversationLines` slices there and the `#conversationContent` cache key carries that index. `#syncForm`
-  renders the form in the Input pane (the composer body is skipped while `#formVisible`), uses that pane's
-  body height as the dialog terminal rows, and routes its clicks through the Input pane's click map. It
+  renders the form in the Input pane (the composer body is skipped while `#formVisible`) and pages it
+  there: that pane's own body height, never a grown or padded one, is the dialog's terminal rows, so its
+  pages and click rows match the clipped pane, and an open, closed, or submitted form never changes any
+  pane geometry — the configured Conversation/Input split holds exactly. Its clicks route through the
+  Input pane's click map. It
   focuses a newly created form when focus sat outside input/form or when the operator just submitted on that
   thread (`#autoFocusForm`, cleared on thread select and title-prompt open), so a second proposal after a
   refine answer is keyboard-ready. The Stream pane keeps rendering its own stream behind the form. The dialog is always built with `setUseTerminalCursor(false)` and the Input pane strips
@@ -268,13 +291,19 @@ input behind the fullscreen overlay.
   the `ircSession` seam while keeping the history). `completed`/`failed`/`aborted` are per-turn settle frames,
   so they leave the mirror alone; the run's real end is `AgentRegistry.global().onChange` with
   `{ type: "removed", ref }`, which finishes the thread. Each thread subscribes that session's own events and
-  unsubscribes on finish/clear. Only the lifecycle channel is subscribed (the per-token channel would mirror
+  unsubscribes on finish/clear. The started frame carries both names final: `payload.id` is the subagent's
+  session name (the run id itself, minted by `vibe_spawn`'s `name` argument, so a collision suffix is already
+  applied), and `payload.agent` is the agent definition label (`task`, `sonic`) the operator reads as the
+  model name; the wiring passes the first as `IrcRun.name` and the second as `IrcRun.agent`, and never reads
+  `AgentRegistry.global().get(id)?.displayName`, which is that same definition label and was the bug that
+  titled cards `task`/`sonic`. Only the lifecycle channel is subscribed (the per-token channel would mirror
   the whole stream into a card), `reload()` clears the mirrors, and `BoardViewDeps.ircThreads` supplies them
   while `BoardViewDeps.ircStream` (`irc.stream(id)`) supplies the selected mirror's own feed for the
   Stream pane. `BoardView.#streamSnapshot()` picks by thread kind: `kind === "irc"` renders
   `ircStream(id)`, or a module-level empty snapshot once that feed is gone (never the director's
   blocks); any other kind renders `deps.stream()`. The Stream strip's rate follows whichever snapshot
-  is shown; `factsForThread` supplies the mirror's model and context fields for both strips, while path, git and session name stay the session's own (cost is never drawn).
+  is shown; `factsForThread` supplies the mirror's model, thinking-level word and context fields for
+  both strips, while path, git and session name stay the session's own (cost is never drawn).
   Worker block ids can reuse the director's, so the per-block markdown cache (`#streamMarks`) is
   cleared whenever the source changes.
   Mirrors expire on one contained host timer (`ircTimer`/`ircCtx`, cleared by `reload`), since a quiet
@@ -286,8 +315,8 @@ input behind the fullscreen overlay.
   the window, so a worker flipped back to running mid-sweep is protected from the next one. `prune` only
   drops mirrors parked by `agent_end` with `yielded: true`, so the clock
   starts at the yield and a running turn never expires; any later event (next turn's `agent_start`, a
-row`) unparks the mirror. A later turn of the same run then opens a fresh card with a newly allocated
-  `[t#] IRC · <name> · starting…` title, and `0` disables expiry so every mirror stays.
+  row`) unparks the mirror. A later turn of the same run then opens a fresh card with a newly allocated
+  `[t#] IRC <session name> [<agent label>] starting…` title, and `0` disables expiry so every mirror stays.
 - The frame's subagent badge reads `BoardStatusFacts.subagents`, supplied by the `subagents` option
 seam in `ViboardExtensionOptions` (default: running subagents from `AgentRegistry.global()` via
 `getRunningSubagentBadgeAgentIds`). The extension always subscribes to `AgentRegistry.global().onChange`:
@@ -332,6 +361,13 @@ omp plugin config set omp-viboard promptNudgeGap 2   # or /settings -> Plugins -
 There is no `build`, `lint`, `format`, `dev`, or coverage script, and no CI: `bun run check` locally is
 the only gate, so run it before yielding a code change.
 
+## Versioning
+
+Semantic versioning, hand-bumped in `package.json` on every commit that is pushed; the major version
+stays `0` until release, so a 0.x minor may carry breaking changes. A feature or behavior change is a
+minor bump, a fix or docs-only change a patch. A multi-commit push carries a bump in each commit, never
+one bump for the series.
+
 ## Code Conventions & Common Patterns
 
 - TypeScript `strict` + `isolatedModules`: type-only imports must be `import type`; relative imports
@@ -372,18 +408,18 @@ the only gate, so run it before yielding a code change.
 | File | Role |
 | --- | --- |
 | `src/extension.ts` | Entry (`export default viboardExtension(pi, options)`), `viboard` tool (`open`/`post`/`list`/`read`/`close`/`plan`/`propose`; `close` refuses an undecided plan thread with `error: "undecided"` and names the way out — propose and let the operator pick Save to close it unexecuted, or ask them to abandon the plan; retrying does nothing), `/viboard` command (ask, `/viboard plan <topic>`, and the empty-board `Oversight` create whose `close` returns `error: "permanent"`), shared `createThread` helper (an `Oversight` title passes `oversight: true` and refuses with `already exists (tN)` when one is open), `list` formatting with the configured `threadSort`, plan review decisions (`propose` writes `local://<slug>-plan.md` from its `text` through `pi.exec("bash", …)` positional args before reading it back, and the plan review copy sends drafting to a `good` vibe worker), session replay, widget, prompt nudge, one-shot acknowledgment reminder, the `context` handler that rewrites the host's `vibe-mode-context` toolset sentence in the outgoing copy, the every-vibe-turn `VIBE_TOOLSET_NOTE` fallback with the fixed vibe tool list, the `VIBE_DELEGATE_NOTE` that sends work to `vibe_spawn` workers, the per-turn `planDraftingGate` block naming every plan thread still `drafting` (deduped on its whole text, so a stage change emits a new block and a repeat does not), and the `withPlanStage` stage line (`drafting`/`review`/`approved`) appended to `open`/`post`/`plan`/`propose` results, plus the `deadlinePrompt`/`deadlineClock`/`deadlineConfigFor` pair of reply deadlines (nudge timer vs turn block). `propose` notifies when the review lands with the board closed, and a board mount that throws closes the thread it just created. Test seams: `ViboardExtensionOptions.settings`, `.composer`, `.statusSettings`, `.style`, `.subagents`, `.roles`, `.applyRole`, `.agents`, `.ircSession`, `.activity`, and `.compact`. Thread spend: `runThread`/`foldedCost`/`runCost`/`spawnBriefs` maps, `briefThread`/`spawnBrief`/`spawnRunId`/`readRunCost`/`foldRun`/`cardCost` (see the spend bullet above), fed by `tool_execution_start`/`tool_execution_end` and the `TASK_SUBAGENT_LIFECYCLE_CHANNEL` settle, and handed to the board as `threadCost` |
-| `src/state.ts` | Pure domain: events (plus `propose` and `cost`; `CostEvent`/`buildCostEvent`, `runId` capped by `MAX_RUN_ID`, `cost` a finite non-negative number, folded into `BoardState.costs` as a per-thread sum without the open guard so closed cards keep their spend), `applyEvent`, `parseEvent`, `rebuildBoard`/`rebuildDrafts`, `ThreadKind` (`ask`/`plan`/`irc`/`oversight`) with plan stage and `PLAN_URL`/`planMarker`, `CreateEvent.oversight` (only exactly `true` parses; a create with both flags is a plan; a second flagged create is refused) and its permanent-close guard (`applyEvent` refuses `close` on oversight) plus the undecided-plan guard (a replayed `close` on a plan thread whose stage is not `approved` is ignored), `rebuildBoard`'s post-replay promotion (no oversight yet → the newest still-open thread titled exactly `Oversight` becomes it, closed ones never qualify) and legacy retitle (a promoted or flagged oversight thread still titled `Oversight` becomes `General`, other titles and the seeded first message untouched), `Message.label`, `Thread.agentId`, `Thread.agentName`, and `allocateThreadId(state)` (`++seq`, `t<seq>`, shared by ordinary creates and IRC mirrors so ids never collide), `ThreadSort` (`"created"`/`"activity"`) with `orderedThreads(threads, sort = "activity")` grouping oversight → plan → ask → irc (ask is the catch-all rank) and sorting within a group oldest-created or newest-activity first (id tiebreak), `orderedOpenThreads(state, sort = "activity")` delegating, form detection (`formHtml`, `activeFormMessage`), limits, text formatters (`formatList(state, sort = "created")` tags `[oversight]`; `formatReadThread` names `oversight`). Imports nothing |
+| `src/state.ts` | Pure domain: events (plus `propose` and `cost`; `CostEvent`/`buildCostEvent`, `runId` capped by `MAX_RUN_ID`, `cost` a finite non-negative number, folded into `BoardState.costs` as a per-thread sum without the open guard so closed cards keep their spend), `applyEvent`, `parseEvent`, `rebuildBoard`/`rebuildDrafts`, `ThreadKind` (`ask`/`plan`/`irc`/`oversight`) with plan stage and `PLAN_URL`/`planMarker`, `CreateEvent.oversight` (only exactly `true` parses; a create with both flags is a plan; a second flagged create is refused) and its permanent-close guard (`applyEvent` refuses `close` on oversight) plus the undecided-plan guard (a replayed `close` on a plan thread whose stage is not `approved` is ignored), `rebuildBoard`'s post-replay promotion (no oversight yet → the newest still-open thread titled exactly `Oversight` becomes it, closed ones never qualify) and legacy retitle (a promoted or flagged oversight thread still titled `Oversight` becomes `General`, other titles and the seeded first message untouched), `Message.label`, `Thread.agentId`, `Thread.agentName` (the run id, i.e. the subagent's session name), `Thread.agentType` (the agent definition label, `task`/`sonic`), and `allocateThreadId(state)` (`++seq`, `t<seq>`, shared by ordinary creates and IRC mirrors so ids never collide), `ThreadSort` (`"created"`/`"activity"`) with `orderedThreads(threads, sort = "activity")` grouping oversight → plan → ask → irc (ask is the catch-all rank) and sorting within a group oldest-created or newest-activity first (id tiebreak), `orderedOpenThreads(state, sort = "activity")` delegating, form detection (`formHtml`, `activeFormMessage`), limits, text formatters (`formatList(state, sort = "created")` tags `[oversight]`; `formatReadThread` names `oversight`). Imports nothing |
 | `src/plan.ts` | Plan copy: `PLAN_CHOICES`/`planChoiceHtml(roles)`, `formatDecisionReply`, `formatPlanPrompt` (the plan worker is read-only while the rest of the work continues and must not be steered off the plan, a `good` vibe worker drafts the plan, `propose` carries its markdown in `text`, and the brief opens with `[ViBoard plan <id> <slug>]` so the researcher's spend reaches its card), `PLAN_GATE_MARKER`/`PLAN_GATE_SENTENCE`, `planDraftingGate(threads)` (one block naming every still-drafting thread, `undefined` when there is none), `planStageNote(thread)` (the stage line in tool results), `matchPlanMarker`, `planSlug`, `planSubagentPrompt` |
-| `src/irc.ts` | Runtime-only `IrcThreads` looking glass: `start(run, session)` (a later turn's start keeps the thread and history, unsubscribes the old session, and subscribes the new one), `finish(id)`, `event(id, event)`, `threads()`, `clear()`, `prune(now, idleMs, keep?)` (drops a mirror parked by a yield for at least `idleMs`, skipping any id `keep` reports still live); one `kind: "irc"` thread per subagent run: `id` is allocated from `IrcThreadsOptions.nextId` (extension passes the board allocator), `agentId` keeps the run id, `#runByThread` resolves the card id back to the run for `has`/`steer`/`stream`/`runId`, and `agentName` is the registry display name else the agent type; messages always `author: "operator"` with a `label` (`Director` or the worker's `agentName`, so no form can ever activate), and no tool rows except a successful `yield`'s payload (a string as-is, else the task result's pretty JSON, deduped against the last row's text) — every other tool call lives only in that run's stream: the mirror keeps each run's tool-call block ids and, on the run session's `tool_execution_end`, appends the director feed's same result tail — ` · 3 lines`, ` · ✗ exit 1` — through `StreamFeed.toolResult`, using `resultText`/`toolSummary`/`MAX_TOOL_SUMMARY` shared from `src/stream.ts`, and a result for a call the mirror never saw is inert; the title starts `starting…`, the first `Director` message sets an interim first line capped at 120, then `IrcThreadsOptions.name(thread, briefing)` gets one attempt (extension's side turn, `changed` repaints on success, failure or absence keeps the interim title), 200-row / 40k-char caps drop the oldest, `IrcSession` is the `subscribe` slice of a live session, and a mirrored message or tool row repaints the board through `IrcThreadsOptions.changed` while stream deltas do not |
+| `src/irc.ts` | Runtime-only `IrcThreads` looking glass: `start(run, session)` (a later turn's start keeps the thread and history, rewrites both names so a card opened under the old display-name wiring heals, unsubscribes the old session, and subscribes the new one), `finish(id)`, `event(id, event)`, `threads()`, `clear()`, `prune(now, idleMs, keep?)` (drops a mirror parked by a yield for at least `idleMs`, skipping any id `keep` reports still live); one `kind: "irc"` thread per subagent run: `id` is allocated from `IrcThreadsOptions.nextId` (extension passes the board allocator), `agentId` keeps the run id, `#runByThread` resolves the card id back to the run for `has`/`steer`/`stream`/`runId`, `agentName` is the session name (`IrcRun.name`, defaulting to the run id and degraded to the agent label only for a corrupt empty id), and `agentType` is `IrcRun.agent`, the agent definition label; messages always `author: "operator"` with a `label` (`Director` or the worker's `agentName`, so no form can ever activate), and no tool rows except a successful `yield`'s payload (a string as-is, else the task result's pretty JSON, deduped against the last row's text) — every other tool call lives only in that run's stream: the mirror keeps each run's tool-call block ids and, on the run session's `tool_execution_end`, appends the director feed's same result tail — ` · 3 lines`, ` · ✗ exit 1` — through `StreamFeed.toolResult`, using `resultText`/`toolSummary`/`MAX_TOOL_SUMMARY` shared from `src/stream.ts`, and a result for a call the mirror never saw is inert; the title starts `starting…`, the first `Director` message sets an interim first line capped at 120, then `IrcThreadsOptions.name(thread, briefing)` gets one attempt (extension's side turn, `changed` repaints on success, failure or absence keeps the interim title), 200-row / 40k-char caps drop the oldest, `IrcSession` is the `subscribe` slice of a live session, and a mirrored message or tool row repaints the board through `IrcThreadsOptions.changed` while stream deltas do not |
 | `src/host.ts` | Host roster readers: `readPlanRoles`/`applyPlanRole` (session role cycle plus every resolving configured role, applied with `applyRoleModel`) and `readAgentNames` (`discoverAgents` plus session agents) |
-| `src/board-view.ts` | Fullscreen four-pane component: `BoardFrame`, `Pane`, `StatusStrip`, `SplitPane`, focus/key/mouse model, composer editor, active form (ask or plan review) filling the Input pane while the Stream keeps streaming, with a click map (`formRowActions` pairs the dialog's rendered rows to the parsed fields/options and `#formClick` sends the same native events the host's native surface would — no key walks, so a textarea's caret is never touched), in-board `ctrl+n` / `ctrl+p` title prompt (`createThread` / `createPlanThread` deps), accent `PLAN` card tag, `threadCost` deps seam plus `threadCostText` (`$0.42 ` between id and kind tag, via the host's `formatBillingSummary`, nothing for zero or a sub-cent figure, `cardLines(..., cost)` and `threadTitle(thread, cost)` split it out so the tag keeps its own color and truncation eats only the title tail), stream styling from host text styles, dynamic pane ratios with draggable internal dividers. Focusable (`focused`, `setUseTerminalCursor`) so TUI forwards hardware-cursor mode; software-cursor fallback adds one cell before ghost text. `#threads()` merges board threads and `ircThreads()` through `orderedThreads(..., #sort)` with `#sort` from the `threadSort` dep (default `created`), `ctrl-s` on a Threads-focused board flips it for the session and the frame's `sort` segment names the mode and is clickable there via `#sortClick` (none when the segment dropped), the top border's right segment starts at the Conversation pane's first column and carries `statusPathText` then `statusGitText` (git drops first, then path), never the selected thread, whose `[t#] <cost ><KIND LABEL><agentName · ><title>` composition stays on cards via `threadTitle`/`threadTitleParts`; the top border carries path then git then `#countdownText()`, the strip above Input starts flush with `<context reading><separator><session name>`, and the prompt line is `<pip>text`; the bottom border's single hints indicator carries the actions (including the seam-gated `ctrl-u request update`) and `#reviewClick` measures the review run on the bottom frame row, every pane is titleless; `cardLines` labels each special kind (plan `PLAN · <stage> · ` accent, IRC `IRC · ` success, oversight `OVERSIGHT · ` warning with its title also warning; ask none, muted title) while the marker and time keep their own styles. `kind: "irc"` threads are a looking glass with director-routed steering: `#readOnly()` drops form sync, reply/review, and the review action; the Input pane is a real `Steer` composer whose `#send` calls `sendIrcSteer` and whose drafts are never persisted; reply hints become the steer hint |
+| `src/board-view.ts` | Fullscreen four-pane component: `BoardFrame`, `Pane`, `StatusStrip`, `SplitPane`, focus/key/mouse model, composer editor, active form (ask or plan review) paging inside the Input pane while the Stream keeps streaming and the pane split never moving for it, with a click map (`formRowActions` pairs the dialog's rendered rows to the parsed fields/options and `#formClick` sends the same native events the host's native surface would — no key walks, so a textarea's caret is never touched), in-board `ctrl+n` / `ctrl+p` title prompt (`createThread` / `createPlanThread` deps), accent `PLAN` type token, the pure `threadStatus` helper for each card's fourth status row (`cardIndexAt` counts five rows per card), `threadCost` deps seam plus `threadCostText` (`$0.42 ` after the id, via the host's `formatBillingSummary`, nothing for zero or a sub-cent figure, and `cardLines(..., cost, countdown)` plus `threadTitle(thread, cost, countdown)` split out the countdown, spend, type and IRC name/flavor so each keeps its own color and truncation eats only the subject), stream styling from host text styles, dynamic pane ratios with draggable internal dividers. Focusable (`focused`, `setUseTerminalCursor`) so TUI forwards hardware-cursor mode; software-cursor fallback adds one cell before ghost text. `#threads()` merges board threads and `ircThreads()` through `orderedThreads(..., #sort)` with `#sort` from the `threadSort` dep (default `created`), `ctrl-s` on a Threads-focused board flips it for the session and the frame's `sort` segment names the mode and is clickable there via `#sortClick` (none when the segment dropped), the top border's right segment starts at the Conversation pane's first column and carries `statusPathText` then `statusGitText` (git drops first, then path), never the selected thread, whose `[t#] [mm:ss] spend TYPE <session name> [flavor] <subject>` composition stays on cards via `threadTitle`/`threadTitleParts` (IRC: `IRC <session name> [<agent label>] <subject>`, the bracket flavor dropped when absent or equal to the name); the top border carries path then git only, the strip above Input starts flush with `<context reading><separator><session name>`, and the prompt line is `<pip>text`; the bottom border's single hints indicator carries the actions (including the seam-gated `ctrl-u request update`) and `#reviewClick` measures the review run on the bottom frame row, every pane is titleless; `cardLines` paints each kind's TYPE token (plan `PLAN` accent, IRC `IRC` success, oversight `OVERSIGHT` warning, ask `ASK` custom-message label) while the subject wears `text` and the marker, countdown and time keep `muted`. `kind: "irc"` threads are a looking glass with director-routed steering: `#readOnly()` drops form sync, reply/review, and the review action; the Input pane is a real `Steer` composer whose `#send` calls `sendIrcSteer` and whose drafts are never persisted; reply hints become the steer hint |
 | `src/status.ts` | Status-strip settings (`StatusSettings`, `DEFAULT_STATUS_SETTINGS`, `readStatusSettings`), separator join (`statusSeparator`), pure segment formatters Stream and Input strips (`INPUT_BASE` is `session_name`), `statusPathText`/`statusGitText` reused by the top border, and `inlineContextText` for the host-style Context-Reactive Line gauge in the Input strip |
 | `src/brand.ts` | `brandWord` magenta-to-`borderMuted` gradient for the `ViBoard` heading, `gradientWord` per-letter speaker-name gradient across two theme tokens, plus `blendHex` interpolation used by the junction glow |
 | `src/style.ts` | `StyleSettings`, `DEFAULT_STYLE_SETTINGS`, `styleFrom` clamping, `parseStyleYaml` two-level subset, and `styleFilePaths` project-then-user `style.yaml` resolution |
 | `src/stream.ts` | `StreamFeed` block buffer of `text`/`thinking`/`tool` blocks plus `TokenRateMeter` delegation (`rate`, turn summary); also the shared tool-row helpers `toolDetail`, `resultText`, `toolSummary`/`MAX_TOOL_SUMMARY`, and the `toolResult` tail both the director feed and an IRC mirror use |
 | `src/settings.ts` | `PLUGIN_NAME`, `DEFAULT_KNOBS`, `DEFAULT_PANE_LAYOUT`, `readKnobs` clamping |
 | `src/composer.ts` | `ComposerSettings` from host settings, `DEFAULT_COMPOSER_SETTINGS`, `composerAutocomplete` |
-| `package.json` | `omp.extensions: ["./src/extension.ts"]`, fourteen settings knobs, scripts, exact pi dev pins |
+| `package.json` | `omp.extensions: ["./src/extension.ts"]`, fourteen settings knobs, scripts, caret pi dev ranges |
 | `tsconfig.json` | Typecheck only: ES2022, `module: "Preserve"`, `moduleResolution: "bundler"`, `noEmit`, `types: ["bun"]` |
 
 Layout starts from `DEFAULT_PANE_LAYOUT`: 40% left / 60% right, 70% Threads / 30% Stream, and
@@ -409,17 +445,37 @@ no per-thread scroll offset is remembered; a streaming turn only replaces the vi
 scrolled up stays where it was. The composer is the host editor: word deletes (`ctrl-backspace`, `ctrl-w`,
 `alt-backspace`) are forwarded untouched, and a raw backspace byte stays a one-character delete by host
 design.
-Cards are exactly 3 rows plus a blank row (`cardIndexAt` hardcodes `/ 4`). The top border carries no
+Cards are exactly four content rows plus a blank row: the title line, two summary rows, then a status
+row (`cardIndexAt` hardcodes `/ 5`, and `#revealSelection` steps `index * 5`, so hit-testing, scrolling
+and reveal all use the five-row stride). `threadStatus(thread, activity)` is the pure fourth-row mapper:
+the Oversight card shows the session's own `working` line and an IRC mirror its worker's
+(`factsForThread(id)?.working`), each falling back to `idle` when nothing works; a plan card reads
+`drafting plan` / `waiting for you` / `approved` from `planStage`; an ask card reads `waiting for you`
+while an active form is open or the last message is the director's, else `waiting for agent`. A live row
+is shimmered through `#workingText` (the host `shimmerText` under `DEFAULT_SHIMMER_PALETTE`), a static
+word wears `muted`, and the row is truncated to the card width with the template's one-space indent (the
+summary rows' indent) and never wraps. The top border carries no
 key hints and splits into two segments sharing the row, like the strips. The left segment starts at
 frame column 3 and spans the left column: `ViBoard` (brand gradient), `N open` (+ `M irc` only while
 mirrors exist), `sort <created|activity>`, and the subagent badge, joined by the status separator. The
 right segment starts one rule cell right of the `┬` junction (`dividerCol + 3`: pane edge
-`dividerCol + 2`, junction `dividerCol + 1`) and carries the working directory, then git branch, then the
-selected thread's `next update mm:ss` at the far right, built by the Input strip's own
-`statusPathText`/`statusGitText` (`status("path"|"git", …)`) plus `#countdownText()`, joined by the
-configured separator. Git drops first, then path, while the countdown survives until fewer than one of its
-cells fit; IRC mirrors draw no countdown. No selected-thread title lives on the border; `threadTitle`/`threadTitleParts` belong to cards
-only (`[t#] <cost ><KIND LABEL><agentName · ><title>`, the cost segment present only when the thread has spend). `#frameStatusLayout(frameWidth)` computes both segment
+`dividerCol + 2`, junction `dividerCol + 1`) and carries the working directory, then the git branch, built by the Input strip's own
+`statusPathText`/`statusGitText` (`status("path"|"git", …)`), joined by the configured separator. Git drops first, then path, each as a
+whole part. No countdown or selected-thread title lives on the border; `threadTitle`/`threadTitleParts` belong to cards
+only (`<marker>[id] [countdown] spend TYPE session [flavor] subject <right-aligned stamp>`, one space between
+segments and no dot glyphs). The segments, in order: `[t#]` muted, `[mm:ss]` (literal brackets, muted, present only
+while the thread has an armed deadline), spend (host `formatBillingSummary`, painted a lifted money green — the
+theme's `success` hex blended 35% toward `#ffffff`, falling back to the `success` token — only when the thread has
+spend), the TYPE token, the IRC session name, the IRC `[flavor]`, the subject, and the muted stamp. Each TYPE token
+has its own color: `ASK` `customMessageLabel`, `PLAN` `accent`, `IRC` `success`, `OVERSIGHT` `warning`. The subject is
+`thread.title` in the theme's `text` color; for an IRC card the session name is `Thread.agentName` (the run id) in
+`statusLineModel`, the optional `[flavor]` is the agent definition label (`Thread.agentType`, e.g. `[task]`) in
+`dim` and is omitted when absent or identical to the name, and the LLM subject is capped at 32 visible characters
+with an ellipsis (the stored title never changes). A plan's stage stays on its status row, never in the type token, so
+a card reads `[t3] IRC pane-spacer [task] Fix the pane gap`. Only the subject may shorten: it fills the cells
+left after the whole segments and the stamp, ellipsizes to one visible character, and then vanishes. When the
+fixed prefix plus stamp no longer fits, whole segments drop in order — countdown, spend, flavor, session name,
+type token, then id — and the stamp always survives, so no bracket or glyph is ever cut. `#frameStatusLayout(frameWidth)` computes both segment
 budgets from the split geometry (`leftLimit = dividerCol - 2`,
 `rightLimit = total - dividerCol - 5 - TOP_RIGHT_INSET`, with `TOP_RIGHT_INSET = 1` for the one rule cell
 after the junction; the run itself is `topRunWidth(frameWidth)` cells after the named `TOP_RUN_INSET`
@@ -438,9 +494,13 @@ through `#toggleSort` exactly like `ctrl-s`, and a dropped or clipped `sort` has
 `inner` cells: `#footerLayout` owns its two leading chrome cells — `──` when the left segment is a pure
 rule run, `─ ` when it starts with text — then `leftRoom = dividerCol - 2` cells; `BoardFrame` adds only
 the corners and any shortfall pad. The left segment begins at frame column 3; the chrome is rule when
-idle, so an idle left segment's rule stays unbroken. That left segment under Stream carries no hints: an
-`error`-colored notice or `sending…` renders there alone (right segment empty), otherwise the
-shimmering activity status clipped to `leftRoom - 1` cells, with nothing once nothing works. The line follows the selected thread's owner: the session's own intent while its turn streams, or a selected IRC mirror's `AgentRef.activity` from the registry (`running <tool>` fallback, `Working…` when a running run has none, undefined once it stops or the handle throws — a mirror never inherits the session's line), which is why the shimmer gate arms on `feed.active` **or** a selected mirror's own `working` and `bump` re-arms it. The junction column `dividerCol + 1` stays
+idle, so an idle left segment's rule stays unbroken. That left segment under Stream carries no hints and no activity: an
+`error`-colored notice or `sending…` renders there alone (right segment empty), and otherwise it is a
+pure rule run, so an idle and a working board draw the same unbroken border. Thread activity lives only
+on each card's status row; the shimmer gate (`shimmerWorking` in `src/extension.ts`) arms on `feed.active`
+**or** any displayed IRC mirror whose registry run still works — selected or not, because every mirror
+carries its own row — and never while the host's shared shimmer mode is disabled (`shimmerEnabled()`),
+and `bump` re-arms it. The junction column `dividerCol + 1` stays
 blank for `#patchJunctions` to write `┴`, and the one hints indicator packs focus hints and actions into
 `rightRoom = inner - dividerCol - 1` cells from column `dividerCol + 2`, so
 `leftRoom + 1 + rightRoom = inner - 2`. That right run reserves its own ` ─` tail (two cells) against
@@ -455,10 +515,13 @@ packer keeps that head, dropping parts from the tail as whole units until the jo
 measures the review run inside the drawn footer on the bottom frame row with the same eligibility gate,
 subtracting the two-cell tail from the frame-column math (`start = inner - rightTailWidth -
 visibleWidth(rightText) + 1 + offset`).
-repaints on its own contained timer (`SHIMMER_REPAINT_MS = 66`, `armShimmer`): one `ctx.setTimeout` tick
-re-arms itself only while the board is open and `feed.active`, so `Working…` animates at ~15 fps with no
-host event; the chain stops arming when either condition drops, the board mount's `finally` clears it on
-close, and `reload`/`agent_end` re-evaluate it.
+The board's activity rows repaint on their own contained timer (`SHIMMER_REPAINT_MS = 66`, `armShimmer`): one `ctx.setTimeout` tick
+re-arms itself only while the board is open, the host shimmer mode is enabled, and a displayed activity
+row is live (`feed.active` or a working mirror), so a live row animates at ~15 fps with no
+host event; the chain stops arming when any condition drops, the board mount's `finally` clears it on
+close, and `reload`/`agent_end` re-evaluate it. The 66 ms cadence is unchanged from the old footer line;
+the host's own loader redraws at 33 ms, so the board's sweep advances ~2 cells per frame where the
+host's advances ~1.
 
 ## Runtime/Tooling Preferences
 
@@ -466,14 +529,15 @@ close, and `reload`/`agent_end` re-evaluate it.
   (measured with Bun 1.4.3). Node cannot run the suite. Source code itself uses no Bun or Node APIs.
 - No bundle, no emit, no bundler config. `omp.extensions` points at TypeScript source, so never add a
   `dist/` pipeline without changing the manifest too.
-- `@oh-my-pi/pi-coding-agent`, `@oh-my-pi/pi-tui`, and `@oh-my-pi/pi-utils` are pinned exactly at
-  `18.20.0` in `devDependencies`, matching the omp host (`omp --version` = 18.20.0, measured 2026-11-13).
-  They are host-provided at runtime; the dev pins exist only so `tsc` resolves
-  their imports, and `@oh-my-pi/pi-agent-core` is host-provided only, never imported here. Source
+- `@oh-my-pi/pi-coding-agent`, `@oh-my-pi/pi-tui`, and `@oh-my-pi/pi-utils` ride a caret range on the
+  18 major (`^18.22.0` in `devDependencies`, resolved 18.22.0 on 2026-11-17) because omp releases
+  continuously. They are host-provided at runtime and never ship; the dev copies exist only so `tsc`
+  resolves their imports, and `@oh-my-pi/pi-agent-core` is host-provided only, never imported here. Source
   imports deep, unversioned subpaths (`@oh-my-pi/pi-tui/prompt/custom-editor`,
   `@oh-my-pi/pi-coding-agent/modes/settings`, `.../utils/token-rate`,
-  `.../extensibility/plugins/loader`, `@oh-my-pi/pi-utils/dirs`), so the dev pins must match the omp
-  host; bump all three together when the host moves. Do not widen them to `^`.
+  `.../extensibility/plugins/loader`, `@oh-my-pi/pi-utils/dirs`), so refresh all three together with
+  `bun update @oh-my-pi/pi-coding-agent @oh-my-pi/pi-tui @oh-my-pi/pi-utils` when typecheck drifts from
+  the running host.
 - No runtime dependencies, no `peerDependencies`, no `engines`, no `packageManager`, no lint or
   formatter config.
 - Pi-tui's `setMagicKeywords` is a process-global registry shared with the host composer. `BoardView`
@@ -482,37 +546,61 @@ close, and `reload`/`agent_end` re-evaluate it.
 
 ## Testing & QA
 
-- Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts` and
- the extension's deadline describe, the only group using `beforeEach`/`afterEach`).
- 13 files, 553 tests, 3699 `expect()` calls, 0 failures, measured 2026-11-17 after the settled-thread
- deadline gate (a director post's backstop dies with its turn, so idle time and unrelated later turns
- leave a settled thread silent), the mirror activity line (a selected
- mirror's own run activity, never the session's), speaker name colors (Director/Operator token gradients with a
+- Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
+  extension's deadline describe, and the Oversight prose mirror describe, the only groups using
+  `beforeEach`/`afterEach`).
+  13 files, 590 tests, 4031 `expect()` calls, 0 failures, measured 2026-11-17 after the
+  Stream strip's per-thread model/level indicator (a selected IRC mirror shows its own model and
+  thinking-level glyph on the first render and across up/down selection, and a mirror whose handle is
+  gone blanks model, level and context while path and session name stay), the
+  reply-deadline idle-oracle gate, the color-coded card
+  template (per-kind TYPE tokens and per-segment colors, bracketed countdowns, the lifted money green,
+  the 32-character IRC subject cap, and the subject → countdown → spend → flavor → name → type → id
+  drop ladder) and after the IRC session-name
+  fix (a card and its worker rows show the run id as the session name with the agent label beside it, a
+  label equal to the name draws once, a blank session name degrades to the agent label, and a later turn's
+  start rewrites both names so a card opened under the old display-name wiring heals) and after the Oversight prose
+  mirror (two assistant messages in one turn land as ordered Oversight director rows with timestamps, a
+  same-turn tool `post` of the same text dedupes them, tool-only or empty prose appends nothing, a board
+  without an Oversight thread appends nothing and logs nothing, mirrored rows arm no deadline after
+  `agent_end`, and a subagent `agent_end` appends nothing), the form-layout
+rule (an ask or plan form never moves the Conversation/Input boundary, pages inside the normal Input
+pane with its page indicator and PgUp/PgDn, and renders correctly on a board mounted with an active
+form) and the settled-thread
+ deadline gate (a director post's backstop dies with its turn: the stamp rule and the host idle oracle
+ both withhold it, so idle time, a missed `agent_end`, and unrelated later turns leave a settled thread silent), the four-row cards (a status row per kind — Oversight activity and
+ `idle`, IRC worker activity and `idle`, the three plan stages, ask waiting words — clipped but never
+ wrapped at 85 and 120 columns, with the five-row `cardIndexAt`, selection and scroll stride), the card
+ shimmer gate (an unselected working mirror arms the 66 ms timer, a disabled host shimmer mode keeps it
+ off while the text still renders), the mirror activity line (every
+ mirror card's own run activity, never the session's), speaker name colors (Director/Operator token gradients with a
  single-color fallback when the theme cannot resolve hexes, marker
  attribution, settle deltas, Oversight total, in-flight overlay not persisted, resume, 120/85-column
  titles), the plan drafting gate and
  the removed Stream cost, kind-grouped thread
-order (`created` default, `ctrl-s` toggle, per-kind card labels), the titleless Threads, Stream, Conversation and Input
-panes (first row is content; Input's first line starts with the accent `❯` pip and no context, Conversation's at its first message), the context reading flush at the strip's first cell before the session name (gauge from a 15-cell share up to the 40-cell cap: 27/33/38/38 at 85/94/120/160 with that name; embedded labels, preset speculation/compaction ticks, no-boundary and narrow-fallback cases in all three symbol presets), the countdown on the top border dropping git then path before itself, the session name surviving while the reading drops, `off` and no-reading cases, configured extras after the name, the preset prompt pip (unicode `❯`, nerd chevron, ascii `>`), both border rows ending ` ─╮`/` ─╯` after reserving the space and rule against the corner, the two-segment top border whose right segment starts one rule cell right of the `┬` junction and carries path then git (git drops first, then path, no selected-thread title), the frame's
+order (`created` default, `ctrl-s` toggle, per-kind TYPE tokens), the titleless Threads, Stream, Conversation and Input
+panes (first row is content; Input's first line starts with the accent `❯` pip and no context, Conversation's at its first message), the context reading flush at the strip's first cell before the session name (gauge from a 15-cell share up to the 40-cell cap: 27/33/38/38 at 85/94/120/160 with that name; embedded labels, preset speculation/compaction ticks, no-boundary and narrow-fallback cases in all three symbol presets), each armed thread card's bracketed `[mm:ss]` right after its `[t#]` id (per-thread values differ, unarmed threads and IRC mirrors draw none, a narrow card drops it whole with its brackets, 85/120-column widths stay exact), the top border dropping git then path with no countdown, the session name surviving while the reading drops, `off` and no-reading cases, configured extras after the name, the preset prompt pip (unicode `❯`, nerd chevron, ascii `>`), both border rows ending ` ─╮`/` ─╯` after reserving the space and rule against the corner, the two-segment top border whose right segment starts one rule cell right of the `┬` junction and carries path then git (git drops first, then path, no selected-thread title), the frame's
 `sort <mode>` carrier and its click target measured on the drawn run (dropped from the left segment's tail before the counts, no stale target when the segment is dropped or truncated), `┬` painted in split mode, the tiny-frame left-group fallback, the idle bottom border's unbroken left rule run at 120 and 85 columns, the consolidated bottom-border hints indicator
 (focus hints and actions in one right-aligned run, review clickable on the bottom row), the rate living in
 the Stream strip after the model and dropping whole on a narrow frame (absent when idle and under a notice or `sending…`), the
-activity-backed working text (the host's tool intent, `Working…` fallback, gone when idle) shimmering in
-the left footer segment only while a turn streams
-(one contained 66 ms timer), the fixed `VIBE_TOOLSET_TOOLS` list behind both the host-sentence rewrite and
+activity-backed status row (the host's tool intent on the Oversight card, `Working…` fallback,
+`idle` once the turn ends) shimmering through the host palette while the bottom border stays a rule
+run (one contained 66 ms timer), the fixed `VIBE_TOOLSET_TOOLS` list behind both the host-sentence rewrite and
 the per-turn note, the symbol preset reaching both the frame and the strip live (ascii `+`/`-`/`|`
 junctions, per-preset advisor and effort symbols, a preset change after the board opened), the compact
 effort glyph in front of the model (tail form when `compactThinkingLevel` is off), a reply keeping
 the earlier stream (`turnBegin`), selecting a thread snapping its conversation to the newest message with
 a scrolled-up viewport left alone by streaming, the host editor's word deletes (`ctrl-backspace`, no
 interception), post-replay oversight promotion, the permanent
-oversight thread (pinned, warning title, and review & close refused end to end — no hint, no click target,
+oversight thread (pinned, warning `OVERSIGHT` token over a text-colored subject, and review & close refused end to end — no hint, no click target,
 `ctrl-r` posts nothing), and the
 replayed legacy pin retitled `General`;
 also after director-routed IRC steering, the IRC settle-frame fix, the bar-run form click fix, and the
 successive deadline defaulting to `turn`; also covers the selected IRC mirror switching the Stream pane to
-that worker's own feed and rate (an empty feed reads `no output yet`) while the model segment and the
-context gauge stay session facts (cost is never drawn), the worker stream rendering the same `toolResult` tails as
+that worker's own feed and rate (an empty feed reads `no output yet`) while the Stream strip's model and
+thinking-level glyph follow the selected thread (the worker's own on a first render and across up/down
+selection, a mirror with no facts blanking model, level and context while path and session name stay),
+the context gauge coming from those same facts (cost is never drawn), the worker stream rendering the same `toolResult` tails as
 the director pane
 (` · 3 lines`, ` · ✗ exit 1`) with only a successful yield as a conversation row, the advisor icon on the
 model segment (present with advisors configured, absent otherwise), the `● ask form` / `● plan review` strip segments, the rate after the model in the Stream strip, the model's thinking-level
@@ -524,8 +612,11 @@ clock started by the yield, sweep timer, a running run kept by the `keep` callba
 the deadline gate on opened threads (no deadline until the first operator reply), the undecided-plan close
 refusal (`error: "undecided"`, also ignored on replay), plan-from-text propose,
 the plan revision window, delegation note, form-click native events, plan-current-turn, IRC
-`[t#] IRC · <name> · <subject>` titles (allocated board ids, steering by card id, briefing interim,
-one model naming turn on success and one warn on failure), the reserved blank row at the bottom of every pane, the cross-cell drag
+`[t#] IRC <session name> [<agent label>] <subject>` titles (allocated board ids, steering by card id,
+briefing interim, the `[flavor]` label dropped when it equals the name or is absent, no `displayName` read on the
+lifecycle path, a later turn's start healing both names, a card and worker rows over a run id that differs
+from the label, a 32-visible-character subject cap, a narrow card dropping spend before the fixed name and flavor, one model naming turn on success and one
+warn on failure), the reserved blank row at the bottom of every pane, the cross-cell drag
 moving both splits, the widget without the unread
 segment, 70% Threads default, half vertical glow, and form software-cursor changes. No `bunfig.toml`, no
 preload, no snapshots; each other test builds its own state.
@@ -553,24 +644,28 @@ and unsubscribe paths.
   heading brand-gradient when the theme resolves colors), the condensed stream tool row
   (`▸ read src/state.ts`, one `dim` line, ` · 3 lines` or ` · ✗ exit 1` result tail), the
   `formatList`/`formatReadThread`/`formatFormAnswer` strings, `Director`/`Operator` labels (never
-  `director`/`operator` or the old `Agent`/`You`) so IRC conversations label rows `Director`/`<worker name>` and show a worker's tool calls only in that run's
+  `director`/`operator` or the old `Agent`/`You`) so IRC conversations label rows `Director`/`<session name>` (the run id, never the agent label) and show a worker's tool calls only in that run's
 Stream pane (one dim `▸ read src/auth.ts` row with its result tail), never as conversation rows; speaker paint is
 `Director` an accent-to-border gradient, `Operator` a custom-message-label-to-accent gradient (each falling back to a
 single `accent` / `user-message` token when the theme cannot resolve hexes), every other name a stable session-accent hue derived from the name, timestamp muted, the `▸` selection
-  marker, the per-kind card labels (plan `PLAN · <stage> · ` accent with muted title, `IRC · ` success,
-  `OVERSIGHT · ` warning with its title also warning; ask none) and the `starting…` summary for an empty mirror,
+  marker, the per-kind TYPE tokens (ask `ASK` `customMessageLabel`, plan `PLAN` `accent`, IRC `IRC`
+  `success`, oversight `OVERSIGHT` `warning`) over a `text`-colored subject, the bracketed muted
+  `[mm:ss]`, the lifted-money-green spend, the dotted-free single-space separation, and the `starting…` summary for an empty mirror,
   the frame's `sort created` / `sort activity` segment (the only carrier of the mode; every pane has
   no title row), the `ctrl-s sort` threads-focus hint, and the
-  `[t#] IRC · <name> · <subject>` card title (`<name>` the registry display name, falling back to the
-  agent type and then nothing; subject starts `starting…`, the briefing's first line becomes an interim
-  subject within the 120 cap, and one model naming callback may replace it once) with its
+  `[t#] IRC <session name> [<agent label>] <subject>` card title (`<session name>` is the run id the
+  lifecycle `started` frame carries, painted `statusLineModel`; `<agent label>` is that frame's `agent`
+  (`task`, `sonic`), drawn as the `dim` `[flavor]` and dropped
+  when absent or equal to the name; subject starts `starting…`, the briefing's first line becomes an interim
+  subject within the stored 120 cap, the card shows at most 32 visible characters of it with an ellipsis,
+  and one model naming callback may replace it once) with its
   `Steer this worker (via the director)` Input placeholder (Input is titleless), the `enter or type to steer` threads-focus hint,
   the `[oversight]` list tag and `, oversight` read header, the
   `M irc` counts beside `N open` in the top border,
   the top border's right segment carrying path then git (git drops first, then path; no selected-thread
   title), starting one rule cell right of the `┬` junction, ending with the reserved `─╮` (a space before
   that rule only after displayed text), its separator glyph from `statusLine.separator`
-  (plus the `👥 N` subagent badge) and no key hints there, the plan card's `PLAN · <stage> · ` stage tag, the plan-from-`text` propose contract
+  (plus the `👥 N` subagent badge) and no key hints there, the plan card's `PLAN` type token (the stage lives only on its status row), the plan-from-`text` propose contract
   (`propose` writes `local://<slug>-plan.md`; `formatPlanOpenResult`/`formatProposeResult` say so),
   the `┬ ┴ ├ ┤` junctions with the accent-to-muted glow (six cells horizontally, three vertically by default) and the
   `┼` cross where both strips share a row, the Stream strip order (`● ask form` /

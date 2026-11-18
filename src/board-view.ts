@@ -27,7 +27,7 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from "@oh-my-pi/pi-tui";
-import { colorToAnsi } from "@oh-my-pi/pi-tui/theme/color";
+import { colorToAnsi, FG_RESET } from "@oh-my-pi/pi-tui/theme/color";
 import { DEFAULT_SHIMMER_PALETTE, shimmerText } from "@oh-my-pi/pi-tui/theme/shimmer";
 import { getSessionAccentAnsi, getSessionAccentHex } from "@oh-my-pi/pi-tui/theme/session-color";
 import { getThemeEpoch, theme as activeTheme } from "@oh-my-pi/pi-tui/theme/theme";
@@ -96,10 +96,6 @@ const NEW_ACTION = "ctrl-n new";
 const PLAN_ACTION = "ctrl-p plan";
 const UPDATE_ACTION = "ctrl-u request update";
 const COMPACTING_NOTICE = "compacting…";
-/** Form dialogs get most of the right column; the previous split returns when the form closes. */
-const FORM_CONVERSATION_RATIO = 0.2;
-/** Extra dialog rows so a form that fits the grown pane lays out on one page instead of paging. */
-const FORM_ROW_MARGIN = 12;
 /** Shown when a selected mirror has no live feed left; never the director's blocks. */
 const EMPTY_STREAM: StreamSnapshot = { blocks: [], active: false, updatedAt: undefined };
 
@@ -114,7 +110,7 @@ export interface BoardViewDeps {
   board(): BoardState;
   /** Settled spend accrued for a thread, as the card title shows it; absent draws no cost segment. */
   threadCost?: (id: string) => number | undefined;
-  /** Milliseconds until the selected thread's next nudge; absent or non-finite hides the countdown. */
+  /** Milliseconds until a thread's next nudge; an armed thread draws `mm:ss` on its card. */
   updateCountdown?: (threadId: string) => number | undefined;
   /** Ask the selected thread for a status update; the extension owns the aside and ignores unknown ids. */
   requestUpdate?: (threadId: string) => void;
@@ -153,10 +149,10 @@ function pad2(value: number): string {
   return String(value).padStart(2, "0");
 }
 
-/** `next update mm:ss`, ceiling to whole seconds and capped at 99:59. */
+/** `mm:ss` until a deadline, ceiling to whole seconds and capped at 99:59. */
 function nextUpdateLabel(ms: number): string {
   const seconds = Math.min(99 * 60 + 59, Math.max(0, Math.ceil(ms / 1000)));
-  return `next update ${pad2(Math.floor(seconds / 60))}:${pad2(seconds % 60)}`;
+  return `${pad2(Math.floor(seconds / 60))}:${pad2(seconds % 60)}`;
 }
 
 function collapse(text: string): string {
@@ -219,38 +215,67 @@ export function summaryText(thread: Thread): string {
   return `${label}: ${body || "[form]"}${body ? form : ""}`;
 }
 
-/** Kind label shared by the thread card and the top-border indicator, spaces included. */
+/** A mirror's subject cap: its LLM title never crowds out the fixed name and flavor segments. */
+const IRC_SUBJECT_MAX = 32;
+
+/** Kind word on the card's first line; a plan's stage lives on its status row, never here. */
 export function threadKindLabel(thread: Thread): string {
-  if (thread.kind === "plan") return `PLAN · ${thread.planStage ?? "drafting"} · `;
-  if (thread.kind === "irc") return "IRC · ";
-  if (thread.kind === "oversight") return "OVERSIGHT · ";
-  return "";
+  if (thread.kind === "plan") return "PLAN";
+  if (thread.kind === "irc") return "IRC";
+  if (thread.kind === "oversight") return "OVERSIGHT";
+  return "ASK";
 }
 
-/** One title parts cards and border share: `[id] <cost> <kind label><agent> · <thread name>`. */
-export function threadTitleParts(
-  thread: Thread,
-  cost = "",
-): {
+/** Per-kind type token color: ASK is the host's custom-message purple, never the IRC green. */
+export function threadKindColor(thread: Thread): ThemeColor {
+  if (thread.kind === "plan") return "accent";
+  if (thread.kind === "irc") return "success";
+  if (thread.kind === "oversight") return "warning";
+  return "customMessageLabel";
+}
+
+/** Card's first-line segments in template order: `[id] [countdown] spend TYPE session [flavor] subject`. */
+export interface ThreadTitleParts {
   id: string;
+  countdown: string;
   cost: string;
-  label: string;
-  agent: string;
-  title: string;
-} {
-  const name = thread.kind === "irc" ? collapse(sanitizeText(thread.agentName ?? "")) : "";
+  type: string;
+  session: string;
+  flavor: string;
+  subject: string;
+}
+
+/** Card parts joined by single spaces; only the subject may shorten (IRC caps it at 32). */
+export function threadTitleParts(thread: Thread, cost = "", countdown = ""): ThreadTitleParts {
+  let session = "";
+  let flavor = "";
+  if (thread.kind === "irc") {
+    const name = collapse(sanitizeText(thread.agentName ?? ""));
+    const label = collapse(sanitizeText(thread.agentType ?? ""));
+    session = name === "" ? label : name;
+    // The definition label rides beside the session name; identical or absent draws once.
+    if (name !== "" && label !== "" && label !== name) flavor = `[${label}]`;
+  }
+  const title = collapse(sanitizeText(thread.title));
   return {
     id: `[${thread.id}]`,
-    cost,
-    label: threadKindLabel(thread),
-    agent: name === "" ? "" : `${name} · `,
-    title: collapse(sanitizeText(thread.title)),
+    countdown: countdown === "" ? "" : `[${countdown}]`,
+    cost: cost.trim(),
+    type: threadKindLabel(thread),
+    session,
+    flavor,
+    subject: thread.kind === "irc" ? truncateToWidth(title, IRC_SUBJECT_MAX) : title,
   };
 }
 
-export function threadTitle(thread: Thread, cost = ""): string {
-  const { id, cost: spend, label, agent, title } = threadTitleParts(thread, cost);
-  return `${id} ${spend}${label}${agent}${title}`;
+/** Plain first line: every segment whole except the IRC subject cap, joined by single spaces. */
+export function threadTitle(thread: Thread, cost = "", countdown = ""): string {
+  const { id, countdown: wait, cost: spend, type, session, flavor, subject } = threadTitleParts(
+    thread,
+    cost,
+    countdown,
+  );
+  return [id, wait, spend, type, session, flavor, subject].filter(segment => segment !== "").join(" ");
 }
 
 /**
@@ -269,7 +294,78 @@ export function threadCostText(cost: number | undefined, theme: Theme): string {
   return text === undefined ? "" : `${text} `;
 }
 
-/** Exactly three rows per card: title + time, then two summary rows. */
+/** Spend's lift toward white over the theme's success green; keeps it apart from the IRC token. */
+const MONEY_LIFT = 0.35;
+
+/**
+ * Paint a spend segment the bright money green: the theme's `success` hex blended 35% toward
+ * white, so spend never reads as the IRC type token. A theme that cannot resolve colors keeps
+ * the plain `success` token.
+ */
+function spendPaint(theme: Theme | undefined, style: StyleFn, text: string): string {
+  if (theme === undefined || typeof theme.getColorHex !== "function" || typeof theme.getColorMode !== "function") {
+    return style("success", text);
+  }
+  try {
+    const lifted = blendHex(theme.getColorHex("success"), "#ffffff", MONEY_LIFT);
+    if (lifted === undefined) return style("success", text);
+    return `${colorToAnsi(lifted, theme.getColorMode())}${text}${FG_RESET}`;
+  } catch {
+    return style("success", text);
+  }
+}
+
+/**
+ * The card's fourth row: a live director/worker activity line (shimmered) or a static word
+ * (`idle`, a plan stage, the side a thread waits on).
+ */
+export interface ThreadStatus {
+  text: string;
+  live: boolean;
+}
+
+/**
+ * What a thread's fourth row says, with no model calls: the Oversight card and an IRC mirror show
+ * their own owner's activity (or `idle`), a plan card its stage, and an ask card who it waits on.
+ */
+export function threadStatus(thread: Thread, activity: string | undefined): ThreadStatus {
+  if (thread.kind === "oversight" || thread.kind === "irc") {
+    const text = activity === undefined ? "" : collapse(sanitizeText(activity));
+    return text === "" ? { text: "idle", live: false } : { text, live: true };
+  }
+  if (thread.kind === "plan") {
+    const stage = thread.planStage ?? "drafting";
+    const text = stage === "review" ? "waiting for you" : stage === "approved" ? "approved" : "drafting plan";
+    return { text, live: false };
+  }
+  // An open form blocks the director, and so does a director message with no reply after it.
+  if (activeFormMessage(thread) !== undefined) return { text: "waiting for you", live: false };
+  const waiting = thread.messages.at(-1)?.author === "director" ? "waiting for you" : "waiting for agent";
+  return { text: waiting, live: false };
+}
+
+/** One status row: the template's one-space indent, clipped to the card, never wrapped. */
+function statusRowLine(
+  status: ThreadStatus,
+  width: number,
+  style: StyleFn,
+  paintLive?: (text: string) => string,
+): string {
+  const text = truncateToWidth(collapse(status.text), Math.max(1, width - 1));
+  const painted = status.live && paintLive !== undefined ? paintLive(text) : style("muted", text);
+  return truncateToWidth(` ${painted}`, Math.max(1, width));
+}
+
+/**
+ * Four rows per card when a status is supplied (title, two summary rows, status), else three.
+ *
+ * The title line is the template `marker [id] [countdown] spend TYPE session [flavor] subject`
+ * with one space between segments and no dot glyphs. Only the subject shortens: it fills the cells
+ * left after the whole segments and the stamp, ellipsizes to one visible character, then vanishes.
+ * When even the fixed prefix plus stamp cannot fit, whole segments drop in order: the countdown, the
+ * spend, the flavor, the session name, the type token, then the id. The right-aligned stamp always
+ * survives, so the card never renders a partial bracket or glyph.
+ */
 export function cardLines(
   thread: Thread,
   selected: boolean,
@@ -277,59 +373,83 @@ export function cardLines(
   style: StyleFn,
   now: number,
   cost = "",
+  countdown = "",
+  status?: ThreadStatus,
+  paintLive?: (text: string) => string,
+  theme?: Theme,
 ): string[] {
   const safeWidth = Math.max(1, width);
   const time = stamp(thread.messages.at(-1)?.at ?? thread.createdAt, now);
-  const marker = selected ? "▸" : " ";
-  const kindLabel = threadKindLabel(thread);
-  const label =
-    thread.kind === "plan"
-      ? { tag: kindLabel, color: "accent" as const }
-      : thread.kind === "irc"
-        ? { tag: kindLabel, color: "success" as const }
-        : thread.kind === "oversight"
-          ? { tag: kindLabel, color: "warning" as const }
-          : undefined;
-  const idText = `[${thread.id}] `;
-  const title = `${marker} ${threadTitle(thread, cost)}`;
-  const room = Math.max(1, safeWidth - visibleWidth(time) - 1);
-  const head = truncateToWidth(title, room);
-  const gap = Math.max(1, safeWidth - visibleWidth(head) - visibleWidth(time));
-  const first = truncateToWidth(`${head}${" ".repeat(gap)}${time}`, safeWidth);
-  const bodyWidth = Math.max(1, safeWidth - 3);
+  const markerText = selected ? "▸ " : "  ";
+  const parts = threadTitleParts(thread, cost, countdown);
+  const markerStyle = selected ? "accent" : "muted";
+  const timeWidth = visibleWidth(time);
+  let idPart = parts.id;
+  let waitPart = parts.countdown;
+  let spendPart = parts.cost;
+  let typePart = parts.type;
+  let sessionPart = parts.session;
+  let flavorPart = parts.flavor;
+  const tokens = (): string[] =>
+    [idPart, waitPart, spendPart, typePart, sessionPart, flavorPart].filter(token => token !== "");
+  const headFor = (subject: string): string => {
+    const list = tokens();
+    if (subject !== "") list.push(subject);
+    return list.length === 0 ? markerText : `${markerText}${list.join(" ")}`;
+  };
+  const fits = (subject: string): boolean => visibleWidth(headFor(subject)) + 1 + timeWidth <= safeWidth;
+  // Whole segments drop from the optional end (countdown → id) until the prefix plus stamp fits;
+  // the subject then takes the cells that are left.
+  if (!fits("")) waitPart = "";
+  if (!fits("")) spendPart = "";
+  if (!fits("")) flavorPart = "";
+  if (!fits("")) sessionPart = "";
+  if (!fits("")) typePart = "";
+  if (!fits("")) idPart = "";
+  let subject = "";
+  if (parts.subject !== "") {
+    if (fits(parts.subject)) {
+      subject = parts.subject;
+    } else {
+      const separator = tokens().length === 0 ? 0 : 1;
+      const room = safeWidth - timeWidth - 1 - visibleWidth(headFor("")) - separator;
+      if (room >= 1) subject = truncateToWidth(parts.subject, room);
+    }
+  }
+  const head = headFor(subject);
+  const gap = safeWidth - visibleWidth(head) - timeWidth;
+  const styled = [
+    style(markerStyle, markerText),
+    ...(idPart === "" ? [] : [style("muted", idPart)]),
+    ...(waitPart === "" ? [] : [style("muted", waitPart)]),
+    ...(spendPart === "" ? [] : [spendPaint(theme, style, spendPart)]),
+    ...(typePart === "" ? [] : [style(threadKindColor(thread), typePart)]),
+    ...(sessionPart === "" ? [] : [style("statusLineModel", sessionPart)]),
+    ...(flavorPart === "" ? [] : [style("dim", flavorPart)]),
+    ...(subject === "" ? [] : [style("text", subject)]),
+  ];
+  const first =
+    gap >= 1
+      ? `${styled.slice(0, 1).join("")}${styled.slice(1).join(" ")}${style("muted", `${" ".repeat(gap)}${time}`)}`
+      : truncateToWidth(`${head} ${time}`, safeWidth);
+  const bodyWidth = Math.max(1, safeWidth - 1);
   const wrapped = wrapTextWithAnsi(summaryText(thread), bodyWidth);
   const body = wrapped.slice(0, 2);
   if (wrapped.length > 2 && body.length === 2) {
     body[1] = truncateToWidth(`${body[1]}…`, bodyWidth);
   }
-  const firstLine = (): string => {
-    // Selected marker stays accent and the time stays muted; only the spend, tag and title carry their own colors.
-    const markerPart = head.slice(0, 2);
-    const titlePart = head.slice(2);
-    const idPart = titlePart.slice(0, Math.min(idText.length, titlePart.length));
-    const afterId = titlePart.slice(idPart.length);
-    const costPart = afterId.slice(0, Math.min(cost.length, afterId.length));
-    const afterCost = afterId.slice(costPart.length);
-    const timePart = first.slice(head.length);
-    const markerStyle = selected ? "accent" : "muted";
-    const titleColor = thread.kind === "oversight" ? "warning" : "muted";
-    const spend = costPart === "" ? "" : style("statusLineCost", costPart);
-    if (label === undefined) {
-      return `${style(markerStyle, markerPart)}${style("muted", idPart)}${spend}${style(titleColor, afterCost)}${style("muted", timePart)}`;
-    }
-    const tagPart = afterCost.slice(0, Math.min(label.tag.length, afterCost.length));
-    return `${style(markerStyle, markerPart)}${style("muted", idPart)}${spend}${style(label.color, tagPart)}${style(titleColor, afterCost.slice(tagPart.length))}${style("muted", timePart)}`;
-  };
-  return [
-    firstLine(),
-    style("muted", `   ${body[0] ?? ""}`),
-    style("muted", `   ${body[1] ?? ""}`),
+  const rows = [
+    first,
+    style("muted", ` ${body[0] ?? ""}`),
+    style("muted", ` ${body[1] ?? ""}`),
   ];
+  if (status !== undefined) rows.push(statusRowLine(status, safeWidth, style, paintLive));
+  return rows;
 }
 
-/** Cards occupy three rows plus one blank row each. */
+/** Cards occupy four content rows plus one blank row each. */
 export function cardIndexAt(bodyLine: number, scrollOffset: number): number {
-  return Math.floor((scrollOffset + Math.max(0, bodyLine)) / 4);
+  return Math.floor((scrollOffset + Math.max(0, bodyLine)) / 5);
 }
 
 /**
@@ -991,7 +1111,7 @@ export class BoardView implements Component {
       { content: this.#leftStrip, height: 1 },
       { content: this.#streamPane, grow: (1 - this.#threadsRatio) * 100, minHeight: 1 },
     ]);
-    const conversation = this.#formVisible && this.#form ? Math.min(this.#conversationRatio, FORM_CONVERSATION_RATIO) : this.#conversationRatio;
+    const conversation = this.#conversationRatio;
     this.#right.setChildren([
       { content: this.#conversationPane, grow: conversation * 100 },
       { content: this.#rightStrip, height: 1 },
@@ -1283,7 +1403,7 @@ export class BoardView implements Component {
 
   #revealSelection(): void {
     const index = this.#indexOfSelected();
-    this.#threadsView.setActiveRow(index < 0 ? undefined : index * 4);
+    this.#threadsView.setActiveRow(index < 0 ? undefined : index * 5);
   }
 
   #loadText(text: string): void {
@@ -1465,8 +1585,9 @@ export class BoardView implements Component {
     const formHost = {
       terminal: {
         get rows() {
-          // A small margin stops the dialog paginating a form that still fits the grown pane.
-          return Math.max(1, owner.#formBodyHeight ? owner.#formBodyHeight + FORM_ROW_MARGIN : owner.#deps.host.terminal.rows);
+          // The dialog's rows are the Input pane body it is drawn into, so its pages and
+          // click rows match the clipped pane. The body sets this before it renders the form.
+          return Math.max(1, owner.#formBodyHeight);
         },
       },
       requestRender: () => this.#deps.host.requestRender(),
@@ -1592,6 +1713,15 @@ export class BoardView implements Component {
     const lines: string[] = [];
     const now = Date.now();
     for (const thread of this.#threads()) {
+      const delay = thread.kind === "irc" ? undefined : this.#deps.updateCountdown?.(thread.id);
+      const countdown = typeof delay === "number" && Number.isFinite(delay) ? nextUpdateLabel(delay) : "";
+      // Only the owner's own card carries activity: the Oversight card the session's, a mirror its worker's.
+      const activity =
+        thread.kind === "oversight"
+          ? this.#deps.status?.().working
+          : thread.kind === "irc"
+            ? this.#deps.factsForThread?.(thread.id)?.working
+            : undefined;
       lines.push(
         ...cardLines(
           thread,
@@ -1600,6 +1730,10 @@ export class BoardView implements Component {
           this.#style,
           now,
           threadCostText(this.#deps.threadCost?.(thread.id), this.#deps.theme),
+          countdown,
+          threadStatus(thread, activity),
+          text => this.#workingText(text),
+          this.#deps.theme,
         ),
       );
       lines.push("");
@@ -1675,23 +1809,26 @@ export class BoardView implements Component {
     this.#deps.onConversationSizeChange?.(this.#conversationSize);
   }
 
-  /**
-   * The footer's activity line belongs to the selected thread's owner: an IRC mirror shows its own
-   * run's line (or none once it stops), never this session's.
-   */
-  #threadWorking(): string | undefined {
-    const thread = this.#thread();
-    if (thread?.kind !== "irc") return this.#deps.status?.().working;
-    return this.#deps.factsForThread?.(thread.id)?.working;
-  }
-
-  /** A mirror's own model and context facts; path, git and session name stay the session's. */
+  /** A mirror's own model and context facts; path, git and session name stay session's. */
   #stripFacts(): BoardStatusFacts {
     const session = this.#deps.status?.() ?? { cwd: this.#deps.cwd };
     const thread = this.#thread();
     if (thread?.kind !== "irc") return session;
     const own = this.#deps.factsForThread?.(thread.id);
-    if (!own) return session;
+    // A worker whose handle is gone must not impersonate the director: identity facts stay, the
+    // model and everything derived from its context read as unknown.
+    if (!own) {
+      return {
+        ...session,
+        model: undefined,
+        thinkingLevel: undefined,
+        contextPercent: undefined,
+        contextTokens: undefined,
+        contextWindow: undefined,
+        compactionPercent: undefined,
+        speculationPercent: undefined,
+      };
+    }
     return {
       ...session,
       model: own.model,
@@ -1703,14 +1840,6 @@ export class BoardView implements Component {
       compactionPercent: own.compactionPercent,
       speculationPercent: own.speculationPercent,
     };
-  }
-
-  /** `next update mm:ss` for the top border; IRC mirrors and non-finite delays draw nothing. */
-  #countdownText(): string {
-    const thread = this.#thread();
-    if (thread === undefined || thread.kind === "irc") return "";
-    const delay = this.#deps.updateCountdown?.(thread.id);
-    return typeof delay === "number" && Number.isFinite(delay) ? this.#style("muted", nextUpdateLabel(delay)) : "";
   }
 
   #streamStrip(width: number): string {
@@ -1986,20 +2115,14 @@ export class BoardView implements Component {
     };
     let path = statusPathText(statusInput);
     let git = statusGitText(statusInput);
-    let countdown = this.#countdownText();
-    // Path, git, then the countdown at the far right; git drops first, then path, and the
-    // countdown survives while at least one of its cells fits.
+    // Path then git; git drops first, then path, each as a whole part.
     const rightWidth = (): number => {
-      const parts = [path, git, countdown].filter((part): part is string => part !== undefined);
+      const parts = [path, git].filter((part): part is string => part !== undefined);
       return parts.length === 0 ? 0 : visibleWidth(parts.join(separator)) + 1;
     };
     if (rightWidth() > rightLimit) git = undefined;
     if (rightWidth() > rightLimit) path = undefined;
-    if (rightWidth() > rightLimit && countdown !== "") {
-      const available = Math.max(0, rightLimit - 1);
-      countdown = available === 0 ? "" : truncateToWidth(countdown, available, Ellipsis.Omit);
-    }
-    const rightParts = [path, git, countdown].filter((part): part is string => part !== undefined && part !== "");
+    const rightParts = [path, git].filter((part): part is string => part !== undefined && part !== "");
     // Keep one breathing cell between the frame rule and the first directory character.
     const rightText = rightParts.length === 0 ? "" : ` ${rightParts.join(separator)}`;
     const rule = (cells: number): string => this.#style("borderMuted", this.#frameGlyphs().horizontal.repeat(Math.max(0, cells)));
@@ -2053,8 +2176,8 @@ export class BoardView implements Component {
   }
 
   /**
-* Bottom border: under Stream the status (notice, `sending…`, working) alone; under Input the
- * single key-hint indicator, actions included.
+   * Bottom border: under Stream a notice or `sending…` alone (otherwise a rule run); under Input the
+   * single key-hint indicator, actions included. Thread activity lives on the cards now.
    */
   #footerLine(width: number): string {
     return this.#footerLayout(width).line;
@@ -2074,8 +2197,7 @@ export class BoardView implements Component {
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
     const separatorWidth = visibleWidth(separator);
     const join = (parts: readonly string[]): string => parts.map(part => this.#style("dim", part)).join(separator);
-    const working = this.#threadWorking();
-    // Left segment carries no hints: error notice wins, then the send marker, then activity.
+    // Left segment carries no hints or activity: an error notice wins, then the send marker, else rules.
     const single = this.#notice !== undefined || this.#sending;
     let leftText = "";
     if (this.#notice !== undefined) {
@@ -2083,9 +2205,6 @@ export class BoardView implements Component {
       leftText = truncateToWidth(this.#style(tone, this.#notice), Math.max(0, leftRoom - 1), Ellipsis.Omit);
     } else if (this.#sending) {
       leftText = this.#style("muted", "sending…");
-    } else {
-      const status = working === undefined ? "" : this.#workingText(working);
-      leftText = status === "" ? "" : truncateToWidth(status, Math.max(0, leftRoom - 1), Ellipsis.Omit);
     }
     // Hints share the right segment: the packer keeps the head of the priority list and drops the tail.
     let rightText = "";

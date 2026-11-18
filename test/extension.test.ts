@@ -7,6 +7,7 @@ import { join } from "node:path";
 import type { Theme } from "@oh-my-pi/pi-tui";
 import { ensureThemeSync, setSymbolPreset, theme } from "@oh-my-pi/pi-tui";
 import { SYMBOL_PRESETS } from "@oh-my-pi/pi-tui/theme/symbols";
+import { setShimmerMode } from "@oh-my-pi/pi-tui/theme/shimmer";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
@@ -86,6 +87,7 @@ interface StoredEvent {
   title?: string;
   text?: string;
   html?: string;
+  at?: number;
   data?: unknown;
 }
 
@@ -267,6 +269,8 @@ interface FakeCtxOptions {
   applyRole?: (role: string) => boolean | Promise<boolean>;
   compact?: () => Promise<void>;
   customError?: Error;
+  /** Host idle oracle seam; false (the default) stands for a turn in flight. */
+  idle?: boolean;
 }
 
 interface CustomOptions {
@@ -287,6 +291,8 @@ interface FakeCtx {
   renders: number;
   actions: CustomAction[];
   modeSetCalls: Array<{ mode: string; action: string }>;
+  /** Live `ctx.isIdle()` value, so a test can flip a missed run-end to idle. */
+  idle: boolean;
 }
 
 const ZERO_USAGE: BoardUsage = {
@@ -325,6 +331,7 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
     renders: 0,
     actions,
     modeSetCalls: [],
+    idle: options.idle ?? false,
   };
   // Fake UI implements only the surfaces under test; the casts keep the fake small.
   const ui = {
@@ -367,6 +374,7 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
     hasUI: options.hasUI ?? true,
     mode: options.mode ?? "tui",
     cwd: "/tmp/viboard",
+    isIdle: () => result.idle,
     sessionModes: {
       getState: () => modeState(),
       set: async (request: { mode: string; action: string }) => {
@@ -513,7 +521,9 @@ describe("registration", () => {
     expect(tool.loadMode).toBe("essential");
     expect(tool.approval).toBe("read");
     expect(tool.description).toContain("plain, human language for a non-expert");
-    expect(tool.description).toContain("Ask forms open automatically over the stream pane");
+    expect(tool.description).toContain(
+      "The latest form renders automatically in the Input pane, replacing the composer",
+    );
     expect(tool.description).toContain("Put status and questions in the thread that owns the topic");
     expect(command).toBeDefined();
   });
@@ -879,7 +889,7 @@ describe("command", () => {
     expect(stored(pi, 0)).toMatchObject({ kind: "create", id: "t1", title: "General", oversight: true });
     expect(fake.customCalls).toBe(1);
     expect(selected).toBe("t1");
-    expect(text).toContain("OVERSIGHT · General");
+    expect(text).toContain("OVERSIGHT General");
     expect(text).toContain("Operator: General");
     expect(widgetLines(fake)).toEqual(["ViBoard · 1 thread · 0 plans · 0 waiting · /viboard to open"]);
   });
@@ -1291,14 +1301,16 @@ describe("command", () => {
       actions: [
         async ({ view }) => {
           view.render(120);
+          // The permanent Oversight card carries the director's live line.
           const base = fake.timers.size;
           await pi.handlers.get("agent_start")!({}, fake.ctx);
           const during = fake.timers.size;
           const before = fake.renders;
           vi.advanceTimersByTime(200);
           renders = fake.renders - before;
-          view.render(120);
-          expect(plain(view.render(120).at(-1)!)).toContain("Working…");
+          const live = view.render(120);
+          expect(plain(live.join("\n"))).toContain("Working…");
+          expect(plain(live.at(-1)!)).not.toContain("Working…");
           await pi.handlers.get("agent_end")!({}, fake.ctx);
           timerCounts = { base, during, after: fake.timers.size };
           return { kind: "close" };
@@ -1306,7 +1318,7 @@ describe("command", () => {
       ],
     });
     try {
-      await command.handler("Fresh topic", fake.ctx);
+      await command.handler("", fake.ctx);
     } finally {
       vi.useRealTimers();
     }
@@ -1326,25 +1338,27 @@ describe("command", () => {
       actions: [
         async ({ view }) => {
           await pi.handlers.get("agent_start")!({}, fake.ctx);
-          fallback = plain(view.render(120).at(-1)!);
+          fallback = plain(view.render(120).join("\n"));
           // The same field the host's own working row reads; its trailing period is stripped like there.
           pi.handlers.get("tool_execution_start")!(
             { type: "tool_execution_start", toolCallId: "1", toolName: "read", args: {}, intent: "Waiting on hints, title, rate." },
             fake.ctx,
           );
-          during = plain(view.render(120).at(-1)!);
+          during = plain(view.render(120).join("\n"));
           await pi.handlers.get("agent_end")!({}, fake.ctx);
-          idle = plain(view.render(120).at(-1)!);
+          idle = plain(view.render(120).join("\n"));
           return { kind: "close" };
         },
       ],
     });
-    await command.handler("Fresh topic", fake.ctx);
+    await command.handler("", fake.ctx);
     expect(fallback).toContain("Working…");
     expect(during).toContain("Waiting on hints, title, rate");
     expect(during).not.toContain("rate.");
     expect(idle).not.toContain("Waiting on hints");
     expect(idle).not.toContain("Working…");
+    // Nothing to say reads `idle` on the Oversight card.
+    expect(idle).toContain("idle");
   });
 
   test("the activity seam falls back for an empty or throwing reading", async () => {
@@ -1356,18 +1370,18 @@ describe("command", () => {
       actions: [
         async ({ view }) => {
           await pi.handlers.get("agent_start")!({}, fake.ctx);
-          seen.push(plain(view.render(120).at(-1)!));
+          seen.push(plain(view.render(120).join("\n")));
           activity = () => "   ";
-          seen.push(plain(view.render(120).at(-1)!));
+          seen.push(plain(view.render(120).join("\n")));
           activity = () => {
             throw new Error("no ref");
           };
-          seen.push(plain(view.render(120).at(-1)!));
+          seen.push(plain(view.render(120).join("\n")));
           return { kind: "close" };
         },
       ],
     });
-    await command.handler("Fresh topic", fake.ctx);
+    await command.handler("", fake.ctx);
     expect(seen[0]).toContain("seam sentence");
     expect(seen[1]).toContain("Working…");
     expect(seen[2]).toContain("Working…");
@@ -1730,7 +1744,9 @@ describe("prompt", () => {
     expect(VIBOARD_PROMPT).toContain(VIBOARD_PROMPT_MARKER);
     expect(VIBOARD_PROMPT).toContain("do not wait or poll");
     expect(VIBOARD_PROMPT).toContain("plain, human language for a non-expert");
-    expect(VIBOARD_PROMPT).toContain("Ask forms open automatically over the stream pane");
+    expect(VIBOARD_PROMPT).toContain(
+      "Ask forms open automatically in the Input pane, replacing the composer",
+    );
     expect(VIBOARD_PROMPT).toContain("update the form with `post` plus `html`");
     // Cross-topic status: the every-turn reminder names the rule, and so does the tool description.
     expect(VIBOARD_PROMPT).toContain("Put status and questions in the thread that owns the topic");
@@ -1950,6 +1966,128 @@ describe("prompt", () => {
   });
 });
 
+describe("Oversight prose mirror", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const USAGE = { input: 10, output: 20, cacheWrite: 0, cacheRead: 0, cost: { total: 0 }, reasoningTokens: 0 };
+  const textPart = (text: string) => ({ type: "text", text });
+
+  async function drain(): Promise<void> {
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+  }
+
+  async function seedOversight(pi: FakePi, fake: FakeCtx): Promise<void> {
+    pi.entries.push({
+      customType: EVENT_TYPE,
+      data: { v: 1, kind: "create", id: "t1", title: "General", oversight: true, at: 1 },
+    });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+  }
+
+  /** One turn of main-session assistant messages, each a list of content parts, then `agent_end`. */
+  async function proseTurn(pi: FakePi, fake: FakeCtx, messages: unknown[][]): Promise<void> {
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    for (const content of messages) {
+      await pi.handlers.get("message_end")!(
+        { message: { role: "assistant", content, usage: USAGE, stopReason: "stop" } },
+        fake.ctx,
+      );
+    }
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await drain();
+  }
+
+  test("assistant prose lands in Oversight in message order", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    await proseTurn(pi, fake, [[textPart("First line.")], [textPart("Second line.")]]);
+
+    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "First line." });
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: "Second line." });
+    expect(typeof stored(pi, 1).at).toBe("number");
+    expect(typeof stored(pi, 2).at).toBe("number");
+
+    const read = await tool.execute("1", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    const body = read.content[0]!.text;
+    expect(body).toContain("(open, oversight, 3 messages)");
+    expect(body.indexOf("[2] Director: First line.")).toBeLessThan(body.indexOf("[3] Director: Second line."));
+  });
+
+  test("prose already posted by a same-turn tool call is skipped", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t2", title: "Panes", text: "Fix gap", at: 2 } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await tool.execute("1", { action: "post", thread: "t2", text: "Same words" }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart("Same words")], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await drain();
+
+    expect(pi.entries).toHaveLength(3);
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t2", text: "Same words" });
+    const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain("(open, oversight, 1 message)");
+  });
+
+  test("a tool-only or empty-prose turn appends nothing", async () => {
+    const { pi, fake } = setup();
+    await seedOversight(pi, fake);
+    await proseTurn(pi, fake, [
+      [{ type: "thinking", thinking: "pondering" }, { type: "toolCall", name: "read" }],
+      [textPart("   \n ")],
+    ]);
+    expect(pi.entries).toHaveLength(1);
+
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await drain();
+    expect(pi.entries).toHaveLength(1);
+  });
+
+  test("no open Oversight thread appends nothing", async () => {
+    const { pi, fake } = setup();
+    await proseTurn(pi, fake, [[textPart("Standalone.")]]);
+    expect(pi.entries).toHaveLength(0);
+    expect(pi.logger.warn).toEqual([]);
+  });
+
+  test("mirrored rows arm no deadline after agent_end", async () => {
+    const { pi, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
+    await seedOversight(pi, fake);
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "Status?", at: Date.now() } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+
+    await proseTurn(pi, fake, [[textPart("All done.")]]);
+    expect(fake.timers.size).toBe(0);
+    vi.advanceTimersByTime(600_000 + 1_000);
+    await drain();
+    expect(pi.sent.filter(entry => entry.text.includes(VIBE_DEADLINE_MARKER))).toHaveLength(0);
+  });
+
+  test("a subagent agent_end appends nothing", async () => {
+    const { pi, fake } = setup();
+    await seedOversight(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart("Main prose.")], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fakeCtx(pi, { kind: "sub" }).ctx);
+    await drain();
+    expect(pi.entries).toHaveLength(1);
+  });
+});
+
 describe("deadline", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -2053,6 +2191,30 @@ describe("deadline", () => {
     await tick(5 * 60_000 + 1_000);
     expect(nudges(pi)).toHaveLength(0);
     await pi.handlers.get("agent_end")!({}, fake.ctx);
+  });
+
+  test("an idle host settles a director post whose agent_end never lands", async () => {
+    // The live host can drop `agent_end`, leaving `turnStartedAt` stale. The idle oracle is what
+    // proves the run is over, so neither the successive nudge nor the backstop may fire.
+    const { pi, tool, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
+    await operatorThread(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await tool.execute("1", { action: "post", thread: "t1", text: "Still on it." }, undefined, undefined, fake.ctx);
+    fake.idle = true;
+    await tick(10 * 60_000 + 30_000);
+    expect(nudges(pi)).toHaveLength(0);
+    expect(fake.timers.size).toBe(0);
+  });
+
+  test("a running turn keeps the director post's hard backstop", async () => {
+    // Same missed `agent_end`, but the host reports the run in flight: the post still needs an answer.
+    const { pi, tool, fake } = setup();
+    await operatorThread(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await tool.execute("1", { action: "post", thread: "t1", text: "Still on it." }, undefined, undefined, fake.ctx);
+    await tick(10 * 60_000);
+    expect(nudges(pi)).toHaveLength(1);
+    expect(nudges(pi)[0]!.text).toContain('t1 "Storage choice" (waiting 10m)');
   });
 
   test("an agent-opened thread arms no deadline", async () => {
@@ -2843,11 +3005,11 @@ expect(view.selectedThreadId).toBe("t2");
       return undefined;
     });
     await command.handler("Fresh", fake.ctx);
-    expect(card).toContain("IRC · Explore · Audit the auth");
+    expect(card).toContain("IRC 0-Explore [Explore] Audi");
     expect(mirrored).toContain("Audit the auth flow");
     expect(mirrored).toContain("Reading src/auth.ts.");
     expect(mirrored).toContain("Director");
-    expect(mirrored).toContain("Explore");
+    expect(mirrored).toContain("0-Explore");
     expect(mirrored).toContain("📁 /tmp/viboard");
     expect(mirrored).toContain("Steer this worker (via the director)");
     // Nothing about the run reaches the transcript: only the created board thread is stored.
@@ -2855,9 +3017,11 @@ expect(view.selectedThreadId).toBe("t2");
     expect(JSON.stringify(pi.entries)).not.toContain("0-Explore");
   });
 
-  test("a named worker's card carries its name before the agent type", async () => {
+  test("a card shows the session name then the agent label, never the registry display name", async () => {
+    // The registry's `displayName` is the agent definition label, not a session name: a
+    // display-name read here would put `Registry Display` on the card instead of the run id.
     const registry = AgentRegistry.global();
-    registry.register({ id: "pane-spacer", displayName: "pane-spacer", kind: "sub", session: null });
+    registry.register({ id: "pane-spacer", displayName: "Registry Display", kind: "sub", session: null });
     try {
       const bus = fakeIrcSession();
       const { pi, fake, command } = setup({ ircSession: () => bus.session });
@@ -2873,8 +3037,9 @@ expect(view.selectedThreadId).toBe("t2");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-expect(card).toContain("IRC · pane-spacer · Fix the pane");
-    expect(mirrored).toContain("IRC · pane-spacer · Fix the pane");
+      expect(card).toContain("IRC pane-spacer [task] Fix");
+      expect(mirrored).toContain("IRC pane-spacer [task] Fix");
+      expect(card).not.toContain("Registry Display");
     } finally {
       registry.unregister("pane-spacer");
     }
@@ -2902,7 +3067,7 @@ expect(card).toContain("IRC · pane-spacer · Fix the pane");
     });
     await command.handler("Fresh", fake.ctx);
     expect(asked).toBe(1);
-    expect(card).toContain("[t2] IRC · Explore · Auth audit");
+    expect(card).toContain("[t2] IRC 0-Explore [Explore] Auth");
     expect(card).not.toContain("starting…");
   });
 
@@ -2927,7 +3092,7 @@ expect(card).toContain("IRC · pane-spacer · Fix the pane");
     });
     await command.handler("Fresh", fake.ctx);
     expect(asked).toBe(1);
-    expect(card).toContain("IRC · Explore · Audit auth flow");
+    expect(card).toContain("IRC 0-Explore [Explore] Audi");
     expect(pi.logger.warn.filter(message => message.includes("could not name IRC thread"))).toHaveLength(1);
   });
 
@@ -2951,7 +3116,7 @@ expect(card).toContain("IRC · pane-spacer · Fix the pane");
       });
       await command.handler("Fresh", fake.ctx);
 expect(selected).toBe("t2");
-    expect(after).toContain("[t2] IRC · Explore");
+    expect(after).toContain("[t2] IRC 0-Explore [Explore]");
       expect(after).toContain("Read src/auth.ts first.");
       expect(pi.entries).toHaveLength(1);
     }
@@ -3079,11 +3244,11 @@ expect(selected).toBe("t2");
       for (const id of refs.splice(0)) registry.unregister(id);
     });
 
-    test("a selected mirror shows its own run's activity, never the session's", async () => {
+    test("a mirror card shows its own run's activity, never the session's", async () => {
       const bus = fakeIrcSession();
       const { pi, fake, command } = setup({ ircSession: () => bus.session });
       runRef("0-Explore", "  running read  ");
-      let footer = "";
+      let card = "";
       fake.actions.push(async ({ view }) => {
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         // The director's own line exists at the same time: a live turn carrying an intent.
@@ -3099,47 +3264,48 @@ expect(selected).toBe("t2");
           fake.ctx,
         );
         selectMirror(view);
-        footer = plain(view.render(120).join("\n"));
+        card = plain(view.render(120).join("\n"));
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(footer).toContain("running read");
-      expect(footer).not.toContain("fixing the pane gap");
+      expect(card).toContain("running read");
+      expect(card).not.toContain("fixing the pane gap");
     });
 
-    test("a stopped run keeps no activity line on its mirror", async () => {
+    test("a stopped run leaves its mirror card reading idle", async () => {
       const bus = fakeIrcSession();
       const { pi, fake, command } = setup({ ircSession: () => bus.session });
       runRef("0-Explore", "running read");
-      let footer = "";
+      let card = "";
       fake.actions.push(async ({ view }) => {
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         registry.setStatus("0-Explore", "idle");
         selectMirror(view);
-        footer = plain(view.render(120).join("\n"));
+        card = plain(view.render(120).join("\n"));
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(footer).not.toContain("running read");
-      expect(footer).not.toContain("Working\u2026");
+      expect(card).not.toContain("running read");
+      expect(card).not.toContain("Working\u2026");
+      expect(card).toContain("idle");
     });
 
     test("a running mirror with no intent yet falls back to the host's label", async () => {
       const bus = fakeIrcSession();
       const { pi, fake, command } = setup({ ircSession: () => bus.session });
       runRef("0-Explore");
-      let footer = "";
+      let card = "";
       fake.actions.push(async ({ view }) => {
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         selectMirror(view);
-        footer = plain(view.render(120).join("\n"));
+        card = plain(view.render(120).join("\n"));
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(footer).toContain("Working\u2026");
+      expect(card).toContain("Working\u2026");
     });
 
-    test("a throwing handle leaves the mirror without an activity line", async () => {
+    test("a throwing handle leaves the mirror card reading idle", async () => {
       const bus = fakeIrcSession();
       const { pi, fake, command } = setup({ ircSession: () => bus.session });
       runRef("0-Explore", "running read");
@@ -3149,19 +3315,20 @@ expect(selected).toBe("t2");
           throw new Error("parked");
         },
       });
-      let footer = "";
+      let card = "";
       fake.actions.push(async ({ view }) => {
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         selectMirror(view);
-        footer = plain(view.render(120).join("\n"));
+        card = plain(view.render(120).join("\n"));
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(footer).not.toContain("running read");
-      expect(footer).not.toContain("Working\u2026");
+      expect(card).not.toContain("running read");
+      expect(card).not.toContain("Working\u2026");
+      expect(card).toContain("idle");
     });
 
-    test("the shimmer runs for a selected working mirror and stops when nothing works", async () => {
+    test("the shimmer runs for an unselected working mirror and stops when nothing works", async () => {
       vi.useFakeTimers();
       try {
         const bus = fakeIrcSession();
@@ -3171,8 +3338,9 @@ expect(selected).toBe("t2");
         let idle = 0;
         fake.actions.push(async ({ view }) => {
           pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
-          selectMirror(view);
-          // The director's feed is idle: only the mirror's own line is on screen.
+          // Every mirror carries its own row, so its sweep arms even while another card is selected.
+          expect(view.selectedThreadId).not.toBe("0-Explore");
+          // The director's feed is idle: only the mirror's own row is live.
           bus.send(mainMessage("Audit the auth flow"));
           const before = fake.renders;
           vi.advanceTimersByTime(300);
@@ -3188,6 +3356,33 @@ expect(selected).toBe("t2");
         expect(mirrored).toBeGreaterThan(0);
         expect(idle).toBe(0);
       } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    test("a disabled shimmer mode keeps the timer off while a mirror works", async () => {
+      vi.useFakeTimers();
+      setShimmerMode("disabled");
+      try {
+        const bus = fakeIrcSession();
+        const { pi, fake, command } = setup({ ircSession: () => bus.session });
+        runRef("0-Explore", "running read");
+        let renders = 0;
+        let card = "";
+        fake.actions.push(async ({ view }) => {
+          pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+          const before = fake.renders;
+          vi.advanceTimersByTime(500);
+          renders = fake.renders - before;
+          // The text still renders statically; only the 66 ms repaint is gone.
+          card = plain(view.render(120).join("\n"));
+          return undefined;
+        });
+        await command.handler("Fresh", fake.ctx);
+        expect(renders).toBe(0);
+        expect(card).toContain("running read");
+      } finally {
+        setShimmerMode("classic");
         vi.useRealTimers();
       }
     });
@@ -3222,9 +3417,9 @@ expect(selected).toBe("t2");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(before).toContain("IRC · Explore ·");
+      expect(before).toContain("IRC 0-Explore [Explore]");
       expect(before).toContain("1 irc");
-      expect(after).not.toContain("IRC · Explore ·");
+      expect(after).not.toContain("IRC 0-Explore [Explore]");
       expect(after).not.toContain("1 irc");
       // The prune repaints the open board and refreshes the widget line.
       expect(fake.widget.length).toBe(widgets + 1);
@@ -3247,7 +3442,7 @@ expect(selected).toBe("t2");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(after).toContain("IRC · Explore ·");
+      expect(after).toContain("IRC 0-Explore [Explore]");
       expect(after).toContain("1 irc");
     });
 
@@ -3270,7 +3465,7 @@ expect(selected).toBe("t2");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(after).toContain("IRC · Explore ·");
+      expect(after).toContain("IRC 0-Explore [Explore]");
       expect(after).toContain("Reading src/auth.ts.");
     });
 
@@ -3298,9 +3493,9 @@ expect(selected).toBe("t2");
           return undefined;
         });
         await command.handler("Fresh", fake.ctx);
-        expect(kept).toContain("IRC · Explore ·");
+        expect(kept).toContain("IRC 0-Explore [Explore]");
         expect(kept).toContain("1 irc");
-        expect(gone).not.toContain("IRC · Explore ·");
+        expect(gone).not.toContain("IRC 0-Explore [Explore]");
         expect(gone).not.toContain("1 irc");
       } finally {
         registry.unregister("0-Explore");
@@ -3339,7 +3534,8 @@ expect(selected).toBe("t2");
       const bus = fakeIrcSession();
       const worker = {
         subscribe: bus.session.subscribe,
-        model: { name: "worker/model" },
+        model: { name: "worker/model", thinking: true },
+        thinkingLevel: "low",
         getContextUsage: () => ({ percent: 12.5, tokens: 25_000, contextWindow: 200_000 }),
       };
       const { pi, deps, close } = await openBoard({
@@ -3350,6 +3546,9 @@ expect(selected).toBe("t2");
       pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
       const facts = deps.factsForThread!("t2");
       expect(facts?.model).toBe("worker/model");
+      // The worker's own level word leads the strip; the main session has none.
+      expect(facts?.thinkingLevel).toBe("low");
+      expect(deps.status!().thinkingLevel).toBeUndefined();
       expect(facts?.contextPercent).toBe(12.5);
       expect(facts?.contextTokens).toBe(25_000);
       expect(facts?.contextWindow).toBe(200_000);
@@ -3384,6 +3583,7 @@ expect(selected).toBe("t2");
       const facts = deps.factsForThread!("t2");
       expect(facts).toBeDefined();
       expect(facts?.model).toBeUndefined();
+      expect(facts?.thinkingLevel).toBeUndefined();
       expect(facts?.contextPercent).toBeUndefined();
       expect(facts?.cwd).toBe("/tmp/viboard");
       await close();
@@ -3463,7 +3663,7 @@ describe("thread spend", () => {
     cost = 0.42;
     // In flight: the card reads the live figure, and nothing is written for it.
     expect(costEntries(pi)).toHaveLength(0);
-    expect(await renderBoard(pi, fake)).toContain("[t1] $0.42 Panes");
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.42 ASK Panes");
     expect(costEntries(pi)).toHaveLength(0);
     // Two turns settle; the second folds only what the first did not already bill.
     pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle("0-Fix"));
@@ -3474,7 +3674,7 @@ describe("thread spend", () => {
     const second = costEntries(pi).map(entry => entry.cost!);
     expect(second[0]).toBeCloseTo(0.42, 10);
     expect(second[1]).toBeCloseTo(0.18, 10);
-    expect(await renderBoard(pi, fake)).toContain("[t1] $0.60 Panes");
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.60 ASK Panes");
   });
 
   test("every terminal status folds the spend it sees", async () => {
@@ -3489,7 +3689,7 @@ describe("thread spend", () => {
       pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle(runId, status));
     }
     expect(costEntries(pi).map(entry => entry.runId)).toEqual(["0-completed", "0-failed", "0-aborted"]);
-    expect(await renderBoard(pi, fake)).toContain("[t1] $0.33 Panes");
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.33 ASK Panes");
   });
 
   test("a plan marker and a task result attribute the same way", async () => {
@@ -3508,7 +3708,7 @@ describe("thread spend", () => {
     // chance its spend has; the lifecycle frame for it already passed with no attribution.
     pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle("0-Task"));
     expect(costEntries(pi).map(entry => entry.runId)).toEqual(["0-Plan", "0-Task"]);
-    expect(await renderBoard(pi, fake)).toContain("[t1] $0.50 PLAN · drafting · Auth");
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.50 PLAN Auth");
   });
 
   test("an unmarked or foreign brief moves only the Oversight total", async () => {
@@ -3531,8 +3731,8 @@ describe("thread spend", () => {
     for (const runId of ["0-Marked", "0-Bare", "0-Foreign"]) pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle(runId));
     const shown = await renderBoard(pi, fake);
     // Only the marked run lands on a card; the session's own spend plus all three runs is Oversight.
-    expect(shown).toContain("[t2] $0.50 Panes");
-    expect(shown).toContain("$2.00 OVERSIGHT · General");
+    expect(shown).toContain("[t2] $0.50 ASK Panes");
+    expect(shown).toContain("$2.00 OVERSIGHT General");
     expect(costEntries(pi).map(entry => entry.runId)).toEqual(["0-Marked"]);
   });
 
@@ -3547,7 +3747,7 @@ describe("thread spend", () => {
     // The run is gone after a resume: only the stored event can carry its spend back.
     capture();
     await pi.handlers.get("session_start")!({}, fake.ctx);
-    expect(await renderBoard(pi, fake)).toContain("[t1] $0.42 Panes");
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.42 ASK Panes");
   });
 
   test("a branch switch drops stale attribution instead of billing the new branch's twin", async () => {
@@ -3584,9 +3784,9 @@ describe("thread spend", () => {
     expect(costEntries(pi)).toHaveLength(0);
     const shown = await renderBoard(pi, fake);
     expect(shown).not.toContain("$0.40");
-    expect(shown).toContain("[t2] Panes again");
+    expect(shown).toContain("[t2] ASK Panes again");
     // The spend it does carry shows in the one place a stranger run belongs.
-    expect(shown).toContain("$1.70 OVERSIGHT · General");
+    expect(shown).toContain("$1.70 OVERSIGHT General");
   });
 
   test("the marker is taught where the director reads it", () => {

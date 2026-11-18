@@ -50,8 +50,10 @@ export interface Thread {
   planStage?: PlanStage;
   /** IRC threads mirror one subagent and carry its registry id; they never come from session entries. */
   agentId?: string;
-  /** IRC threads carry the worker's display name (or agent type); the title builder prepends it. */
+  /** IRC threads carry the worker's session name (the run id); title builder prepends it. */
   agentName?: string;
+  /** IRC threads carry the worker's agent definition label (`task`, `sonic`), shown after the session name. */
+  agentType?: string;
 }
 
 export interface BoardState {

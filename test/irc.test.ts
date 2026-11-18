@@ -50,7 +50,8 @@ describe("irc threads", () => {
       status: "open",
       kind: "irc",
       agentId: "0-Explore",
-      agentName: "Explore",
+      agentName: "0-Explore",
+      agentType: "Explore",
     });
     expect(threads[0]!.messages).toEqual([]);
   });
@@ -219,7 +220,7 @@ describe("irc threads", () => {
     expect(thread.title).toBe("Audit the auth flow for leaked tokens");
     expect(thread.messages.map(message => [message.label, message.text])).toEqual([
       ["Director", "Audit the auth flow\nfor leaked tokens"],
-      ["Explore", "Read src/auth.ts first."],
+      ["0-Explore", "Read src/auth.ts first."],
     ]);
     // Every mirrored row is an operator message, so no form can ever activate on it.
     expect(thread.messages.every(message => message.author === "operator")).toBe(true);
@@ -235,49 +236,78 @@ describe("irc threads", () => {
     expect(thread.messages.map(message => message.label)).toEqual(["Director", "Director"]);
   });
 
-  test("a mirror titles itself with the agent name first, before and after the first Director message", () => {
+  test("a card leads with the session name and keeps the agent label beside it", () => {
     const irc = new IrcThreads();
     const bus = fakeSession();
-    irc.start({ id: "1-fixer", agent: "fixer" }, bus.session);
-    expect(irc.threads()[0]!.title).toBe("starting…");
-    bus.send(main("Auditing the parser"));
-    expect(irc.threads()[0]!.title).toBe("Auditing the parser");
+    irc.start({ id: "card-activity-rows", agent: "task" }, bus.session);
+    expect(irc.threads()[0]!).toMatchObject({
+      title: "starting…",
+      agentName: "card-activity-rows",
+      agentType: "task",
+    });
+    bus.send(main("Auditing parser"));
+    expect(irc.threads()[0]!.title).toBe("Auditing parser");
+    // The session name is the run id, so the card and its worker rows never show `task`.
+    bus.send(assistant("Reading rows."));
+    expect(irc.threads()[0]!.messages.at(-1)?.label).toBe("card-activity-rows");
     // The 120-character cap trims the subject, never the name.
     const long = new IrcThreads();
     const name = "a".repeat(40);
-    long.start({ id: "2-long", agent: name }, null);
-    long.event("2-long", main("y".repeat(300)));
+    long.start({ id: name, agent: "sonic" }, null);
+    long.event(name, main("y".repeat(300)));
     const title = long.threads()[0]!.title;
     expect(title).toBe("y".repeat(120));
     expect(long.threads()[0]!.agentName).toBe(name);
+    expect(long.threads()[0]!.agentType).toBe("sonic");
   });
 
-  test("a named run keeps its worker name and titles only the thread name", () => {
+  test("a named run keeps its session name and titles only the thread name", () => {
     const irc = new IrcThreads();
     const bus = fakeSession();
     irc.start({ id: "pane-spacer", name: "pane-spacer", agent: "task" }, bus.session);
-    expect(irc.threads()[0]!).toMatchObject({ title: "starting…", agentName: "pane-spacer" });
-    bus.send(main("Fix the pane gap"));
-    expect(irc.threads()[0]!.title).toBe("Fix the pane gap");
-    // A later turn's start keeps the saved name and interim title.
+    expect(irc.threads()[0]!).toMatchObject({
+      title: "starting…",
+      agentName: "pane-spacer",
+      agentType: "task",
+    });
+    bus.send(main("Fix pane gap"));
+    expect(irc.threads()[0]!.title).toBe("Fix pane gap");
+    // A later turn's start keeps the session name and the interim title.
     bus.send(main("Second briefing"));
-    expect(irc.threads()[0]!.title).toBe("Fix the pane gap");
-    // Assistant rows carry that same worker name, not the `task` agent type.
-    bus.send(assistant("Patching the gap."));
+    expect(irc.threads()[0]!.title).toBe("Fix pane gap");
+    // Assistant rows carry the session name, not the `task` agent label.
+    bus.send(assistant("Patching gap."));
     expect(irc.threads()[0]!.messages.at(-1)?.label).toBe("pane-spacer");
   });
 
-  test("an unnamed run falls back to the agent type and never emits `undefined`", () => {
+  test("a later turn's start refreshes both names so an old card heals", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "card-activity-rows", agent: "task" }, null);
+    const card = irc.threads()[0]!;
+    // A card opened by the old display-name wiring shows the agent label as its name.
+    card.agentName = "task";
+    card.agentType = undefined;
+    expect(irc.start({ id: "card-activity-rows", name: "card-activity-rows", agent: "task" }, null)).toBe(false);
+    expect(card).toMatchObject({ agentName: "card-activity-rows", agentType: "task" });
+  });
+
+  test("an unnamed run takes the run id and keeps the agent label separate", () => {
     const irc = new IrcThreads();
     irc.start({ id: "0-Explore", agent: "Explore" }, null);
-    expect(irc.threads()[0]!).toMatchObject({ title: "starting…", agentName: "Explore" });
+    expect(irc.threads()[0]!).toMatchObject({ title: "starting…", agentName: "0-Explore", agentType: "Explore" });
     const typed = new IrcThreads();
     typed.start({ id: "0-task", name: "task", agent: "task" }, null);
+    // Session name equal to the label is kept once and deduped by the title builder.
     expect(typed.threads()[0]!.agentName).toBe("task");
+    expect(typed.threads()[0]!.agentType).toBe("task");
+  });
+
+  test("a blank session name degrades to the agent label and never emits `undefined`", () => {
     const bare = new IrcThreads();
-    bare.start({ id: "0-bare", name: "  ", agent: "" }, null);
+    bare.start({ id: "  ", name: "  ", agent: "task" }, null);
     expect(bare.threads()[0]!.title).toBe("starting…");
-    expect(bare.threads()[0]!.agentName).toBeUndefined();
+    expect(bare.threads()[0]!.agentName).toBe("task");
+    expect(bare.threads()[0]!.agentType).toBe("task");
   });
 
   test("two runs of the same agent type stay distinct by worker name", () => {
@@ -615,7 +645,7 @@ describe("irc threads", () => {
         author: "operator",
         text: "Found the leaked token in src/auth.ts.",
         at: expect.any(Number),
-        label: "Explore",
+        label: "0-Explore",
       },
     ]);
   });
