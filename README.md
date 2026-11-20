@@ -136,7 +136,7 @@ Malformed values fall back to these defaults, out-of-range values are clamped, u
 ## Troubleshooting
 
 - **Mouse does nothing.** Terminal mouse reporting must be on; in tmux run `set -g mouse on`. Keyboard reaches every pane without it.
-- **My reply seems ignored.** Asides land at the director's next step boundary, so a busy turn can take a while. `ctrl-u` asks for a status line; the `waiting` count in the heading means a form is blocking the director.
+- **My reply seems ignored.** A reply is a plain user message, so it steers a running turn or starts one when idle; a director mid tool batch applies the steer at its next step boundary. `ctrl-u` asks for a status line; the `waiting` count in the heading means a form is blocking the director.
 - **The director keeps nagging me.** That is the reply deadlines. Raise `initialReplyDeadlineSeconds` / `successiveReplyDeadlineSeconds`, or set them to 0. `hardUpdateDeadlineSeconds` is the backstop that fires even in `turn` mode.
 - **A setting did nothing.** Layout and most knobs apply on the next board open; a code change needs a restart of omp to load.
 - **Keys conflict with tmux.** No board key uses tmux's `C-b` or byobu's `C-a` prefix, so `Tab`, arrows, `PgUp`/`PgDn` and `Esc` arrive directly.

@@ -2209,7 +2209,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     turnOutputTokens = undefined;
     turnTally.reset();
     toolBlocks.clear();
-    // A reply's aside starts a turn too; earlier turns stay so the pane never blanks under the operator.
+    // A reply starts a turn too; earlier turns stay so the pane never blanks under the operator.
     feed.turnBegin(now);
     bump();
     armShimmer(ctx);
