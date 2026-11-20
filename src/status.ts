@@ -175,7 +175,12 @@ export function statusSettingsFrom(settings: Settings): StatusSettings {
     };
   }
   const path = (raw.path ?? {}) as { abbreviate?: unknown; maxLength?: unknown };
-const git = (raw.git ?? {}) as { showBranch?: unknown; showStaged?: unknown; showUnstaged?: unknown; showUntracked?: unknown };
+  const git = (raw.git ?? {}) as {
+    showBranch?: unknown;
+    showStaged?: unknown;
+    showUnstaged?: unknown;
+    showUntracked?: unknown;
+  };
   const model = (raw.model ?? {}) as { showThinkingLevel?: unknown };
   return {
     stream: extrasFrom(configured, STREAM_EXTRAS, STREAM_BASE),
@@ -447,10 +452,11 @@ function gaugeAccentRamp(
 }
 
 /**
- * Mirrors pi-tui `status-line/component.ts` `#buildContextGaugeFill` (≈3378–3525): embedded labels,
- * used/unused runs, and speculation/compaction ticks at the host's own percentages.
+ * Styled inline context gauge for the Input strip; empty at `off` or with no window. Mirrors pi-tui
+ * `status-line/component.ts` `#buildContextGaugeFill` (≈3378–3525): embedded labels, used/unused
+ * runs, and speculation/compaction ticks at the host's own percentages.
  */
-function contextGaugeText(input: StatusTextInput, width: number): string {
+export function inlineContextText(input: StatusTextInput, width: number): string {
   const { facts, theme, style } = input;
   const mode = input.settings.contextLine;
   if (mode === "off" || !facts.contextWindow || facts.contextWindow <= 0) return "";
@@ -603,11 +609,6 @@ function contextGaugeText(input: StatusTextInput, width: number): string {
     out += paint(text);
   }
   return out;
-}
-
-/** Styled inline context gauge for the Input strip; empty at `off` or with no window. */
-export function inlineContextText(input: StatusTextInput, width: number): string {
-  return contextGaugeText(input, width);
 }
 
 /** The Input strip's own path and git segments, reused verbatim by the top border. */

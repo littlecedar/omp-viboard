@@ -25,11 +25,6 @@ export interface PlanMeta {
   path: string;
 }
 
-/** First line of every research subagent task the director spawns for a plan thread. */
-export function planMarker(threadId: string, slug: string): string {
-  return `[ViBoard plan ${threadId} ${slug}]`;
-}
-
 export interface Message {
   author: Author;
   text: string;

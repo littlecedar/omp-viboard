@@ -88,7 +88,6 @@ export class IrcThreads {
   readonly #feeds = new Map<string, StreamFeed>();
   /** Run id → (tool call id → stream block id) so a call's result attaches to its own row. */
   readonly #toolBlocks = new Map<string, Map<string, number>>();
-  
 
   constructor(options: IrcThreadsOptions = {}) {
     this.#options = options;
@@ -107,13 +106,7 @@ export class IrcThreads {
       existing.agentType = agentType;
       if (session === null || this.#sessions.get(run.id) === session) return false;
       this.#subscriptions.get(run.id)?.();
-      this.#sessions.set(run.id, session);
-      this.#subscriptions.set(
-        run.id,
-        session.subscribe(event => {
-          if (this.event(run.id, event)) this.#options.changed?.();
-        }),
-      );
+      this.#subscribe(run.id, session);
       return true;
     }
     const thread: Thread = {
@@ -130,14 +123,19 @@ export class IrcThreads {
     this.#threads.set(run.id, thread);
     this.#runByThread.set(thread.id, run.id);
     this.#feeds.set(run.id, new StreamFeed());
-    if (session) {
-      const unsubscribe = session.subscribe(event => {
-        if (this.event(run.id, event)) this.#options.changed?.();
-      });
-      this.#subscriptions.set(run.id, unsubscribe);
-      this.#sessions.set(run.id, session);
-    }
+    if (session) this.#subscribe(run.id, session);
     return true;
+  }
+
+  /** Mirror this run's session events; a later start replaces the previous subscription. */
+  #subscribe(runId: string, session: IrcSession): void {
+    this.#sessions.set(runId, session);
+    this.#subscriptions.set(
+      runId,
+      session.subscribe(event => {
+        if (this.event(runId, event)) this.#options.changed?.();
+      }),
+    );
   }
 
   /** Resolve a board-visible thread id (or the run id, for older callers) to its live mirror. */
@@ -348,7 +346,6 @@ export class IrcThreads {
     this.#threads.clear();
     this.#runByThread.clear();
     this.#retitled.clear();
-    
     this.#parked.clear();
     this.#feeds.clear();
     this.#toolBlocks.clear();

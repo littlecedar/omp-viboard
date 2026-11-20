@@ -125,8 +125,7 @@ export class StreamFeed {
   }
 
   startBlock(kind: StreamKind): boolean {
-    this.#blocks.push({ id: this.#nextId, kind, text: "" });
-    this.#nextId += 1;
+    this.#blocks.push({ id: this.#nextId++, kind, text: "" });
     this.#trim();
     return true;
   }

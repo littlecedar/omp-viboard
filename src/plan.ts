@@ -7,7 +7,7 @@ export const PLAN_GATE_MARKER = "ViBoard plan gate:";
 
 /** One sentence the prompt gate and the tool result share, so both say the same thing. */
 export const PLAN_GATE_SENTENCE =
-	"do not implement the plan and do not schedule its implementation — draft the plan and call `viboard` `propose` with the markdown; the operator decides from the review form";
+  "do not implement the plan and do not schedule its implementation — draft the plan and call `viboard` `propose` with the markdown; the operator decides from the review form";
 
 export const PLAN_CHOICES: ReadonlyArray<{ id: PlanDecision; label: string }> = [
   { id: "execute", label: "Execute the plan now" },

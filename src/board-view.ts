@@ -164,15 +164,6 @@ function plainText(line: string): string {
   return line.replaceAll(CURSOR_MARKER, "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
 }
 
-function replaceCell(line: string, col: number, text: string): string {
-  const width = visibleWidth(line);
-  if (col < 0 || col >= width) return line;
-  // extractSegments keeps the tail's own style state; a full reset stops the
-  // replaced cell's style from tinting the rest of the row.
-  const { before, after } = extractSegments(line, col, col + 1, width - col - 1, true);
-  return after === "" ? `${before}${text}` : `${before}${text}\x1b[0m${after}`;
-}
-
 /** Replace `texts.length` cells at once: one segment extraction instead of one per cell. */
 function replaceCells(line: string, start: number, texts: readonly string[]): string {
   const count = texts.length;
@@ -183,6 +174,12 @@ function replaceCells(line: string, start: number, texts: readonly string[]): st
   const { before, after } = extractSegments(line, start, end, width - end, true);
   const body = texts.join("");
   return after === "" ? `${before}${body}` : `${before}${body}\x1b[0m${after}`;
+}
+
+/** Replace one cell; `extractSegments` keeps the tail's own style state, and a full reset stops the
+ * replaced cell's style from tinting the rest of the row. */
+function replaceCell(line: string, col: number, text: string): string {
+  return replaceCells(line, col, [text]);
 }
 
 function formatValue(value: unknown): string {
@@ -627,15 +624,11 @@ function streamLines(
 }
 
 interface PaneOptions {
-  /** Omitted: the pane's first row is content, not a title. */
-  title?: () => string;
-  focused: () => boolean;
-  style: StyleFn;
   body: (width: number, height: number) => readonly string[];
   onMouse?: (event: SgrMouseEvent, line: number, col: number) => boolean;
 }
 
-/** Exact-height pane: optional title row, the body, then one blank row above the pane's bottom edge. */
+/** Exact-height pane: the body, then one blank row above the pane's bottom edge. */
 class Pane implements Component, HeightConstrainedComponent, MouseRoutable {
   #height = 1;
 
@@ -650,16 +643,10 @@ class Pane implements Component, HeightConstrainedComponent, MouseRoutable {
     const safeWidth = Math.max(1, width);
     const height = this.#height;
     if (height <= 0) return [];
-    const focused = this.options.focused();
     const lines: string[] = [];
-    if (this.options.title) {
-      const head = truncateToWidth(`${focused ? "▸" : " "} ${this.options.title()}`, safeWidth);
-      lines.push(this.options.style(focused ? "accent" : "muted", head));
-    }
-    const rows = height - lines.length;
     // shortcut: panes under 2 content rows drop the bottom padding, their content row wins.
-    const pad = rows >= 2 ? 1 : 0;
-    const bodyHeight = Math.max(0, rows - pad);
+    const pad = height >= 2 ? 1 : 0;
+    const bodyHeight = Math.max(0, height - pad);
     const body = bodyHeight > 0 ? this.options.body(safeWidth, bodyHeight) : [];
     // Soft-wrap body rows, then clip to the fixed pane height so wrapping never resizes the board.
     const wrapped: string[] = [];
@@ -674,9 +661,7 @@ class Pane implements Component, HeightConstrainedComponent, MouseRoutable {
   }
 
   routeMouse(event: SgrMouseEvent, line: number, col: number): void {
-    const head = this.options.title ? 1 : 0;
-    if (line < head) return;
-    this.options.onMouse?.(event, line - head, col);
+    this.options.onMouse?.(event, line, col);
   }
 }
 
@@ -1045,14 +1030,10 @@ export class BoardView implements Component {
     });
 
     this.#threadsPane = new Pane({
-      focused: () => this.#focus === "threads",
-      style: this.#style,
       body: (width, height) => this.#renderThreads(width, height),
       onMouse: (event, line) => this.#threadsMouse(event, line),
     });
     this.#streamPane = new Pane({
-      focused: () => this.#titlePrompt !== false,
-      style: this.#style,
       body: (width, height) => {
         if (this.#titlePrompt) return this.#renderTitlePrompt(width);
         return this.#renderStream(width, height);
@@ -1060,14 +1041,10 @@ export class BoardView implements Component {
       onMouse: event => this.#scrollMouse(this.#streamView, event),
     });
     this.#conversationPane = new Pane({
-      focused: () => this.#focus === "conversation",
-      style: this.#style,
       body: (width, height) => this.#renderConversation(width, height),
       onMouse: event => this.#conversationMouse(event),
     });
     this.#inputPane = new Pane({
-      focused: () => this.#focus === "input" || this.#focus === "form",
-      style: this.#style,
       body: (width, height) => {
         if (this.#formVisible && this.#form) {
           this.#formBodyHeight = height;
@@ -1126,7 +1103,7 @@ export class BoardView implements Component {
     this.#root = new BoardFrame(
       this.#split,
       width => this.#frameStatusLayout(width).text,
-      width => this.#footerLine(width),
+      width => this.#footerLayout(width).line,
       () => this.#frameGlyphs(),
       this.#style,
     );
@@ -1306,7 +1283,7 @@ export class BoardView implements Component {
     return this.#focus;
   }
 
-/** Keep the composer and title editor on TUI's hardware-cursor preference; forms opt out. */
+  /** Keep the composer and title editor on TUI's hardware-cursor preference; forms opt out. */
   setUseTerminalCursor(useTerminalCursor: boolean): void {
     this.#useTerminalCursor = useTerminalCursor;
     this.#editor.setUseTerminalCursor(useTerminalCursor);
@@ -1675,7 +1652,7 @@ export class BoardView implements Component {
       this.#steer(threadId, normalized.text);
       return;
     }
-    const thread = this.#selected === undefined ? undefined : this.#thread();
+    const thread = this.#thread();
     const body = thread && activeFormMessage(thread) ? formatFormInput(normalized.text) : normalized.text;
     const appended = normalizeMessage(body);
     if (!appended.ok) {
@@ -1770,6 +1747,16 @@ export class BoardView implements Component {
     return lines;
   }
 
+  /** Drop the dialog and its click map, hide the form, and hand focus back to the composer. */
+  #dropForm(): void {
+    this.#form?.dispose();
+    this.#form = undefined;
+    this.#formSpec = undefined;
+    this.#formVisible = false;
+    this.#formLines = [];
+    if (this.#focus === "form") this.#focus = "input";
+  }
+
   /** Blank body rows above the divider, so a form shorter than the pane still fills the box it draws in. */
   #fillForm(lines: readonly string[], height: number, width: number): readonly string[] {
     // A one-row hidden form is not a box, and a box already at the body height needs nothing.
@@ -1784,29 +1771,24 @@ export class BoardView implements Component {
     const thread = this.#thread();
     const message = thread && thread.kind !== "irc" ? activeFormMessage(thread) : undefined;
     if (!thread || !message) {
-      this.#form?.dispose();
-      this.#form = undefined;
-      this.#formSpec = undefined;
       this.#formThreadId = undefined;
       this.#formMessage = undefined;
-      this.#formVisible = false;
-      this.#formLines = [];
       this.#autoFocusForm = false;
-      if (this.#focus === "form") this.#focus = "input";
+      this.#dropForm();
       return;
     }
     if (this.#form && this.#formThreadId === thread.id && this.#formMessage === message) return;
+    // The replaced dialog goes now, but the operator's form focus stays for the new one.
     this.#form?.dispose();
+    this.#form = undefined;
+    this.#formSpec = undefined;
     this.#formThreadId = thread.id;
     this.#formMessage = message;
     this.#formLines = [];
     const html = formHtml(message);
     if (!html) {
-      this.#form = undefined;
-      this.#formSpec = undefined;
-      this.#formVisible = false;
       this.#autoFocusForm = false;
-      if (this.#focus === "form") this.#focus = "input";
+      this.#dropForm();
       return;
     }
     ensureThemeSync();
@@ -1836,10 +1818,7 @@ export class BoardView implements Component {
         },
       });
     } catch {
-      this.#form = undefined;
-      this.#formSpec = undefined;
-      this.#formVisible = false;
-      if (this.#focus === "form") this.#focus = "input";
+      this.#dropForm();
       this.#notice = "ViBoard: the agent sent a form that could not be read; ask it to resend the form.";
       return;
     }
@@ -1886,7 +1865,7 @@ export class BoardView implements Component {
 
   #move(delta: number): void {
     if (this.#focus === "threads") {
-      this.#selectIndex((this.#indexOfSelected() < 0 ? 0 : this.#indexOfSelected()) + delta);
+      this.#selectIndex(Math.max(0, this.#indexOfSelected()) + delta);
       return;
     }
     this.#conversationView.scroll(delta);
@@ -1895,7 +1874,7 @@ export class BoardView implements Component {
 
   #threadsMouse(event: SgrMouseEvent, line: number): boolean {
     if (event.wheel !== null) {
-      this.#selectIndex((this.#indexOfSelected() < 0 ? 0 : this.#indexOfSelected()) + event.wheel);
+      this.#selectIndex(Math.max(0, this.#indexOfSelected()) + event.wheel);
       return true;
     }
     if (!event.leftClick) return false;
@@ -2217,7 +2196,7 @@ export class BoardView implements Component {
     return lines;
   }
 
-/** Fade border cells outward from each junction, horizontally and vertically; text stops the walk. */
+  /** Fade border cells outward from each junction, horizontally and vertically; text stops the walk. */
   #glowJunctions(lines: string[], width: number, col: number): void {
     const { cells, enabled } = this.#deps.style?.glow ?? DEFAULT_STYLE_SETTINGS.glow;
     if (!enabled || cells <= 0) return;
@@ -2447,10 +2426,6 @@ export class BoardView implements Component {
    * Bottom border: under Stream a notice or `sending…` alone (otherwise a rule run); under Input the
    * single key-hint indicator, actions included. Thread activity lives on the cards now.
    */
-  #footerLine(width: number): string {
-    return this.#footerLayout(width).line;
-  }
-
   #footerLayout(width: number): { line: string; review: { start: number; end: number } | undefined } {
     const inner = Math.max(1, width);
     const geometry = this.#split.measure(inner);
@@ -2463,7 +2438,6 @@ export class BoardView implements Component {
     const rightTailWidth = Math.min(2, rightRoom);
     const rightContentRoom = Math.max(0, rightRoom - rightTailWidth);
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
-    const separatorWidth = visibleWidth(separator);
     const join = (parts: readonly string[]): string => parts.map(part => this.#style("dim", part)).join(separator);
     // Left segment carries no hints or activity: an error notice wins, then the send marker, else rules.
     const single = this.#notice !== undefined || this.#sending;

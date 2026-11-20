@@ -60,6 +60,11 @@ function numeric(value: unknown): number | undefined {
 
 export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   const knobs = { ...DEFAULT_KNOBS };
+  /** A whole-seconds knob: floored, clamped to `0..max`, absent when the stored value is not a number. */
+  const secondsOf = (value: unknown, max: number): number | undefined => {
+    const parsed = numeric(value);
+    return parsed === undefined ? undefined : Math.max(0, Math.min(max, Math.floor(parsed)));
+  };
   // The manifest setting is seconds; the board's own debounce field stays milliseconds. Settings
   // stored before that rename were milliseconds, so they keep their exact timing.
   const delaySeconds = numeric(raw.draftSaveDelaySeconds);
@@ -69,29 +74,21 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   if (draftSeconds !== undefined) {
     knobs.draftSaveDelayMs = Math.round(Math.max(0, Math.min(10, draftSeconds)) * 1_000);
   }
-  const gap = numeric(raw.promptNudgeGap);
-  if (gap !== undefined) knobs.promptNudgeGap = Math.max(0, Math.min(50, Math.floor(gap)));
-  const renameSeconds = numeric(raw.sessionRenameSeconds);
-  if (renameSeconds !== undefined) {
-    knobs.sessionRenameSeconds = Math.max(0, Math.min(86_400, Math.floor(renameSeconds)));
-  }
-  const mirrorIdle = numeric(raw.ircMirrorIdleSeconds);
-  if (mirrorIdle !== undefined) knobs.ircMirrorIdleSeconds = Math.max(0, Math.min(86_400, Math.floor(mirrorIdle)));
-  const initialSeconds = numeric(raw.initialReplyDeadlineSeconds);
-  if (initialSeconds !== undefined) {
-    knobs.initialReplyDeadlineSeconds = Math.max(0, Math.min(3600, Math.floor(initialSeconds)));
-  }
+  const gap = secondsOf(raw.promptNudgeGap, 50);
+  if (gap !== undefined) knobs.promptNudgeGap = gap;
+  const renameSeconds = secondsOf(raw.sessionRenameSeconds, 86_400);
+  if (renameSeconds !== undefined) knobs.sessionRenameSeconds = renameSeconds;
+  const mirrorIdle = secondsOf(raw.ircMirrorIdleSeconds, 86_400);
+  if (mirrorIdle !== undefined) knobs.ircMirrorIdleSeconds = mirrorIdle;
+  const initialSeconds = secondsOf(raw.initialReplyDeadlineSeconds, 3_600);
+  if (initialSeconds !== undefined) knobs.initialReplyDeadlineSeconds = initialSeconds;
   // Settings stored before the minutes-to-seconds rename still time the same way: their value was minutes.
   const seconds = numeric(raw.successiveReplyDeadlineSeconds);
   const legacyMinutes = numeric(raw.successiveReplyDeadlineMinutes) ?? numeric(raw.responseDeadlineMinutes);
-  const successiveSeconds = seconds ?? (legacyMinutes === undefined ? undefined : legacyMinutes * 60);
-  if (successiveSeconds !== undefined) {
-    knobs.successiveReplyDeadlineSeconds = Math.max(0, Math.min(86_400, Math.floor(successiveSeconds)));
-  }
-  const hardSeconds = numeric(raw.hardUpdateDeadlineSeconds);
-  if (hardSeconds !== undefined) {
-    knobs.hardUpdateDeadlineSeconds = Math.max(0, Math.min(86_400, Math.floor(hardSeconds)));
-  }
+  const successive = secondsOf(seconds ?? (legacyMinutes === undefined ? undefined : legacyMinutes * 60), 86_400);
+  if (successive !== undefined) knobs.successiveReplyDeadlineSeconds = successive;
+  const hardSeconds = secondsOf(raw.hardUpdateDeadlineSeconds, 86_400);
+  if (hardSeconds !== undefined) knobs.hardUpdateDeadlineSeconds = hardSeconds;
   const mode = (value: unknown, fallback: DeadlineMode): DeadlineMode => {
     if (value === "nudge" || value === "turn") return value;
     return value === undefined ? fallback : "nudge";
