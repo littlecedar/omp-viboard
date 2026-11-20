@@ -340,9 +340,10 @@ input behind the fullscreen overlay.
   awaiting its revision, and every non-refine reply, leave the window where it was (no pair → full
   history). `conversationLines` slices there and the `#conversationContent` cache key carries that index. `#syncForm`
   renders the form in the Input pane (the composer body is skipped while `#formVisible`) and pages it
-  there: that pane's own body height, never a grown or padded one, is the dialog's terminal rows, so its
-  pages and click rows match the clipped pane, and an open, closed, or submitted form never changes any
-  pane geometry — the configured Conversation/Input split holds exactly. Its clicks route through the
+  there: the dialog is handed the terminal height whose own 70%-of-terminal cap equals that pane's body,
+  never a grown or padded one, so its box fills the pane — a form shorter than the pane gets blank body
+  rows above its divider — and its pages and click rows match it, and an open, closed, or submitted form
+  never changes any pane geometry — the configured Conversation/Input split holds exactly. Its clicks route through the
   Input pane's click map. It
   focuses a newly created form when focus sat outside input/form or when the operator just submitted on that
   thread (`#autoFocusForm`, cleared on thread select and title-prompt open), so a second proposal after a
@@ -693,7 +694,7 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
   the only groups using `beforeEach`/`afterEach`).
-  13 files, 655 tests, 4907 `expect()` calls, 0 failures, measured 2026-11-19 after operator input moving
+  13 files, 656 tests, 4919 `expect()` calls, 0 failures, measured 2026-11-20 after operator input moving
   to plain user messages (deadline nudges and `ctrl-u` requests still asides), the
   selected-card gutter (the `▌` bar on four content rows and never the trailing blank, the bar and one
   space on the status row so its word clips one cell earlier while the row still fills the card, the
@@ -755,8 +756,10 @@ Facts an operator or support reader relied on before the README was split; they 
   replied in arms nothing, and renders its label through the stable
   speaker-color path), the form-layout
 rule (an ask or plan form never moves the Conversation/Input boundary, pages inside the normal Input
-pane with its page indicator and PgUp/PgDn, and renders correctly on a board mounted with an active
-form) and the settled-thread
+pane with its page indicator and PgUp/PgDn, renders correctly on a board mounted with an active
+form, and a form fills the Input pane body whether it is taller than the old cap or shorter than the
+pane, its top border on the first body row and its bottom border on the last body row above the pane's
+trailing blank) and the settled-thread
  deadline gate (a director post's backstop dies with its turn: the stamp rule and the host idle oracle
  both withhold it, so idle time, a missed `agent_end`, and unrelated later turns leave a settled thread silent), the four-row cards (a status row per kind — Oversight activity and
  `idle`, IRC worker activity and `idle`, the three plan stages, ask waiting words — clipped but never

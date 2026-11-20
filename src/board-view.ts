@@ -1073,8 +1073,8 @@ export class BoardView implements Component {
           this.#formBodyHeight = height;
           // Forms use the software caret, so no marker may move the terminal cursor off it.
           const lines = this.#form.render(width).map(line => line.replaceAll(CURSOR_MARKER, ""));
-          this.#formLines = lines;
-          return lines;
+          this.#formLines = this.#fillForm(lines, height, width);
+          return this.#formLines;
         }
         const chips = this.#composerChipLines(width);
         this.#editor.setMaxHeight(Math.max(1, height - chips.length));
@@ -1770,6 +1770,16 @@ export class BoardView implements Component {
     return lines;
   }
 
+  /** Blank body rows above the divider, so a form shorter than the pane still fills the box it draws in. */
+  #fillForm(lines: readonly string[], height: number, width: number): readonly string[] {
+    // A one-row hidden form is not a box, and a box already at the body height needs nothing.
+    if (lines.length <= 4 || lines.length >= height) return lines;
+    const bar = this.#style("border", this.#frameGlyphs().vertical);
+    const blank = `${bar}${" ".repeat(Math.max(0, width - 2))}${bar}`;
+    const fill = Array.from({ length: height - lines.length }, () => blank);
+    return [...lines.slice(0, -3), ...fill, ...lines.slice(-3)];
+  }
+
   #syncForm(): void {
     const thread = this.#thread();
     const message = thread && thread.kind !== "irc" ? activeFormMessage(thread) : undefined;
@@ -1804,9 +1814,9 @@ export class BoardView implements Component {
     const formHost = {
       terminal: {
         get rows() {
-          // The dialog's rows are the Input pane body it is drawn into, so its pages and
-          // click rows match the clipped pane. The body sets this before it renders the form.
-          return Math.max(1, owner.#formBodyHeight);
+          // The dialog caps its body at 70% of terminal.rows less its 4 chrome rows, so the pane
+          // body has to be reported as the terminal whose cap equals it, not as the body itself.
+          return Math.max(1, Math.ceil(owner.#formBodyHeight / 0.7));
         },
       },
       requestRender: () => this.#deps.host.requestRender(),

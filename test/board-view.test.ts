@@ -972,6 +972,44 @@ describe("board view", () => {
     expect(rightText(h.view.render(120))).toContain("· 1/");
   });
 
+  test("a form fills the Input pane body, short or tall", () => {
+    const options = Array.from(
+      { length: 12 },
+      (_, index) => `<label><input type="radio" name="q${index}" value="a${index}"> Option ${index}</label>`,
+    ).join("");
+    const forms = [
+      ["Tall", `<form><p>Tall form</p>${options}</form>`, "Option 5"],
+      [
+        "Short",
+        '<form><p>Short form</p><label><input type="radio" name="a" value="x"> X</label><label><input type="radio" name="a" value="y"> Y</label></form>',
+        "○ Y",
+      ],
+    ] as const;
+    for (const [title, html, marker] of forms) {
+      const board = createBoard();
+      const idle = open(board, "Plain", "no form here", 10);
+      open(board, title, "Pick one", 11, html);
+      const h = harness({
+        board,
+        rows: 63,
+        status: () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" }),
+        initialThreadId: idle,
+        initialFocus: "input",
+      });
+      const before = conversationBoundary(h.view.render(120));
+      clickText(h.view, title);
+      const lines = h.view.render(120);
+      expect(conversationBoundary(lines)).toBe(before);
+      // The dialog is handed the terminal height whose 70% cap is the pane body, and a box shorter
+      // than the body is grown above its divider, so every form spans the body: the first row below
+      // the strip to the last body row above the pane's trailing blank.
+      expect(rightRow(lines, "╭─ Form")).toBe(stripRows(lines)[0]! + 2);
+      expect(rightRow(lines, "╰")).toBe(lines.length - 3);
+      expect(plain(lines[lines.length - 2]!).slice(dividerColumn(lines) + 1, -1).trim()).toBe("");
+      expect(rightText(lines)).toContain(marker);
+    }
+  });
+
   test("a board mounted with an active form draws it inside the Input pane on the first frame", () => {
     const board = createBoard();
     const idle = open(board, "Plain", "no form here", 10);
