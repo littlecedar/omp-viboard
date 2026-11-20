@@ -1333,7 +1333,7 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
     pendingAckThreadId = threadId;
     refreshWidget(ctx);
     bump();
-    void pi.sendUserMessage(message, { deliverAs: "aside" }).catch((error: unknown) => {
+    void pi.sendUserMessage(message).catch((error: unknown) => {
       ctx.ui.notify(`ViBoard: reply saved locally but could not be delivered (${messageOf(error)}).`, "error");
     });
     return { ok: true };
@@ -1353,7 +1353,7 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
     }
     bump();
     const workerId = irc.runId(threadId) ?? threadId;
-    void pi.sendUserMessage(ircSteerPrompt(threadId, workerId, normalized.text), { deliverAs: "aside" }).catch((error: unknown) => {
+    void pi.sendUserMessage(ircSteerPrompt(threadId, workerId, normalized.text)).catch((error: unknown) => {
       ctx.ui.notify(`ViBoard: steer note shown locally but could not be delivered (${messageOf(error)}).`, "error");
     });
     return { ok: true };
@@ -1427,7 +1427,7 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
     }
     refreshWidget(ctx);
     bump();
-    void pi.sendUserMessage(message, { deliverAs: "aside" }).catch((error: unknown) => {
+    void pi.sendUserMessage(message).catch((error: unknown) => {
       ctx.ui.notify(`ViBoard: form answer saved locally but could not be delivered (${messageOf(error)}).`, "error");
     });
     return { ok: true };

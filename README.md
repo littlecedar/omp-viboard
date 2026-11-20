@@ -44,7 +44,7 @@ Restart omp. For a one-off development run without linking: `omp --extension ./s
 
 1. Start omp in your project and enter vibe mode: `/vibe` (or `/vibe <prompt>`).
 2. Open the board: `/viboard`. On a fresh session this creates the `Oversight` thread, named `General`, and leaves you in the Input pane.
-3. The director opens threads as it has questions. Type in Input and press Enter to reply; the answer is delivered when the director next reaches a step boundary.
+3. The director opens threads as it has questions. Type in Input and press Enter to reply; the reply steers the director's running turn, or starts a new turn when it is idle.
 4. `Esc` closes the board. `/viboard` reopens it where you left off, and a one-line heading above the editor shows `ViBoard · 2 threads · 1 plan · 1 waiting`.
 
 `/viboard <topic>` opens a thread on that topic immediately; `/viboard plan <topic>` opens a planning thread.
@@ -54,7 +54,7 @@ Restart omp. For a one-off development run without linking: `omp --extension ./s
 - **Threads.** One topic per thread. Several refine in parallel while the director works; settled ones get closed.
 - **Kinds.** `ASK` an ordinary question, `PLAN` a planning thread, `IRC` a read-only looking glass into a running subagent, `OVERSIGHT` the one permanent cross-cutting thread.
 - **Forms.** A message can carry a form — radios, checkboxes, selects, text fields. The selected thread's latest form takes over the Input pane; fill it when convenient and Submit.
-- **Replies arrive as asides.** Your reply is handed to the director at the next step boundary while it works, or as a new turn when it is idle. A form answer also asks it to answer in that thread, since you read threads and not the stream.
+- **Replies arrive immediately.** Your reply steers the director's running turn — interrupting a pure wait — or starts a turn when it is idle. A form answer also asks it to answer in that thread, since you read threads and not the stream. Deadline nudges and the `ctrl-u` status request stay asides, so they wait for a step boundary.
 - **Stream is live, Conversation is the record.** Stream shows the current answer, thinking and tool calls; Conversation keeps the thread's messages and survives a reload. The director's prose lands in `Oversight` as each assistant message finishes, not only when the turn ends.
 
 ## Everyday tasks

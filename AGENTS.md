@@ -4,7 +4,8 @@
 
 `omp-viboard` is an [omp](https://github.com/oh-my-pi) extension that gives vibe mode a threaded,
 non-blocking question board: the director agent asks in threads, the operator answers asynchronously
-in a fullscreen TUI, and each answer arrives back to the agent as an `aside` user message. Threads,
+in a fullscreen TUI, and each answer arrives back to the agent as a plain user message — a live steer
+while a turn runs, a new turn when idle. Threads,
 messages, forms, and drafts persist in the session branch. Private package (`"private": true`),
 AGPL-3.0-only, no build step: the extension is shipped and loaded as TypeScript source.
 
@@ -22,7 +23,7 @@ flowchart LR
   B --> V["BoardView (src/board-view.ts)"]
   V -->|sendReply / sendForm| R["buildReplyEvent"]
   R --> S
-  R -->|formatReplyMessage, deliverAs: aside| A
+  R -->|formatReplyMessage, sendUserMessage| A
   E["message_update / message_end"] --> F["StreamFeed (src/stream.ts)"]
   F --> V
 ```
@@ -198,7 +199,7 @@ flowchart LR
 `text`, `thinking`, and `tool` blocks; `tool(name, detail)` pushes one finished condensed call block and
 returns its id, sharing the same trim budgets. The director feed starts each turn with `turnBegin`
 (earlier turns stay; only the live rate and the turn summary restart) and is emptied only by `clear()` on
-session reload/switch, so an operator reply — whose aside starts a turn — never blanks the pane;
+session reload/switch, so an operator reply — which starts a turn when idle — never blanks the pane;
 `begin()` still empties a feed that really is a new stream. Neither `turnBegin` nor an IRC mirror's
 `agent_start` opens a meter window (a mirror calls `clear()` then `turnBegin`): the host opens one only
 inside a message, so an idle turn never accrues its modelled hidden-token rate. The live rate spans the
@@ -692,7 +693,8 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
   the only groups using `beforeEach`/`afterEach`).
-  13 files, 652 tests, 4893 `expect()` calls, 0 failures, measured 2026-11-18 after the
+  13 files, 655 tests, 4907 `expect()` calls, 0 failures, measured 2026-11-19 after operator input moving
+  to plain user messages (deadline nudges and `ctrl-u` requests still asides), the
   selected-card gutter (the `▌` bar on four content rows and never the trailing blank, the bar and one
   space on the status row so its word clips one cell earlier while the row still fills the card, the
   muted soft echo once the board or the Threads pane loses focus, the muted unselected subject, the

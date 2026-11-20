@@ -1009,8 +1009,64 @@ describe("command", () => {
       ],
     });
     await command.handler("Fresh topic", fake.ctx);
-    expect(pi.sent).toEqual([{ text: "[ViBoard thread t1] Fresh topic\n\nhello", options: { deliverAs: "aside" } }]);
+    expect(pi.sent).toEqual([{ text: "[ViBoard thread t1] Fresh topic\n\nhello" }]);
     expect(stored(pi, 1)).toMatchObject({ kind: "reply", id: "t1", text: "hello" });
+  });
+
+  describe("operator input delivery", () => {
+    test("an operator reply is sent without an aside option", async () => {
+      const { pi, fake, command } = setup({
+        actions: [
+          async ({ view }) => {
+            view.render(120);
+            view.handleInput("hello");
+            view.handleInput("\r");
+            return undefined;
+          },
+        ],
+      });
+      await command.handler("Fresh topic", fake.ctx);
+      expect(pi.sent).toHaveLength(1);
+      expect(pi.sent[0]!.text).toBe("[ViBoard thread t1] Fresh topic\n\nhello");
+      expect(pi.sent[0]!.options).toBeUndefined();
+    });
+
+    test("a form answer is sent without an aside option", async () => {
+      const { pi, tool, fake, command } = setup({
+        actions: [
+          async ({ view }) => {
+            await submitFormFromBoard(view, "Storage for the migration?");
+            return undefined;
+          },
+        ],
+      });
+      await tool.execute("1", {
+        action: "open",
+        title: "Migration storage",
+        text: "Which?",
+        html: "<form><p>Storage for the migration?</p><label><input type=\"text\" name=\"store\" value=\"redis\"> Store name</label></form>",
+      }, undefined, undefined, fake.ctx);
+      await command.handler("Fresh topic", fake.ctx);
+      expect(pi.sent).toHaveLength(1);
+      expect(pi.sent[0]!.text).toContain("User answers:");
+      expect(pi.sent[0]!.options).toBeUndefined();
+    });
+
+    test("a deadline reminder still carries an aside option", async () => {
+      vi.useFakeTimers();
+      try {
+        const { pi, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
+        pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "Storage choice", at: Date.now() } });
+        pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "Which one?", at: Date.now() } });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+        vi.advanceTimersByTime(30_000);
+        for (let step = 0; step < 5; step += 1) await Promise.resolve();
+        const nudge = pi.sent.find(entry => entry.text.includes(VIBE_DEADLINE_MARKER));
+        expect(nudge?.options).toEqual({ deliverAs: "aside" });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   test("ctrl-r sends the review request end to end", async () => {
@@ -1025,9 +1081,8 @@ describe("command", () => {
       ],
     });
     await command.handler("Fresh topic", fake.ctx);
-    expect(pi.sent).toEqual([
-      { text: `[ViBoard thread t1] Fresh topic\n\n${REVIEW_REQUEST}`, options: { deliverAs: "aside" } },
-    ]);
+    expect(pi.sent).toEqual([{ text: `[ViBoard thread t1] Fresh topic\n\n${REVIEW_REQUEST}` }]);
+    expect(pi.sent[0]!.options).toBeUndefined();
   });
 
   test("stream turn summary reaches the board and clears on next start", async () => {
@@ -1548,11 +1603,9 @@ describe("command", () => {
     }, undefined, undefined, fake.ctx);
     await command.handler("Fresh topic", fake.ctx);
     expect(pi.sent).toEqual([
-      {
-        text: '[ViBoard thread t1] Migration storage\n\nUser answers:\n{\n  "store": "redis"\n}',
-        options: { deliverAs: "aside" },
-      },
+      { text: '[ViBoard thread t1] Migration storage\n\nUser answers:\n{\n  "store": "redis"\n}' },
     ]);
+    expect(pi.sent[0]!.options).toBeUndefined();
     expect(stored(pi, 2)).toMatchObject({
       kind: "reply",
       id: "t1",
@@ -1710,7 +1763,7 @@ describe("command", () => {
     await command.handler("Fresh topic", fake.ctx);
     expect(pi.sent).toHaveLength(1);
     expect(pi.sent[0]!.text).toBe("[ViBoard thread t2] Fresh topic\n\nhi");
-    expect(pi.sent[0]!.options).toEqual({ deliverAs: "aside" });
+    expect(pi.sent[0]!.options).toBeUndefined();
     expect(stored(pi, 2).kind).toBe("reply");
     expect(fake.customCalls).toBe(1);
   });
@@ -3698,7 +3751,7 @@ expect(selected).toBe("t2");
   test("steering a mirror shows the row and sends one note to the director only", async () => {
     const bus = fakeIrcSession();
     const { pi, fake, command } = setup({ ircSession: () => bus.session });
-    let aside = "";
+    let steerText = "";
     let after = "";
     let entries = 0;
     let selected: string | undefined;
@@ -3712,19 +3765,19 @@ expect(selected).toBe("t2");
       for (let step = 0; step < 4 && view.focus !== "input"; step += 1) view.handleInput("\t");
       for (const char of "tighten the search") view.handleInput(char);
       view.handleInput("\r");
-      aside = pi.sent.at(-1)?.text ?? "";
+      steerText = pi.sent.at(-1)?.text ?? "";
       entries = pi.entries.length;
       after = view.render(120).join("\n");
       return undefined;
     });
     await command.handler("Fresh", fake.ctx);
-expect(selected).toBe("t2");
-  expect(fake.notes).toEqual([]);
+    expect(selected).toBe("t2");
+    expect(fake.notes).toEqual([]);
     expect(pi.sent).toHaveLength(1);
-    expect(aside).toContain(VIBOARD_IRC_STEER_MARKER);
-    expect(aside).toContain("IRC thread t2 (worker session 0-Explore)");
-    expect(aside).toContain('"tighten the search"');
-    expect(pi.sent[0]!.options).toEqual({ deliverAs: "aside" });
+    expect(steerText).toContain(VIBOARD_IRC_STEER_MARKER);
+    expect(steerText).toContain("IRC thread t2 (worker session 0-Explore)");
+    expect(steerText).toContain('"tighten the search"');
+    expect(pi.sent[0]!.options).toBeUndefined();
     expect(entries).toBe(1);
     expect(after).toContain("Operator");
     expect(after).toContain("tighten the search");
@@ -4715,8 +4768,8 @@ describe("planning threads", () => {
       expect(stored(pi, pi.entries.length - 1)).toMatchObject({ kind: "reply", data: { decision: "execute" } });
       expect(pi.sent.at(-1)).toEqual({
         text: formatReplyMessage({ id: "t1", title: "Auth refresh" } as Thread, formatDecisionReply(PLAN_PATH, "execute", "")),
-        options: { deliverAs: "aside" },
       });
+      expect(pi.sent.at(-1)!.options).toBeUndefined();
       expect(fake.appliedRoles).toEqual(["default"]);
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -4738,11 +4791,9 @@ describe("planning threads", () => {
     await command.handler("", fake.ctx);
     const thread = { id: "t1", title: "Auth refresh" } as Thread;
     expect(pi.sent).toEqual([
-      {
-        text: formatReplyMessage(thread, formatDecisionReply(PLAN_PATH, "execute", "")),
-        options: { deliverAs: "aside" },
-      },
+      { text: formatReplyMessage(thread, formatDecisionReply(PLAN_PATH, "execute", "")) },
     ]);
+    expect(pi.sent[0]!.options).toBeUndefined();
     expect(fake.appliedRoles).toEqual(["default"]);
     expect(stored(pi, 2)).toMatchObject({ kind: "reply", id: "t1", data: { decision: "execute", role: "default" } });
     const read = await tool.execute("9", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
