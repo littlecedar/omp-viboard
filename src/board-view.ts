@@ -719,7 +719,7 @@ function formRowActions(lines: readonly string[], spec: HtmlForm): Map<number, N
         while (field < spec.fields.length && formRowKindIsChoiceRow(spec.fields[field]!)) field += 1;
         if (field >= spec.fields.length) continue;
         barField = field;
-        actions.set(row, { type: "action", key: "", act: `edit:${field}`, mods: [] });
+        actions.set(row, { type: "action", key: "", act: `open:${field}`, mods: [] });
       } else {
         actions.set(row, actions.get(barField)!);
       }
@@ -778,6 +778,14 @@ function formRowActions(lines: readonly string[], spec: HtmlForm): Map<number, N
 function formRowKindIsChoiceRow(field: FormField): field is ChoiceField {
   return field.kind === "choice" && !(field.select && !field.multi);
 }
+
+/**
+ * Host-private shape of `HtmlFormDialog`'s body cap (pi-tui 19.0.1): 70% of the terminal rows it is
+ * told, less two chrome rows, and never more than `rows - 8` (the composer/status reservation).
+ * `#formTerminalRows` inverts both clamps; the form-pane tests fail if the host changes either.
+ */
+const FORM_DIALOG_HEIGHT_RATIO = 0.7;
+const FORM_DIALOG_RESERVED_ROWS = 8;
 
 /** One-row labelled rule above pane. */
 class StatusStrip implements Component {
@@ -943,6 +951,8 @@ export class BoardView implements Component {
   #formVisible = false;
   /** Lines the form rendered last, so a click can map its row to a focus stop. */
   #formLines: readonly string[] = [];
+  /** Host key hints drawn under the panel (pi-tui 19.x); empty when the panel carries its own footer. */
+  #formHintLines: readonly string[] = [];
   #autoFocusForm = false;
   #formBodyHeight = 0;
 
@@ -1048,6 +1058,7 @@ export class BoardView implements Component {
       body: (width, height) => {
         if (this.#formVisible && this.#form) {
           this.#formBodyHeight = height;
+          this.#formHintLines = this.#formKeyHints(this.#form);
           // Forms use the software caret, so no marker may move the terminal cursor off it.
           const lines = this.#form.render(width).map(line => line.replaceAll(CURSOR_MARKER, ""));
           this.#formLines = this.#fillForm(lines, height, width);
@@ -1754,17 +1765,45 @@ export class BoardView implements Component {
     this.#formSpec = undefined;
     this.#formVisible = false;
     this.#formLines = [];
+    this.#formHintLines = [];
     if (this.#focus === "form") this.#focus = "input";
   }
 
-  /** Blank body rows above the divider, so a form shorter than the pane still fills the box it draws in. */
+  /** Terminal rows to report so the dialog's own cap fills the pane body, leaving the hint row. */
+  #formTerminalRows(bodyHeight: number): number {
+    const body = Math.max(1, bodyHeight - this.#formHintLines.length);
+    return Math.max(1, Math.ceil(body / FORM_DIALOG_HEIGHT_RATIO), body + FORM_DIALOG_RESERVED_ROWS);
+  }
+
+  /** The host's key-hint line, when it moved the panel footer out of `render()` (pi-tui 19.x). */
+  #formKeyHints(form: HtmlFormDialog): readonly string[] {
+    const hints = (form as HtmlFormDialog & { keyHints?: () => string }).keyHints;
+    return typeof hints === "function" ? [hints.call(form)] : [];
+  }
+
+  /** Trailing panel rows that stay at the bottom: the bottom border, plus an in-panel divider and footer. */
+  #formChrome(lines: readonly string[]): number {
+    const glyphs = this.#frameGlyphs();
+    const bottom = plainText(lines[lines.length - 1] ?? "");
+    if (!bottom.startsWith(glyphs.bottomLeft)) return 0;
+    const divider = plainText(lines[lines.length - 3] ?? "");
+    return divider.startsWith(glyphs.teeRight) ? 3 : 1;
+  }
+
+  /** Blank body rows above the chrome, so a form shorter than the pane still fills the box it draws in. */
   #fillForm(lines: readonly string[], height: number, width: number): readonly string[] {
-    // A one-row hidden form is not a box, and a box already at the body height needs nothing.
-    if (lines.length <= 4 || lines.length >= height) return lines;
+    const hints = this.#formHintLines.map(line => truncateToWidth(line, width, Ellipsis.Omit));
+    const budget = Math.max(0, height - hints.length);
+    // A one-row hidden form is not a box; a box that already reaches the budget keeps its rows.
+    if (lines.length <= 4 || lines.length >= budget) {
+      return lines.length + hints.length <= height ? [...lines, ...hints] : lines;
+    }
+    const chrome = this.#formChrome(lines);
+    if (chrome === 0) return [...lines, ...hints].slice(0, height);
     const bar = this.#style("border", this.#frameGlyphs().vertical);
     const blank = `${bar}${" ".repeat(Math.max(0, width - 2))}${bar}`;
-    const fill = Array.from({ length: height - lines.length }, () => blank);
-    return [...lines.slice(0, -3), ...fill, ...lines.slice(-3)];
+    const fill = Array.from({ length: budget - lines.length }, () => blank);
+    return [...lines.slice(0, lines.length - chrome), ...fill, ...lines.slice(lines.length - chrome), ...hints];
   }
 
   #syncForm(): void {
@@ -1796,9 +1835,9 @@ export class BoardView implements Component {
     const formHost = {
       terminal: {
         get rows() {
-          // The dialog caps its body at 70% of terminal.rows less its 4 chrome rows, so the pane
-          // body has to be reported as the terminal whose cap equals it, not as the body itself.
-          return Math.max(1, Math.ceil(owner.#formBodyHeight / 0.7));
+          // The dialog caps its body from the rows it is told; report the pane body through the
+          // host-private mapping in #formTerminalRows, never the body itself.
+          return owner.#formTerminalRows(owner.#formBodyHeight);
         },
       },
       requestRender: () => this.#deps.host.requestRender(),

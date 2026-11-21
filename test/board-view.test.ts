@@ -922,7 +922,7 @@ describe("board view", () => {
     expect(conversationBoundary(h.view.render(120))).toBe(before);
   });
 
-  test("a plan review form keeps the split and pages inside the Input pane", () => {
+  test("a plan review form keeps the split and stays inside the Input pane", () => {
     const board = createBoard();
     const idle = open(board, "Plain", "no form here", 10);
     const planOpen = buildOpenEvent(board, "Plan", "plan it", undefined, 11, { path: "local://auth-plan.md" });
@@ -939,11 +939,11 @@ describe("board view", () => {
     const opened = h.view.render(120);
     expect(conversationBoundary(opened)).toBe(before);
     expect(rightRow(opened, "Plan review")).toBeGreaterThan(before);
-    expect(rightText(opened)).toContain("· 1/");
+    expect(rightText(opened)).toContain("answered");
     expect(plain(opened.join("\n"))).not.toContain("Reply to this thread");
   });
 
-  test("a long form pages inside the Input pane instead of growing it", () => {
+  test("a long form scrolls inside the Input pane instead of growing it", () => {
     const options = Array.from(
       { length: 12 },
       (_, index) => `<label><input type="radio" name="q${index}" value="a${index}"> Option ${index}</label>`,
@@ -961,15 +961,15 @@ describe("board view", () => {
     clickText(h.view, "Long");
     const first = h.view.render(120);
     expect(conversationBoundary(first)).toBe(before);
-    expect(rightText(first)).toContain("· 1/");
+    expect(rightRow(first, "Form")).toBeGreaterThan(before);
+    const top = rightRow(first, "╭─ Form");
     expect(rightRow(first, "╰")).toBeLessThan(first.length - 1);
     tabToForm(h.view);
-    h.view.handleInput("\x1b[6~");
+    for (let step = 0; step < 6; step += 1) h.view.handleInput("\t");
     const second = h.view.render(120);
     expect(conversationBoundary(second)).toBe(before);
-    expect(rightText(second)).toContain("· 2/");
-    h.view.handleInput("\x1b[5~");
-    expect(rightText(h.view.render(120))).toContain("· 1/");
+    expect(rightRow(second, "╭─ Form")).toBe(top);
+    expect(rightRow(second, "╰")).toBeLessThan(second.length - 1);
   });
 
   test("a form fills the Input pane body, short or tall", () => {
@@ -978,7 +978,7 @@ describe("board view", () => {
       (_, index) => `<label><input type="radio" name="q${index}" value="a${index}"> Option ${index}</label>`,
     ).join("");
     const forms = [
-      ["Tall", `<form><p>Tall form</p>${options}</form>`, "Option 5"],
+      ["Tall", `<form><p>Tall form</p>${options}</form>`, "Option 0"],
       [
         "Short",
         '<form><p>Short form</p><label><input type="radio" name="a" value="x"> X</label><label><input type="radio" name="a" value="y"> Y</label></form>',
@@ -1000,13 +1000,47 @@ describe("board view", () => {
       clickText(h.view, title);
       const lines = h.view.render(120);
       expect(conversationBoundary(lines)).toBe(before);
-      // The dialog is handed the terminal height whose 70% cap is the pane body, and a box shorter
-      // than the body is grown above its divider, so every form spans the body: the first row below
-      // the strip to the last body row above the pane's trailing blank.
+      // The dialog's box spans the pane body above the host's key-hint row, and a box shorter than
+      // the body is grown above its bottom border, so every form fills the pane.
       expect(rightRow(lines, "╭─ Form")).toBe(stripRows(lines)[0]! + 2);
-      expect(rightRow(lines, "╰")).toBe(lines.length - 3);
+      expect(rightRow(lines, "╰")).toBe(lines.length - 4);
+      expect(plain(lines[lines.length - 3]!).slice(dividerColumn(lines) + 1, -1)).toContain("move");
       expect(plain(lines[lines.length - 2]!).slice(dividerColumn(lines) + 1, -1).trim()).toBe("");
       expect(rightText(lines)).toContain(marker);
+    }
+  });
+
+  test("a plan review textarea keeps its wrapped text contiguous and its chrome at 40 and 60 rows", () => {
+    const text =
+      "Change the plan to move this whole arm to the attic and make a note that it could be tried if we ever have a large enough cluster to fit it without a lot of engine updates.";
+    for (const rows of [40, 60]) {
+      const board = createBoard();
+      applyEvent(board, buildOpenEvent(board, "Auth refresh", "plan it", undefined, 10, { path: "local://auth-plan.md" }));
+      applyEvent(board, buildProposeEvent("t1", "local://auth-plan.md", "Plan: body", planChoiceHtml(), 20));
+      const h = harness({ board, rows, initialThreadId: "t1", initialFocus: "threads" });
+      h.view.render(124);
+      tabToForm(h.view);
+      // The decision field holds focus; Tab opens the feedback field, whose label carries the cursor.
+      for (let step = 0; step < 4; step += 1) {
+        if (plain(h.view.render(124).join("\n")).includes("❯ Feedback for refine")) break;
+        h.view.handleInput("\t");
+      }
+      for (const char of text) h.view.handleInput(char);
+      const lines = h.view.render(124);
+      const divider = dividerColumn(lines);
+      const right = lines.map(line => plain(line).slice(divider + 1, -1));
+      const first = right.findIndex(line => line.includes("Change the plan to move"));
+      const last = right.findIndex(line => line.includes("engine updates."));
+      expect(first).toBeGreaterThan(0);
+      expect(last).toBeGreaterThan(first);
+      // No blank panel row may split the textarea's wrapped lines.
+      for (let row = first; row <= last; row += 1) {
+        expect(right[row]!.slice(1, -1).trim(), `rows=${rows} row ${row}`).not.toBe("");
+      }
+      const bottom = right.findIndex(line => line.startsWith("╰"));
+      expect(bottom).toBeGreaterThan(last);
+      // The host's key-hint row sits under the panel, inside the pane.
+      expect(right[bottom + 1]).toContain("move");
     }
   });
 
@@ -1235,7 +1269,8 @@ describe("board view", () => {
     const h = harness({ board, rows: 140, initialThreadId: t1, initialFocus: "input" });
     h.view.render(120);
     tabToForm(h.view);
-    // A label row is not a control; the value row two lines down is the second field.
+    // The first field holds focus, so Tab opens the second one before its row is clicked.
+    h.view.handleInput("\t");
     const lines = h.view.render(120);
     const divider = dividerColumn(lines);
     const label = lines.findIndex(line => plain(line).includes("Second answer"));
@@ -1270,7 +1305,8 @@ describe("board view", () => {
     const h = harness({ board, rows: 140, initialThreadId: "t1", initialFocus: "threads" });
     h.view.render(120);
     expect(h.view.focus).toBe("form");
-    // The label row is not a control; the value row under it is the field.
+    // The decision field holds focus, so Tab opens the feedback field before its bar is clicked.
+    h.view.handleInput("\t");
     const lines = h.view.render(120);
     const divider = dividerColumn(lines);
     const label = lines.findIndex(line => plain(line).includes("Feedback for refine"));
@@ -1278,6 +1314,8 @@ describe("board view", () => {
     h.view.handleInput(`\x1b[<0;${divider + 3};${label + 2}M`);
     for (const char of "Add a rollback step.") h.view.handleInput(char);
     expect(plain(h.view.render(120).join("\n"))).toContain("step.");
+    // Focus sits in the textarea, so the decision field is folded; Shift+Tab opens its rows again.
+    h.view.handleInput("\x1b[Z");
     clickText(h.view, "Refine the plan");
     clickText(h.view, "Submit");
     await Promise.resolve();
@@ -1329,6 +1367,9 @@ describe("board view", () => {
     // The board forwards the host's hardware-cursor preference; the form must ignore it.
     h.view.setUseTerminalCursor(true);
     h.view.render(120);
+    // The radio group holds focus, so Tab opens the text field before its row is clicked.
+    tabToForm(h.view);
+    h.view.handleInput("\t");
     clickText(h.view, "keep me");
     // A focused text field with a value draws its own cursor cell, so the form stayed software.
     const row = h.view.render(120).find(line => plain(line).includes("keep me"))!;
@@ -5193,7 +5234,7 @@ test("an ask form still uses the ask title and the review action", () => {
   });
 });
 
-test("ask and plan forms page inside the Input pane at the operator's sizes", () => {
+test("ask and plan forms walk inside the Input pane at the operator's sizes", () => {
   const ask = createBoard();
   const askId = open(ask, "Ask", "question", 10, FORM_HTML);
   const plan = createBoard();
@@ -5202,8 +5243,8 @@ test("ask and plan forms page inside the Input pane at the operator's sizes", ()
   applyEvent(plan, buildProposeEvent(planOpen.id, "local://auth-plan.md", "body", planChoiceHtml(), 20));
   const status = () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" });
   const cases = [
-    ["ask", ask, askId, "╭─ Form", ["Which database?", "SQLite", "Postgres", "Other:", "Submit"]],
-    ["plan", plan, planOpen.id, "╭─ Plan review", ["Execute the plan now", "Compact context, then execute", "Refine the plan", "Save the plan and stop", "Other:", "Feedback for refine", "Submit"]],
+    ["ask", ask, askId, "╭─ Form", ["Which database?", "SQLite", "Postgres", "Other:"]],
+    ["plan", plan, planOpen.id, "╭─ Plan review", ["Execute the plan now", "Compact context, then execute", "Refine the plan", "Save the plan and stop", "Other:", "Feedback for refine"]],
   ] as const;
   for (const [name, board, id, title, controls] of cases) {
     for (const [width, rows] of [[85, 27], [120, 40]] as const) {
@@ -5226,20 +5267,21 @@ test("ask and plan forms page inside the Input pane at the operator's sizes", ()
       expect(rightRow(lines, title)).toBeGreaterThan(boundary);
       expect(leftText(lines)).toContain("stream stays visible");
       for (const line of lines) expect(visibleWidth(line)).toBe(width);
-      // Every control stays reachable: the dialog's own paging walks the form inside the pane.
+      // Every control stays reachable: ↓ walks the form and the dialog scrolls inside the pane.
       const pages: string[] = [];
-      for (let step = 0; step < 10; step += 1) {
+      for (let step = 0; step < 14; step += 1) {
         const frame = h.view.render(width);
         expect(conversationBoundary(frame)).toBe(boundary);
         const right = rightText(frame);
         if (pages.at(-1) === right) break;
         pages.push(right);
-        h.view.handleInput("\x1b[6~");
+        h.view.handleInput("\x1b[B");
       }
       expect(pages.length).toBeGreaterThan(1);
       const text = pages.join("\n");
       expect(text).not.toContain("Reply to this thread");
       for (const control of controls) expect(text, `${name} ${width}x${rows}: ${control}`).toContain(control);
+      // Submit sits below the fold on a short body; the host's ⏎ submit key still submits.
       // Leaving the form restores the composer and its saved text in the same split.
       h.view.handleInput("\x1b");
       const restored = h.view.render(width);
