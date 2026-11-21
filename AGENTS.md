@@ -339,11 +339,13 @@ input behind the fullscreen overlay.
   and the posted revision snaps the window to that refinement plus the new plan; a refinement still
   awaiting its revision, and every non-refine reply, leave the window where it was (no pair → full
   history). `conversationLines` slices there and the `#conversationContent` cache key carries that index. `#syncForm`
-  renders the form in the Input pane (the composer body is skipped while `#formVisible`) and pages it
-  there: the dialog is handed the terminal height whose own 70%-of-terminal cap equals that pane's body,
-  never a grown or padded one, so its box fills the pane — a form shorter than the pane gets blank body
-  rows above its divider — and its pages and click rows match it, and an open, closed, or submitted form
-  never changes any pane geometry — the configured Conversation/Input split holds exactly. Its clicks route through the
+  renders the form in the Input pane (the composer body is skipped while `#formVisible`) and scrolls it
+  there: the dialog is handed terminal rows through the one host-private mapping (`#formTerminalRows`),
+  so its box fills the pane above the host's key-hint row; a form shorter than the pane is grown above
+  its detected bottom chrome (`#formChrome` finds the bottom border, plus an in-panel divider and footer
+  when the host still draws one), and its scroll and click rows match it, and an open, closed, or
+  submitted form never changes any pane geometry — the configured Conversation/Input split holds exactly.
+  Its clicks route through the
   Input pane's click map. It
   focuses a newly created form when focus sat outside input/form or when the operator just submitted on that
   thread (`#autoFocusForm`, cleared on thread select and title-prompt open), so a second proposal after a
@@ -674,15 +676,19 @@ Facts an operator or support reader relied on before the README was split; they 
   (measured with Bun 1.4.3). Node cannot run the suite. Source code itself uses no Bun or Node APIs.
 - No bundle, no emit, no bundler config. `omp.extensions` points at TypeScript source, so never add a
   `dist/` pipeline without changing the manifest too.
-- `@oh-my-pi/pi-coding-agent`, `@oh-my-pi/pi-tui`, and `@oh-my-pi/pi-utils` ride a caret range on the
-  18 major (`^18.22.0` in `devDependencies`, resolved 18.22.0 on 2026-11-17) because omp releases
-  continuously. They are host-provided at runtime and never ship; the dev copies exist only so `tsc`
-  resolves their imports, and `@oh-my-pi/pi-agent-core` is host-provided only, never imported here. Source
-  imports deep, unversioned subpaths (`@oh-my-pi/pi-tui/prompt/custom-editor`,
+- The three host packages are pinned to the exact version the running `omp` bundles, never a caret
+  range: `@oh-my-pi/pi-coding-agent`, `@oh-my-pi/pi-tui`, `@oh-my-pi/pi-utils` (19.0.1 on
+  2026-11-21, matching `omp --version`). omp is a rolling auto-updating release, so the running host
+  is the authority for behaviour: refresh before any host-facing work with `bun run refresh-host`
+  (it reads `omp --version` and re-pins all three), then `bun install` and `bun run check`. Never
+  depend on host-private constants, internal layout or undocumented structure without one named
+  place, a comment, and a test that fails when the host changes — `FORM_DIALOG_HEIGHT_RATIO` and
+  `FORM_DIALOG_RESERVED_ROWS` in `src/board-view.ts` are the pinned example. They are host-provided
+  at runtime and never ship; the dev copies exist only so `tsc` resolves their imports, and
+  `@oh-my-pi/pi-agent-core` is host-provided only, never imported here. Source imports deep,
+  unversioned subpaths (`@oh-my-pi/pi-tui/prompt/custom-editor`,
   `@oh-my-pi/pi-coding-agent/modes/settings`, `.../utils/token-rate`,
-  `.../extensibility/plugins/loader`, `@oh-my-pi/pi-utils/dirs`), so refresh all three together with
-  `bun update @oh-my-pi/pi-coding-agent @oh-my-pi/pi-tui @oh-my-pi/pi-utils` when typecheck drifts from
-  the running host.
+  `.../extensibility/plugins/loader`, `@oh-my-pi/pi-utils/dirs`), so refresh all three together.
 - No runtime dependencies, no `peerDependencies`, no `engines`, no `packageManager`, no lint or
   formatter config.
 - Pi-tui's `setMagicKeywords` is a process-global registry shared with the host composer. `BoardView`
@@ -694,7 +700,8 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
   the only groups using `beforeEach`/`afterEach`).
-  13 files, 656 tests, 4919 `expect()` calls, 0 failures, measured 2026-11-20 after operator input moving
+  13 files, 657 tests, 4946 `expect()` calls, 0 failures, measured 2026-11-21 after the form fill
+  detecting the host panel chrome and drawing its key-hint row, after operator input moving
   to plain user messages (deadline nudges and `ctrl-u` requests still asides), the
   selected-card gutter (the `▌` bar on four content rows and never the trailing blank, the bar and one
   space on the status row so its word clips one cell earlier while the row still fills the card, the
