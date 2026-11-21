@@ -262,35 +262,24 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
 }
 
 export function applyEvent(state: BoardState, event: BoardEvent): boolean {
-  if (event.kind === "create") {
-    const numericId = Number(event.id.slice(1));
-    state.seq = Math.max(state.seq, numericId);
+  if (event.kind === "create" || event.kind === "open") {
+    state.seq = Math.max(state.seq, Number(event.id.slice(1)));
     if (state.threads.has(event.id)) return false;
     // Only the flag marks oversight here; old sessions get promoted after a full replay.
-    const oversight = !event.plan && event.oversight === true;
+    const oversight = event.kind === "create" && !event.plan && event.oversight === true;
     if (oversight && [...state.threads.values()].some(thread => thread.kind === "oversight")) return false;
+    // A `create` opens on its title, an `open` on the director's first message.
+    const opening: Message =
+      event.kind === "create"
+        ? { author: "operator", text: event.title, at: event.at }
+        : { author: "director", text: event.text, at: event.at, ...(event.html ? { html: event.html } : {}) };
     state.threads.set(event.id, {
       id: event.id,
       title: event.title,
       status: "open",
       createdAt: event.at,
-      messages: [{ author: "operator", text: event.title, at: event.at }],
+      messages: [opening],
       kind: event.plan ? "plan" : oversight ? "oversight" : "ask",
-      ...(event.plan ? { planPath: event.plan.path, planStage: "drafting" as const } : {}),
-    });
-    return true;
-  }
-  if (event.kind === "open") {
-    const numericId = Number(event.id.slice(1));
-    state.seq = Math.max(state.seq, numericId);
-    if (state.threads.has(event.id)) return false;
-    state.threads.set(event.id, {
-      id: event.id,
-      title: event.title,
-      status: "open",
-      createdAt: event.at,
-      messages: [{ author: "director", text: event.text, at: event.at, ...(event.html ? { html: event.html } : {}) }],
-      kind: event.plan ? "plan" : "ask",
       ...(event.plan ? { planPath: event.plan.path, planStage: "drafting" as const } : {}),
     });
     return true;
@@ -624,6 +613,11 @@ export function hasForm(thread: Thread): boolean {
   return latestFormMessage(thread) !== undefined;
 }
 
+/** `1 thread`, `2 threads`: the count and its noun as the tool text reads it. */
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
 export function formatWidgetLines(state: BoardState): string[] | undefined {
   const threads = orderedOpenThreads(state);
   if (threads.length === 0) return undefined;
@@ -631,7 +625,7 @@ export function formatWidgetLines(state: BoardState): string[] | undefined {
   // Waiting is the open form the agent is blocked on.
   const waiting = threads.filter(thread => activeFormMessage(thread) !== undefined).length;
   return [
-    `ViBoard · ${threads.length} thread${threads.length === 1 ? "" : "s"} · ${plans} plan${plans === 1 ? "" : "s"} · ${waiting} waiting · /viboard to open`,
+    `ViBoard · ${plural(threads.length, "thread")} · ${plural(plans, "plan")} · ${waiting} waiting · /viboard to open`,
   ];
 }
 
@@ -653,7 +647,7 @@ export function formatList(state: BoardState, sort: ThreadSort = "created"): str
           : "";
     const body = messageText(lastMessage(thread)).replace(/\s+/g, " ").trim();
     const snippet = shorten(body || "[form]", 160);
-    lines.push(`- ${thread.id}${tag} "${thread.title}" · ${count} message${count === 1 ? "" : "s"} · last: ${authorLabel(lastAuthor(thread))} · "${snippet}"`);
+    lines.push(`- ${thread.id}${tag} "${thread.title}" · ${plural(count, "message")} · last: ${authorLabel(lastAuthor(thread))} · "${snippet}"`);
   }
   return lines.join("\n");
 }
@@ -663,7 +657,7 @@ export function formatReadThread(thread: Thread): string {
   const planSuffix = thread.kind === "plan" ? `, plan ${thread.planPath} · ${thread.planStage ?? "drafting"}` : "";
   const kindSuffix = thread.kind === "oversight" ? ", oversight" : "";
   const lines = [
-    `Thread ${thread.id} "${thread.title}" (${thread.status}${kindSuffix}${planSuffix}, ${count} message${count === 1 ? "" : "s"}):`,
+    `Thread ${thread.id} "${thread.title}" (${thread.status}${kindSuffix}${planSuffix}, ${plural(count, "message")}):`,
   ];
   thread.messages.forEach((message, index) => {
     const body = messageText(message);
@@ -693,7 +687,7 @@ function conversationHint(size: ConversationSize | undefined): string {
 }
 
 export function formatOpenResult(id: string, open: number, size?: ConversationSize): string {
-  return `Opened ViBoard thread ${id} (${open} thread${open === 1 ? "" : "s"} open). Keep working; operator replies arrive as user messages. Do not poll; use post to continue this thread.${conversationHint(size)}`;
+  return `Opened ViBoard thread ${id} (${plural(open, "thread")} open). Keep working; operator replies arrive as user messages. Do not poll; use post to continue this thread.${conversationHint(size)}`;
 }
 
 export function formatPostResult(id: string, size?: ConversationSize): string {
@@ -705,7 +699,7 @@ export function formatCloseResult(id: string): string {
 }
 
 export function formatPlanOpenResult(id: string, path: string, open: number, size?: ConversationSize): string {
-  return `Opened ViBoard plan thread ${id} (${open} thread${open === 1 ? "" : "s"}). Plan file: ${path}. The worker drafting the plan is read-only and answers only about the plan; other work continues normally. Once the scope and the operator's preferences are known, brief a \`good\` vibe worker to draft the plan, verify its critical claims, and call viboard propose with its markdown in text so ViBoard writes the file and posts the review. The thread cannot be closed until the operator approves the plan.${conversationHint(size)}`;
+  return `Opened ViBoard plan thread ${id} (${plural(open, "thread")}). Plan file: ${path}. The worker drafting the plan is read-only and answers only about the plan; other work continues normally. Once the scope and the operator's preferences are known, brief a \`good\` vibe worker to draft the plan, verify its critical claims, and call viboard propose with its markdown in text so ViBoard writes the file and posts the review. The thread cannot be closed until the operator approves the plan.${conversationHint(size)}`;
 }
 
 export function formatProposeResult(id: string, path: string): string {
