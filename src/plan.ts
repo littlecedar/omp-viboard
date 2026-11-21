@@ -1,5 +1,5 @@
 import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import { MAX_SLUG, sanitizeText, type PlanDecision, type Thread } from "./state";
+import { MAX_SLUG, sanitizeText, type PlanDecision, type PlanStage, type Thread } from "./state";
 
 export const PLAN_PROMPT_MARKER = "ViBoard plan thread";
 
@@ -46,15 +46,21 @@ export function planChoiceHtml(roles?: readonly ResolvedRoleModel[]): string {
   return lines.join("\n");
 }
 
-export function formatDecisionReply(planPath: string, decision: PlanDecision, feedback: string): string {
+export function formatDecisionReply(
+  threadId: string,
+  planPath: string,
+  decision: PlanDecision,
+  feedback: string,
+): string {
   const header = `Plan file: ${planPath}\n\n`;
+  const close = `When the work lands, close thread ${threadId} with \`viboard\` \`close\` — it stays open until you do.`;
   switch (decision) {
     case "execute":
-      return `${header}The operator approved the plan. Execute it now: implement every step in the plan file, adapting only where the code contradicts it, and verify the result. Do not re-plan.`;
+      return `${header}The operator approved the plan. Execute it now: implement every step in the plan file, adapting only where the code contradicts it, and verify the result. Do not re-plan. ${close}`;
     case "compact":
-      return `${header}The operator approved the plan and chose to compact first; the conversation was compacted before this message, so the plan file is the source of truth. Execute it now: implement every step and verify the result.`;
+      return `${header}The operator approved the plan and chose to compact first; the conversation was compacted before this message, so the plan file is the source of truth. Execute it now: implement every step and verify the result. ${close}`;
     case "refine":
-      return `${header}The operator wants the plan refined, not executed.\n\nFeedback: ${feedback}\n\nUpdate the plan file, then call viboard propose again with this thread. Do not implement yet.`;
+      return `${header}The operator wants the plan refined, not executed.\n\nFeedback: ${feedback}\n\nUpdate the plan file, then call viboard propose again on thread ${threadId}. Do not implement yet.`;
     case "save":
       return `${header}The operator saved the plan for later and stopped this round. Do not implement it now.`;
   }
@@ -98,17 +104,32 @@ export function formatPlanPrompt(threads: readonly Thread[]): string {
   return lines.join("\n");
 }
 
+/** What each stage asks of the director, named beside its thread in the gate. */
+function planDuty(stage: PlanStage): string {
+  switch (stage) {
+    case "review":
+      return "review: waiting on the operator's decision, so do not implement it yet";
+    case "approved":
+      return "approved: implement it, then close it with `viboard` `close` when the work lands";
+    default:
+      return `drafting: not proposed yet, so ${PLAN_GATE_SENTENCE}`;
+  }
+}
+
 /**
- * Per-turn gate naming every plan thread still drafting, or undefined so a session with none pays
- * nothing. Its bytes carry the stage, so a stage change re-emits it instead of matching dedupe.
+ * Per-turn gate naming every open plan thread and its stage duty, or undefined so a session with
+ * none pays nothing. Its bytes carry the stages, so a stage change re-emits it instead of matching
+ * dedupe, while an identical repeat does not.
  */
-export function planDraftingGate(threads: readonly Thread[]): string | undefined {
+export function planGate(threads: readonly Thread[]): string | undefined {
   if (threads.length === 0) return undefined;
   const list = threads
-    .map(thread => `${thread.id} ("${sanitizeText(thread.title)}", ${thread.planPath ?? "no plan file"})`)
+    .map(
+      thread =>
+        `${thread.id} ("${sanitizeText(thread.title)}", ${thread.planPath ?? "no plan file"}) — ${planDuty(thread.planStage ?? "drafting")}`,
+    )
     .join("; ");
-  const one = threads.length === 1;
-  return `<system-reminder>\n${PLAN_GATE_MARKER} ${list} ${one ? "is" : "are"} still drafting, so ${one ? "this plan" : "these plans"} ${one ? "is" : "are"} not proposed yet: ${PLAN_GATE_SENTENCE}. Other threads and unrelated work continue normally.\n</system-reminder>`;
+  return `<system-reminder>\n${PLAN_GATE_MARKER} ${list}. Other threads and unrelated work continue normally.\n</system-reminder>`;
 }
 
 /** Stage in a tool result, so a stale "still drafting" or "in review" assumption is visible. */
@@ -118,7 +139,7 @@ export function planStageNote(thread: Thread | undefined): string | undefined {
     case "review":
       return "Plan stage: review — the operator is deciding on the review form; do not implement it yet.";
     case "approved":
-      return "Plan stage: approved — implement it.";
+      return `Plan stage: approved — implement it, then close thread ${thread.id} with \`viboard\` \`close\` when the work lands.`;
     default:
       return `Plan stage: drafting — not proposed yet; ${PLAN_GATE_SENTENCE}.`;
   }

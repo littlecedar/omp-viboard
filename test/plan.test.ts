@@ -9,7 +9,7 @@ import {
   formatPlanPrompt,
   matchPlanMarker,
   planChoiceHtml,
-  planDraftingGate,
+  planGate,
   planSlug,
   planStageNote,
   planSubagentPrompt,
@@ -78,13 +78,28 @@ describe("plan form", () => {
 describe("decision replies", () => {
   test("each decision starts with the plan file and carries its instruction", () => {
     for (const decision of PLAN_DECISIONS) {
-      const text = formatDecisionReply("local://x-plan.md", decision, "tighten step 2");
+      const text = formatDecisionReply("t3", "local://x-plan.md", decision, "tighten step 2");
       expect(text.startsWith("Plan file: local://x-plan.md\n\n")).toBe(true);
       expect(text).not.toContain("undefined");
     }
-    expect(formatDecisionReply("local://x-plan.md", "refine", "tighten step 2")).toContain("Feedback: tighten step 2");
-    expect(formatDecisionReply("local://x-plan.md", "refine", "tighten step 2")).toContain("Do not implement yet.");
-    expect(formatDecisionReply("local://x-plan.md", "save", "")).toContain("Do not implement it now.");
+    expect(formatDecisionReply("t3", "local://x-plan.md", "refine", "tighten step 2")).toContain(
+      "Feedback: tighten step 2",
+    );
+    expect(formatDecisionReply("t3", "local://x-plan.md", "refine", "tighten step 2")).toContain(
+      "call viboard propose again on thread t3",
+    );
+    expect(formatDecisionReply("t3", "local://x-plan.md", "refine", "tighten step 2")).toContain("Do not implement yet.");
+    expect(formatDecisionReply("t3", "local://x-plan.md", "save", "")).toContain("Do not implement it now.");
+  });
+
+  test("an approved decision names the thread to close, and save stays silent about it", () => {
+    for (const decision of ["execute", "compact"] as const) {
+      const text = formatDecisionReply("t3", "local://x-plan.md", decision, "");
+      expect(text).toContain("close thread t3 with `viboard` `close`");
+      expect(text).toContain("it stays open until you do");
+    }
+    expect(formatDecisionReply("t3", "local://x-plan.md", "execute", "")).toContain("Do not re-plan.");
+    expect(formatDecisionReply("t3", "local://x-plan.md", "save", "")).not.toContain("close thread t3");
   });
 });
 
@@ -140,10 +155,10 @@ describe("markers and prompts", () => {
     expect(prompt.endsWith("</system-reminder>")).toBe(true);
   });
 
-  test("the drafting gate names the thread, its stage, and the propose step", () => {
-    const gate = planDraftingGate([planThread("t1", "drafting")]);
+  test("the gate names the drafting thread, its stage, and the propose step", () => {
+    const gate = planGate([planThread("t1", "drafting")]);
     expect(gate).toBe(
-      `<system-reminder>\n${PLAN_GATE_MARKER} t1 ("Auth refresh", local://auth-refresh-plan.md) is still drafting, so this plan is not proposed yet: ${PLAN_GATE_SENTENCE}. Other threads and unrelated work continue normally.\n</system-reminder>`,
+      `<system-reminder>\n${PLAN_GATE_MARKER} t1 ("Auth refresh", local://auth-refresh-plan.md) — drafting: not proposed yet, so ${PLAN_GATE_SENTENCE}. Other threads and unrelated work continue normally.\n</system-reminder>`,
     );
     expect(gate).toContain("do not implement the plan");
     expect(gate).toContain("do not schedule its implementation");
@@ -152,16 +167,23 @@ describe("markers and prompts", () => {
     expect(gate).toContain("Other threads and unrelated work continue normally");
   });
 
-  test("the drafting gate names every drafting thread in one block and costs nothing without one", () => {
-    expect(planDraftingGate([])).toBeUndefined();
-    const gate = planDraftingGate([planThread("t1", "drafting"), planThread("t2", "drafting")])!;
+  test("the gate names each stage's duty and costs nothing without a plan thread", () => {
+    expect(planGate([])).toBeUndefined();
+    const gate = planGate([
+      planThread("t1", "drafting"),
+      planThread("t2", "review"),
+      planThread("t3", "approved"),
+    ])!;
     expect(gate.match(/^<system-reminder>$/gm)).toHaveLength(1);
     expect(gate).toContain("t1 (");
+    expect(gate).toContain("drafting: not proposed yet");
     expect(gate).toContain("t2 (");
-    expect(gate).toContain("are still drafting, so these plans are not proposed yet");
+    expect(gate).toContain("review: waiting on the operator's decision, so do not implement it yet");
+    expect(gate).toContain("t3 (");
+    expect(gate).toContain("approved: implement it, then close it with `viboard` `close`");
     // A title cannot smuggle terminal escapes into the prompt.
     const dirty = { ...planThread("t3", "drafting"), title: "auth\x1b[31m refresh" };
-    expect(planDraftingGate([dirty])).not.toContain("\x1b[31m");
+    expect(planGate([dirty])).not.toContain("\x1b[31m");
   });
 
   test("the stage note tells drafting, review, and approved apart", () => {
@@ -170,8 +192,9 @@ describe("markers and prompts", () => {
     );
     expect(planStageNote(planThread("t1", "review"))).toContain("Plan stage: review");
     expect(planStageNote(planThread("t1", "review"))).toContain("do not implement it yet");
-    expect(planStageNote(planThread("t1", "approved"))).toContain("Plan stage: approved");
-    expect(planStageNote(planThread("t1", "approved"))).toContain("implement it");
+    expect(planStageNote(planThread("t1", "approved"))).toBe(
+      "Plan stage: approved — implement it, then close thread t1 with `viboard` `close` when the work lands.",
+    );
     // A legacy plan event without a stage is drafting; any other kind carries no stage.
     const { planStage: _stage, ...legacy } = planThread("t1", "drafting");
     expect(planStageNote(legacy as Thread)).toContain("Plan stage: drafting");

@@ -23,7 +23,7 @@ import {
   formatPlanPrompt,
   matchPlanMarker,
   planChoiceHtml,
-  planDraftingGate,
+  planGate,
   planStageNote,
   planSubagentPrompt,
 } from "./plan";
@@ -95,6 +95,7 @@ import {
   type BoardState,
   type PlanDecision,
   type PlanMeta,
+  type PlanStage,
   type Thread,
   type ThreadKind,
   type Validation,
@@ -177,6 +178,8 @@ export interface DeadlineItem {
   id: string;
   title: string;
   waitingMs: number;
+  /** Set for a plan thread, so the reminder names what the thread is waiting on. */
+  planStage?: PlanStage;
 }
 /** `30s` under a minute, whole minutes above it. */
 export function deadlineClock(ms: number): string {
@@ -185,7 +188,10 @@ export function deadlineClock(ms: number): string {
 /** One reminder naming every thread the agent has left waiting. */
 export function deadlinePrompt(overdue: readonly DeadlineItem[]): string {
   const list = overdue
-    .map(thread => `${thread.id} "${sanitizeText(thread.title)}" (waiting ${deadlineClock(thread.waitingMs)})`)
+    .map(
+      thread =>
+        `${thread.id} "${sanitizeText(thread.title)}" (${thread.planStage === undefined ? "" : `plan ${thread.planStage}, `}waiting ${deadlineClock(thread.waitingMs)})`,
+    )
     .join(", ");
   const one = overdue.length === 1;
   return `<system-reminder>\n${VIBE_DEADLINE_MARKER} ${list} ${one ? "has" : "have"} not been updated by the agent for the time shown. Post an update now ${one ? "in that thread" : "in each thread"} with \`viboard\` \`post\` (or \`viboard\` \`close\` if it is settled); this reminder repeats until ${one ? "the thread has" : "each thread has"} an agent update.\n</system-reminder>`;
@@ -220,6 +226,19 @@ export function updateRequestPrompt(thread: { id: string; title: string }): stri
 
 function threadAckPrompt(threadId: string): string {
   return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} thread ${threadId}. Answer that thread by posting with the \`viboard\` tool: the operator reads threads, not your stream.\n</system-reminder>`;
+}
+
+/** A plan decision is a choice, so it carries its own one-shot reminder; Save closes, so it has none. */
+function planAckPrompt(threadId: string, decision: PlanDecision): string | undefined {
+  switch (decision) {
+    case "execute":
+    case "compact":
+      return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} plan ${threadId} was approved — implement it, then close ${threadId} with \`viboard\` \`close\`; it stays open until you do.\n</system-reminder>`;
+    case "refine":
+      return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} the operator wants a refinement — update the plan and call \`viboard\` \`propose\` on ${threadId} again.\n</system-reminder>`;
+    default:
+      return undefined;
+  }
 }
 
 /** Side-turn ask: the host keeps its title generator private, so the session names itself from its own history. */
@@ -462,6 +481,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (usedTitles.length > 40) usedTitles.shift();
   };
   let pendingAckThreadId: string | undefined;
+  /** A plan decision's own one-shot reminder; decisions are choices, so the reply ack never fires. */
+  let pendingPlanAck: string | undefined;
   // The agents option seam stays (a future host may expose `task` again); no prompt names them.
   let planAgents: string[] = [];
   let lastVibe: boolean | undefined;
@@ -712,6 +733,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     for (const id of deadlineState.keys()) if (!seen.has(id)) deadlineState.delete(id);
     return waits;
   };
+  /** One reminder row; a plan thread carries its stage so the nudge says what it waits on. */
+  const deadlineItem = (thread: Thread, waitingMs: number): DeadlineItem => ({
+    id: thread.id,
+    title: thread.title,
+    waitingMs,
+    planStage: thread.kind === "plan" ? (thread.planStage ?? "drafting") : undefined,
+  });
   const fireDeadlines = (): void => {
     deadlineTimer = undefined;
     const now = Date.now();
@@ -723,11 +751,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       armDeadlines();
       return;
     }
-    const items = due.map(({ thread, state }) => ({
-      id: thread.id,
-      title: thread.title,
-      waitingMs: now - state.anchorAt,
-    }));
+    const items = due.map(({ thread, state }) => deadlineItem(thread, now - state.anchorAt));
     for (const { state } of due) restartDeadlines(state, now);
     void pi.sendUserMessage(deadlinePrompt(items), { deliverAs: "aside" }).catch((error: unknown) => {
       pi.logger.warn(`ViBoard: could not send the deadline reminder: ${messageOf(error)}`);
@@ -1386,7 +1410,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     const role = isChoice ? String(data.role ?? "").trim() : "";
     const normalized = normalizeMessage(
-      isChoice && thread.planPath ? formatDecisionReply(thread.planPath, decision as PlanDecision, feedback) : formatFormAnswer(data),
+      isChoice && thread.planPath
+        ? formatDecisionReply(threadId, thread.planPath, decision as PlanDecision, feedback)
+        : formatFormAnswer(data),
     );
     if (!normalized.ok) return { ok: false, error: normalized.error };
     if (decision === "compact") {
@@ -1419,6 +1445,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     applyEvent(board, event);
     void reloadDeadlines(ctx);
     if (!isChoice) pendingAckThreadId = threadId;
+    else pendingPlanAck = planAckPrompt(threadId, decision as PlanDecision);
     if (decision === "save") {
       const close = buildCloseEvent(threadId, Date.now());
       try {
@@ -2138,6 +2165,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     renameRejections = 0;
     renameFailureLogged = false;
     pendingAckThreadId = undefined;
+    pendingPlanAck = undefined;
     activeMs = 0;
     activeSince = undefined;
     gitFacts = null;
@@ -2321,6 +2349,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     if (!vibeActive(ctx)) {
       turnCount = 0;
       pendingAckThreadId = undefined;
+      pendingPlanAck = undefined;
     }
   });
   // Rewrite only the per-request copy: the host keeps its own stored message, and the array is a deep clone.
@@ -2355,28 +2384,26 @@ Worker spend lands on the card named by the brief's first words: start every bri
     const remind = turnCount % (knobs.promptNudgeGap + 1) === 0;
     turnCount += 1;
     const ackThreadId = pendingAckThreadId;
+    const planAck = pendingPlanAck;
     pendingAckThreadId = undefined;
+    pendingPlanAck = undefined;
     const additions: string[] = [];
-    const planThreads = orderedOpenThreads(board).filter(
-      thread => thread.kind === "plan" && thread.planStage !== "approved",
-    );
+    const openPlans = orderedOpenThreads(board).filter(thread => thread.kind === "plan");
+    // The plan protocol is the drafting/review contract; an approved plan is done with it.
+    const planThreads = openPlans.filter(thread => thread.planStage !== "approved");
     if (planThreads.length > 0 && !event.systemPrompt.some(block => block.includes(PLAN_PROMPT_MARKER))) {
       additions.push(formatPlanPrompt(planThreads));
     }
     // Full gate text, not its marker: a stage or thread change must emit a new block, a repeat must not.
-    const draftingGate = planDraftingGate(
-      planThreads.filter(thread => (thread.planStage ?? "drafting") === "drafting"),
-    );
-    if (
-      draftingGate !== undefined &&
-      !event.systemPrompt.some(block => block.includes(draftingGate))
-    ) {
-      additions.push(draftingGate);
+    const gate = planGate(openPlans);
+    if (gate !== undefined && !event.systemPrompt.some(block => block.includes(gate))) {
+      additions.push(gate);
     }
     if (remind && !event.systemPrompt.some(block => block.includes(VIBOARD_PROMPT_MARKER))) {
       additions.push(VIBOARD_PROMPT);
     }
     if (ackThreadId !== undefined) additions.push(threadAckPrompt(ackThreadId));
+    if (planAck !== undefined) additions.push(planAck);
     if (toolsetNote !== undefined) additions.push(toolsetNote);
     if (delegateNote !== undefined) additions.push(delegateNote);
     // Turn-mode deadlines only surface at a boundary; the hard backstop still rides its own timer.
@@ -2391,13 +2418,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     armDeadlines(config);
     if (boundaryDue.length > 0 && !event.systemPrompt.some(block => block.includes(VIBE_DEADLINE_MARKER))) {
       additions.push(
-        deadlinePrompt(
-          boundaryDue.map(({ thread, state }) => ({
-            id: thread.id,
-            title: thread.title,
-            waitingMs: now - state.anchorAt,
-          })),
-        ),
+        deadlinePrompt(boundaryDue.map(({ thread, state }) => deadlineItem(thread, now - state.anchorAt))),
       );
     }
     if (additions.length === 0) return;

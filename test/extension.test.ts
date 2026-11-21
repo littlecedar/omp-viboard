@@ -2673,6 +2673,42 @@ describe("deadline", () => {
     expect(nudges(pi)[1]!.text).toContain("(waiting 5m)");
   });
 
+  test("a plan thread's reminder names its stage on the timer and the boundary", async () => {
+    const planDecision = () => {
+      const at = Date.now();
+      return [
+        {
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "open", id: "t1", title: "Auth plan", text: "plan it", at, plan: { path: PLAN_PATH } },
+        },
+        {
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "propose", id: "t1", path: PLAN_PATH, text: "Plan: body", html: planChoiceHtml(), at },
+        },
+        {
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "reply", id: "t1", text: "go", data: { decision: "execute" }, at },
+        },
+      ];
+    };
+    const { pi, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
+    for (const entry of planDecision()) pi.entries.push(entry);
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tick(30_000);
+    expect(nudges(pi)).toHaveLength(1);
+    expect(nudges(pi)[0]!.text).toContain('t1 "Auth plan" (plan approved, waiting 30s)');
+
+    const { pi: boundaryPi, fake: boundaryFake } = setup({
+      settings: async () => ({ initialReplyDeadlineMode: "turn" }),
+    });
+    for (const entry of planDecision()) boundaryPi.entries.push(entry);
+    await boundaryPi.handlers.get("session_start")!({}, boundaryFake.ctx);
+    await tick(30_000);
+    const blocks = await deadlineBlocks(boundaryPi, boundaryFake.ctx);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toContain('t1 "Auth plan" (plan approved, waiting 30s)');
+  });
+
   test("a director post nudges only while its turn runs", async () => {
     const { pi, tool, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
     await operatorThread(pi, fake);
@@ -4767,7 +4803,10 @@ describe("planning threads", () => {
       await command.handler("", fake.ctx);
       expect(stored(pi, pi.entries.length - 1)).toMatchObject({ kind: "reply", data: { decision: "execute" } });
       expect(pi.sent.at(-1)).toEqual({
-        text: formatReplyMessage({ id: "t1", title: "Auth refresh" } as Thread, formatDecisionReply(PLAN_PATH, "execute", "")),
+        text: formatReplyMessage(
+          { id: "t1", title: "Auth refresh" } as Thread,
+          formatDecisionReply("t1", PLAN_PATH, "execute", ""),
+        ),
       });
       expect(pi.sent.at(-1)!.options).toBeUndefined();
       expect(fake.appliedRoles).toEqual(["default"]);
@@ -4791,7 +4830,7 @@ describe("planning threads", () => {
     await command.handler("", fake.ctx);
     const thread = { id: "t1", title: "Auth refresh" } as Thread;
     expect(pi.sent).toEqual([
-      { text: formatReplyMessage(thread, formatDecisionReply(PLAN_PATH, "execute", "")) },
+      { text: formatReplyMessage(thread, formatDecisionReply("t1", PLAN_PATH, "execute", "")) },
     ]);
     expect(pi.sent[0]!.options).toBeUndefined();
     expect(fake.appliedRoles).toEqual(["default"]);
@@ -4939,6 +4978,59 @@ describe("planning threads", () => {
     expect(list.content[0]!.text).toBe("No open ViBoard threads.");
   });
 
+  test("an execute decision sets a one-shot ack naming the close", async () => {
+    const { pi, fake, command } = setup();
+    await seed(pi, fake, planEvents(planChoiceHtml()));
+    fake.actions.push(async ({ view }) => {
+      await focusPlanForm(view, "Execute the plan now");
+      view.handleInput("\t");
+      view.handleInput("\t");
+      view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      return undefined;
+    });
+    await command.handler("", fake.ctx);
+    const handler = pi.handlers.get("before_agent_start")!;
+    const run = async (systemPrompt: string[]) => {
+      const result = (await handler({ prompt: "next", systemPrompt }, fake.ctx)) as { systemPrompt: string[] };
+      return result.systemPrompt;
+    };
+    const ack = (await run([])).filter(block => block.includes(VIBOARD_ACK_PROMPT_MARKER));
+    expect(ack).toHaveLength(1);
+    expect(ack[0]).toContain("plan t1 was approved");
+    expect(ack[0]).toContain("close t1 with `viboard` `close`");
+    expect(ack[0]).toContain("it stays open until you do");
+    // One shot: the next turn carries no acknowledgment.
+    expect((await run([])).filter(block => block.includes(VIBOARD_ACK_PROMPT_MARKER))).toHaveLength(0);
+  });
+
+  test("a refine decision acks the next propose instead of the close", async () => {
+    const { pi, fake, command } = setup();
+    await seed(pi, fake, planEvents(planChoiceHtml()));
+    fake.actions.push(async ({ view }) => {
+      await focusPlanForm(view, "Refine the plan");
+      view.handleInput("\x1b[B"); // Execute -> Compact
+      view.handleInput("\x1b[B"); // Compact -> Refine
+      view.handleInput("\r");
+      for (const char of "Add a rollback step.") view.handleInput(char);
+      view.handleInput("\t");
+      view.handleInput("\t");
+      view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      return undefined;
+    });
+    await command.handler("", fake.ctx);
+    const result = (await pi.handlers.get("before_agent_start")!(
+      { prompt: "next", systemPrompt: [] },
+      fake.ctx,
+    )) as { systemPrompt: string[] };
+    const ack = result.systemPrompt.filter(block => block.includes(VIBOARD_ACK_PROMPT_MARKER));
+    expect(ack).toHaveLength(1);
+    expect(ack[0]).toContain("the operator wants a refinement");
+    expect(ack[0]).toContain("`viboard` `propose` on t1 again");
+    expect(ack[0]).not.toContain("was approved");
+  });
+
   test("a plan decision sends no acknowledgment reminder", async () => {
     const { pi, fake, command } = setup();
     await seed(pi, fake, planEvents('<form><label><input type="radio" name="decision" value="save" checked> Save</label></form>'));
@@ -5027,15 +5119,14 @@ function gateBlocks(result: unknown): string[] {
   return prompt.filter(block => block.includes(PLAN_GATE_MARKER));
 }
 
-describe("plan drafting gate", () => {
+describe("plan gate", () => {
   test("a drafting plan thread gates the turn before it is proposed", async () => {
     const { pi, fake } = setup();
     await seed(pi, fake, DRAFTING_PLAN);
     const blocks = gateBlocks(await pi.handlers.get("before_agent_start")!({ prompt: "work", systemPrompt: ["base"] }, fake.ctx));
     expect(blocks).toHaveLength(1);
     expect(blocks[0]).toContain(`t1 ("Auth refresh", ${PLAN_PATH})`);
-    expect(blocks[0]).toContain("still drafting");
-    expect(blocks[0]).toContain("not proposed yet");
+    expect(blocks[0]).toContain("drafting: not proposed yet");
     expect(blocks[0]).toContain("do not implement the plan");
     expect(blocks[0]).toContain("do not schedule its implementation");
     expect(blocks[0]).toContain("call `viboard` `propose` with the markdown");
@@ -5043,17 +5134,19 @@ describe("plan drafting gate", () => {
     expect(blocks[0]).toContain("Other threads and unrelated work continue normally");
   });
 
-  test("the gate follows the stage: drafting, proposed, then refined back to drafting", async () => {
+  test("the gate follows the stage: drafting, in review, then refined back to drafting", async () => {
     const { pi, fake } = setup();
     const handler = pi.handlers.get("before_agent_start")!;
     await seed(pi, fake, DRAFTING_PLAN);
-    expect(gateBlocks(await handler({ prompt: "work", systemPrompt: [] }, fake.ctx))).toHaveLength(1);
+    expect(gateBlocks(await handler({ prompt: "work", systemPrompt: [] }, fake.ctx))[0]).toContain("drafting:");
     await seed(pi, fake, planEvents(planChoiceHtml()).slice(1));
-    expect(gateBlocks(await handler({ prompt: "work", systemPrompt: [] }, fake.ctx))).toHaveLength(0);
+    const review = gateBlocks(await handler({ prompt: "work", systemPrompt: [] }, fake.ctx));
+    expect(review).toHaveLength(1);
+    expect(review[0]).toContain("review: waiting on the operator's decision");
     await seed(pi, fake, [
       { v: 1, kind: "reply", id: "t1", text: "tighten", data: { decision: "refine", feedback: "tighten" }, at: 30 },
     ]);
-    expect(gateBlocks(await handler({ prompt: "work", systemPrompt: [] }, fake.ctx))).toHaveLength(1);
+    expect(gateBlocks(await handler({ prompt: "work", systemPrompt: [] }, fake.ctx))[0]).toContain("drafting:");
   });
 
   test("the gate is emitted once and deduped on its own bytes", async () => {
@@ -5066,7 +5159,7 @@ describe("plan drafting gate", () => {
     expect(again).toHaveLength(1);
   });
 
-  test("one gate block names every drafting plan thread", async () => {
+  test("one gate block names every open plan thread and its stage", async () => {
     const { pi, fake } = setup();
     await seed(pi, fake, [
       ...DRAFTING_PLAN,
@@ -5076,7 +5169,7 @@ describe("plan drafting gate", () => {
     expect(blocks).toHaveLength(1);
     expect(blocks[0]).toContain("t1 (");
     expect(blocks[0]).toContain("t2 (");
-    expect(blocks[0]).toContain("are still drafting, so these plans are not proposed yet");
+    expect(blocks[0]!.split("drafting: not proposed yet")).toHaveLength(3);
   });
 
   test("no plan thread means no gate bytes", async () => {
@@ -5089,7 +5182,7 @@ describe("plan drafting gate", () => {
     expect(gateBlocks(await handler({ prompt: "work", systemPrompt: [] }, fake.ctx))).toHaveLength(0);
   });
 
-  test("an approved plan leaves no gate and no plan protocol behind", async () => {
+  test("an approved plan keeps the close duty in the gate and drops the plan protocol", async () => {
     const { pi, fake } = setup();
     await seed(pi, fake, [
       ...DRAFTING_PLAN,
@@ -5097,7 +5190,10 @@ describe("plan drafting gate", () => {
       { v: 1, kind: "reply", id: "t1", text: "go", data: { decision: "execute" }, at: 40 },
     ]);
     const result = await pi.handlers.get("before_agent_start")!({ prompt: "work", systemPrompt: [] }, fake.ctx);
-    expect(JSON.stringify(result ?? [])).not.toContain(PLAN_GATE_MARKER);
+    const blocks = gateBlocks(result);
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toContain(`t1 ("Auth refresh", ${PLAN_PATH})`);
+    expect(blocks[0]).toContain("approved: implement it, then close it with `viboard` `close`");
     expect(JSON.stringify(result ?? [])).not.toContain(PLAN_PROMPT_MARKER);
   });
 });
