@@ -603,19 +603,28 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       return false;
     }
   };
+  /** The strip's thinking-level adapter shape, reused for a mirror's own handle. */
+  type StripSession = Parameters<typeof thinkingLevelWord>[0];
+  /**
+   * The host's own thinking-effort word for a model and level. The extension API exposes the session's
+   * concrete level only — no `isAutoThinking` or resolver — so auto mode reads as that level here; the
+   * status strip still renders the host `⟳ auto` form if facts ever carry `auto`.
+   */
+  const thinkingWord = (model: StripSession["state"]["model"], level: unknown): string | undefined =>
+    thinkingLevelWord({
+      state: {
+        model,
+        thinkingLevel: (typeof level === "string" ? level : undefined) as StripSession["state"]["thinkingLevel"],
+        messages: [],
+      },
+      isAutoThinking: false,
+      autoResolvedThinkingLevel: () => undefined,
+    });
   const statusFacts = (ctx: ExtensionContext): BoardStatusFacts => {
     const usage = ctx.sessionManager.getUsageStatistics();
     const context = ctx.getContextUsage?.();
     const model = ctx.model;
-    const level = pi.getThinkingLevel?.();
-    // Host's own word, including its capability gate and `off` default. The extension API exposes the
-    // session's concrete level only — no `isAutoThinking` or resolver — so auto mode reads as that level
-    // here; the status strip still renders the host `⟳ auto` form if facts ever carry `auto`.
-    const thinkingLevel = thinkingLevelWord({
-      state: { model, thinkingLevel: level, messages: [] },
-      isAutoThinking: false,
-      autoResolvedThinkingLevel: () => undefined,
-    });
+    const thinkingLevel = thinkingWord(model, pi.getThinkingLevel?.());
     return {
       cwd: ctx.cwd,
       model: model?.name ?? model?.id,
@@ -671,11 +680,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const deadlineWaits = (config: DeadlineConfig): DeadlineWait[] => {
     const waits: DeadlineWait[] = [];
     const seen = new Set<string>();
-for (const thread of orderedOpenThreads(board)) {
-if (thread.kind === "irc" || activeFormMessage(thread) !== undefined) continue;
-// The opening message is the thread's own (title for `create`, director's question for `open`);
-// only a later operator reply means someone waits on the agent.
-if (!thread.messages.some((message, index) => index > 0 && message.author === "operator")) continue;
+    for (const thread of orderedOpenThreads(board)) {
+      if (thread.kind === "irc" || activeFormMessage(thread) !== undefined) continue;
+      // The opening message is the thread's own (title for `create`, director's question for `open`);
+      // only a later operator reply means someone waits on the agent.
+      if (!thread.messages.some((message, index) => index > 0 && message.author === "operator")) continue;
       const last = lastReplyMessage(thread);
       // A director post speaks only for the turn that made it: once that turn ends, or any later turn
       // starts, the thread is settled and its backstop must not be re-anchored on the old post. The
@@ -826,8 +835,6 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
     options.ircSession ??
     ((id: string): IrcSession | null => AgentRegistry.global().get(id)?.session ?? null);
 
-  /** The strip's thinking-level adapter shape, reused for a mirror's own handle. */
-  type StripSession = Parameters<typeof thinkingLevelWord>[0];
   /** What a mirror's own handle can answer about its model, level and context; every read guarded. */
   interface MirrorReading {
     model?: string;
@@ -844,16 +851,7 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
       const model = Reflect.get(handle, "model") as StripSession["state"]["model"];
       const named = model?.name ?? model?.id;
       // The host's own word, same adapter as `statusFacts`: capability gate, `off` default.
-      const level = Reflect.get(handle, "thinkingLevel");
-      const thinkingLevel = thinkingLevelWord({
-        state: {
-          model,
-          thinkingLevel: (typeof level === "string" ? level : undefined) as StripSession["state"]["thinkingLevel"],
-          messages: [],
-        },
-        isAutoThinking: false,
-        autoResolvedThinkingLevel: () => undefined,
-      });
+      const thinkingLevel = thinkingWord(model, Reflect.get(handle, "thinkingLevel"));
       let context: { percent?: unknown; tokens?: unknown; contextWindow?: unknown } | undefined;
       const read = Reflect.get(handle, "getContextUsage");
       if (typeof read === "function") context = Reflect.apply(read, handle, []) as typeof context;
@@ -1141,6 +1139,17 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
   };
 
   /**
+   * The three refreshes a tool action owes after it applies a board event: re-arm the deadline clocks,
+   * repaint the widget, and invalidate the open board. Sites with extra bookkeeping around these calls
+   * keep their own order.
+   */
+  const afterBoardChange = (ctx: ExtensionContext): void => {
+    void reloadDeadlines(ctx);
+    refreshWidget(ctx);
+    bump();
+  };
+
+  /**
    * The Oversight thread records the director's prose: every assistant text part from the turn that
    * no tool call already posted in the same turn lands there as a director row. Thinking and tool
    * calls stay in the Stream pane only, and the mirror's own rows never join the dedupe set.
@@ -1172,9 +1181,7 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
       appended = true;
     }
     if (!appended) return;
-    void reloadDeadlines(ctx);
-    refreshWidget(ctx);
-    bump();
+    afterBoardChange(ctx);
   };
 
   /** `182.4k` token count: lowercase suffix, one decimal below a million. */
@@ -1212,9 +1219,7 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
       appended = true;
     }
     if (!appended) return;
-    void reloadDeadlines(ctx);
-    refreshWidget(ctx);
-    bump();
+    afterBoardChange(ctx);
   };
 
   // IRC mirrors expire in the background: a quiet board must still drop a yielded worker's card.
@@ -1433,6 +1438,10 @@ if (!thread.messages.some((message, index) => index > 0 && message.author === "o
     return { ok: true };
   };
 
+  /** Result text for an id the board does not know, listing what is open. */
+  const missingThread = (threadId: string): string =>
+    `No ViBoard thread ${threadId || "(missing thread)"}. Open: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`;
+
   const parameters = z.object({
     action: z
       .enum(["open", "post", "list", "read", "close", "plan", "propose"])
@@ -1490,13 +1499,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
       if (!ctx.hasUI) {
         return textResult("ViBoard needs the interactive TUI.", { action: params.action, error: "no ui" });
       }
-      let vibe = false;
-      try {
-        vibe = ctx.sessionModes?.getState().vibe.status === "active";
-      } catch {
-        vibe = false;
-      }
-      if (!vibe) {
+      if (!vibeActive(ctx)) {
         return textResult("ViBoard is available only in vibe mode. Put open questions in your final answer instead.", {
           action: params.action,
           error: "not vibe",
@@ -1528,9 +1531,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
           });
         }
         applyEvent(board, event);
-        void reloadDeadlines(ctx);
-        refreshWidget(ctx);
-        bump();
+        afterBoardChange(ctx);
         return textResult(withPlanStage(board.threads.get(event.id), formatOpenResult(event.id, openThreads(board).length, conversationSize())), {
           action: "open",
           id: event.id,
@@ -1545,7 +1546,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         const thread = board.threads.get(threadId);
         if (!thread) {
           return textResult(
-            `No ViBoard thread ${threadId || "(missing thread)"}. Open: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`,
+            missingThread(threadId),
             { action: "post", error: "unknown thread", open: openThreads(board).length },
           );
         }
@@ -1586,9 +1587,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
           });
         }
         applyEvent(board, event);
-        void reloadDeadlines(ctx);
-        refreshWidget(ctx);
-        bump();
+        afterBoardChange(ctx);
         return textResult(withPlanStage(thread, formatPostResult(threadId, conversationSize())), {
           action: "post",
           id: threadId,
@@ -1634,9 +1633,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
           });
         }
         applyEvent(board, event);
-        void reloadDeadlines(ctx);
-        refreshWidget(ctx);
-        bump();
+        afterBoardChange(ctx);
         try {
           planAgents = await agentsFor(ctx);
         } catch (error) {
@@ -1656,7 +1653,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         const thread = board.threads.get(threadId);
         if (!thread) {
           return textResult(
-            `No ViBoard thread ${threadId || "(missing thread)"}. Open: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`,
+            missingThread(threadId),
             { action: "propose", error: "unknown thread", open: open.length },
           );
         }
@@ -1743,9 +1740,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
           });
         }
         applyEvent(board, event);
-        void reloadDeadlines(ctx);
-        refreshWidget(ctx);
-        bump();
+        afterBoardChange(ctx);
         if (openView === undefined) {
           ctx.ui.notify(`ViBoard: plan review waiting on thread ${thread.id}; run /viboard to decide.`, "info");
         }
@@ -1768,7 +1763,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         const thread = board.threads.get(threadId);
         if (!thread) {
           return textResult(
-            `No ViBoard thread ${threadId || "(missing thread)"}. Open: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`,
+            missingThread(threadId),
             { action: "read", error: "unknown thread", open: openThreads(board).length },
           );
         }
@@ -1784,7 +1779,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         const thread = board.threads.get(threadId);
         if (!thread) {
           return textResult(
-            `No ViBoard thread ${threadId || "(missing thread)"}. Open: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`,
+            missingThread(threadId),
             { action: "close", error: "unknown thread", open: openThreads(board).length },
           );
         }
@@ -1823,9 +1818,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
           });
         }
         applyEvent(board, event);
-        void reloadDeadlines(ctx);
-        refreshWidget(ctx);
-        bump();
+        afterBoardChange(ctx);
         return textResult(formatCloseResult(threadId), { action: "close", id: threadId, open: openThreads(board).length });
       }
 
