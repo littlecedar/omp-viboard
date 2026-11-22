@@ -4,8 +4,8 @@
 
 `omp-viboard` is an [omp](https://github.com/oh-my-pi) extension that gives vibe mode a threaded,
 non-blocking question board: the director agent asks in threads, the operator answers asynchronously
-in a fullscreen TUI, and each answer arrives back to the agent as a plain user message — a live steer
-while a turn runs, a new turn when idle. Threads,
+in a fullscreen TUI, and each answer arrives back to the agent as a plain user message — held while a
+turn runs, then delivered at the director's next `vibe_wait` or when the turn ends. Threads,
 messages, forms, and drafts persist in the session branch. Private package (`"private": true`),
 AGPL-3.0-only, no build step: the extension is shipped and loaded as TypeScript source.
 
@@ -35,6 +35,21 @@ flowchart LR
 - Tool actions validate, then `appendEntry`, then `applyEvent`, then refresh the widget; an
   `appendEntry` throw leaves state untouched and returns an error. Reply and form-answer events apply
   even when the append fails (warning only), so a resumed session can drop a reply that was delivered.
+- Operator input is queued while the director works. `sendReplyToThread`, `sendIrcSteer`, and
+  `sendFormToThread` append their row and arm the acknowledgment first, then hand the formatted
+  message to `enqueueInput`: while the main agent has a turn open (`turnStartedAt` set and the host's
+  idle oracle false) and no wait is in flight, the item is held in the extension's runtime `queued`
+  array — an oversight thread's message joins the front, behind earlier oversight items — and the
+  extension remembers the exact item it enqueued last. A held queue flushes in order through plain
+  `sendUserMessage` (no options: a steer while streaming, a new turn when idle) at a
+  `vibe_wait`/`wait` `tool_execution_start`, and at `agent_start`/`agent_end` as turn-boundary
+  backstops; the matching `tool_execution_end` clears the in-flight flag. Input sent while a wait is
+  already running goes at once, so a reply still interrupts a pure wait. A second Enter over an empty
+  composer (`onSubmit("")`, which the host calls on a plain Enter) ships only the item enqueued last,
+  leaving older items queued; the placeholder `press enter again to send your last as a nudge/steer`
+  is the contract, shown while the `queueCounts` totals are above zero. The queue is runtime only:
+  `reload` clears it, a mid-turn compaction keeps it, and a failed delivery is reported through
+  `ctx.ui.notify` after the local row already exists.
 - Thread spend is the one accounting that is not user input, and no host payload carries it: a
   `SubagentLifecyclePayload` has no usage at any status, and a `vibe_spawn` leaves no `task` tool result
   behind, so the main session's `getUsageStatistics().cost` misses vibe work entirely (it counts only
@@ -260,10 +275,14 @@ fallback) and absent once the turn ends or the host's idle oracle (`ctx.isIdle()
 reports no turn in flight — that idle word wins even when a missed `agent_end` left the run flag set,
 and the read clears nothing, so a late `agent_end` still mirrors its prose; context, usage, git, and active-time facts; `src/status.ts` resolves extra indicators from the
 host status-line settings (only when `statusLine.preset` is `custom`) and formats them like the host status
-line. Stream base is `form`, `model`, with no live-rate tail; cost is never drawn. The Input strip is the
-context reading alone, and while a turn streams it opens with the live rate as a rule-inset segment
-`─┤ 12.3 tok/s ├─` — frame rule and tees in `borderMuted`, the `<n.n> tok/s` sentence in `dim` —
-dropped whole (never partially) when the remaining room would starve the reading. Both
+line. Stream base is `form`, `model`; while a rate exists (`snapshot.active` and a defined rate) the
+Stream strip's right edge carries a rule-inset `─┤ 12.3 t/s ├─` segment — frame rule and tees in
+`borderMuted`, the sentence in `dim` — and the body budget it leaves (`stripBodyRoom`) drops
+custom-preset extras from the tail first, then the `form` marker, then truncates the model to the
+remaining room when at least `MODEL_MIN_CELLS` (12) remain, else drops the model entirely, because the
+rate wins. Cost is never drawn. The Input strip is the
+context reading alone, with the held-input indicator on its right edge: `─┤ 1 oversight  3 queued`
+(disjoint counts, each hidden at zero, the whole segment hidden when the queue is empty). Both
 `INPUT_BASE` and `INPUT_EXTRAS` are empty: a custom preset cannot add an Input extra, and the session
 name moved to the top border. `form` renders `● ask form` /
 `● plan review` only while a form is open; `model` is the name in `statusLineModel`, preceded by the
@@ -291,13 +310,13 @@ embedded percent label on the bright stop; remainder, ticks, and the fallback pa
 run in `borderAccent` (the accent ramp when stops resolve), the remainder in `border`, host-style `embedded` labels
 (`embeddedContextPercent` + `formatNumber(window)` inside the bar), and `context.speculation` /
 `context.compaction` ticks at the facts' percentages when a hard boundary exists. `percentage` keeps the
-bar without labels/ticks, `annotated` adds ticks, and `off` hides it. The strip gives the reading the content width left after
-the rate segment — no separator sits between them, since that segment ends in its own rule — and the
+bar without labels/ticks, `annotated` adds ticks, and `off` hides it. The strip gives the reading the content width left before
+the queue segment — one rule cell sits between them — and the
 reading takes the widest form that fits: the gauge (up to 40
-cells) from 15 cells up, then `formatContextUsage`, then a plain percent, then nothing; a rate that would
-push it to nothing drops instead. The reading starts on the strip's first cell, flush against the frame,
-and the rate segment precedes it. Whatever the reading leaves is filled with the horizontal rule to the
-last cell, so no blank cell ever sits between the gauge (or the rate segment) and the fill or the right
+cells) from 15 cells up, then `formatContextUsage`, then a plain percent, then nothing; a segment that would
+push it to nothing leaves the reading empty. The reading starts on the strip's first cell, flush against the frame.
+Whatever the reading leaves is filled with the horizontal rule up to the segment (or the right frame),
+so no blank cell ever sits between the gauge and the fill or the right
 frame. The 85-, 94-, 120- and 160-column boards give the gauge its 40-cell cap. The countdown lives on the thread cards, never here. The host 8-cell marker
 guard, label minimum width, and label placement remain in the gauge path. `contextIcon()` supplies the `context_total`
 strip extra's icon: matching `theme.icon.context` against `SYMBOL_PRESETS.unicode["icon.context"]`
@@ -389,7 +408,7 @@ input behind the fullscreen overlay.
   while `BoardViewDeps.ircStream` (`irc.stream(id)`) supplies the selected mirror's own feed for the
   Stream pane. `BoardView.#streamSnapshot()` picks by thread kind: `kind === "irc"` renders
   `ircStream(id)`, or a module-level empty snapshot once that feed is gone (never the director's
-  blocks); any other kind renders `deps.stream()`. The Input strip's rate follows whichever snapshot
+  blocks); any other kind renders `deps.stream()`. The Stream strip's rate follows whichever snapshot
   is shown; `factsForThread` supplies the mirror's model, thinking-level word and context fields for
   both strips, while path, git and session name stay the session's own (cost is never drawn).
   Worker block ids can reuse the director's, so the per-block markdown cache (`#streamMarks`) is
@@ -528,9 +547,9 @@ vertical drag budget is `innerHeight - 1`, and a pane with fewer than 2 content 
 Stream start on content; Input's first line is `<pip>text`, and the context reading
 lives in the strip above. The pip is `theme.symbol("nav.cursor")` plus one trailing space (`❯` unicode,
 nerd chevron, `>` ascii), and the editor renders at `width - visibleWidth(pip)`; Conversation's first row is
-its markdown. `#inputStrip` renders the optional rate segment then `<context reading>`; the context gets the strip
-content left after the rate segment — its own closing rule is the only thing between them — degrades through its
-own ladder, and the rate drops whole when it would leave no reading. `childRect(1)` still resolves to the strip row in both columns because the strips
+its markdown. `#inputStrip` renders `<context reading>` then the held-input indicator on its right edge;
+the context gets the strip content left before that segment — one rule cell between them — and degrades
+through its own ladder, while the indicator hides whole when the queue is empty. `childRect(1)` still resolves to the strip row in both columns because the strips
 are each stack's second child, not because Conversation kept a title row.
 Selecting a thread sets `#pendingScroll = "bottom"`, so its conversation snaps to the newest message and
 no per-thread scroll offset is remembered; a streaming turn only replaces the view's lines, so a viewport
@@ -739,11 +758,14 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
   the only groups using `beforeEach`/`afterEach`).
-  13 files, 699 tests, 5530 `expect()` calls, 0 failures, measured 2026-11-22 after the runtime notices,
+  13 files, 719 tests, 5716 `expect()` calls, 0 failures, measured 2026-11-22 after the runtime notices,
   after the notice rows and the markup strip, after the await nudge
   and the frame's `K await` count, after the plan close loop
   detecting the host panel chrome and drawing its key-hint row, after operator input moving
-  to plain user messages (deadline nudges and `ctrl-u` requests still asides), the
+  to plain user messages (deadline nudges and `ctrl-u` requests still asides), after queued operator
+  input and the strip re-layout (the wait and turn-end flush with oversight first, the second Enter
+  shipping the newest item even behind an oversight one, the Stream strip's `t/s` segment with its
+  extras → form → model ladder, and the Input strip's held-input indicator at 85/120/160), the
   selected-card gutter (the `▌` bar on four content rows and never the trailing blank, the bar and one
   space on the status row so its word clips one cell earlier while the row still fills the card, the
   muted soft echo once the board or the Threads pane loses focus, the muted unselected subject, the
@@ -768,9 +790,10 @@ Facts an operator or support reader relied on before the README was split; they 
   `#3a3a3a` — accent junction tees, accented session name and
   context used-run bands, byte-identical output when the setting is off, the session unnamed, or the
   theme lacks accent inputs), the fenced structured yield, the top-border session name (the border carries path, git, then the name, dropping git first, then path,
-  then the name, and the name survives while both drop) and the Input strip's rate segment (the live
-  `─┤ … tok/s ├─` leads the reading while streaming with no separator between them, a rate wide enough
-  to starve the reading drops whole while the reading keeps the row, and an idle stream draws no segment), the
+  then the name, and the name survives while both drop) and the Stream strip's rate segment (the live
+  `─┤ … t/s ├─` sits at the right edge after the model with one rule cell before it, the body drops
+  preset extras then the form marker then truncates the model at 12 cells or drops it, and an idle
+  stream draws no segment), the
   live rate's own span (a buffered reply reads its billed output over the message's `timestamp` →
   `timestamp + duration` rather than the delivery window, a turn that begins and waits adds no modelled
   rate, `agent_end` leaves an open generation out of the meter, and an IRC mirror's burst closes on the
@@ -830,13 +853,14 @@ trailing blank) and the settled-thread
  close, and a plan deadline that names its stage) and
  the removed Stream cost, kind-grouped thread
 order (`created` default, `ctrl-s` toggle, per-kind TYPE tokens), the titleless Threads, Stream, Conversation and Input
-panes (first row is content; Input's first line starts with the accent `❯` pip and no context, Conversation's at its first message), the context reading flush at the strip's first cell before the session name (gauge from a 15-cell share up to the 40-cell cap: 27/33/38/38 at 85/94/120/160 with that name; embedded labels, preset speculation/compaction ticks, no-boundary and narrow-fallback cases in all three symbol presets), the strip's fill running on as rule straight from the gauge (or the rate segment) to the right frame with no blank cell at 85 and 120, each armed thread card's plain `mm:ss` right after its `[t#]` id (per-thread values differ, unarmed threads and IRC mirrors draw none, a narrow card drops it whole, never a partial, 85/120-column widths stay exact), the top border dropping git then path with no countdown, the session name surviving while the reading drops, `off` and no-reading cases, configured extras after the name, the preset prompt pip (unicode `❯`, nerd chevron, ascii `>`), both border rows ending ` ─╮`/` ─╯` after reserving the space and rule against the corner, the two-segment top border whose left group takes one breathing cell before the rule fill (flush at 85, where it exactly fills the column) and whose right segment starts one rule cell right of the `┬` junction and carries path then git (git drops first, then path, no selected-thread title), the frame's
+panes (first row is content; Input's first line starts with the accent `❯` pip and no context, Conversation's at its first message), the context reading flush at the strip's first cell before the session name (gauge from a 15-cell share up to the 40-cell cap: 27/33/38/38 at 85/94/120/160 with that name; embedded labels, preset speculation/compaction ticks, no-boundary and narrow-fallback cases in all three symbol presets), the strip's fill running on as rule straight from the gauge to the queue segment (or the right frame) with no blank cell at 85 and 120, each armed thread card's plain `mm:ss` right after its `[t#]` id (per-thread values differ, unarmed threads and IRC mirrors draw none, a narrow card drops it whole, never a partial, 85/120-column widths stay exact), the top border dropping git then path with no countdown, the session name surviving while the reading drops, `off` and no-reading cases, configured extras after the name, the preset prompt pip (unicode `❯`, nerd chevron, ascii `>`), both border rows ending ` ─╮`/` ─╯` after reserving the space and rule against the corner, the two-segment top border whose left group takes one breathing cell before the rule fill (flush at 85, where it exactly fills the column) and whose right segment starts one rule cell right of the `┬` junction and carries path then git (git drops first, then path, no selected-thread title), the frame's
 `sort <mode>` carrier and its click target measured on the drawn run (dropped from the left segment's tail before the counts, no stale target when the segment is dropped or truncated), `┬` painted in split mode, the tiny-frame left-group fallback, the idle bottom border's unbroken left rule run at 120 and 85 columns, the consolidated bottom-border hints indicator
 (focus hints and actions in one right-aligned run, review clickable on the bottom row), the runtime notice rows
 (a failed send draws an `error` labelled rule at the conversation tail at 85/120/160 columns with the border
 hints intact, a long error truncates with an ellipsis, a notice stays in its own thread and a switch clears it,
-a successful send clears it, and a board-level notice with no thread sits under ` no open threads`), the rate living in
-the Input strip after the model and dropping whole on a narrow frame (absent when idle; the live marker hides the hints, not the rate), the
+a successful send clears it, and a board-level notice with no thread sits under ` no open threads`), the rate living on the
+Stream strip's right edge after the model (absent when idle; the Input strip's held-input indicator sits at
+its own right edge, hidden when the queue is empty), the
 activity-backed status row (the host's tool intent on the Oversight card, the `Working…` fallback,
 `idle` once the turn ends or the host reports idle under a stale run flag) shimmering through the host palette while the bottom border stays a rule
 run (one contained 66 ms timer), the fixed `VIBE_TOOLSET_TOOLS` list behind both the host-sentence rewrite and
@@ -859,7 +883,7 @@ selection, a mirror with no facts blanking model, level and context while path a
 the context gauge coming from those same facts (cost is never drawn), the worker stream rendering the same `toolResult` tails as
 the director pane
 (` · 3 lines`, ` · ✗ exit 1`) with only a successful yield as a conversation row (a string as prose, a structured payload as a fenced `json` code block), the advisor icon on the
-model segment (present with advisors configured, absent otherwise), the `● ask form` / `● plan review` strip segments, the rate after the model in the Stream strip, the model's thinking-level
+model segment (present with advisors configured, absent otherwise), the `● ask form` / `● plan review` strip segments, the rate after the model on the Stream strip's right edge (preset extras, then the form marker, then the model truncated at 12 cells or dropped), the held-input indicator on the Input strip, the model's thinking-level
 word (`model · high`, `model · off`, host `⟳ auto` form, `showThinkingLevel` gate), the context form ladder, session renaming (`sessionRenameSeconds`, one side turn on
 the session's own model written through `pi.setSessionName`, checked at every `turn_end` and at
 `agent_end` so a continuously working session still refreshes, interval restarted only by a landed
@@ -920,7 +944,8 @@ back to a single `accent` / `user-message` token when they do not), every other 
   when absent or equal to the name; subject starts `starting…`, the briefing's first line becomes an interim
   subject within the stored 120 cap, the card shows at most 32 visible characters of it with an ellipsis,
   and one model naming callback may replace it once) with its
-  `Steer this worker (via the director)` Input placeholder (Input is titleless), the `enter or type to steer` threads-focus hint,
+  `Steer this worker (via the director)` Input placeholder (Input is titleless; while input is held it
+  reads `press enter again to send your last as a nudge/steer`), the `enter or type to steer` threads-focus hint,
   the `[oversight]` list tag and `, oversight` read header, the
   `K await` counts open threads whose next move is the operator's beside `N open` in the top border,
   the top border's right segment carrying path then git (git drops first, then path; no selected-thread
@@ -941,8 +966,10 @@ the bottom border's one right-aligned hints indicator
   `ctrl-r review & close` only reviewable, `ctrl-p plan`, `ctrl-n new`; `esc exit` for input focus;
   review clicks land on bottom row)
   with a dropped tail part and the reserved ` ─╯` space+rule tail before the corner, the Input
-  strip's live `tok/s` beside the context reading
-  (absent when idle; the live marker hides the hints, not the rate), and the left segment's pure rule
+  strip's live `t/s` segment at its right edge
+  (absent when idle), the Input strip's held-input indicator (`─┤ 1 oversight  3 queued`, each count
+  hidden at zero, the whole segment hidden when the queue is empty) beside the context reading, and
+  the left segment's pure rule
   run while no marker shows; the rule runs
   unbroken under a pane's scrollbar column,
   40/60 column split, an input pane with no border or title, and the

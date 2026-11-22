@@ -44,7 +44,7 @@ Restart omp. For a one-off development run without linking: `omp --extension ./s
 
 1. Start omp in your project and enter vibe mode: `/vibe` (or `/vibe <prompt>`).
 2. Open the board: `/viboard`. On a fresh session this creates the `Oversight` thread, named `General`, and leaves you in the Input pane.
-3. The director opens threads as it has questions. Type in Input and press Enter to reply; the reply steers the director's running turn, or starts a new turn when it is idle.
+3. The director opens threads as it has questions. Type in Input and press Enter to reply; while the director works the reply is held and arrives at its next wait or when the turn ends. Press Enter again on the empty line to send the newest held reply now.
 4. `Esc` closes the board. `/viboard` reopens it where you left off, and a one-line heading above the editor shows `ViBoard · 2 threads · 1 plan · 1 waiting`.
 
 `/viboard <topic>` opens a thread on that topic immediately; `/viboard plan <topic>` opens a planning thread.
@@ -54,7 +54,7 @@ Restart omp. For a one-off development run without linking: `omp --extension ./s
 - **Threads.** One topic per thread. Several refine in parallel while the director works; settled ones get closed.
 - **Kinds.** `TOPIC` a general conversation, `PLAN` a planning thread, `IRC` a read-only looking glass into a running subagent, `OVERSIGHT` the one permanent cross-cutting thread.
 - **Forms.** A message can carry a form — radios, checkboxes, selects, text fields. The selected thread's latest form takes over the Input pane; fill it when convenient and Submit.
-- **Replies arrive immediately.** Your reply steers the director's running turn — interrupting a pure wait — or starts a turn when it is idle. A form answer also asks it to answer in that thread, since you read threads and not the stream. Deadline nudges and the `ctrl-u` status request stay asides, so they wait for a step boundary.
+- **Replies are queued while it works.** A reply is held and delivered when the director calls `vibe_wait` or its turn ends, so it never cuts off a tool mid-step. A reply sent while a wait already runs goes in at once. Press Enter again on an empty line to ship the newest held reply now. A form answer also asks it to answer in that thread, since you read threads and not the stream. Deadline nudges and the `ctrl-u` status request stay asides, so they wait for a step boundary.
 - **Stream is live, Conversation is the record.** Stream shows the current answer, thinking and tool calls; Conversation keeps the thread's messages and survives a reload. The director's prose lands in `Oversight` as each assistant message finishes, not only when the turn ends. System rows — a compaction, a `ctrl-u` status request, a `ctrl-r` review request, a reply typed while a form is open — draw as a labelled notice rule, never as a speaker. A failed send or form submit shows as a notice row in that thread's conversation.
 
 ## Everyday tasks
@@ -68,7 +68,7 @@ Restart omp. For a one-off development run without linking: `omp --extension ./s
 | Start planning | `ctrl-p`, or `/viboard plan <topic>` |
 | Approve or refine a plan | Answer the `Plan review` form: execute, compact then execute, refine with feedback, or save and stop |
 | Steer a worker | Select its `IRC` card, type, Enter; your note goes via the director |
-| Read the status strip | Top border: open and awaiting counts, sort order, path/git, session name. Above Input: context usage and live tok/s |
+| Read the status strip | Top border: open and awaiting counts, sort order, path/git, session name. Above Stream, right edge: live t/s. Above Input: context usage and held-input counts |
 | Close a thread | `ctrl-r` and let the director decide, or ask it in the thread |
 
 ## Keys
@@ -85,7 +85,7 @@ Restart omp. For a one-off development run without linking: `omp --extension ./s
 | `Up` / `Down` (`k` / `j`) | Select a thread, scroll the conversation, or move between form fields |
 | `PgUp` / `PgDn` | Page the focused pane |
 | `Home` / `End` | Jump to the start or end of the focused pane |
-| `Enter` | Focus Input; in Input, send (`Shift+Enter` for a newline); in a form, choose or advance |
+| `Enter` | Focus Input; in Input, send (`Shift+Enter` for a newline); on an empty line with input held, send the newest held reply now; in a form, choose or advance |
 | `Esc` | Leave a form, then Input, then close the board |
 
 Typing a letter while the Threads pane has focus moves straight into Input. Replies use omp's own composer, so undo/redo, `@file` completion, paste chips and Vim mode all work.
@@ -140,7 +140,7 @@ Malformed values fall back to these defaults, out-of-range values are clamped, u
 ## Troubleshooting
 
 - **Mouse does nothing.** Terminal mouse reporting must be on; in tmux run `set -g mouse on`. Keyboard reaches every pane without it.
-- **My reply seems ignored.** A reply is a plain user message, so it steers a running turn or starts one when idle; a director mid tool batch applies the steer at its next step boundary. `ctrl-u` asks for a status line; the `waiting` count in the heading means a form is blocking the director.
+- **My reply seems ignored.** While the director works, a reply is queued and the composer hint says `press enter again to send your last as a nudge/steer`; it arrives at the director's next `vibe_wait` or when its turn ends, and a second Enter ships the newest one at once. `ctrl-u` asks for a status line; the `waiting` count in the heading means a form is blocking the director.
 - **The director keeps nagging me.** That is the reply deadlines. Raise `initialReplyDeadlineSeconds` / `successiveReplyDeadlineSeconds`, or set them to 0. `hardUpdateDeadlineSeconds` is the backstop that fires even in `turn` mode.
 - **A setting did nothing.** Layout and most knobs apply on the next board open; a code change needs a restart of omp to load.
 - **Keys conflict with tmux.** No board key uses tmux's `C-b` or byobu's `C-a` prefix, so `Tab`, arrows, `PgUp`/`PgDn` and `Esc` arrive directly.
