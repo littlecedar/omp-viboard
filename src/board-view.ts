@@ -42,9 +42,11 @@ import { formatBillingSummary } from "@oh-my-pi/pi-tui/status-line";
 import {
   activeFormMessage,
   awaitsOperator,
+  COMPACTION_LABEL,
   formHtml,
   formatFormInput,
-  messageText,
+  hasFormNote,
+  messageBody,
   normalizeMessage,
   openThreads,
   orderedThreads,
@@ -96,6 +98,8 @@ const NEW_ACTION = "ctrl-n new";
 const PLAN_ACTION = "ctrl-p plan";
 const UPDATE_ACTION = "ctrl-u request update";
 const COMPACTING_NOTICE = "compacting…";
+/** The notice row for a reply typed while an ask form is open; the instruction itself stays out of the body. */
+const FORM_OPEN_ROW = "typed while the form is open";
 /** Shown when a selected mirror has no live feed left; never the director's blocks. */
 const EMPTY_STREAM: StreamSnapshot = { blocks: [], active: false, updatedAt: undefined };
 
@@ -209,9 +213,26 @@ function speakerLabel(message: Message): string {
   return message.label ?? (message.author === "director" ? "Director" : "Operator");
 }
 
+/** A notice marks the session or an operator gesture; the legacy label keeps old rows rendering as notices. */
+function isNotice(message: Message): boolean {
+  return message.notice !== undefined || message.label === COMPACTION_LABEL;
+}
+
+/** `───── ⓘ text ─────`, or the bare truncated label when the pane is too narrow to frame it. */
+function noticeRow(text: string, width: number, style: StyleFn, glyph: string, rule: string): string {
+  const inner = Math.max(1, width - 2);
+  const cell = visibleWidth(rule) === 1 ? rule : "-";
+  const label = ` ${glyph} ${text} `;
+  const remaining = inner - visibleWidth(label);
+  if (remaining < 4) return `  ${style("muted", truncateToWidth(`${glyph} ${text}`, inner, Ellipsis.Omit))}`;
+  const left = Math.floor(remaining / 2);
+  return `  ${style("dim", cell.repeat(left))}${style("muted", label)}${style("dim", cell.repeat(remaining - left))}`;
+}
+
 export function summaryText(thread: Thread): string {
   const message = thread.messages.at(-1);
   if (!message) return "starting…";
+  if (isNotice(message)) return collapse(sanitizeText(messageBody(message)));
   const label = speakerLabel(message);
   if (message.author === "operator" && message.data && Object.keys(message.data).length > 0) {
     const answers = Object.entries(message.data)
@@ -219,7 +240,7 @@ export function summaryText(thread: Thread): string {
       .join(", ");
     return `${label}: answers: ${answers}`;
   }
-  const body = collapse(sanitizeText(messageText(message)));
+  const body = collapse(sanitizeText(messageBody(message)));
   const form = formHtml(message) ? " [form]" : "";
   return `${label}: ${body || "[form]"}${body ? form : ""}`;
 }
@@ -540,11 +561,26 @@ export function conversationLines(
   const bodyWidth = Math.max(1, width - 2);
   const start = turnStart(thread);
   const messages = thread.messages.slice(start);
+  const glyph = theme?.symbol("status.info") || "·";
+  const rule = theme?.symbol("boxRound.horizontal") || "─";
   messages.forEach((message, offset) => {
     const index = start + offset;
+    if (isNotice(message)) {
+      const body = messageBody(message);
+      const note = hasFormNote(message);
+      if (body) lines.push(noticeRow(body, width, style, glyph, rule));
+      if (note) lines.push(noticeRow(FORM_OPEN_ROW, width, style, glyph, rule));
+      if ((body || note) && index < thread.messages.length - 1) lines.push("");
+      return;
+    }
+    const answered = message.author === "operator" && message.data && Object.keys(message.data).length > 0;
+    const body = messageBody(message);
+    const form = message.author === "director" && formHtml(message) !== undefined;
+    const note = hasFormNote(message);
+    // A message left with nothing drawable (bare markup, a stripped form) draws no header at all.
+    if (!answered && !body && !form && !note) return;
     const name = speakerLabel(message);
     const label = truncateToWidth(name, 32);
-    const answered = message.author === "operator" && message.data && Object.keys(message.data).length > 0;
     lines.push(`${speakerPaint(label, style, theme)}${style("muted", ` · ${stamp(message.at, now)}`)}`);
     if (answered) {
       lines.push(style("muted", "  answers:"));
@@ -552,19 +588,17 @@ export function conversationLines(
         const text = replaceTabs(`${collapse(sanitizeText(key))}: ${formatValue(value)}`);
         for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 4))) lines.push(`    ${wrapped}`);
       }
-    } else {
-      const body = messageText(message);
-      if (body) {
-        const mark = `${thread.id}:${index}`;
-        let markdown = marks.get(mark);
-        if (!markdown) {
-          markdown = new Markdown(sanitizeText(body), 0, 0, markdownTheme);
-          marks.set(mark, markdown);
-        }
-        for (const line of markdown.render(bodyWidth)) lines.push(`  ${line}`);
+    } else if (body) {
+      const mark = `${thread.id}:${index}`;
+      let markdown = marks.get(mark);
+      if (!markdown) {
+        markdown = new Markdown(sanitizeText(body), 0, 0, markdownTheme);
+        marks.set(mark, markdown);
       }
+      for (const line of markdown.render(bodyWidth)) lines.push(`  ${line}`);
     }
-    if (message.author === "director" && formHtml(message)) lines.push(style("muted", "  [form]"));
+    if (form) lines.push(style("muted", "  [form]"));
+    if (note) lines.push(noticeRow(FORM_OPEN_ROW, width, style, glyph, rule));
     if (index < thread.messages.length - 1) lines.push("");
   });
   return lines;

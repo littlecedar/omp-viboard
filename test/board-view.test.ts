@@ -18,6 +18,7 @@ import {
   threadCostText,
   threadStatus,
   summaryText,
+  conversationLines,
 } from "../src/board-view";
 import {
   applyEvent,
@@ -31,6 +32,7 @@ import {
   formatFormInput,
   MAX_HTML,
   REVIEW_REQUEST,
+  REVIEW_ROW,
   type BoardState,
   type Message,
   type Thread,
@@ -75,6 +77,7 @@ const GLYPHS: Record<string, string> = {
   "boxSharp.teeRight": "├",
   "boxSharp.cross": "┼",
   "nav.cursor": "❯",
+  "status.info": "ⓘ",
 };
 const ICONS = {
   model: "⬢",
@@ -4974,17 +4977,60 @@ describe("irc threads", () => {
     expect(rightText(identity.view.render(120))).toContain("Explore · ");
   });
 
-  test("a compaction notice renders its speaker and text in the conversation pane", () => {
+  test("a compaction notice draws a labelled rule, not a speaker row", () => {
     const board = createBoard();
     open(board, "One", "first", 1_000);
-    applyEvent(board, buildPostEvent("t1", "📦 context compacted: 182.4k → 40k tokens", undefined, 2_000, "Compaction"));
-    const lines = harness({ board, theme: speakerTheme }).view.render(120);
+    applyEvent(board, buildPostEvent("t1", "compacted · 182.4k → 40k tokens", undefined, 2_000, COMPACTION_LABEL, "compaction"));
+    expect(summaryText(board.threads.get("t1")!)).toBe("compacted · 182.4k → 40k tokens");
+    for (const width of [85, 120, 160]) {
+      const lines = harness({ board, theme: speakerTheme }).view.render(width);
+      const text = rightText(lines);
+      expect(text).toContain("ⓘ compacted · 182.4k → 40k tokens");
+      expect(text).not.toContain("Compaction · ");
+      const row = lines.find(line => plain(line).includes("ⓘ compacted"))!;
+      // A rule frames the label, which wears one muted SGR instead of a hashed speaker gradient.
+      expect(plain(row)).toContain("─── ⓘ compacted");
+      expect(labelSgrs(row, "compacted")).toEqual(Array(9).fill(`\x1b[38;5;${FRAME_COLORS.muted}m`));
+      expect(conversationBoundary(lines)).toBeGreaterThan(0);
+      for (const line of lines) expect(visibleWidth(line)).toBe(width);
+    }
+  });
+
+  test("update and review requests draw as notices, never as operator rows", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    applyEvent(board, buildReplyEvent("t1", "status update requested", 2_000, undefined, "update"));
+    applyEvent(board, buildReplyEvent("t1", REVIEW_ROW, 3_000, undefined, "review"));
+    const lines = harness({ board }).view.render(120);
     const text = rightText(lines);
-    expect(text).toContain("Compaction · ");
-    expect(text).toContain("📦 context compacted: 182.4k → 40k tokens");
-    const row = lines.find(line => plain(line).includes("Compaction · "))!;
-    // Not the Director gradient: one stable session-accent SGR, the worker-name path.
-    expect(new Set(labelSgrs(row, "Compaction")).size).toBe(1);
+    expect(text).toContain("ⓘ status update requested");
+    expect(text).toContain("ⓘ review requested");
+    expect(text).not.toContain("Operator · ");
+    expect(text).not.toContain(REVIEW_REQUEST);
+  });
+
+  test("a reply typed while the form is open keeps the note out of the operator's words", () => {
+    const board = createBoard();
+    open(board, "One", "Which?", 1_000, FORM_HTML);
+    applyEvent(board, buildReplyEvent("t1", formatFormInput("use sqlite"), 2_000));
+    const thread = board.threads.get("t1")!;
+    expect(summaryText(thread)).toBe("Operator: use sqlite");
+    const lines = harness({ board }).view.render(120);
+    const text = rightText(lines);
+    const words = lines.find(line => plain(line).includes("use sqlite"))!;
+    expect(plain(words)).not.toContain("update the form");
+    expect(text).toContain("ⓘ typed while the form is open");
+  });
+
+  test("a narrow pane degrades the notice to a bare truncated label", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    applyEvent(board, buildPostEvent("t1", "compacted · 182.4k → 40k tokens", undefined, 2_000, COMPACTION_LABEL, "compaction"));
+    const rows = conversationLines(board.threads.get("t1")!, 24, identityTheme.fg, identityMarkdown, new Map(), 2_000, identityTheme);
+    const notice = rows.find(row => plain(row).includes("ⓘ"))!;
+    expect(notice.startsWith("  ⓘ compacted")).toBe(true);
+    expect(plain(notice)).not.toContain("──");
+    expect(visibleWidth(notice)).toBeLessThanOrEqual(24);
   });
 
   test("speaker gradient falls back to single-color labels when the theme cannot resolve hexes", () => {

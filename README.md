@@ -55,7 +55,7 @@ Restart omp. For a one-off development run without linking: `omp --extension ./s
 - **Kinds.** `TOPIC` a general conversation, `PLAN` a planning thread, `IRC` a read-only looking glass into a running subagent, `OVERSIGHT` the one permanent cross-cutting thread.
 - **Forms.** A message can carry a form — radios, checkboxes, selects, text fields. The selected thread's latest form takes over the Input pane; fill it when convenient and Submit.
 - **Replies arrive immediately.** Your reply steers the director's running turn — interrupting a pure wait — or starts a turn when it is idle. A form answer also asks it to answer in that thread, since you read threads and not the stream. Deadline nudges and the `ctrl-u` status request stay asides, so they wait for a step boundary.
-- **Stream is live, Conversation is the record.** Stream shows the current answer, thinking and tool calls; Conversation keeps the thread's messages and survives a reload. The director's prose lands in `Oversight` as each assistant message finishes, not only when the turn ends.
+- **Stream is live, Conversation is the record.** Stream shows the current answer, thinking and tool calls; Conversation keeps the thread's messages and survives a reload. The director's prose lands in `Oversight` as each assistant message finishes, not only when the turn ends. System rows — a compaction, a `ctrl-u` status request, a `ctrl-r` review request, a reply typed while a form is open — draw as a labelled notice rule, never as a speaker.
 
 ## Everyday tasks
 

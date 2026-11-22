@@ -659,7 +659,12 @@ Facts an operator or support reader relied on before the README was split; they 
   bare field fragments are removed while the plain prose remains. A form-only `open`/`post` may carry
   empty text.
 - Typing and submitting in Input while a form is active sends a normal reply plus a note asking the
-  director to revise the form if the input changes a question; the form itself stays open.
+  director to revise the form if the input changes a question; the form itself stays open. The
+  Conversation pane draws the operator's words first and the note as its own notice row.
+- A notice row (compaction, `ctrl-u` update request, `ctrl-r` review request, the form-open note) draws
+  as a labelled rule `───── ⓘ <text> ─────` in the Conversation pane and in a card summary, never as a
+  speaker: no speaker paint, no timestamp, no Markdown. A `ctrl-r` request stores `review requested` in
+  the thread while the director still receives the full instruction.
 - Tall forms paginate and clip inside the Input pane; keep forms short.
 - Large-paste chips are live-only across thread switches (the draft keeps the expanded text). Images,
   predictions and prompt execution are out of scope.
@@ -783,8 +788,11 @@ Facts an operator or support reader relied on before the README was split; they 
   row survives replay, arms no deadline after `agent_end`, never changes a topic card's waiting word
   when it sits on top, and a mid-turn compaction never moves an answered thread's anchor (the
   successive reminder still lands at the operator reply's deadline) while a thread the operator never
-  replied in arms nothing, and renders its label through the stable
-  speaker-color path), the form-layout
+  replied in arms nothing, and draws as a labelled rule at 85/120/160 columns with no speaker paint,
+  degrading to a bare truncated label on a narrow pane), the notice rows (update and review requests
+  show their short words with no `Operator` header, a reply typed while a form is open keeps the
+  instruction out of the body and draws it as its own row, and `summaryText` returns a notice's text
+  with no speaker prefix), the form-layout
 rule (a topic or plan form never moves the Conversation/Input boundary, pages inside the normal Input
 pane with its page indicator and PgUp/PgDn, renders correctly on a board mounted with an active
 form, and a form fills the Input pane body whether it is taller than the old cap or shorter than the
@@ -882,7 +890,7 @@ and unsubscribe paths.
 Stream pane (one dim `▸ read src/auth.ts` row with its result tail), never as conversation rows; speaker paint is
 `Director` a fixed gold gradient `#ffd75e`→`#c9962b`, `Operator` a fixed blue gradient `#8fd3ff`→`#2f6fd0`
 (each gated on the theme's own `accent`/`border` and `customMessageLabel`/`accent` hexes resolving, and falling
-back to a single `accent` / `user-message` token when they do not), every other name a stable session-accent hue derived from the name, timestamp muted, the `▸` selection
+back to a single `accent` / `user-message` token when they do not), every other name a stable session-accent hue derived from the name, timestamp muted, a notice row taking no speaker path at all (a `dim` rule and a `muted` label from `theme.symbol("status.info")` / `boxRound.horizontal`), the `▸` selection
   marker, the per-kind TYPE tokens (topic `TOPIC` `customMessageLabel`, plan `PLAN` `accent`, IRC `IRC`
   `success`, oversight `OVERSIGHT` `warning`) over a `text`-colored subject, the muted
   `mm:ss`, the lifted-money-green spend, the dotted-free single-space separation, and the `starting…` summary for an empty mirror,
@@ -925,7 +933,6 @@ the bottom border's one right-aligned hints indicator
   threads as `t1 "Title" (waiting 14m)`, and the one-shot `Vibe await note:` when the last turn asked in
   prose without a successful `viboard` call (`awaitNudge`), decided by the `judge` role's 0..100 hunger
   score at `awaitJudgeThreshold` when that role is configured and by the phrase heuristic otherwise.
-- Known gaps (no direct assertions): `stamp`, `summaryText`, and `conversationLines`
-  beyond render; `message_start`, `message_update`, `session_branch`, `session_tree`; `loadRawSettings`
+- Known gaps (no direct assertions): `stamp`; `message_start`, `message_update`, `session_branch`, `session_tree`; `loadRawSettings`
   and `readComposerSettings`; non-40-row terminals; real `@file` completion.
 - Gate before yielding: `bun run check` (typecheck plus suite). Nothing else enforces style or tests.
