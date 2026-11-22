@@ -62,7 +62,7 @@ import {
   REVIEW_ROW,
   sanitizeFormData,
   sanitizeText,
-  takeLastQueued,
+  takeQueued,
   type BoardEvent,
   type BoardState,
   type Message,
@@ -1147,11 +1147,13 @@ describe("queued input", () => {
     expect(queue.map(entry => entry.message)).toEqual(["o1", "o2", "a", "b"]);
   });
 
-  test("takeLastQueued removes the tail and reads empty as undefined", () => {
+  test("takeQueued removes one exact item and reports whether it was there", () => {
     const queue = [item("a"), item("b")];
-    expect(takeLastQueued(queue)).toEqual({ message: "b", oversight: false });
-    expect(queue.map(entry => entry.message)).toEqual(["a"]);
-    expect(takeLastQueued([])).toBeUndefined();
+    expect(takeQueued(queue, queue[0]!)).toBe(true);
+    expect(queue.map(entry => entry.message)).toEqual(["b"]);
+    // A fresh object with the same fields is not the queued item.
+    expect(takeQueued(queue, item("b"))).toBe(false);
+    expect(queue.map(entry => entry.message)).toEqual(["b"]);
   });
 
   test("counts are disjoint", () => {

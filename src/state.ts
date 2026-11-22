@@ -914,9 +914,12 @@ export function enqueueQueued(queue: QueuedInput[], item: QueuedInput): void {
   queue.splice(at, 0, item);
 }
 
-/** The newest item: the tail of delivery order, removed from the queue. */
-export function takeLastQueued(queue: QueuedInput[]): QueuedInput | undefined {
-  return queue.pop();
+/** Remove one exact item; false when it is no longer queued. */
+export function takeQueued(queue: QueuedInput[], item: QueuedInput): boolean {
+  const at = queue.indexOf(item);
+  if (at < 0) return false;
+  queue.splice(at, 1);
+  return true;
 }
 
 /** Disjoint counts: oversight items and every other item. */

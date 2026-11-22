@@ -97,7 +97,7 @@ import {
   rebuildBoard,
   rebuildDrafts,
   sanitizeFormData,
-  takeLastQueued,
+  takeQueued,
   type BoardState,
   type PlanDecision,
   type PlanMeta,
@@ -479,6 +479,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let drafts = new Map<string, string>();
   /** Operator input held while the director works; runtime only, cleared by a reload. */
   const queued: QueuedInput[] = [];
+  /** The item the operator enqueued last; the second Enter ships exactly this one. */
+  let lastQueued: QueuedInput | undefined;
   /** True while a `vibe_wait` runs: the director is already at a yield point, so input goes at once. */
   let waitInFlight = false;
   let feed = new StreamFeed();
@@ -1399,14 +1401,25 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       });
       return;
     }
-    enqueueQueued(queued, { message, oversight });
+    const item: QueuedInput = { message, oversight };
+    enqueueQueued(queued, item);
+    lastQueued = item;
     bump();
   };
 
-  /** Send held input in order; `last` ships only the newest item (the double-Enter nudge). */
+  /** Send held input in order; `last` ships only the item the operator just enqueued. */
   const flushQueued = async (ctx: ExtensionContext, mode: "all" | "last" = "all"): Promise<void> => {
     if (queued.length === 0) return;
-    const items = mode === "last" ? [takeLastQueued(queued)!] : queued.splice(0, queued.length);
+    let items: QueuedInput[];
+    if (mode === "last") {
+      const item = lastQueued;
+      lastQueued = undefined;
+      if (item === undefined || !takeQueued(queued, item)) return;
+      items = [item];
+    } else {
+      items = queued.splice(0, queued.length);
+      lastQueued = undefined;
+    }
     bump();
     for (const item of items) {
       try {
@@ -2236,6 +2249,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     deadlineState.clear();
     // Held input belongs to the old session: it is never replayed into a branch.
     queued.length = 0;
+    lastQueued = undefined;
     waitInFlight = false;
     turnTally.reset();
     turnStartedAt = undefined;

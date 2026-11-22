@@ -1079,6 +1079,11 @@ describe("command", () => {
       pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "Storage choice", at: 1 } });
       await pi.handlers.get("session_start")!({}, fake.ctx);
     };
+    const seedMixed = async (pi: FakePi, fake: FakeCtx): Promise<void> => {
+      pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "General", oversight: true, at: 1 } });
+      pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t2", title: "Topic", at: 2 } });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+    };
     const drain = async (): Promise<void> => {
       for (let step = 0; step < 10; step += 1) await Promise.resolve();
     };
@@ -1113,13 +1118,7 @@ describe("command", () => {
     });
 
     test("an oversight reply is flushed before an ordinary one", async () => {
-      const { pi, fake, deps, close } = await openBoard({
-        seed: async (pi, fake) => {
-          pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "General", oversight: true, at: 1 } });
-          pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t2", title: "Topic", at: 2 } });
-          await pi.handlers.get("session_start")!({}, fake.ctx);
-        },
-      });
+      const { pi, fake, deps, close } = await openBoard({ seed: seedMixed });
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await deps.sendReply("t2", "topic");
       await deps.sendReply("t1", "over");
@@ -1193,6 +1192,27 @@ describe("command", () => {
       await drain();
       expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nsecond"]);
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      await close();
+    });
+
+    test("the second Enter ships the newest item even when an oversight item sits in front", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedMixed });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t2", "ordinary");
+      // Enqueued last, so it sits at the front behind earlier oversight items, not at the tail.
+      await deps.sendReply("t1", "over");
+      expect(deps.queueCounts!()).toEqual({ oversight: 1, queued: 1 });
+      deps.flushQueue!();
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] General\n\nover"]);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      // A wait still takes what is left, in order.
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual([
+        "[ViBoard thread t1] General\n\nover",
+        "[ViBoard thread t2] Topic\n\nordinary",
+      ]);
       await close();
     });
 
