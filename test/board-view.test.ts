@@ -2693,7 +2693,7 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     expect(plain(h.view.render(120).join("\n"))).toContain("message is required");
   });
 
-  test("the Input strip leads with the live rate, then the context reading", () => {
+  test("the Stream strip carries the live rate and the Input strip keeps the context reading", () => {
     const board = createBoard();
     applyEvent(board, buildCreateEvent(board, "General", 10, undefined, true));
     const snapshot = {
@@ -2718,18 +2718,14 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     const bottomLeft = bottom.slice(0, bottom.indexOf("┴"));
     // The director's line lives on the Oversight card, never the bottom border.
     expect(bottomLeft).not.toContain("Working…");
-    expect(bottomLeft).not.toContain("tok/s");
+    expect(bottomLeft).not.toContain("t/s");
     expect(bottomLeft.slice(1)).toBe("─".repeat(bottomLeft.length - 1));
-    // The Stream strip is form + model only; the rate moved to the Input strip.
-    expect(leftText(lines)).toContain("m");
-    expect(leftText(lines)).not.toContain("tok/s");
-    const inputStrip = plain(
-      rightText(lines)
-        .split("\n")
-        .find(row => row.includes("tok/s"))!,
-    );
-    expect(inputStrip.startsWith("─┤ 42.5 tok/s ├─")).toBe(true);
-    expect(inputStrip.indexOf("tok/s")).toBeLessThan(inputStrip.indexOf("%"));
+    // The rate sits on the Stream strip's right edge, after the model; the Input strip has none.
+    const stream = leftText(lines).split("\n").find(row => row.includes("t/s"))!;
+    expect(stream).toContain("─┤ 42.5 t/s ├─");
+    expect(stream.indexOf("m")).toBeLessThan(stream.indexOf("t/s"));
+    expect(rightText(lines)).not.toContain("t/s");
+    expect(rightText(lines)).toContain("%");
     // Idle prints no rate anywhere; the card row falls back to `idle`.
     const idleH = harness({
       board,
@@ -2738,11 +2734,11 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
       status: () => ({ cwd: "/tmp/viboard", model: "m", working: "Working…" }),
     });
     const idleLines = idleH.view.render(120);
-    expect(idleLines.join("\n")).not.toContain("tok/s");
+    expect(idleLines.join("\n")).not.toContain("t/s");
     expect(plain(idleLines.at(-1)!)).not.toContain("Working…");
   });
 
-  test("a long activity status truncates inside its card while the Input strip keeps the whole rate", () => {
+  test("a long activity status truncates inside its card while the Stream strip keeps the whole rate", () => {
     const board = createBoard();
     applyEvent(board, buildCreateEvent(board, "General", 10, undefined, true));
     const h = harness({
@@ -2754,7 +2750,7 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     const lines = h.view.render(120);
     const bottom = plain(lines.at(-1)!);
     const bottomLeft = bottom.slice(0, bottom.indexOf("┴"));
-    expect(bottomLeft).not.toContain("tok/s");
+    expect(bottomLeft).not.toContain("t/s");
     expect(bottomLeft).not.toContain("w");
     expect(bottomLeft.slice(1)).toBe("─".repeat(bottomLeft.length - 1));
     // The card row clips at its own width instead of wrapping or spilling into the divider.
@@ -2762,10 +2758,31 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     expect(card).toContain("www");
     expect(card).not.toContain("w".repeat(50));
     for (const line of inner(lines)) expect(visibleWidth(line)).toBe(120);
-    expect(rightText(lines)).toContain("─┤ 7.0 tok/s ├─");
+    expect(leftText(lines)).toContain("─┤ 7.0 t/s ├─");
   });
 
-  test("a narrow Input strip drops the whole rate and keeps the context reading", () => {
+  test("a narrow Stream strip truncates the model and keeps the rate; under 12 cells it drops the model", () => {
+    const board = createBoard();
+    create(board, "Fresh", 10);
+    const long = "a-very-long-model-name";
+    const render = (rate: number): readonly string[] =>
+      harness({
+        board,
+        stream: () => ({ blocks: [], active: true, updatedAt: 1, rate }),
+        status: () => ({ cwd: "/tmp/viboard", model: long }),
+      }).view.render(85);
+    const truncated = leftText(render(12.3)).split("\n").find(row => row.includes("t/s"))!;
+    expect(truncated).toContain("─┤ 12.3 t/s ├─");
+    expect(truncated).toContain("a-very-long");
+    expect(truncated).not.toContain(long);
+    for (const line of inner(render(12.3))) expect(visibleWidth(line)).toBe(85);
+    // A rate wide enough leaves the model under twelve cells: the rate wins and the model goes.
+    const dropped = leftText(render(123456789)).split("\n").find(row => row.includes("t/s"))!;
+    expect(dropped).toContain("123456789.0 t/s");
+    expect(dropped).not.toContain("a-very");
+  });
+
+  test("the Input strip shows held input on its right edge at every width", () => {
     const board = createBoard();
     create(board, "Fresh", 10);
     const status = () => ({
@@ -2774,34 +2791,39 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
       contextTokens: 237_000,
       contextWindow: 1_000_000,
     });
-    const streaming = (width: number): readonly string[] =>
-      harness({
+    for (const width of [85, 120, 160]) {
+      const h = harness({
         board,
         initialFocus: "input",
-        stream: () => ({ blocks: [], active: true, updatedAt: 1, rate: 42.5 }),
         status,
-      }).view.render(width);
-    const wide = rightText(streaming(120));
-    expect(wide).toContain("─┤ 42.5 tok/s ├─");
-    expect(wide).toContain("%");
-    // The rate segment ends in its own rule: no separator cell between it and the reading.
-    expect(wide).not.toContain("├─ ›");
-    // A rate wide enough to starve the reading drops whole; the reading keeps the row.
-    const squeezed: PaneLayout = { leftColumnPercent: 70, threadsPercent: 70, conversationPercent: 70 };
-    const wideRate = (): readonly string[] =>
-      harness({
-        board,
-        initialFocus: "input",
-        stream: () => ({ blocks: [], active: true, updatedAt: 1, rate: 123456.7 }),
-        status,
-        layout: squeezed,
-      }).view.render(85);
-    const narrow = rightText(wideRate());
-    expect(narrow).not.toContain("tok/s");
-    expect(narrow).not.toContain("┤");
-    expect(narrow).not.toContain("├");
-    expect(narrow).toContain("%");
-    for (const line of inner(wideRate())) expect(visibleWidth(line)).toBe(85);
+        queueCounts: () => ({ oversight: 1, queued: 3 }),
+      });
+      const lines = h.view.render(width);
+      const strip = rightText(lines).split("\n").find(row => row.includes("oversight"))!;
+      expect(strip.endsWith("─┤ 1 oversight  3 queued")).toBe(true);
+      // The context gauge survives beside the indicator.
+      expect(strip).toContain("%");
+      for (const line of inner(lines)) expect(visibleWidth(line)).toBe(width);
+    }
+  });
+
+  test("each queue count hides at zero and the whole segment hides when empty", () => {
+    const board = createBoard();
+    create(board, "Fresh", 10);
+    const status = () => ({ cwd: "/tmp/viboard", contextPercent: 23.7, contextTokens: 237_000, contextWindow: 1_000_000 });
+    const stripRow = (counts: { oversight: number; queued: number }): string =>
+      rightText(harness({ board, initialFocus: "input", status, queueCounts: () => counts }).view.render(120))
+        .split("\n")
+        .find(row => row.includes("%"))!;
+    const empty = stripRow({ oversight: 0, queued: 0 });
+    expect(empty).not.toContain("oversight");
+    expect(empty).not.toContain("queued");
+    const queued = stripRow({ oversight: 0, queued: 2 });
+    expect(queued).toContain("─┤ 2 queued");
+    expect(queued).not.toContain("oversight");
+    const oversight = stripRow({ oversight: 1, queued: 0 });
+    expect(oversight).toContain("─┤ 1 oversight");
+    expect(oversight).not.toContain("queued");
   });
 
   test("the live send marker shows alone, with no rate after it", async () => {
@@ -2821,7 +2843,7 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     sending.view.handleInput("\r");
     const during = plain(sending.view.render(120).at(-1)!);
     expect(during).toContain("sending…");
-    expect(during).not.toContain("tok/s");
+    expect(during).not.toContain("t/s");
     finish({ ok: true });
     await pending;
   });
@@ -4956,13 +4978,13 @@ describe("irc threads", () => {
     expect(mirror).toContain("WORKER-ONLY");
     expect(mirror).not.toContain("DIRECTOR-ONLY");
     // The rate follows the shown stream into the Input strip; the model blanks with no mirror facts.
-    expect(rightText(h.view.render(120))).toContain("12.3 tok/s");
+    expect(leftText(h.view.render(120))).toContain("12.3 t/s");
     expect(mirror).not.toContain("demo-model");
     h.view.handleInput("\x1b[A");
     const back = leftText(h.view.render(120));
     expect(back).toContain("DIRECTOR-ONLY");
     expect(back).not.toContain("WORKER-ONLY");
-    expect(rightText(h.view.render(120))).not.toContain("12.3 tok/s");
+    expect(leftText(h.view.render(120))).not.toContain("12.3 t/s");
     expect(back).toContain("demo-model");
   });
 

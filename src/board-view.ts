@@ -71,6 +71,7 @@ import {
   statusSessionNameText,
   statusStripLine,
   streamStatusText,
+  stripBodyRoom,
   type BoardStatusFacts,
   type StatusSettings,
   type StyleFn,
@@ -2176,16 +2177,23 @@ export class BoardView implements Component {
 
   #streamStrip(width: number): string {
     const thread = this.#thread();
-    const base = streamStatusText({
-      facts: this.#stripFacts(),
-      settings: this.#statusSettings,
-      form: this.#formVisible && this.#form !== undefined,
-      formKind: thread && activeFormMessage(thread)?.choice === "plan" ? "plan" : "ask",
-      accent: this.#accent,
-      theme: this.#deps.theme,
-      style: this.#style,
-    });
-    return statusStripLine(base, width, this.#style, this.#frameGlyphs().horizontal);
+    const glyphs = this.#frameGlyphs();
+    const snapshot = this.#streamSnapshot();
+    const rate = snapshot.active && snapshot.rate !== undefined ? snapshot.rate.toFixed(1) : undefined;
+    const right = rate === undefined ? "" : this.#rateSegment(rate, glyphs);
+    const base = streamStatusText(
+      {
+        facts: this.#stripFacts(),
+        settings: this.#statusSettings,
+        form: this.#formVisible && this.#form !== undefined,
+        formKind: thread && activeFormMessage(thread)?.choice === "plan" ? "plan" : "ask",
+        accent: this.#accent,
+        theme: this.#deps.theme,
+        style: this.#style,
+      },
+      right === "" ? undefined : stripBodyRoom(width, right),
+    );
+    return statusStripLine(base, width, this.#style, glyphs.horizontal, false, right);
   }
 
   #inputStrip(width: number): string {
@@ -2198,27 +2206,30 @@ export class BoardView implements Component {
       style: this.#style,
     };
     const glyphs = this.#frameGlyphs();
-    const safeWidth = Math.max(0, Math.floor(width));
-    const contentWidth = Math.max(0, safeWidth - 1);
-    const context = inlineContextText(input, contentWidth);
-    const snapshot = this.#streamSnapshot();
-    const rate = snapshot.active && snapshot.rate !== undefined ? snapshot.rate.toFixed(1) : undefined;
-    const rateText = rate === undefined ? "" : this.#rateSegment(rate, glyphs);
-    // The reading is privileged: a rate that would starve it drops whole, never partially. The rate
-    // segment ends in its own rule, so no separator cell sits between it and the reading.
-    const narrowed =
-      context === "" ? "" : inlineContextText(input, contentWidth - visibleWidth(rateText));
-    const keepRate = rateText !== "" && (context === "" || narrowed !== "");
-    const body = keepRate && narrowed !== "" ? `${rateText}${narrowed}` : keepRate ? rateText : context;
-    return statusStripLine(body, width, this.#style, glyphs.horizontal, true);
+    const right = this.#queueSegment(glyphs);
+    const context = inlineContextText(input, stripBodyRoom(width, right, true));
+    return statusStripLine(context, width, this.#style, glyphs.horizontal, true, right);
   }
 
-  /** Rule-inset live rate segment: `─┤ 12.3 tok/s ├─`, tees/rule in borderMuted, sentence dim. */
+  /** Rule-inset live rate segment on the Stream strip's right: `─┤ 12.3 t/s ├─`. */
   #rateSegment(rate: string, glyphs: FrameGlyphs): string {
     return `${this.#style("borderMuted", `${glyphs.horizontal}${glyphs.teeLeft}`)} ${this.#style(
       "dim",
-      `${rate} tok/s`,
+      `${rate} t/s`,
     )} ${this.#style("borderMuted", `${glyphs.teeRight}${glyphs.horizontal}`)}`;
+  }
+
+  /** Held input on the Input strip's right: `─┤ 1 oversight  3 queued`, hidden when empty. */
+  #queueSegment(glyphs: FrameGlyphs): string {
+    const counts = this.#deps.queueCounts?.();
+    const parts: string[] = [];
+    if ((counts?.oversight ?? 0) > 0) parts.push(`${counts!.oversight} oversight`);
+    if ((counts?.queued ?? 0) > 0) parts.push(`${counts!.queued} queued`);
+    if (parts.length === 0) return "";
+    return `${this.#style("borderMuted", `${glyphs.horizontal}${glyphs.teeLeft}`)} ${this.#style(
+      "dim",
+      parts.join("  "),
+    )}`;
   }
 
   #dividerAt(event: SgrMouseEvent): "columns" | "threads" | "conversation" | "cross" | undefined {

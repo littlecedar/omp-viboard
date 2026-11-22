@@ -12,6 +12,7 @@ import {
   statusSettingsFrom,
   statusStripLine,
   streamStatusText,
+  stripBodyRoom,
   type BoardStatusFacts,
   type BoardUsage,
 } from "../src/status";
@@ -636,11 +637,56 @@ expect(inline(80, "off")).toBe("");
     expect(line.endsWith("─")).toBe(true);
   });
 
+  test("a right segment ends flush with one rule cell before it", () => {
+    const right = "─┤ 12.3 t/s ├─";
+    const plainLine = (line: string): string => line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+    const line = statusStripLine("abc", 30, style, "─", false, right);
+    expect(visibleWidth(line)).toBe(30);
+    expect(plainLine(line).startsWith("─ abc─")).toBe(true);
+    expect(plainLine(line).endsWith(right)).toBe(true);
+    expect(stripBodyRoom(30, right)).toBe(30 - 2 - visibleWidth(right) - 1);
+    // Flush: the body starts on the first cell, the rule fill runs to the segment.
+    const flushLine = statusStripLine("abc", 30, style, "─", true, right);
+    expect(visibleWidth(flushLine)).toBe(30);
+    expect(plainLine(flushLine).startsWith("abc─")).toBe(true);
+    expect(plainLine(flushLine).endsWith(right)).toBe(true);
+    // An empty body leaves pure rule up to the segment.
+    const empty = statusStripLine("", 30, style, "─", false, right);
+    expect(plainLine(empty)).toBe(`─ ${"─".repeat(30 - 2 - visibleWidth(right))}${right}`);
+    // No right segment keeps today's bytes exactly.
+    expect(statusStripLine("abc", 30, style, "─")).toBe(statusStripLine("abc", 30, style, "─", false, ""));
+  });
+
+  test("the stream budget drops extras, then the form, then truncates the model", () => {
+    const facts = { cwd: "/tmp/viboard", model: "demo-model", usage: usage({ input: 1_200 }) };
+    const settings = { ...DEFAULT_STATUS_SETTINGS, stream: ["token_in"] as const };
+    const input = { facts, settings, form: true, theme, style };
+    const full = streamStatusText(input);
+    expect(full).toContain("● ask form");
+    expect(full).toContain("⤵ 1.2K");
+    // Room for form and model only: the preset's extra goes first.
+    const bare = { ...input, settings: { ...DEFAULT_STATUS_SETTINGS, stream: [] as const } };
+    expect(streamStatusText(input, visibleWidth(streamStatusText(bare)))).toBe(streamStatusText(bare));
+    // Room for the model only: the form marker goes next.
+    const modelOnly = { ...bare, form: false };
+    expect(streamStatusText(input, visibleWidth(streamStatusText(modelOnly)))).toBe(streamStatusText(modelOnly));
+  });
+
+  test("a model that cannot fit is truncated at 12 cells, else dropped", () => {
+    const facts = { cwd: "/tmp/viboard", model: "a".repeat(40) };
+    const input = { facts, settings: DEFAULT_STATUS_SETTINGS, form: false, theme, style };
+    const cut = streamStatusText(input, 20);
+    expect(visibleWidth(cut)).toBe(20);
+    expect(cut).toBe("a".repeat(20));
+    // Under twelve cells the model goes whole; nothing else is left to draw.
+    expect(streamStatusText(input, 11)).toBe("");
+  });
+
   test("flush strip continues as rule so the gauge meets the right frame", () => {
     const facts = { cwd: "/tmp/viboard", contextPercent: 42, contextTokens: 84_000, contextWindow: 200_000 };
     const gauge = (width: number): string =>
       inlineContextText({ facts, settings: DEFAULT_STATUS_SETTINGS, form: false, theme, style }, width);
-    const rate = "─┤ 1.0 tok/s ├─";
+    const rate = "─┤ 1.0 t/s ├─";
     for (const width of [85, 120]) {
       for (const body of [gauge(width - 1), `${rate}${gauge(width - 1 - visibleWidth(rate))}`]) {
         const line = statusStripLine(body, width, style, "─", true);

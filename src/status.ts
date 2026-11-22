@@ -398,8 +398,35 @@ function renderSegments(
   return parts.join(statusSeparator(input.settings, input.theme, input.style));
 }
 
-export function streamStatusText(input: StatusTextInput): string {
-  return renderSegments([...STREAM_BASE, ...input.settings.stream], input, input.settings.contextLine);
+/** A model name shorter than this is dropped rather than squeezed when the rate needs the room. */
+const MODEL_MIN_CELLS = 12;
+
+/**
+ * Stream strip text. With a `room` budget (the rate segment takes the rest), the preset's extras
+ * go first, then the form marker, then the model is truncated or dropped; the rate always wins.
+ */
+export function streamStatusText(input: StatusTextInput, room?: number): string {
+  const contextLine = input.settings.contextLine;
+  if (room === undefined) {
+    return renderSegments([...STREAM_BASE, ...input.settings.stream], input, contextLine);
+  }
+  const sep = statusSeparator(input.settings, input.theme, input.style);
+  const join = (parts: readonly (string | undefined)[]): string =>
+    parts.filter((text): text is string => text !== undefined && text !== "").join(sep);
+  const fits = (text: string): boolean => visibleWidth(text) <= room;
+  let form = segment("form", input, contextLine);
+  let model = segment("model", input, contextLine);
+  const extras = input.settings.stream
+    .map(id => segment(id, input, contextLine))
+    .filter((text): text is string => text !== undefined && text !== "");
+  while (extras.length > 0 && !fits(join([form, model, ...extras]))) extras.pop();
+  if (!fits(join([form, model, ...extras]))) form = undefined;
+  if (!fits(join([form, model, ...extras]))) {
+    const withoutModel = join([form, ...extras]);
+    const modelRoom = room - visibleWidth(withoutModel) - (withoutModel === "" ? 0 : visibleWidth(sep));
+    model = model !== undefined && modelRoom >= MODEL_MIN_CELLS ? truncateToWidth(model, modelRoom, Ellipsis.Omit) : undefined;
+  }
+  return join([form, model, ...extras]);
 }
 
 /** Prefix cells for the host-style gauge; the old reading used the same footprint and text keeps the rest. */
@@ -625,15 +652,32 @@ export function statusSessionNameText(input: StatusTextInput): string | undefine
   return segment("session_name", input, "embedded");
 }
 
+/** Cells a strip body gets beside an optional right-aligned segment. */
+export function stripBodyRoom(width: number, right = "", flush = false): number {
+  const safeWidth = Math.max(0, Math.floor(width));
+  if (right === "") return flush ? Math.max(0, safeWidth - 1) : Math.max(0, safeWidth - 3);
+  const lead = flush ? 0 : 2;
+  return Math.max(0, safeWidth - lead - visibleWidth(right) - 1);
+}
+
 export function statusStripLine(
   text: string,
   width: number,
   style: StyleFn,
   horizontal: string,
   flush = false,
+  right = "",
 ): string {
   const safeWidth = Math.max(0, Math.floor(width));
   if (safeWidth < 4) return truncateToWidth(horizontal.repeat(safeWidth), safeWidth);
+  if (right !== "") {
+    // The right segment ends flush at the last cell; one rule cell always sits before it.
+    const lead = flush ? 0 : 2;
+    const body = truncateToWidth(text, stripBodyRoom(safeWidth, right, flush), Ellipsis.Omit);
+    const fill = Math.max(0, safeWidth - lead - visibleWidth(right) - visibleWidth(body));
+    const prefix = flush ? "" : style("borderMuted", `${horizontal} `);
+    return `${prefix}${body}${style("borderMuted", horizontal.repeat(fill))}${right}`;
+  }
   if (flush) {
     // The Input strip starts on its gauge cell, flush against the frame edge.
     const body = truncateToWidth(text, Math.max(0, safeWidth - 1), Ellipsis.Omit);
