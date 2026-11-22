@@ -267,6 +267,7 @@ interface FakeCtxOptions {
   artifactsDir?: string;
   roles?: ResolvedRoleModel[];
   agents?: string[];
+  awaitJudge?: (ctx: ExtensionContext, prose: string) => Promise<number | undefined>;
   ircSession?: (id: string) => IrcSession | null;
   boardDeps?: (deps: BoardViewDeps) => void;
   applyRole?: (role: string) => boolean | Promise<boolean>;
@@ -476,6 +477,7 @@ function setup(options: FakeCtxOptions = {}) {
     activity: options.activity,
     roles: async () => options.roles,
     agents: async () => options.agents ?? [],
+    awaitJudge: options.awaitJudge,
     ircSession: options.ircSession,
     boardDeps: options.boardDeps,
     applyRole: async (_ctx, role) => {
@@ -2325,6 +2327,106 @@ describe("ask nudge", () => {
     expect(await prompt(pi, fake.ctx)).toEqual({
       systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE],
     });
+  });
+});
+
+describe("judge gate", () => {
+  const USAGE = { input: 10, output: 20, cacheWrite: 0, cacheRead: 0, cost: { total: 0 }, reasoningTokens: 0 };
+  const textPart = (text: string) => ({ type: "text", text });
+  const noNote = { systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] };
+  const withNote = { systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBOARD_AWAIT_NOTE] };
+
+  async function drain(): Promise<void> {
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+  }
+
+  async function turn(pi: FakePi, fake: FakeCtx, prose: string): Promise<void> {
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart(prose)], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await drain();
+  }
+
+  function deferred<T>() {
+    return Promise.withResolvers<T>();
+  }
+
+  const prompt = (pi: FakePi, ctx: ExtensionContext, systemPrompt: string[] = []) =>
+    pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt }, ctx);
+
+  test("a score at the threshold fires the note on a turn that did not ask", async () => {
+    const gate = deferred<number | undefined>();
+    const { pi, fake } = setup({ awaitJudge: async () => gate.promise });
+    await turn(pi, fake, "Fixed the parser.");
+    gate.resolve(70);
+    await drain();
+    expect(await prompt(pi, fake.ctx)).toEqual(withNote);
+  });
+
+  test("a score below the threshold stays quiet on a turn that asked", async () => {
+    const gate = deferred<number | undefined>();
+    const { pi, fake } = setup({ awaitJudge: async () => gate.promise });
+    await turn(pi, fake, "Should I take option A?");
+    gate.resolve(69);
+    await drain();
+    expect(await prompt(pi, fake.ctx)).toEqual(noNote);
+  });
+
+  test("no judge role falls back to the heuristic", async () => {
+    const seen: string[] = [];
+    const { pi, fake } = setup({
+      awaitJudge: async (_ctx, prose) => {
+        seen.push(prose);
+        return undefined;
+      },
+    });
+    await turn(pi, fake, "Should I take option A?");
+    await drain();
+    expect(await prompt(pi, fake.ctx)).toEqual(withNote);
+    expect(seen).toEqual(["Should I take option A?"]);
+  });
+
+  test("a judge failure falls back to the heuristic and warns once per streak", async () => {
+    const { pi, fake } = setup({
+      awaitJudge: async () => {
+        throw new Error("judge down");
+      },
+    });
+    await turn(pi, fake, "Should I take option A?");
+    expect(await prompt(pi, fake.ctx)).toEqual(withNote);
+    expect(pi.logger.warn.filter(line => line.includes("could not score"))).toHaveLength(1);
+    await turn(pi, fake, "Should I take option B?");
+    expect(await prompt(pi, fake.ctx)).toEqual(withNote);
+    expect(pi.logger.warn.filter(line => line.includes("could not score"))).toHaveLength(1);
+  });
+
+  test("awaitNudge false never calls the judge", async () => {
+    let calls = 0;
+    const { pi, fake } = setup({
+      settings: async () => ({ awaitNudge: false }),
+      awaitJudge: async () => {
+        calls += 1;
+        return 100;
+      },
+    });
+    await turn(pi, fake, "Should I take option A?");
+    await drain();
+    expect(calls).toBe(0);
+    expect(await prompt(pi, fake.ctx)).toEqual(noNote);
+  });
+
+  test("a score that lands after the next prompt cannot fire", async () => {
+    const gate = deferred<number | undefined>();
+    const { pi, fake } = setup({ awaitJudge: async () => gate.promise });
+    await turn(pi, fake, "Fixed the parser.");
+    // The operator's reply becomes the next prompt before the judge answers: the heuristic decides.
+    expect(await prompt(pi, fake.ctx)).toEqual(noNote);
+    gate.resolve(100);
+    await drain();
+    expect(await prompt(pi, fake.ctx)).toEqual(noNote);
   });
 });
 

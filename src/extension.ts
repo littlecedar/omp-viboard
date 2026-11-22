@@ -16,7 +16,7 @@ import { readPlanFile } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { invalidate, readFile } from "@oh-my-pi/pi-coding-agent/capability/fs";
 import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import { applyPlanRole, readAgentNames, readPlanRoles } from "./host";
+import { applyPlanRole, askAwaitJudge, readAgentNames, readPlanRoles } from "./host";
 import {
   PLAN_PROMPT_MARKER,
   formatDecisionReply,
@@ -448,6 +448,8 @@ export interface ViboardExtensionOptions {
   roles?: (ctx: ExtensionContext) => Promise<ResolvedRoleModel[] | undefined>;
   applyRole?: (ctx: ExtensionContext, role: string) => Promise<boolean>;
   agents?: (ctx: ExtensionContext) => Promise<string[]>;
+  /** JUDGE-role hunger vote for a turn's prose; default resolves the judge role. */
+  awaitJudge?: (ctx: ExtensionContext, prose: string) => Promise<number | undefined>;
   /** Live subagent session for an IRC thread; default resolves the registry handle. */
   ircSession?: (id: string) => IrcSession | null;
   /** Observes the dependency object handed to the board view (a test seam, like `settings`). */
@@ -489,8 +491,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   /** A plan decision's own one-shot reminder; decisions are choices, so the reply ack never fires. */
   let pendingPlanAck: string | undefined;
   /** The last main turn's ending prose and whether it touched the board; consumed at the next prompt. */
-  let endedTurn: { prose: string; usedBoard: boolean } | undefined;
+  let endedTurn: { prose: string; usedBoard: boolean; score?: number } | undefined;
   let turnUsedBoard = false;
+  /** One warn per judge failure streak; reset by the next call that resolves. */
+  let judgeFailureLogged = false;
   // The agents option seam stays (a future host may expose `task` again); no prompt names them.
   let planAgents: string[] = [];
   let lastVibe: boolean | undefined;
@@ -518,6 +522,25 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     } catch (error) {
       pi.logger.warn(`ViBoard: could not read plugin settings: ${messageOf(error)}`);
       return DEFAULT_KNOBS;
+    }
+  };
+  const awaitJudgeFor = options.awaitJudge ?? askAwaitJudge;
+  /**
+   * Fire-and-forget hunger vote for the turn that just ended; a judge failure falls back to the
+   * heuristic with one warn per streak, and a late answer is dropped with its turn.
+   */
+  const scoreAwait = async (ctx: ExtensionContext, turn: { prose: string; score?: number }): Promise<void> => {
+    try {
+      const { awaitNudge } = await knobsFor(ctx);
+      if (!awaitNudge) return;
+      const score = await awaitJudgeFor(ctx, turn.prose);
+      judgeFailureLogged = false;
+      if (endedTurn === turn) turn.score = score;
+    } catch (error) {
+      if (!judgeFailureLogged) {
+        judgeFailureLogged = true;
+        pi.logger.warn(`ViBoard: could not score the turn's await: ${messageOf(error)}`);
+      }
     }
   };
   const composerFor = async (ctx: ExtensionContext): Promise<ComposerSettings> => {
@@ -2336,10 +2359,12 @@ Worker spend lands on the card named by the brief's first words: start every bri
     turnOutputTokens = undefined;
     mirrorTurnProse(ctx, turnStart, prose);
     // The next prompt may remind a turn that asked in prose without touching the board.
-    endedTurn =
-      main && vibeActive(ctx) && prose.length > 0
-        ? { prose: prose.at(-1)!, usedBoard: turnUsedBoard }
-        : undefined;
+    if (main && vibeActive(ctx) && prose.length > 0) {
+      const turn = (endedTurn = { prose: prose.at(-1)!, usedBoard: turnUsedBoard });
+      void scoreAwait(ctx, turn);
+    } else {
+      endedTurn = undefined;
+    }
     turnUsedBoard = false;
     void renameWhenDue(ctx, meaningful);
     bump();
@@ -2433,7 +2458,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
       knobs.awaitNudge &&
       turn !== undefined &&
       !turn.usedBoard &&
-      awaitingInput(turn.prose) &&
+      (turn.score !== undefined ? turn.score >= knobs.awaitJudgeThreshold : awaitingInput(turn.prose)) &&
       !event.systemPrompt.some(block => block.includes(VIBOARD_AWAIT_NOTE_MARKER))
     ) {
       additions.push(VIBOARD_AWAIT_NOTE);

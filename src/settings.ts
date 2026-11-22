@@ -32,6 +32,8 @@ export interface ViboardKnobs extends PaneLayout {
   mouse: boolean;
   /** One-shot reminder when the last turn asked the operator in prose without a board call. */
   awaitNudge: boolean;
+  /** JUDGE-role hunger score (0-100) at or above which the await note fires. */
+  awaitJudgeThreshold: number;
 }
 
 export const DEFAULT_KNOBS: ViboardKnobs = {
@@ -48,6 +50,7 @@ export const DEFAULT_KNOBS: ViboardKnobs = {
   threadSort: "created",
   mouse: true,
   awaitNudge: true,
+  awaitJudgeThreshold: 70,
 };
 
 /** Raw merged plugin settings (global + project overrides). */
@@ -110,5 +113,8 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   knobs.leftColumnPercent = percent(raw.leftColumnPercent, DEFAULT_PANE_LAYOUT.leftColumnPercent);
   knobs.threadsPercent = percent(raw.threadsPercent, DEFAULT_PANE_LAYOUT.threadsPercent);
   knobs.conversationPercent = percent(raw.conversationPercent, DEFAULT_PANE_LAYOUT.conversationPercent);
+  const threshold = numeric(raw.awaitJudgeThreshold);
+  knobs.awaitJudgeThreshold =
+    threshold === undefined ? DEFAULT_KNOBS.awaitJudgeThreshold : Math.max(0, Math.min(100, Math.floor(threshold)));
   return knobs;
 }

@@ -35,6 +35,7 @@ import {
   formatWidgetLines,
   formHtml,
   hasForm,
+  hungerScore,
   isPlanDecision,
   lastAuthor,
   lastMessage,
@@ -1002,6 +1003,19 @@ describe("await heuristics", () => {
       ],
     });
     expect(awaitsOperator(waiting)).toBe(true);
+  });
+
+  test("hungerScore maps a level index to 0..100 and reads junk as 0", () => {
+    expect(hungerScore(0, 4)).toBe(0);
+    expect(hungerScore(1, 4)).toBe(33);
+    expect(hungerScore(2, 4)).toBe(67);
+    expect(hungerScore(3, 4)).toBe(100);
+    expect(hungerScore(-2, 4)).toBe(0);
+    expect(hungerScore(9, 4)).toBe(100);
+    for (const junk of ["2", null, undefined, Number.NaN, Number.POSITIVE_INFINITY, {}]) {
+      expect(hungerScore(junk, 4)).toBe(0);
+    }
+    expect(hungerScore(1, 1)).toBe(0);
   });
 
   test("awaitsOperator agrees with threadStatus's waiting-for-you word", () => {

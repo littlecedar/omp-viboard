@@ -92,7 +92,7 @@ Typing a letter while the Threads pane has focus moves straight into Input. Repl
 
 ## Settings
 
-All fifteen knobs live in `/settings` → Plugins → omp-viboard, or from the shell with `omp plugin config set omp-viboard <knob> <value>` (read one back with `… get`).
+All sixteen knobs live in `/settings` → Plugins → omp-viboard, or from the shell with `omp plugin config set omp-viboard <knob> <value>` (read one back with `… get`).
 
 | Knob | Default | Meaning |
 | --- | --- | --- |
@@ -107,12 +107,15 @@ All fifteen knobs live in `/settings` → Plugins → omp-viboard, or from the s
 | `successiveReplyDeadlineMode` | `turn` | Same choice for later reminders |
 | `mouse` | on | Wheel and click in the board; off keeps the terminal's own text selection |
 | `awaitNudge` | on | One reminder on the next turn when the agent asked you in prose without a board call |
+| `awaitJudgeThreshold` | 70 | With a `judge` role, the 0–100 hunger score at or above which that reminder fires |
 | `leftColumnPercent` | 40 | Starting width of the left column (20–80) |
 | `threadsPercent` | 70 | Starting share of the left column taken by Threads (20–80) |
 | `conversationPercent` | 70 | Starting share of the right column taken by Conversation (20–80) |
 | `threadSort` | `created` | `created` runs each kind group oldest first; `activity` puts the busiest on top |
 
 Drag any internal divider to resize for the session; grab the `┼` in the middle to move both splits together. The percentages set the starting layout on the next open. Most other settings also apply on the next board open — the prompt and await nudges, rename, mirror and deadline knobs apply from the next turn.
+
+**Await nudge.** When a turn ends by asking you something in prose and makes no `viboard` call, the next turn's prompt tells it to ask in the thread that owns the question. Without a `judge` model role, a phrase heuristic decides: the last non-empty prose line ending in `?` or an ask phrase. With a `judge` role configured, that model scores how much the turn stops and waits (0–100) and the note fires at `awaitJudgeThreshold`; the four hunger levels score 0/33/67/100, so 70 admits only a turn that stopped to wait. A judge failure or timeout falls back to the heuristic, and `awaitNudge: false` turns the whole thing off.
 
 **Session renaming.** Once `sessionRenameSeconds` has passed, the next turn that produced output asks the session's own model for a short title and renames the session, so the status line and resume picker follow the actual work. This overwrites any name, including one you set with `/rename`. Set the knob to `0` to stop it — but a session already named by ViBoard stays named until you start a new one (`/new`, or a fresh `omp`), because the host will not take an `auto` title back.
 

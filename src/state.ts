@@ -564,6 +564,12 @@ export function awaitsOperator(thread: Thread): boolean {
   return lastReplyMessage(thread).author === "director";
 }
 
+/** A judge's 0..(levels-1) level index as a 0..100 score; anything unusable reads as 0. */
+export function hungerScore(score: unknown, levels: number): number {
+  if (typeof score !== "number" || !Number.isFinite(score) || levels < 2) return 0;
+  return Math.round(Math.max(0, Math.min(1, score / (levels - 1))) * 100);
+}
+
 /** Human-facing speaker label, used by tool text and the conversation pane. */
 export function authorLabel(author: Author): "Director" | "Operator" {
   return author === "director" ? "Director" : "Operator";

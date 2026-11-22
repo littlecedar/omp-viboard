@@ -1,6 +1,6 @@
 {
   "name": "omp-viboard",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Threaded, non-blocking question board with HTML forms for omp vibe mode",
   "private": true,
   "type": "module",
@@ -107,6 +107,14 @@
         "type": "boolean",
         "default": true,
         "description": "Await nudge — when a turn ends by asking the operator something in prose without a viboard call, the next turn's prompt says to ask in the thread that owns it."
+      },
+      "awaitJudgeThreshold": {
+        "type": "number",
+        "default": 70,
+        "min": 0,
+        "max": 100,
+        "step": 1,
+        "description": "Await judge threshold — with a JUDGE role configured, the 0-100 hunger score at or above which the await nudge fires (70 admits only a turn that stopped to wait)."
       },
       "leftColumnPercent": {
         "type": "number",

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readAgentNames, readPlanRoles } from "../src/host";
+import { judgeConfigured, readAgentNames, readPlanRoles } from "../src/host";
 
 async function tempDir(): Promise<string> {
   return mkdtemp(join(tmpdir(), "viboard-host-"));
@@ -40,5 +40,12 @@ describe("agent roster", () => {
 describe("role cycle", () => {
   test("returns undefined without a live session for the agent id", async () => {
     expect(await readPlanRoles(process.cwd(), "no-such-agent")).toBeUndefined();
+  });
+});
+
+describe("judge role", () => {
+  test("judgeConfigured reads only the explicit role", () => {
+    expect(judgeConfigured({ getModelRole: () => undefined })).toBe(false);
+    expect(judgeConfigured({ getModelRole: role => (role === "judge" ? "@tiny" : undefined) })).toBe(true);
   });
 });

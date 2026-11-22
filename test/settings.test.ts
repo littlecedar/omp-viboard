@@ -38,6 +38,7 @@ describe("settings", () => {
     expect(defaults.successiveReplyDeadlineMode).toBe(DEFAULT_KNOBS.successiveReplyDeadlineMode);
     expect(defaults.mouse).toBe(DEFAULT_KNOBS.mouse);
     expect(defaults.awaitNudge).toBe(DEFAULT_KNOBS.awaitNudge);
+    expect(defaults.awaitJudgeThreshold).toBe(DEFAULT_KNOBS.awaitJudgeThreshold);
     expect(defaults.leftColumnPercent).toBe(DEFAULT_KNOBS.leftColumnPercent);
     expect(defaults.threadsPercent).toBe(DEFAULT_KNOBS.threadsPercent);
     expect(defaults.conversationPercent).toBe(DEFAULT_KNOBS.conversationPercent);
@@ -127,7 +128,7 @@ describe("settings", () => {
 test("the manifest no longer exposes single-deadline key", () => {
     expect(manifest.omp.settings.responseDeadlineMinutes).toBeUndefined();
     expect(manifest.omp.settings.successiveReplyDeadlineMinutes).toBeUndefined();
-    expect(Object.keys(manifest.omp.settings)).toHaveLength(15);
+    expect(Object.keys(manifest.omp.settings)).toHaveLength(16);
   });
 
   test("initialReplyDeadlineSeconds floors, accepts numeric strings, and clamps", () => {
@@ -216,6 +217,17 @@ test("the manifest no longer exposes single-deadline key", () => {
     expect(readKnobs({ awaitNudge: "true" }).awaitNudge).toBe(true);
     expect(readKnobs({ awaitNudge: 0 }).awaitNudge).toBe(true);
     expect(readKnobs({ awaitNudge: "no" }).awaitNudge).toBe(true);
+  });
+
+  test("awaitJudgeThreshold floors, accepts numeric strings, and clamps to 0-100", () => {
+    expect(readKnobs({ awaitJudgeThreshold: 70 }).awaitJudgeThreshold).toBe(70);
+    expect(readKnobs({ awaitJudgeThreshold: "85" }).awaitJudgeThreshold).toBe(85);
+    expect(readKnobs({ awaitJudgeThreshold: 70.9 }).awaitJudgeThreshold).toBe(70);
+    expect(readKnobs({ awaitJudgeThreshold: -5 }).awaitJudgeThreshold).toBe(0);
+    expect(readKnobs({ awaitJudgeThreshold: 999 }).awaitJudgeThreshold).toBe(100);
+    for (const junk of [Number.NaN, "abc", null, undefined, true, {}]) {
+      expect(readKnobs({ awaitJudgeThreshold: junk }).awaitJudgeThreshold).toBe(70);
+    }
   });
 
   test("unknown keys are ignored", () => {
