@@ -156,6 +156,7 @@ const FRAME_COLORS: Record<string, number> = {
   dim: 244,
   warning: 202,
   success: 42,
+  error: 196,
   statusLineModel: 111,
   customMessageLabel: 45,
   text: 250,
@@ -1403,11 +1404,11 @@ describe("board view", () => {
 
   test("ctrl-f with no active forms shows a notice", () => {
     const board = createBoard();
-    open(board, "One", "plain", 10);
-    const h = harness({ board, initialFocus: "threads" });
+    const t1 = open(board, "One", "plain", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "threads" });
     h.view.render(120);
     h.view.handleInput("\x06");
-    expect(h.view.render(120).join("\n")).toContain("no active form in the open threads");
+    expect(rightText(h.view.render(120))).toContain("no active form in the open threads");
   });
 
   test("ctrl-n opens the in-board title prompt over the stream pane", () => {
@@ -1835,7 +1836,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(leftText(live)).toContain("Working…");
     // The host shimmer paints the row from its palette tiers; the muted fallback emits none.
     expect(live.some(line => plain(line).includes("Working…") && line.includes("\x1b[38;5;"))).toBe(true);
-    // The bottom border owns no activity line: notice, `sending…`, else an unbroken rule run.
+    // The bottom border owns no messages: the live marker alone, else an unbroken rule run.
     const bottom = plain(live.at(-1)!);
     expect(bottom).not.toContain("Working…");
     expect(bottom.startsWith("╰──")).toBe(true);
@@ -2766,17 +2767,10 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     for (const line of inner(wideRate())) expect(visibleWidth(line)).toBe(85);
   });
 
-  test("a notice or pending send shows alone, with no rate after it", async () => {
+  test("the live send marker shows alone, with no rate after it", async () => {
     const board = createBoard();
     const id = open(board, "One", "first", 10);
     const streams = () => ({ blocks: [], active: true, updatedAt: 1, rate: 9.9 });
-    const h = harness({ board, initialThreadId: id, initialFocus: "threads", stream: streams });
-    h.view.render(120);
-    h.view.handleInput("\x13");
-    const notice = plain(h.view.render(120).at(-1)!);
-    expect(notice).toContain("ViBoard: thread order: activity");
-    expect(notice).not.toContain("tok/s");
-
     const { promise: pending, resolve: finish } = Promise.withResolvers<{ ok: true } | { ok: false; error: string }>();
     const sending = harness({
       board,
@@ -3276,10 +3270,126 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     finish({ ok: false, error: "viboard: could not deliver the reply (boom); text kept." });
     await pending;
     await Promise.resolve();
-    const lines = h.view.render(120).join("\n");
-    expect(lines).toContain("boom");
-    expect(lines).toContain("hi");
+    const lines = h.view.render(120);
+    expect(rightText(lines)).toContain("boom");
+    expect(rightText(lines)).toContain("hi");
     expect(h.saved).toContainEqual([id, "hi"]);
+  });
+
+  test("a failed send draws an error notice row in the conversation at every width", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const { promise: pending, resolve: finish } = Promise.withResolvers<{ ok: false; error: string }>();
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      theme: frameTheme,
+      sendReply: () => pending,
+    });
+    h.view.render(120);
+    h.view.handleInput("hi");
+    h.view.handleInput("\r");
+    finish({ ok: false, error: "ViBoard: could not deliver the reply (boom); text kept." });
+    await pending;
+    await Promise.resolve();
+    for (const width of [85, 120, 160]) {
+      const lines = h.view.render(width);
+      const row = lines.find(line => plain(line).includes("ViBoard: could not deliver"))!;
+      expect(row).toBeDefined();
+      expect(visibleWidth(row)).toBe(width);
+      expect(sgrAt(row, plain(row).indexOf("ViBoard"))).toBe(`\x1b[38;5;${FRAME_COLORS.error}m`);
+      const bottom = plain(lines.at(-1)!);
+      expect(bottom).not.toContain("ViBoard");
+      expect(bottom).toContain("esc exit");
+    }
+  });
+
+  test("a long error notice truncates with an ellipsis inside the pane", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const { promise: pending, resolve: finish } = Promise.withResolvers<{ ok: false; error: string }>();
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      theme: frameTheme,
+      sendReply: () => pending,
+    });
+    h.view.render(120);
+    h.view.handleInput("hi");
+    h.view.handleInput("\r");
+    finish({ ok: false, error: `ViBoard: ${"x".repeat(190)}end.` });
+    await pending;
+    await Promise.resolve();
+    const lines = h.view.render(120);
+    const row = lines.find(line => plain(line).includes("ⓘ ViBoard: xxx"))!;
+    expect(row).toBeDefined();
+    expect(plain(row)).toContain("…");
+    expect(plain(row)).not.toContain("end.");
+    expect(visibleWidth(row)).toBe(120);
+    expect(sgrAt(row, plain(row).indexOf("ViBoard"))).toBe(`\x1b[38;5;${FRAME_COLORS.error}m`);
+  });
+
+  test("a notice belongs to its thread and a switch clears it", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    open(board, "Two", "second", 20);
+    const { promise: pending, resolve: finish } = Promise.withResolvers<{ ok: false; error: string }>();
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", sendReply: () => pending });
+    h.view.render(120);
+    h.view.handleInput("hi");
+    h.view.handleInput("\r");
+    finish({ ok: false, error: "ViBoard: could not deliver the reply (boom); text kept." });
+    await pending;
+    await Promise.resolve();
+    const lines = h.view.render(120);
+    expect(rightText(lines)).toContain("could not deliver");
+    // A thread switch clears it; the other thread never showed it.
+    const title = lines.findIndex(line => plain(line).includes("[t2] TOPIC Two"));
+    h.view.handleInput(`\x1b[<0;4;${title + 1}M`);
+    expect(h.view.selectedThreadId).toBe("t2");
+    expect(rightText(h.view.render(120))).not.toContain("could not deliver");
+    // Back on t1 it stays cleared.
+    h.view.handleInput(`\x1b[<0;4;${title - 3}M`);
+    expect(h.view.selectedThreadId).toBe(t1);
+    expect(rightText(h.view.render(120))).not.toContain("could not deliver");
+  });
+
+  test("a successful send clears the previous notice", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    let fail = true;
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      sendReply: async () =>
+        fail ? { ok: false, error: "ViBoard: could not deliver the reply (boom); text kept." } : { ok: true },
+    });
+    h.view.render(120);
+    h.view.handleInput("hi");
+    h.view.handleInput("\r");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rightText(h.view.render(120))).toContain("could not deliver");
+    fail = false;
+    h.view.handleInput("\r");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rightText(h.view.render(120))).not.toContain("could not deliver");
+  });
+
+  test("a board notice with no thread sits under the empty conversation line", () => {
+    const board = createBoard();
+    const h = harness({ board });
+    h.view.render(120);
+    h.view.handleInput("\x06");
+    const rows = rightText(h.view.render(120)).split("\n");
+    const empty = rows.findIndex(row => row.includes("no open threads"));
+    expect(empty).toBeGreaterThanOrEqual(0);
+    expect(rows[empty + 1]!.replace("█", "").trim()).toBe("");
+    expect(rows[empty + 2]).toContain("no active form in the open threads");
   });
 
   test("card index maps viewport rows through the scroll offset at the five-row stride", () => {
@@ -4062,7 +4172,9 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     await Promise.resolve();
     const restored = h.view.render(120);
     expect(rightText(restored)).toContain("Compact context, then execute");
-    expect(plain(restored.at(-1)!)).toContain("compaction exploded");
+    // The failure is a notice row in the thread's conversation, not the bottom border.
+    expect(rightText(restored)).toContain("compaction exploded");
+    expect(plain(restored.at(-1)!)).not.toContain("compaction exploded");
   });
 
   test("ctrl-s flips the thread order and the frame tracks it", () => {
@@ -4073,13 +4185,14 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     const initial = h.view.render(200);
     expect(plain(initial[0]!)).toContain("sort created");
     expect(leftText(initial).indexOf("Old")).toBeLessThan(leftText(initial).indexOf("New"));
-    // Wide footer carries the sort toggle until the notice takes the left segment.
+    // Wide footer carries the sort toggle; the notice never takes it over.
     expect(plain(initial.at(-1)!)).toContain("ctrl-s sort");
     h.view.handleInput("\x13");
     const toggled = h.view.render(200);
-    // The notice owns the bottom-left segment and the hints hide behind it.
-    expect(plain(toggled.at(-1)!)).toContain("ViBoard: thread order: activity");
-    expect(plain(toggled.at(-1)!)).not.toContain("ctrl-s sort");
+    // The notice lands at the conversation tail and the hints stay on the border.
+    expect(rightText(toggled)).toContain("ViBoard: thread order: activity");
+    expect(plain(toggled.at(-1)!)).toContain("ctrl-s sort");
+    expect(plain(toggled.at(-1)!)).not.toContain("ViBoard: thread order");
     expect(plain(toggled[0]!)).toContain("sort activity");
     expect(leftText(toggled).indexOf("New")).toBeLessThan(leftText(toggled).indexOf("Old"));
   });
@@ -5174,10 +5287,11 @@ describe("irc threads", () => {
     h.view.render(120);
     for (const char of "steer this") h.view.handleInput(char);
     h.view.handleInput("\r");
-    const lines = h.view.render(120).join("\n");
-    expect(lines).toContain("steer this");
-    // The footer clips the notice to the pane width.
-    expect(lines).toContain("ViBoard: IRC thread 0-Explore is gone");
+    const lines = h.view.render(120);
+    expect(rightText(lines)).toContain("steer this");
+    // The error is a notice row in the IRC thread's conversation, clipped to the pane.
+    expect(rightText(lines)).toContain("ViBoard: IRC thread 0-Explore is gone");
+    expect(plain(lines.at(-1)!)).not.toContain("ViBoard");
   });
 
   test("enter and tab reach the steering input on an IRC thread", () => {

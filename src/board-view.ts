@@ -219,14 +219,21 @@ function isNotice(message: Message): boolean {
 }
 
 /** `───── ⓘ text ─────`, or the bare truncated label when the pane is too narrow to frame it. */
-function noticeRow(text: string, width: number, style: StyleFn, glyph: string, rule: string): string {
+function noticeRow(
+  text: string,
+  width: number,
+  style: StyleFn,
+  glyph: string,
+  rule: string,
+  tone: ThemeColor = "muted",
+): string {
   const inner = Math.max(1, width - 2);
   const cell = visibleWidth(rule) === 1 ? rule : "-";
   const label = ` ${glyph} ${text} `;
   const remaining = inner - visibleWidth(label);
-  if (remaining < 4) return `  ${style("muted", truncateToWidth(`${glyph} ${text}`, inner, Ellipsis.Omit))}`;
+  if (remaining < 4) return `  ${style(tone, truncateToWidth(`${glyph} ${text}`, inner, Ellipsis.Unicode))}`;
   const left = Math.floor(remaining / 2);
-  return `  ${style("dim", cell.repeat(left))}${style("muted", label)}${style("dim", cell.repeat(remaining - left))}`;
+  return `  ${style("dim", cell.repeat(left))}${style(tone, label)}${style("dim", cell.repeat(remaining - left))}`;
 }
 
 export function summaryText(thread: Thread): string {
@@ -956,8 +963,11 @@ export class BoardView implements Component {
   #selected: string | undefined;
   #sort: ThreadSort;
   #focus: PaneFocus;
-  #notice: string | undefined;
-  #sending = false;
+  #notice: { text: string; threadId: string | undefined } | undefined;
+  #progress: string | undefined;
+  get #busy(): boolean {
+    return this.#progress !== undefined;
+  }
   #titlePrompt: "topic" | "plan" | false = false;
   #titleError: string | undefined;
   #titleFocus: PaneFocus | undefined;
@@ -1684,10 +1694,10 @@ export class BoardView implements Component {
 
   async #send(text: string): Promise<void> {
     const threadId = this.#selected;
-    if (threadId === undefined || this.#sending) return;
+    if (threadId === undefined || this.#busy) return;
     const normalized = normalizeMessage(text);
     if (!normalized.ok) {
-      this.#notice = normalized.error;
+      this.#showNotice(normalized.error, threadId);
       this.#deps.host.requestRender();
       return;
     }
@@ -1701,15 +1711,15 @@ export class BoardView implements Component {
     if (!appended.ok) {
       this.#loadText(normalized.text);
       this.#deps.saveDraft(threadId, normalized.text);
-      this.#notice = appended.error;
+      this.#showNotice(appended.error, threadId);
       this.#deps.host.requestRender();
       return;
     }
-    this.#sending = true;
+    this.#progress = "sending…";
     this.#notice = undefined;
     this.#deps.host.requestRender();
     const result = await this.#deps.sendReply(threadId, appended.text);
-    this.#sending = false;
+    this.#progress = undefined;
     if (result.ok) {
       this.#dirtyText = undefined;
       this.#cancelSave();
@@ -1718,7 +1728,7 @@ export class BoardView implements Component {
     } else {
       this.#loadText(normalized.text);
       this.#deps.saveDraft(threadId, normalized.text);
-      this.#notice = result.error;
+      this.#showNotice(result.error, threadId);
     }
     this.#deps.host.requestRender();
   }
@@ -1727,18 +1737,18 @@ export class BoardView implements Component {
   #steer(threadId: string, text: string): void {
     const steer = this.#deps.sendIrcSteer;
     if (!steer) return;
-    this.#sending = true;
+    this.#progress = "sending…";
     this.#notice = undefined;
     this.#deps.host.requestRender();
     const result = steer(threadId, text);
-    this.#sending = false;
+    this.#progress = undefined;
     if (result.ok) {
       this.#dirtyText = undefined;
       this.#cancelSave();
       this.#notice = undefined;
     } else {
       this.#loadText(text);
-      this.#notice = result.error;
+      this.#showNotice(result.error, threadId);
     }
     this.#deps.host.requestRender();
   }
@@ -1890,7 +1900,10 @@ export class BoardView implements Component {
       });
     } catch {
       this.#dropForm();
-      this.#notice = "ViBoard: the agent sent a form that could not be read; ask it to resend the form.";
+      this.#notice = {
+        text: "ViBoard: the agent sent a form that could not be read; ask it to resend the form.",
+        threadId: thread.id,
+      };
       return;
     }
     this.#form = dialog;
@@ -1909,17 +1922,16 @@ export class BoardView implements Component {
 
   async #submitForm(data: Record<string, unknown>): Promise<void> {
     const threadId = this.#formThreadId;
-    if (threadId === undefined || this.#sending) return;
+    if (threadId === undefined || this.#busy) return;
     const refocusForm = this.#focus === "form";
-    this.#sending = true;
+    this.#progress = data.decision === "compact" ? COMPACTING_NOTICE : "sending…";
     // The decision is submitted: take the form off screen now, not after the host's compaction delay.
     this.#formVisible = false;
     this.#formLines = [];
     if (refocusForm) this.#focus = "input";
-    this.#notice = data.decision === "compact" ? COMPACTING_NOTICE : undefined;
     this.#deps.host.requestRender();
     const result = await this.#deps.sendForm(threadId, data);
-    this.#sending = false;
+    this.#progress = undefined;
     if (result.ok) {
       this.#leaveForm();
       // This thread's next form is this turn's answer; focus it when it lands.
@@ -1929,7 +1941,7 @@ export class BoardView implements Component {
       // Keep the dialog usable: the same form comes back with the operator's answers and the error.
       this.#formVisible = this.#form !== undefined;
       if (refocusForm && this.#form !== undefined) this.#focus = "form";
-      this.#notice = result.error;
+      this.#showNotice(result.error, threadId);
     }
     this.#deps.host.requestRender();
   }
@@ -2066,6 +2078,22 @@ export class BoardView implements Component {
     return lines;
   }
 
+  /** Show a runtime notice at its thread's conversation tail; it is never persisted. */
+  #showNotice(text: string, threadId: string | undefined): void {
+    this.#notice = { text, threadId };
+    this.#pendingScroll = "bottom";
+  }
+
+  /** The selected thread's runtime notice row, drawn after the cached body so the cache stays pure. */
+  #noticeLines(width: number): string[] {
+    const notice = this.#notice;
+    if (!notice || notice.threadId !== this.#selected) return [];
+    const theme = this.#deps.theme;
+    const glyph = theme.symbol("status.info");
+    const rule = theme.symbol("boxRound.horizontal");
+    return ["", noticeRow(notice.text, width, this.#style, glyph, rule, "error")];
+  }
+
   #renderConversation(width: number, height: number): readonly string[] {
     // The always-on scrollbar owns one column; the Markdown body spans the rest minus its 2-space indent.
     const contentWidth = Math.max(1, width - 1);
@@ -2074,9 +2102,11 @@ export class BoardView implements Component {
     const thread = this.#thread();
     this.#conversationView.setHeight(height);
     if (!thread) {
-      this.#conversationView.setLines([this.#style("muted", " no open threads")]);
+      const empty = this.#style("muted", " no open threads");
+      this.#conversationView.setLines([empty, ...this.#noticeLines(contentWidth)]);
     } else {
-      this.#conversationView.setLines(this.#conversationContent(contentWidth, thread));
+      const body = this.#conversationContent(contentWidth, thread);
+      this.#conversationView.setLines([...body, ...this.#noticeLines(contentWidth)]);
     }
     const pending = this.#pendingScroll;
     this.#pendingScroll = undefined;
@@ -2466,7 +2496,7 @@ export class BoardView implements Component {
     const target =
       current && activeFormMessage(current) ? current : this.#threads().find(thread => activeFormMessage(thread));
     if (!target) {
-      this.#notice = "ViBoard: no active form in the open threads.";
+      this.#showNotice("ViBoard: no active form in the open threads.", this.#selected);
       this.#deps.host.requestRender();
       return;
     }
@@ -2480,23 +2510,23 @@ export class BoardView implements Component {
   /** Ctrl-R / the footer action: ask the director to review this thread and close it if settled. */
   #requestReview(): void {
     const threadId = this.#selected;
-    if (threadId === undefined || this.#sending || !this.#reviewable()) return;
+    if (threadId === undefined || this.#busy || !this.#reviewable()) return;
     void this.#sendReview(threadId);
   }
 
   async #sendReview(threadId: string): Promise<void> {
-    this.#sending = true;
+    this.#progress = "sending…";
     this.#notice = undefined;
     this.#deps.host.requestRender();
     const result = await this.#deps.sendReply(threadId, REVIEW_REQUEST);
-    this.#sending = false;
-    if (!result.ok) this.#notice = result.error;
+    this.#progress = undefined;
+    if (!result.ok) this.#showNotice(result.error, threadId);
     this.#deps.host.requestRender();
   }
 
   /**
-   * Bottom border: under Stream a notice or `sending…` alone (otherwise a rule run); under Input the
-   * single key-hint indicator, actions included. Thread activity lives on the cards now.
+   * Bottom border: under Stream the live progress marker alone (otherwise a rule run); under Input the
+   * single key-hint indicator, actions included. Messages live in the conversation now.
    */
   #footerLayout(width: number): { line: string; review: { start: number; end: number } | undefined } {
     const inner = Math.max(1, width);
@@ -2511,19 +2541,16 @@ export class BoardView implements Component {
     const rightContentRoom = Math.max(0, rightRoom - rightTailWidth);
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
     const join = (parts: readonly string[]): string => parts.map(part => this.#style("dim", part)).join(separator);
-    // Left segment carries no hints or activity: an error notice wins, then the send marker, else rules.
-    const single = this.#notice !== undefined || this.#sending;
-    let leftText = "";
-    if (this.#notice !== undefined) {
-      const tone = this.#notice === COMPACTING_NOTICE ? "muted" : "error";
-      leftText = truncateToWidth(this.#style(tone, this.#notice), Math.max(0, leftRoom - 1), Ellipsis.Omit);
-    } else if (this.#sending) {
-      leftText = this.#style("muted", "sending…");
-    }
+    // Left segment carries no hints: the in-flight marker, else a pure rule run.
+    const progress = this.#progress;
+    const leftText =
+      progress === undefined
+        ? ""
+        : truncateToWidth(this.#style("muted", progress), Math.max(0, leftRoom - 1), Ellipsis.Omit);
     // Hints share the right segment: the packer keeps the head of the priority list and drops the tail.
     let rightText = "";
     let review: { start: number; end: number } | undefined;
-    if (!single) {
+    if (progress === undefined) {
       let kept = this.#footerHints();
       while (kept.length > 1 && visibleWidth(join(kept)) > Math.max(0, rightContentRoom - 1)) {
         kept = kept.slice(0, -1);
@@ -2616,13 +2643,14 @@ export class BoardView implements Component {
 
   #toggleSort(): void {
     this.#sort = this.#sort === "created" ? "activity" : "created";
-    this.#notice = `ViBoard: thread order: ${this.#sort} (${this.#sort === "created" ? "oldest first" : "most recent first"}).`;
+    const order = this.#sort === "created" ? "oldest first" : "most recent first";
+    this.#showNotice(`ViBoard: thread order: ${this.#sort} (${order}).`, this.#selected);
     this.#deps.host.requestRender();
   }
 
   /** The review hint lives on the bottom border now; its rect is measured from the drawn run. */
   #reviewClick(event: SgrMouseEvent): boolean {
-    if (!event.leftClick || this.#selected === undefined || this.#sending || this.#notice !== undefined) return false;
+    if (!event.leftClick || this.#selected === undefined || this.#busy) return false;
     // Mouse rows are frame-local 0-based; the bottom border is the last one.
     if (event.row !== this.#lastHeight - 1) return false;
     const { review } = this.#footerLayout(Math.max(1, this.#lastWidth - 2));
