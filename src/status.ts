@@ -657,7 +657,9 @@ export function stripBodyRoom(width: number, right = "", flush = false): number 
   const safeWidth = Math.max(0, Math.floor(width));
   if (right === "") return flush ? Math.max(0, safeWidth - 1) : Math.max(0, safeWidth - 3);
   const lead = flush ? 0 : 2;
-  return Math.max(0, safeWidth - lead - visibleWidth(right) - 1);
+  // A non-flush body keeps one blank cell before the rule fill.
+  const gap = flush ? 0 : 1;
+  return Math.max(0, safeWidth - lead - visibleWidth(right) - 1 - gap);
 }
 
 export function statusStripLine(
@@ -674,9 +676,11 @@ export function statusStripLine(
     // The right segment ends flush at the last cell; one rule cell always sits before it.
     const lead = flush ? 0 : 2;
     const body = truncateToWidth(text, stripBodyRoom(safeWidth, right, flush), Ellipsis.Omit);
-    const fill = Math.max(0, safeWidth - lead - visibleWidth(right) - visibleWidth(body));
+    // A blank before the rule keeps the body from touching the fill; a blank inside a rule run is forbidden.
+    const gap = flush || body === "" ? "" : " ";
+    const fill = Math.max(0, safeWidth - lead - visibleWidth(right) - visibleWidth(body) - gap.length);
     const prefix = flush ? "" : style("borderMuted", `${horizontal} `);
-    return `${prefix}${body}${style("borderMuted", horizontal.repeat(fill))}${right}`;
+    return `${prefix}${body}${gap}${style("borderMuted", horizontal.repeat(fill))}${right}`;
   }
   if (flush) {
     // The Input strip starts on its gauge cell, flush against the frame edge.

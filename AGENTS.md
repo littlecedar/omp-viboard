@@ -758,7 +758,7 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
   the only groups using `beforeEach`/`afterEach`).
-  13 files, 719 tests, 5716 `expect()` calls, 0 failures, measured 2026-11-22 after the runtime notices,
+  13 files, 719 tests, 5836 `expect()` calls, 0 failures, measured 2026-11-22 after the runtime notices,
   after the notice rows and the markup strip, after the await nudge
   and the frame's `K await` count, after the plan close loop
   detecting the host panel chrome and drawing its key-hint row, after operator input moving
@@ -791,7 +791,8 @@ Facts an operator or support reader relied on before the README was split; they 
   context used-run bands, byte-identical output when the setting is off, the session unnamed, or the
   theme lacks accent inputs), the fenced structured yield, the top-border session name (the border carries path, git, then the name, dropping git first, then path,
   then the name, and the name survives while both drop) and the Stream strip's rate segment (the live
-  `─┤ … t/s ├─` sits at the right edge after the model with one rule cell before it, the body drops
+  `─┤ … t/s ├─` sits at the right edge after the model with one blank cell before the rule fill and one
+  rule cell before the segment, the body drops
   preset extras then the form marker then truncates the model at 12 cells or drops it, and an idle
   stream draws no segment), the
   live rate's own span (a buffered reply reads its billed output over the message's `timestamp` →

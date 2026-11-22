@@ -2724,6 +2724,13 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     const stream = leftText(lines).split("\n").find(row => row.includes("t/s"))!;
     expect(stream).toContain("─┤ 42.5 t/s ├─");
     expect(stream.indexOf("m")).toBeLessThan(stream.indexOf("t/s"));
+    // The body keeps one blank before the rule fill, and every row is exactly the frame width.
+    for (const width of [85, 120, 160]) {
+      const rows = h.view.render(width);
+      const strip = leftText(rows).split("\n").find(row => row.includes("t/s"))!;
+      expect(strip).toMatch(/\S ─+┤ 42\.5 t\/s ├─$/);
+      for (const line of inner(rows)) expect(visibleWidth(line)).toBe(width);
+    }
     expect(rightText(lines)).not.toContain("t/s");
     expect(rightText(lines)).toContain("%");
     // Idle prints no rate anywhere; the card row falls back to `idle`.

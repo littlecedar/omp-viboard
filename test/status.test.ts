@@ -642,9 +642,15 @@ expect(inline(80, "off")).toBe("");
     const plainLine = (line: string): string => line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
     const line = statusStripLine("abc", 30, style, "─", false, right);
     expect(visibleWidth(line)).toBe(30);
-    expect(plainLine(line).startsWith("─ abc─")).toBe(true);
+    // One blank cell separates the body from the rule fill.
+    expect(plainLine(line)).toBe(`─ abc ${"─".repeat(30 - 2 - 3 - 1 - visibleWidth(right))}${right}`);
     expect(plainLine(line).endsWith(right)).toBe(true);
-    expect(stripBodyRoom(30, right)).toBe(30 - 2 - visibleWidth(right) - 1);
+    expect(stripBodyRoom(30, right)).toBe(30 - 2 - visibleWidth(right) - 1 - 1);
+    // A body that fills the room still keeps the blank and the one rule cell.
+    const full = statusStripLine("x".repeat(50), 30, style, "─", false, right);
+    expect(visibleWidth(full)).toBe(30);
+    expect(plainLine(full).startsWith("─ x")).toBe(true);
+    expect(plainLine(full).endsWith(` ─${right}`)).toBe(true);
     // Flush: the body starts on the first cell, the rule fill runs to the segment.
     const flushLine = statusStripLine("abc", 30, style, "─", true, right);
     expect(visibleWidth(flushLine)).toBe(30);
