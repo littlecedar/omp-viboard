@@ -5022,6 +5022,19 @@ describe("irc threads", () => {
     expect(text).toContain("ⓘ typed while the form is open");
   });
 
+  test("bare markup lines never paint in the conversation", () => {
+    const board = createBoard();
+    open(board, "One", "<system-reminder>\nKeep working.\n</system-reminder>", 1_000);
+    const lines = harness({ board }).view.render(120);
+    const text = rightText(lines);
+    expect(text).toContain("Keep working.");
+    expect(text).not.toContain("<system-reminder>");
+    // A markup-only post draws no header at all.
+    post(board, "t1", "<vibe-mode>", 2_000);
+    const after = harness({ board }).view.render(120);
+    expect(rightText(after).match(/Director · /g) ?? []).toHaveLength(1);
+  });
+
   test("a narrow pane degrades the notice to a bare truncated label", () => {
     const board = createBoard();
     open(board, "One", "first", 1_000);

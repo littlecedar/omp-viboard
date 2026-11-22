@@ -672,11 +672,26 @@ export function formHtml(message: Message): string | undefined {
   return accepted;
 }
 
+/** A line that is nothing but one HTML/XML tag; system reminders and directives arrive this way. */
+const MARKUP_LINE = /^\s*<\/?[A-Za-z][\w:.-]*(\s[^<>]*)?>\s*$/;
+
+/** Drop tag-only lines outside fenced code, then collapse the blank runs they leave behind. */
+function stripMarkupLines(text: string): string {
+  return outsideFences(text, part =>
+    part
+      .split("\n")
+      .filter(line => !MARKUP_LINE.test(line))
+      .join("\n")
+      .replace(/\n{3,}/g, "\n\n"),
+  );
+}
+
 /** The message body with form markup removed outside fenced code; empty when the form was all of it. */
 export function messageText(message: Message): string {
   // A form fragment without an accepted <form> still must not paint labels/inputs; prose and
   // fenced HTML examples stay as they are.
-  return outsideFences(message.text, part => part.replace(FORM_BLOCKS, "").replace(FORM_TAG, "")).trim();
+  const stripped = outsideFences(message.text, part => part.replace(FORM_BLOCKS, "").replace(FORM_TAG, ""));
+  return stripMarkupLines(stripped).trim();
 }
 
 export function latestFormMessage(thread: Thread): Message | undefined {

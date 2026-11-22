@@ -268,6 +268,26 @@ describe("events", () => {
     expect(messageText(message)).toBe("Before  after");
   });
 
+  test("tag-only lines are dropped outside fences and kept inside them", () => {
+    const state = createBoard();
+    const text = [
+      "<system-reminder>",
+      "Keep working.",
+      "</system-reminder>",
+      "",
+      "",
+      "",
+      "```html",
+      "<system-reminder>",
+      "```",
+      "Inline <b>tags</b> stay.",
+    ].join("\n");
+    open(state, "One", text, 10);
+    expect(messageText(state.threads.get("t1")!.messages[0]!)).toBe(
+      "Keep working.\n\n```html\n<system-reminder>\n```\nInline <b>tags</b> stay.",
+    );
+  });
+
   test("form input helper and review request are exact enough", () => {
     const body = formatFormInput("use sqlite");
     expect(body).toContain("use sqlite");

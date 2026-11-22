@@ -264,6 +264,8 @@ export class IrcThreads {
     if (kind === "message_end") {
       const message = field(event, "message");
       const role = field(message, "role");
+      // The host's own transcript skips these; a hidden reminder is not conversation and must not retitle.
+      if (role === "custom" && field(message, "display") === false) return false;
       const text = messageText(message).trim();
       const label = role === "assistant" ? workerName : role === "user" || role === "custom" ? "Director" : undefined;
       if (role === "assistant") {

@@ -236,6 +236,18 @@ describe("irc threads", () => {
     expect(thread.messages.map(message => message.label)).toEqual(["Director", "Director"]);
   });
 
+  test("a hidden custom message appends nothing and never retitles the card", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    irc.event("0-Explore", { type: "message_end", message: { role: "custom", display: false, content: "secret" } });
+    const thread = irc.threads()[0]!;
+    expect(thread.messages).toHaveLength(0);
+    expect(thread.title).toBe("starting…");
+    // Absent or true still mirrors as Director.
+    irc.event("0-Explore", { type: "message_end", message: { role: "custom", display: true, content: "visible" } });
+    expect(thread.messages.map(message => [message.label, message.text])).toEqual([["Director", "visible"]]);
+  });
+
   test("a card leads with the session name and keeps the agent label beside it", () => {
     const irc = new IrcThreads();
     const bus = fakeSession();
