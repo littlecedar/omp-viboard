@@ -469,7 +469,8 @@ one bump for the series.
   `DEFAULT_KNOBS` / `DEFAULT_COMPOSER_SETTINGS`. Every user-facing error is prefixed `ViBoard:` and
   says what happens next (`ViBoard: thread t1 is closed.`).
 - Render and input paths are synchronous and pure except for render caches; async work is launched
-  with `void` and reported through `#notice` or `ctx.ui.notify`. A render cache lives for one frame:
+  with `void` and reported as a runtime notice row in the target thread's Conversation
+  (`#showNotice`) or through `ctx.ui.notify`. A render cache lives for one frame:
   the thread list and counts (`#threadsCache`) and the status facts (`#statusCache`) are cleared at
   the top of `render()` and never carried across the event loop, while the markdown caches
   (`#marks`, `#streamMarks`, `#conversationCache`) re-key on their own content.
@@ -608,9 +609,11 @@ through `#toggleSort` exactly like `ctrl-s`, and a dropped or clipped `sort` has
 `inner` cells: it draws its two leading chrome cells — `──` when the left segment is a pure
 rule run, `─ ` when it starts with text — then `leftRoom = dividerCol - 2` cells; `BoardFrame` adds only
 the corners and any shortfall pad. The left segment begins at frame column 3; the chrome is rule when
-idle, so an idle left segment's rule stays unbroken. That left segment under Stream carries no hints and no activity: an
-`error`-colored notice or `sending…` renders there alone (right segment empty), and otherwise it is a
-pure rule run, so an idle and a working board draw the same unbroken border. Thread activity lives only
+idle, so an idle left segment's rule stays unbroken. That left segment under Stream carries no hints and
+no messages: the live progress marker (`sending…`, or `compacting…` for a compact decision, `muted` and
+truncated to `leftRoom - 1`) renders there alone (right segment empty) while one is in flight, and
+otherwise it is a pure rule run, so an idle and a working board draw the same unbroken border. A notice
+never draws here, so it hides neither the hints nor the review target. Thread activity lives only
 on each card's status row; the shimmer gate (`shimmerWorking` in `src/extension.ts`) arms on `feed.active`
 **or** any displayed IRC mirror whose registry run still works — selected or not, because every mirror
 carries its own row — and never while the host's shared shimmer mode is disabled (`shimmerEnabled()`);
@@ -665,6 +668,12 @@ Facts an operator or support reader relied on before the README was split; they 
   as a labelled rule `───── ⓘ <text> ─────` in the Conversation pane and in a card summary, never as a
   speaker: no speaker paint, no timestamp, no Markdown. A `ctrl-r` request stores `review requested` in
   the thread while the director still receives the full instruction.
+- Runtime notices — a failed send, steer or form submit, an unreadable form, no active form for
+  `ctrl-f`, and the sort toggle — draw the same labelled rule at the tail of the target thread's
+  Conversation in the `error` token, one at a time, cleared by the next action on that thread or a
+  thread switch, and never persisted: a reload drops them. A board-level notice with no thread (no
+  active form, the sort toggle) draws in the selected thread, or under ` no open threads` when none is
+  selected. `sending…`/`compacting…` stay bottom-border progress markers, not messages.
 - A message body drops lines that are only an HTML/XML tag (a pasted `<system-reminder>`, `<vibe-mode>`)
   outside fenced code, so system markup never paints as prose; a fenced example keeps its tags, inline
   tags stay, and a message left with nothing drawable draws no header.
@@ -730,8 +739,8 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
   the only groups using `beforeEach`/`afterEach`).
-  13 files, 694 tests, 5499 `expect()` calls, 0 failures, measured 2026-11-21 after the notice rows
-  and the markup strip, after the await nudge
+  13 files, 699 tests, 5530 `expect()` calls, 0 failures, measured 2026-11-22 after the runtime notices,
+  after the notice rows and the markup strip, after the await nudge
   and the frame's `K await` count, after the plan close loop
   detecting the host panel chrome and drawing its key-hint row, after operator input moving
   to plain user messages (deadline nudges and `ctrl-u` requests still asides), the
@@ -823,8 +832,11 @@ trailing blank) and the settled-thread
 order (`created` default, `ctrl-s` toggle, per-kind TYPE tokens), the titleless Threads, Stream, Conversation and Input
 panes (first row is content; Input's first line starts with the accent `❯` pip and no context, Conversation's at its first message), the context reading flush at the strip's first cell before the session name (gauge from a 15-cell share up to the 40-cell cap: 27/33/38/38 at 85/94/120/160 with that name; embedded labels, preset speculation/compaction ticks, no-boundary and narrow-fallback cases in all three symbol presets), the strip's fill running on as rule straight from the gauge (or the rate segment) to the right frame with no blank cell at 85 and 120, each armed thread card's plain `mm:ss` right after its `[t#]` id (per-thread values differ, unarmed threads and IRC mirrors draw none, a narrow card drops it whole, never a partial, 85/120-column widths stay exact), the top border dropping git then path with no countdown, the session name surviving while the reading drops, `off` and no-reading cases, configured extras after the name, the preset prompt pip (unicode `❯`, nerd chevron, ascii `>`), both border rows ending ` ─╮`/` ─╯` after reserving the space and rule against the corner, the two-segment top border whose left group takes one breathing cell before the rule fill (flush at 85, where it exactly fills the column) and whose right segment starts one rule cell right of the `┬` junction and carries path then git (git drops first, then path, no selected-thread title), the frame's
 `sort <mode>` carrier and its click target measured on the drawn run (dropped from the left segment's tail before the counts, no stale target when the segment is dropped or truncated), `┬` painted in split mode, the tiny-frame left-group fallback, the idle bottom border's unbroken left rule run at 120 and 85 columns, the consolidated bottom-border hints indicator
-(focus hints and actions in one right-aligned run, review clickable on the bottom row), the rate living in
-the Stream strip after the model and dropping whole on a narrow frame (absent when idle and under a notice or `sending…`), the
+(focus hints and actions in one right-aligned run, review clickable on the bottom row), the runtime notice rows
+(a failed send draws an `error` labelled rule at the conversation tail at 85/120/160 columns with the border
+hints intact, a long error truncates with an ellipsis, a notice stays in its own thread and a switch clears it,
+a successful send clears it, and a board-level notice with no thread sits under ` no open threads`), the rate living in
+the Input strip after the model and dropping whole on a narrow frame (absent when idle; the live marker hides the hints, not the rate), the
 activity-backed status row (the host's tool intent on the Oversight card, the `Working…` fallback,
 `idle` once the turn ends or the host reports idle under a stale run flag) shimmering through the host palette while the bottom border stays a rule
 run (one contained 66 ms timer), the fixed `VIBE_TOOLSET_TOOLS` list behind both the host-sentence rewrite and
@@ -896,7 +908,7 @@ and unsubscribe paths.
 Stream pane (one dim `▸ read src/auth.ts` row with its result tail), never as conversation rows; speaker paint is
 `Director` a fixed gold gradient `#ffd75e`→`#c9962b`, `Operator` a fixed blue gradient `#8fd3ff`→`#2f6fd0`
 (each gated on the theme's own `accent`/`border` and `customMessageLabel`/`accent` hexes resolving, and falling
-back to a single `accent` / `user-message` token when they do not), every other name a stable session-accent hue derived from the name, timestamp muted, a notice row taking no speaker path at all (a `dim` rule and a `muted` label from `theme.symbol("status.info")` / `boxRound.horizontal`), the `▸` selection
+back to a single `accent` / `user-message` token when they do not), every other name a stable session-accent hue derived from the name, timestamp muted, a notice row taking no speaker path at all (a `dim` rule and a `muted` label from `theme.symbol("status.info")` / `boxRound.horizontal`, the label in `error` for a runtime notice), the `▸` selection
   marker, the per-kind TYPE tokens (topic `TOPIC` `customMessageLabel`, plan `PLAN` `accent`, IRC `IRC`
   `success`, oversight `OVERSIGHT` `warning`) over a `text`-colored subject, the muted
   `mm:ss`, the lifted-money-green spend, the dotted-free single-space separation, and the `starting…` summary for an empty mirror,
@@ -928,9 +940,10 @@ the bottom border's one right-aligned hints indicator
   under Input carrying focus hints and actions (`ctrl-u request update` for a board thread with the seam,
   `ctrl-r review & close` only reviewable, `ctrl-p plan`, `ctrl-n new`; `esc exit` for input focus;
   review clicks land on bottom row)
-  with a dropped tail part and the reserved ` ─╯` space+rule tail before the corner, and the left
-  segment's activity status plus the live `tok/s` beside it
-  (rate absent when idle and absent under a notice or `sending…`, which render alone); the rule runs
+  with a dropped tail part and the reserved ` ─╯` space+rule tail before the corner, the Input
+  strip's live `tok/s` beside the context reading
+  (absent when idle; the live marker hides the hints, not the rate), and the left segment's pure rule
+  run while no marker shows; the rule runs
   unbroken under a pane's scrollbar column,
   40/60 column split, an input pane with no border or title, and the
   `Conversation size: W character columns × H visible rows` hint returned by `open` and `post` (`H` is one larger than before the title row was removed), and the
