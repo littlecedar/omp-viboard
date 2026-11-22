@@ -4035,7 +4035,7 @@ expect(selected).toBe("t2");
 
     test("a yielded mirror expires after its idle window and repaints", async () => {
       const bus = fakeIrcSession();
-      const { pi, fake, command } = setup({
+      const { pi, fake, command, tool } = setup({
         ircSession: () => bus.session,
         settings: async () => ({ ircMirrorIdleSeconds: 10 }),
       });
@@ -4044,6 +4044,8 @@ expect(selected).toBe("t2");
       let after = "";
       let widgets = 0;
       fake.actions.push(async ({ view }) => {
+        // A director-last thread keeps one await on the frame; the mirror must never add another.
+        await tool.execute("seed", { action: "post", thread: "t1", text: "Which database?" }, undefined, undefined, fake.ctx);
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         bus.send({ type: "agent_end", yielded: true });
         before = view.render(120).join("\n");
@@ -4055,22 +4057,25 @@ expect(selected).toBe("t2");
       });
       await command.handler("Fresh", fake.ctx);
       expect(before).toContain("IRC 0-Explore Explore");
-      expect(before).toContain("1 irc");
+      expect(before).toContain("1 await");
+      expect(before).not.toContain("irc");
       expect(after).not.toContain("IRC 0-Explore Explore");
-      expect(after).not.toContain("1 irc");
+      expect(after).toContain("1 await");
+      expect(after).not.toContain("irc");
       // The prune repaints the open board and refreshes the widget line.
       expect(fake.widget.length).toBe(widgets + 1);
     });
 
     test("a zero knob keeps every mirror and arms no timer", async () => {
       const bus = fakeIrcSession();
-      const { pi, fake, command } = setup({
+      const { pi, fake, command, tool } = setup({
         ircSession: () => bus.session,
         settings: async () => ({ ircMirrorIdleSeconds: 0 }),
       });
       await pi.handlers.get("session_start")!({}, fake.ctx);
       let after = "";
       fake.actions.push(async ({ view }) => {
+        await tool.execute("seed", { action: "post", thread: "t1", text: "Which database?" }, undefined, undefined, fake.ctx);
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         bus.send({ type: "agent_end", yielded: true });
         expect(fake.timers.size).toBe(0);
@@ -4080,7 +4085,8 @@ expect(selected).toBe("t2");
       });
       await command.handler("Fresh", fake.ctx);
       expect(after).toContain("IRC 0-Explore Explore");
-      expect(after).toContain("1 irc");
+      expect(after).toContain("1 await");
+      expect(after).not.toContain("irc");
     });
 
     test("a worker still mid-turn is not expired", async () => {
@@ -4111,7 +4117,7 @@ expect(selected).toBe("t2");
       registry.register({ id: "0-Explore", displayName: "Explore", kind: "sub", session: null });
       try {
         const bus = fakeIrcSession();
-        const { pi, fake, command } = setup({
+        const { pi, fake, command, tool } = setup({
           ircSession: () => bus.session,
           settings: async () => ({ ircMirrorIdleSeconds: 10 }),
         });
@@ -4119,6 +4125,7 @@ expect(selected).toBe("t2");
         let kept = "";
         let gone = "";
         fake.actions.push(async ({ view }) => {
+          await tool.execute("seed", { action: "post", thread: "t1", text: "Which database?" }, undefined, undefined, fake.ctx);
           pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
           bus.send({ type: "agent_end", yielded: true });
           // Past the window while the roster says running: the live card stays.
@@ -4131,9 +4138,11 @@ expect(selected).toBe("t2");
         });
         await command.handler("Fresh", fake.ctx);
         expect(kept).toContain("IRC 0-Explore Explore");
-        expect(kept).toContain("1 irc");
+        expect(kept).toContain("1 await");
+        expect(kept).not.toContain("irc");
         expect(gone).not.toContain("IRC 0-Explore Explore");
-        expect(gone).not.toContain("1 irc");
+        expect(gone).toContain("1 await");
+        expect(gone).not.toContain("irc");
       } finally {
         registry.unregister("0-Explore");
       }

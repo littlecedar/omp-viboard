@@ -9,7 +9,7 @@ A plain vibe-mode session is one stream — a question stops everything until yo
 ## At a glance
 
 ```text
-╭─ ViBoard · 4 open · sort created ──┬─ ~/src/app › ⑂ main › Auth refresh ─╮
+╭─ ViBoard · 4 open · 2 await · sort created ──┬─ ~/src/app › ⑂ main › Auth refresh ─╮
 │ ▌ [t1] $0.42 TOPIC Auth refresh    │ Conversation: the selected thread,  │
 │   [t2] 04:59 $0.42 PLAN Auth ...   │ rendered as markdown                │
 │   [t3] $0.11 IRC pane-spacer ...   │                                     │
@@ -68,7 +68,7 @@ Restart omp. For a one-off development run without linking: `omp --extension ./s
 | Start planning | `ctrl-p`, or `/viboard plan <topic>` |
 | Approve or refine a plan | Answer the `Plan review` form: execute, compact then execute, refine with feedback, or save and stop |
 | Steer a worker | Select its `IRC` card, type, Enter; your note goes via the director |
-| Read the status strip | Top border: open threads, sort order, path/git, session name. Above Input: context usage and live tok/s |
+| Read the status strip | Top border: open and awaiting counts, sort order, path/git, session name. Above Input: context usage and live tok/s |
 | Close a thread | `ctrl-r` and let the director decide, or ask it in the thread |
 
 ## Keys

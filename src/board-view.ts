@@ -41,9 +41,9 @@ import type { NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
 import { formatBillingSummary } from "@oh-my-pi/pi-tui/status-line";
 import {
   activeFormMessage,
+  awaitsOperator,
   formHtml,
   formatFormInput,
-  lastReplyMessage,
   messageText,
   normalizeMessage,
   openThreads,
@@ -347,10 +347,8 @@ export function threadStatus(thread: Thread, activity: string | undefined): Thre
     const text = stage === "review" ? "waiting for you" : stage === "approved" ? "approved" : "drafting plan";
     return { text, live: false };
   }
-  // An open form blocks the director, and so does a director message with no reply after it.
-  if (activeFormMessage(thread) !== undefined) return { text: "waiting for you", live: false };
-  // A compaction notice is appended last without speaking for either side.
-  const waiting = lastReplyMessage(thread).author === "director" ? "waiting for you" : "waiting for agent";
+  // The frame's await count reads the same predicate, so card and count cannot disagree.
+  const waiting = awaitsOperator(thread) ? "waiting for you" : "waiting for agent";
   return { text: waiting, live: false };
 }
 
@@ -938,7 +936,7 @@ export class BoardView implements Component {
   #pendingScroll: "bottom" | number | undefined;
   #conversationCache: { key: string; theme: Theme; epoch: number; lines: string[] } | undefined;
   /** The thread list, its counts and status facts for the frame being rendered: all die with it. */
-  #threadsCache: { list: Thread[]; board: number; irc: number } | undefined;
+  #threadsCache: { list: Thread[]; board: number; awaiting: number } | undefined;
   #statusCache: BoardStatusFacts | undefined;
   #marks = new Map<string, Markdown>();
   #streamMarks = new Map<number, Markdown>();
@@ -1516,7 +1514,7 @@ export class BoardView implements Component {
    * The frame's thread list and the counts its borders show. Rebuilt once per render: callers ask
    * a dozen times (selection, panes, strips), and the extension's mirrors are not free to list.
    */
-  #frameThreads(): { list: Thread[]; board: number; irc: number } {
+  #frameThreads(): { list: Thread[]; board: number; awaiting: number } {
     const cached = this.#threadsCache;
     if (cached !== undefined) return cached;
     const board = openThreads(this.#deps.board());
@@ -1524,7 +1522,7 @@ export class BoardView implements Component {
     this.#threadsCache = {
       list: orderedThreads([...board, ...mirrors], this.#sort),
       board: board.length,
-      irc: mirrors.length,
+      awaiting: board.filter(awaitsOperator).length,
     };
     return this.#threadsCache;
   }
@@ -1556,8 +1554,8 @@ export class BoardView implements Component {
     return this.#frameThreads().board;
   }
 
-  #ircCount(): number {
-    return this.#frameThreads().irc;
+  #awaitCount(): number {
+    return this.#frameThreads().awaiting;
   }
 
   #resolveSelection(): void {
@@ -2355,14 +2353,15 @@ export class BoardView implements Component {
     const rightLimit = split ? Math.max(0, total - divider - 5 - TOP_RIGHT_INSET) : 0;
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
     const facts = this.#status();
-    type FramePart = { key: "brand" | "open" | "irc" | "sort" | "badge"; text: string };
+    type FramePart = { key: "brand" | "open" | "await" | "sort" | "badge"; text: string };
     const brand = {
       key: "brand" as const,
       text: brandWord(this.#deps.theme, "ViBoard", this.#deps.style?.brand, this.#accent?.quiet),
     };
     const open = { key: "open" as const, text: this.#style("muted", `${this.#boardCount()} open`) };
-    const irc = this.#ircCount();
-    const ircPart = irc > 0 ? { key: "irc" as const, text: this.#style("muted", `${irc} irc`) } : undefined;
+    const awaiting = this.#awaitCount();
+    const awaitPart =
+      awaiting > 0 ? { key: "await" as const, text: this.#style("muted", `${awaiting} await`) } : undefined;
     const sortPart = { key: "sort" as const, text: this.#style("muted", `sort ${this.#sort}`) };
     const subagents = facts.subagents ?? 0;
     const badge =
@@ -2383,8 +2382,8 @@ export class BoardView implements Component {
       return { text, sort };
     };
     // Without a column split there is no right segment; the left run fills the frame.
-    if (!split || divider < 2) return settle([brand, open, ircPart, sortPart, badge], runWidth);
-    const left = settle([brand, open, ircPart, sortPart, badge], leftLimit);
+    if (!split || divider < 2) return settle([brand, open, awaitPart, sortPart, badge], runWidth);
+    const left = settle([brand, open, awaitPart, sortPart, badge], leftLimit);
     const statusInput = {
       facts,
       settings: this.#statusSettings,

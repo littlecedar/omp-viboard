@@ -1775,7 +1775,9 @@ describe("board view", () => {
 
 test("row 0 puts path in the right segment after muted counts", () => {
     const board = createBoard();
-    open(board, "One", "first", 1_000);
+    const t1 = open(board, "One", "first", 1_000);
+    // Answered, so the await count stays suppressed and the counts under test are unchanged.
+    applyEvent(board, buildReplyEvent(t1, "ok", 1_001));
     const lines = harness({ board, theme: frameTheme, initialFocus: "threads" }).view.render(200);
     const top = lines[0]!;
     expect(plain(top)).toContain("ViBoard › 1 open › sort created");
@@ -2011,6 +2013,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
   test("separator setting drives the frame status and the key hints", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
+    applyEvent(board, buildReplyEvent(t1, "ok", 11));
     const thin = harness({ board, initialThreadId: t1, initialFocus: "threads" });
     const thinLines = thin.view.render(120);
     expect(plain(thinLines[0]!)).toContain("ViBoard › 1 open › sort created");
@@ -2028,6 +2031,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
   test("junction glow fades borderAccent into borderMuted along border cells only", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
+    applyEvent(board, buildReplyEvent(t1, "ok", 11));
     const lines = harness({
       board,
       initialThreadId: t1,
@@ -2054,6 +2058,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
   test("junction glow width follows glow.cells", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
+    applyEvent(board, buildReplyEvent(t1, "ok", 11));
     const glowRun = (text: string): number => [...text.matchAll(/\x1b\[38;2;[\d;]+m─/g)].length;
     // Row 0's right segment starts with status text, so only the rule left of the junction blends.
     const sides = (line: string): number => {
@@ -2125,6 +2130,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
   test("disabling the glow leaves no blended border cells around junctions", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
+    applyEvent(board, buildReplyEvent(t1, "ok", 11));
     const lines = harness({
       board,
       initialThreadId: t1,
@@ -2400,6 +2406,9 @@ test("row 0 puts path in the right segment after muted counts", () => {
     const board = createBoard();
     open(board, "First", "one", 10);
     open(board, "Second", "two", 20);
+    // Answered threads keep the await count suppressed, so the exact fill stays the subject.
+    applyEvent(board, buildReplyEvent("t1", "ok", 21));
+    applyEvent(board, buildReplyEvent("t2", "ok", 22));
     for (const width of [120, 100]) {
       const h = harness({ board, initialThreadId: "t2" });
       const top = plain(h.view.render(width)[0]!);
@@ -2417,6 +2426,40 @@ test("row 0 puts path in the right segment after muted counts", () => {
     const narrow = plain(harness({ board, initialThreadId: "t2" }).view.render(47)[0]!);
     expect(narrow).not.toContain("sort");
     expect(narrow).not.toMatch(/─ ─| {2}─/);
+  });
+
+  test("the frame counts open threads awaiting the operator at 120, 85 and 47", () => {
+    const board = createBoard();
+    open(board, "First", "one", 10);
+    open(board, "Second", "two", 20);
+    const mirror: Thread = {
+      id: "t3",
+      title: "IRC Explore task Audit",
+      status: "open",
+      createdAt: 30,
+      messages: [{ author: "director", text: "starting…", at: 30 }],
+      kind: "irc",
+      agentId: "0-Explore",
+      agentName: "Explore",
+    };
+    // A mirror never counts as awaiting and never adds an `irc` segment.
+    for (const ircThreads of [undefined, () => [mirror]]) {
+      const h = harness({ board, initialThreadId: "t2", ...(ircThreads ? { ircThreads } : {}) });
+      for (const width of [120, 85, 47]) {
+        const lines = h.view.render(width);
+        for (const line of lines) expect(visibleWidth(line)).toBe(width);
+        expect(lines.join("\n")).not.toContain("irc");
+      }
+      const wide = plain(h.view.render(120)[0]!);
+      expect(wide).toContain("ViBoard › 2 open › 2 await › sort created");
+      const mid = plain(h.view.render(85)[0]!);
+      expect(mid).toContain("ViBoard › 2 open › 2 await");
+      expect(mid).not.toContain("sort");
+      const narrow = plain(h.view.render(47)[0]!);
+      expect(narrow).toContain("ViBoard › 2 open");
+      expect(narrow).not.toContain("await");
+      expect(narrow).not.toContain("sort");
+    }
   });
 
   test("left segment drops sort before counts and tiny frames stay rule-only", () => {
@@ -4717,7 +4760,8 @@ describe("irc threads", () => {
     const lines = h.view.render(120);
     expect(leftText(lines)).toContain("IRC Explore #1");
     expect(plain(lines[0]!)).toContain("1 open");
-    expect(plain(lines[0]!)).toContain("1 irc");
+    expect(plain(lines[0]!)).toContain("1 await");
+    expect(plain(lines[0]!)).not.toContain("irc");
     // Mirrors sit after the board groups; the harness pins the selection.
     expect(h.view.selectedThreadId).toBe("0-Explore");
     // The card carries the IRC tag; the top border carries only path and git.
