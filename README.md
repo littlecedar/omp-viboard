@@ -10,7 +10,7 @@ A plain vibe-mode session is one stream — a question stops everything until yo
 
 ```text
 ╭─ ViBoard · 4 open · sort created ──┬─ ~/src/app › ⑂ main › Auth refresh ─╮
-│ ▌ [t1] $0.42 ASK Auth refresh      │ Conversation: the selected thread,  │
+│ ▌ [t1] $0.42 TOPIC Auth refresh    │ Conversation: the selected thread,  │
 │   [t2] 04:59 $0.42 PLAN Auth ...   │ rendered as markdown                │
 │   [t3] $0.11 IRC pane-spacer ...   │                                     │
 │   [t4] $2.00 OVERSIGHT General     ├─────────────────────────────────────┤
@@ -23,7 +23,7 @@ The thread list at 120 columns — one title line per card. The selected card we
 four rows and softens while another pane has focus; its subject lifts while unselected subjects dim:
 
 ```text
-▌ [t1] $0.42 ASK Auth refresh                                                                                      12:30
+▌ [t1] $0.42 TOPIC Auth refresh                                                                                    12:30
   [t2] 04:59 $0.42 PLAN Auth refresh                                                                               12:30
   [t3] $0.11 IRC pane-spacer task Audit the auth flow                                                              12:30
   [t4] $2.00 OVERSIGHT General                                                                                     12:30
@@ -52,7 +52,7 @@ Restart omp. For a one-off development run without linking: `omp --extension ./s
 ## Core ideas
 
 - **Threads.** One topic per thread. Several refine in parallel while the director works; settled ones get closed.
-- **Kinds.** `ASK` an ordinary question, `PLAN` a planning thread, `IRC` a read-only looking glass into a running subagent, `OVERSIGHT` the one permanent cross-cutting thread.
+- **Kinds.** `TOPIC` a general conversation, `PLAN` a planning thread, `IRC` a read-only looking glass into a running subagent, `OVERSIGHT` the one permanent cross-cutting thread.
 - **Forms.** A message can carry a form — radios, checkboxes, selects, text fields. The selected thread's latest form takes over the Input pane; fill it when convenient and Submit.
 - **Replies arrive immediately.** Your reply steers the director's running turn — interrupting a pure wait — or starts a turn when it is idle. A form answer also asks it to answer in that thread, since you read threads and not the stream. Deadline nudges and the `ctrl-u` status request stay asides, so they wait for a step boundary.
 - **Stream is live, Conversation is the record.** Stream shows the current answer, thinking and tool calls; Conversation keeps the thread's messages and survives a reload. The director's prose lands in `Oversight` as each assistant message finishes, not only when the turn ends.

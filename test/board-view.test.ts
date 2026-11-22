@@ -777,7 +777,7 @@ describe("board view", () => {
     expect(h.view.selectedThreadId).toBe("t1");
     h.view.handleInput("\x1b[B");
     expect(h.view.selectedThreadId).toBe("t2");
-    expect(h.view.render(120).some(line => line.includes("▌ [t2] ASK Two"))).toBe(true);
+    expect(h.view.render(120).some(line => line.includes("▌ [t2] TOPIC Two"))).toBe(true);
   });
 
   test("each thread keeps its own draft and switching flushes the previous one", () => {
@@ -825,8 +825,8 @@ describe("board view", () => {
   });
 
   test("ask and plan forms render inside the Input pane at 120 and 85 in both presets", () => {
-    const ask = createBoard();
-    const askId = open(ask, "Ask", "Which?", 10, FORM_HTML);
+    const topic = createBoard();
+    const topicId = open(topic, "Topic", "Which?", 10, FORM_HTML);
     const plan = createBoard();
     const planOpen = buildOpenEvent(plan, "Plan", "plan it", undefined, 10, { path: "local://auth-plan.md" });
     applyEvent(plan, planOpen);
@@ -841,7 +841,7 @@ describe("board view", () => {
     const status = () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" });
     for (const theme of [frameTheme, ascii]) {
       for (const [board, id, short, marker] of [
-        [ask, askId, "Which database?", "SQLite"],
+        [topic, topicId, "Which database?", "SQLite"],
         [plan, planId, "Execute the plan now", "Execute"],
       ] as const) {
         for (const width of [120, 85]) {
@@ -878,7 +878,7 @@ describe("board view", () => {
   test("an ask form never moves the Conversation/Input split", () => {
     const board = createBoard();
     const idle = open(board, "Plain", "no form here", 10);
-    const ask = open(board, "Ask", "Which?", 11, FORM_HTML);
+    const topic = open(board, "Topic", "Which?", 11, FORM_HTML);
     const h = harness({
       board,
       status: () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" }),
@@ -887,7 +887,7 @@ describe("board view", () => {
     });
     const before = conversationBoundary(h.view.render(120));
     expect(before).toBeGreaterThan(0);
-    clickText(h.view, "Ask");
+    clickText(h.view, "Topic");
     const opened = h.view.render(120);
     expect(conversationBoundary(opened)).toBe(before);
     const question = opened.findIndex(line => plain(line).includes("Which database?"));
@@ -901,7 +901,7 @@ describe("board view", () => {
   test("an ask form keeps the split through submit", async () => {
     const board = createBoard();
     const idle = open(board, "Plain", "no form here", 10);
-    const ask = open(board, "Ask", "Which?", 11, FORM_HTML);
+    const topic = open(board, "Topic", "Which?", 11, FORM_HTML);
     const h = harness({
       board,
       rows: 63,
@@ -910,7 +910,7 @@ describe("board view", () => {
       initialFocus: "input",
     });
     const before = conversationBoundary(h.view.render(120));
-    clickText(h.view, "Ask");
+    clickText(h.view, "Topic");
     expect(conversationBoundary(h.view.render(120))).toBe(before);
     tabToForm(h.view);
     h.view.handleInput("\x1b[B");
@@ -918,7 +918,7 @@ describe("board view", () => {
     h.view.handleInput("\r");
     await Promise.resolve();
     await Promise.resolve();
-    expect(h.sentForms).toEqual([[ask, { db: "postgres" }]]);
+    expect(h.sentForms).toEqual([[topic, { db: "postgres" }]]);
     expect(conversationBoundary(h.view.render(120))).toBe(before);
   });
 
@@ -1047,10 +1047,10 @@ describe("board view", () => {
   test("a board mounted with an active form draws it inside the Input pane on the first frame", () => {
     const board = createBoard();
     const idle = open(board, "Plain", "no form here", 10);
-    const ask = open(board, "Ask", "Which?", 11, FORM_HTML);
+    const topic = open(board, "Topic", "Which?", 11, FORM_HTML);
     const status = () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" });
     const plainLines = harness({ board, status, initialThreadId: idle, initialFocus: "input" }).view.render(120);
-    const formLines = harness({ board, status, initialThreadId: ask, initialFocus: "input" }).view.render(120);
+    const formLines = harness({ board, status, initialThreadId: topic, initialFocus: "input" }).view.render(120);
     const boundary = conversationBoundary(formLines);
     expect(boundary).toBe(conversationBoundary(plainLines));
     expect(rightRow(formLines, "╭─ Form")).toBeGreaterThan(boundary);
@@ -1535,11 +1535,11 @@ describe("board view", () => {
     const board = createBoard();
     open(board, "One", "first", 10);
     const planTitles: string[] = [];
-    const askTitles: string[] = [];
+    const topicTitles: string[] = [];
     const h = harness({
       board,
       createThread: title => {
-        askTitles.push(title);
+        topicTitles.push(title);
         return { ok: true, id: "t2" };
       },
       createPlanThread: title => {
@@ -1552,7 +1552,7 @@ describe("board view", () => {
     h.view.handleInput("Auth refresh");
     h.view.handleInput("\r");
     expect(planTitles).toEqual(["Auth refresh"]);
-    expect(askTitles).toEqual([]);
+    expect(topicTitles).toEqual([]);
     expect(leftText(h.view.render(120))).not.toContain("New plan");
   });
 
@@ -1580,8 +1580,8 @@ describe("board view", () => {
     // Review first, then the create actions.
     expect(bottom.indexOf("ctrl-r review & close")).toBeLessThan(bottom.indexOf("ctrl-p plan"));
     expect(bottom.indexOf("ctrl-p plan")).toBeLessThan(bottom.indexOf("ctrl-n new"));
-    const askOnly = harness({ board, initialThreadId: t1, createThread: () => ({ ok: true, id: "t2" }) });
-    expect(plain(askOnly.view.render(200).at(-1)!)).not.toContain("ctrl-p");
+    const topicOnly = harness({ board, initialThreadId: t1, createThread: () => ({ ok: true, id: "t2" }) });
+    expect(plain(topicOnly.view.render(200).at(-1)!)).not.toContain("ctrl-p");
   });
 
   test("bottom hints advertise ctrl-n only when the board can create threads", () => {
@@ -1618,18 +1618,18 @@ describe("board view", () => {
     h.view.handleInput("\x1b[<0;40;40M");
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
     expect(h.sent).toEqual([]);
-    // An ask thread keeps the review hint.
-    const ask = createBoard();
-    const askId = open(ask, "One", "first", 10);
-    const askBottom = plain(
+    // A topic thread keeps the review hint.
+    const topic = createBoard();
+    const topicId = open(topic, "One", "first", 10);
+    const topicBottom = plain(
       harness({
-        board: ask,
-        initialThreadId: askId,
+        board: topic,
+        initialThreadId: topicId,
         createThread: () => ({ ok: true, id: "t2" }),
         createPlanThread: () => ({ ok: true, id: "t3" }),
       }).view.render(200).at(-1)!,
     );
-    expect(askBottom).toContain("ctrl-r review & close › ctrl-p plan › ctrl-n new");
+    expect(topicBottom).toContain("ctrl-r review & close › ctrl-p plan › ctrl-n new");
   });
 
   test("bottom actions share the hint style instead of accent", () => {
@@ -3250,7 +3250,7 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     open(board, "Two", "second", 20);
     const h = harness({ board });
     const lines = h.view.render(120);
-    const title = lines.findIndex(line => plain(line).includes("[t2] ASK Two"));
+    const title = lines.findIndex(line => plain(line).includes("[t2] TOPIC Two"));
     expect(title).toBeGreaterThan(0);
     // Title, two summary rows, then the status row: every one of the five heights hits the same card.
     expect(plain(lines[title + 3]!)).toContain("waiting for you");
@@ -3553,7 +3553,7 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
       updateCountdown: threadId => (threadId === id ? undefined : 599_000),
     }).view.render(120);
     const cards = leftText(lines).split("\n");
-    expect(cards.some(line => line.includes("[t1] ASK One"))).toBe(true);
+    expect(cards.some(line => line.includes("[t1] TOPIC One"))).toBe(true);
     expect(cards.some(line => line.includes("[0-Explore] IRC Explore"))).toBe(true);
     expect(cards.find(line => line.includes("[0-Explore] IRC Explore"))).not.toContain("09:59");
   });
@@ -3674,9 +3674,9 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
   });
 
   test("open forms never leak markup into the Conversation pane", () => {
-    const ask = createBoard();
-    const askId = open(ask, "Ask", "question", 10, FORM_HTML);
-    const askView = harness({ board: ask, initialThreadId: askId, initialFocus: "threads" }).view.render(120);
+    const topic = createBoard();
+    const topicId = open(topic, "Topic", "question", 10, FORM_HTML);
+    const topicView = harness({ board: topic, initialThreadId: topicId, initialFocus: "threads" }).view.render(120);
     const plan = createBoard();
     const planId = open(plan, "Plan", "plan it", 10);
     applyEvent(plan, buildProposeEvent(planId, "local://auth-plan.md", "body", planChoiceHtml(), 20));
@@ -3699,7 +3699,7 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
       FORM_HTML,
     );
     const fragmentView = harness({ board: fragment, initialThreadId: fragmentId, initialFocus: "threads" }).view.render(120);
-    for (const lines of [askView, planView, bothView, fragmentView]) {
+    for (const lines of [topicView, planView, bothView, fragmentView]) {
       const conversation = rightText(lines);
       for (const markup of ["<form", "<label", "<input", "<option", "</"]) {
         expect(conversation).not.toContain(markup);
@@ -4056,7 +4056,7 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     for (let index = 0; index < 5; index++) h.view.handleInput("\x1b[B");
     expect(h.view.selectedThreadId).toBe("t6");
     const lines = h.view.render(120);
-    expect(lines.join("\n")).toContain("▌ [t6] ASK T6");
+    expect(lines.join("\n")).toContain("▌ [t6] TOPIC T6");
     const card = lines.findIndex(line => plain(line).includes("▌ [t6] T6"));
     h.view.handleInput(`\x1b[<0;4;${card + 1}M`);
     expect(h.view.selectedThreadId).toBe("t6");
@@ -4079,7 +4079,7 @@ describe("card labels", () => {
 
   test("title parts compose one title cards and the border share", () => {
     const cases: Thread[] = [
-      thread("ask", "t1", "Auth"),
+      thread("topic", "t1", "Auth"),
       thread("plan", "t1", "Auth"),
       thread("oversight", "t2", "Oversight"),
       thread("irc", "0-Explore", "Explore #1"),
@@ -4094,7 +4094,7 @@ describe("card labels", () => {
         threadTitle(item),
       );
     }
-    expect(threadTitle(cases[0]!)).toBe("[t1] ASK Auth");
+    expect(threadTitle(cases[0]!)).toBe("[t1] TOPIC Auth");
     expect(threadTitle(cases[1]!)).toBe("[t1] PLAN Auth");
     expect(threadTitle(cases[2]!)).toBe("[t2] OVERSIGHT Oversight");
     expect(threadTitle(cases[3]!)).toBe("[0-Explore] IRC Explore #1");
@@ -4112,30 +4112,30 @@ describe("card labels", () => {
     const success = `\x1b[38;5;${FRAME_COLORS.success!}m`;
     const warning = `\x1b[38;5;${FRAME_COLORS.warning!}m`;
     const muted = `\x1b[38;5;${FRAME_COLORS.muted!}m`;
-    expect(row(thread("ask"))).toContain(`${purple}ASK\x1b[39m`);
+    expect(row(thread("topic"))).toContain(`${purple}TOPIC\x1b[39m`);
     expect(row(thread("plan"))).toContain(`${accent}PLAN\x1b[39m`);
     expect(row(thread("irc", "0-Explore", "Explore #1"))).toContain(`${success}IRC\x1b[39m`);
     expect(row(thread("irc", "0-Explore", "Explore #1"))).not.toContain(accent);
     expect(row(thread("oversight", "t2", "Oversight"))).toContain(`${warning}OVERSIGHT\x1b[39m`);
     // A plan stage never joins the type token, and an unselected subject stays muted.
     expect(row(thread("plan"))).not.toContain("review");
-    for (const item of [thread("ask"), thread("plan"), thread("oversight", "t2", "Oversight")]) {
+    for (const item of [thread("topic"), thread("plan"), thread("oversight", "t2", "Oversight")]) {
       expect(row(item)).toContain(`${muted}${item.title}\x1b[39m`);
     }
-    const ask = row(thread("ask"));
-    for (const tag of ["PLAN", "IRC", "OVERSIGHT"]) expect(ask).not.toContain(tag);
-    for (const color of [accent, success, warning]) expect(ask).not.toContain(color);
+    const topicRow = row(thread("topic"));
+    for (const tag of ["PLAN", "IRC", "OVERSIGHT"]) expect(topicRow).not.toContain(tag);
+    for (const color of [accent, success, warning]) expect(topicRow).not.toContain(color);
   });
 
   test("identity themes render every kind plain", () => {
-    for (const kind of ["plan", "irc", "oversight", "ask"] as const) {
+    for (const kind of ["plan", "irc", "oversight", "topic"] as const) {
       expect(row(thread(kind, kind === "irc" ? "0-Explore" : "t1"), identityTheme)).not.toContain("\x1b[");
     }
   });
 
   test("per-kind first lines read TYPE then the subject, IRC name before the flavor", () => {
     const cases: [Thread, string][] = [
-      [thread("ask"), "[t1] ASK Auth"],
+      [thread("topic"), "[t1] TOPIC Auth"],
       [thread("plan"), "[t1] PLAN Auth"],
       [thread("oversight", "t2", "Oversight"), "[t2] OVERSIGHT Oversight"],
       [{ ...thread("irc", "0-Scout", "Scout #2"), agentName: "pane-spacer", agentType: "task" }, "[0-Scout] IRC pane-spacer task Scout #2"],
@@ -4168,21 +4168,21 @@ describe("card labels", () => {
     expect(subject.endsWith("…")).toBe(true);
     expect(irc.title).toBe(title);
     // A board thread's subject is never capped.
-    expect(threadTitleParts(thread("ask", "t1", title)).subject).toBe(title);
+    expect(threadTitleParts(thread("topic", "t1", title)).subject).toBe(title);
   });
 });
 
 describe("card cost", () => {
-  const ask = (title = "Auth"): Thread => ({
+  const topic = (title = "Auth"): Thread => ({
     id: "t1",
     title,
     status: "open",
     createdAt: 10,
     messages: [{ author: "operator", text: title, at: 10 }],
-    kind: "ask",
+    kind: "topic",
   });
   const plan = (): Thread => ({
-    ...ask(),
+    ...topic(),
     kind: "plan",
     planPath: "local://auth-plan.md",
     planStage: "review",
@@ -4202,12 +4202,12 @@ describe("card cost", () => {
   test("spend sits after the id and before the type token", () => {
     const spend = threadCostText(0.42, identityTheme);
     expect(spend).toBe("$0.42 ");
-    expect(threadTitle(ask(), spend)).toBe("[t1] $0.42 ASK Auth");
+    expect(threadTitle(topic(), spend)).toBe("[t1] $0.42 TOPIC Auth");
     expect(threadTitle(plan(), spend)).toBe("[t1] $0.42 PLAN Auth");
     expect(threadTitle(irc(), threadCostText(0.11, identityTheme))).toBe(
       "[t9] $0.11 IRC pane-spacer task Explore #1",
     );
-    expect(cardLines(ask(), false, 40, identityTheme.fg, 30, spend)[0]).toContain("[t1] $0.42 ASK Auth");
+    expect(cardLines(topic(), false, 40, identityTheme.fg, 30, spend)[0]).toContain("[t1] $0.42 TOPIC Auth");
   });
 
   test("absent, zero, and sub-cent spend draw no segment", () => {
@@ -4215,8 +4215,8 @@ describe("card cost", () => {
     expect(threadCostText(0, identityTheme)).toBe("");
     expect(threadCostText(0.004, identityTheme)).toBe("");
     expect(threadCostText(Number.NaN, identityTheme)).toBe("");
-    expect(threadTitle(ask(), "")).toBe("[t1] ASK Auth");
-    const row = cardLines(ask(), false, 40, identityTheme.fg, 30)[0]!;
+    expect(threadTitle(topic(), "")).toBe("[t1] TOPIC Auth");
+    const row = cardLines(topic(), false, 40, identityTheme.fg, 30)[0]!;
     expect(row).not.toContain("$");
     // Rounding half a cent up is the formatter's call, not the card's.
     expect(threadCostText(0.005, identityTheme)).toBe("$0.01 ");
@@ -4226,7 +4226,7 @@ describe("card cost", () => {
     const money = "\x1b[38;2;89;255;89m";
     const success = `\x1b[38;5;${FRAME_COLORS.success!}m`;
     const card = (theme: Theme = frameTheme): string =>
-      cardLines(ask(), false, 40, theme.fg, 30, "$0.42 ", "", undefined, undefined, theme)[0]!;
+      cardLines(topic(), false, 40, theme.fg, 30, "$0.42 ", "", undefined, undefined, theme)[0]!;
     expect(card()).toContain(`${money}$0.42\x1b[39m`);
     expect(money).not.toBe(success);
     // An IRC card carries both greens: the success type token and the lifted spend.
@@ -4241,7 +4241,7 @@ describe("card cost", () => {
       },
     } as unknown as Theme;
     expect(card(unresolved)).toContain(`${success}$0.42\x1b[39m`);
-    expect(cardLines(ask(), false, 40, identityTheme.fg, 30, "$0.42 ")[0]).not.toContain("\x1b[");
+    expect(cardLines(topic(), false, 40, identityTheme.fg, 30, "$0.42 ")[0]).not.toContain("\x1b[");
   });
 
   test("cost holds its place at 120 and 85 columns", () => {
@@ -4255,8 +4255,8 @@ describe("card cost", () => {
   test("a long title loses its tail and keeps the cost at 120, 85 and 40 columns", () => {
     const long = "Audit".repeat(40);
     for (const width of [120, 85, 40]) {
-      const row = cardLines(ask(long), false, width, identityTheme.fg, 30, "$0.42 ")[0]!;
-      expect(row).toContain("[t1] $0.42 ASK ");
+      const row = cardLines(topic(long), false, width, identityTheme.fg, 30, "$0.42 ")[0]!;
+      expect(row).toContain("[t1] $0.42 TOPIC ");
       expect(row).not.toContain(long);
       expect(row).toContain("…");
       expect(visibleWidth(row)).toBe(width);
@@ -4278,37 +4278,37 @@ describe("card cost", () => {
 });
 
 describe("card countdown", () => {
-  const ask = (title = "Auth"): Thread => ({
+  const topic = (title = "Auth"): Thread => ({
     id: "t1",
     title,
     status: "open",
     createdAt: 10,
     messages: [{ author: "operator", text: title, at: 10 }],
-    kind: "ask",
+    kind: "topic",
   });
   const plan = (): Thread => ({
-    ...ask(),
+    ...topic(),
     kind: "plan",
     planPath: "local://auth-plan.md",
     planStage: "review",
   });
   test("the countdown is plain mm:ss right after the id", () => {
     const spend = threadCostText(0.42, identityTheme);
-    expect(threadTitleParts(ask(), spend).countdown).toBe("");
-    expect(threadTitleParts(ask(), spend, "04:59").countdown).toBe("04:59");
-    expect(threadTitle(ask(), spend, "04:59")).toBe("[t1] 04:59 $0.42 ASK Auth");
+    expect(threadTitleParts(topic(), spend).countdown).toBe("");
+    expect(threadTitleParts(topic(), spend, "04:59").countdown).toBe("04:59");
+    expect(threadTitle(topic(), spend, "04:59")).toBe("[t1] 04:59 $0.42 TOPIC Auth");
     expect(threadTitle(plan(), spend, "04:59")).toBe("[t1] 04:59 $0.42 PLAN Auth");
-    expect(cardLines(ask(), false, 120, identityTheme.fg, 30, spend, "04:59")[0]).toContain(
-      "[t1] 04:59 $0.42 ASK Auth",
+    expect(cardLines(topic(), false, 120, identityTheme.fg, 30, spend, "04:59")[0]).toContain(
+      "[t1] 04:59 $0.42 TOPIC Auth",
     );
   });
 
   test("the countdown paints muted and carries no bracket glyphs", () => {
     const muted = `\x1b[38;5;${FRAME_COLORS.muted!}m`;
-    const row = cardLines(ask(), false, 120, frameTheme.fg, 30, "", "04:59")[0]!;
+    const row = cardLines(topic(), false, 120, frameTheme.fg, 30, "", "04:59")[0]!;
     expect(row).toContain(`${muted}04:59\x1b[39m`);
     expect(row).not.toContain("[04:59]");
-    expect(cardLines(ask(), false, 120, identityTheme.fg, 30, "", "04:59")[0]).not.toContain("\x1b[");
+    expect(cardLines(topic(), false, 120, identityTheme.fg, 30, "", "04:59")[0]).not.toContain("\x1b[");
   });
 
   test("spend, type and subject keep their own paint with a countdown", () => {
@@ -4323,19 +4323,19 @@ describe("card countdown", () => {
 
   test("a narrow card drops the countdown whole, never partially", () => {
     for (const width of [8, 10, 12, 14, 16, 20]) {
-      const row = cardLines(ask(), false, width, identityTheme.fg, 30, "", "04:59")[0]!;
+      const row = cardLines(topic(), false, width, identityTheme.fg, 30, "", "04:59")[0]!;
       expect(visibleWidth(row)).toBe(width);
       expect(row).not.toMatch(/04:5|04:|4:5|:59/);
     }
     // Once its whole segment fits, the countdown returns and only the subject later ellipsizes.
-    expect(cardLines(ask(), false, 22, identityTheme.fg, 30, "", "04:59")[0]).toContain("[t1] 04:59 ASK");
-    expect(cardLines(ask(), false, 21, identityTheme.fg, 30, "", "04:59")[0]).toContain("[t1] ASK Auth");
-    expect(cardLines(ask(), false, 24, identityTheme.fg, 30, "", "04:59")[0]).toContain("[t1] 04:59 ASK …");
+    expect(cardLines(topic(), false, 24, identityTheme.fg, 30, "", "04:59")[0]).toContain("[t1] 04:59 TOPIC");
+    expect(cardLines(topic(), false, 23, identityTheme.fg, 30, "", "04:59")[0]).toContain("[t1] TOPIC Auth");
+    expect(cardLines(topic(), false, 26, identityTheme.fg, 30, "", "04:59")[0]).toContain("[t1] 04:59 TOPIC …");
   });
 
   test("a long title still ends in the ellipsis while the countdown stays whole", () => {
-    const row = cardLines(ask("Audit".repeat(20)), false, 40, identityTheme.fg, 30, "", "04:59")[0]!;
-    expect(row).toContain("[t1] 04:59 ASK ");
+    const row = cardLines(topic("Audit".repeat(20)), false, 40, identityTheme.fg, 30, "", "04:59")[0]!;
+    expect(row).toContain("[t1] 04:59 TOPIC ");
     expect(row).toContain("…");
     expect(visibleWidth(row)).toBe(40);
   });
@@ -4382,9 +4382,9 @@ describe("card status row", () => {
     expect(threadStatus(thread("irc"), "  running \n read  ").text).toBe("running read");
   });
 
-  test("an ask card names the side it waits on, and an open form blocks the director", () => {
-    expect(threadStatus(thread("ask"), undefined)).toEqual({ text: "waiting for you", live: false });
-    const answered = thread("ask", { messages: [{ author: "operator", text: "answer", at: 20 }] });
+  test("a topic card names the side it waits on, and an open form blocks the director", () => {
+    expect(threadStatus(thread("topic"), undefined)).toEqual({ text: "waiting for you", live: false });
+    const answered = thread("topic", { messages: [{ author: "operator", text: "answer", at: 20 }] });
     expect(threadStatus(answered, undefined)).toEqual({ text: "waiting for agent", live: false });
     // A form opened after the operator reply still blocks the director on the operator.
     const formBoard = createBoard();
@@ -4399,7 +4399,7 @@ describe("card status row", () => {
       at: 30,
       label: COMPACTION_LABEL,
     };
-    const answered = thread("ask", {
+    const answered = thread("topic", {
       messages: [
         { author: "director", text: "Which?", at: 10 },
         { author: "operator", text: "SATA", at: 20 },
@@ -4407,12 +4407,12 @@ describe("card status row", () => {
       ],
     });
     expect(threadStatus(answered, undefined)).toEqual({ text: "waiting for agent", live: false });
-    const asked = thread("ask", { messages: [{ author: "director", text: "Which?", at: 10 }, notice] });
+    const asked = thread("topic", { messages: [{ author: "director", text: "Which?", at: 10 }, notice] });
     expect(threadStatus(asked, undefined)).toEqual({ text: "waiting for you", live: false });
   });
 
   test("the card grows a fourth content row after the two summary rows", () => {
-    const item = thread("ask");
+    const item = thread("topic");
     expect(cardLines(item, false, 40, identityTheme.fg, 30)).toHaveLength(3);
     const four = cardLines(item, false, 40, identityTheme.fg, 30, "", "", threadStatus(item, undefined));
     expect(four).toHaveLength(4);
@@ -4450,7 +4450,7 @@ describe("card status row", () => {
 
   test("the status row clips at the card width, never wrapping, at 85 and 120", () => {
     for (const width of [120, 85]) {
-      for (const kind of ["oversight", "irc", "plan", "ask"] as const) {
+      for (const kind of ["oversight", "irc", "plan", "topic"] as const) {
         const item = thread(kind);
         const row = cardLines(item, false, width, identityTheme.fg, 30, "", "", threadStatus(item, "w".repeat(200)))[3]!;
         expect(visibleWidth(row)).toBeLessThanOrEqual(width);
@@ -4504,13 +4504,13 @@ describe("card status row", () => {
 });
 
 describe("selected card gutter", () => {
-  const ask: Thread = {
+  const topic: Thread = {
     id: "t1",
     title: "Auth",
     status: "open",
     createdAt: 10,
     messages: [{ author: "director", text: "Which?", at: 10 }],
-    kind: "ask",
+    kind: "topic",
   };
   const accentBar = `\x1b[38;5;${FRAME_COLORS.accent!}m▌ \x1b[39m`;
   const mutedBar = `\x1b[38;5;${FRAME_COLORS.muted!}m▌ \x1b[39m`;
@@ -4556,13 +4556,13 @@ describe("selected card gutter", () => {
   });
 
   test("a selected card still paints no ANSI under an identity theme", () => {
-    const row = cardLines(ask, true, 40, identityTheme.fg, 30)[0]!;
-    expect(row).toContain("▌ [t1] ASK Auth");
+    const row = cardLines(topic, true, 40, identityTheme.fg, 30)[0]!;
+    expect(row).toContain("▌ [t1] TOPIC Auth");
     expect(row).not.toContain("\x1b[");
   });
 
   test("the selected live row keeps its shimmer while static words lift", () => {
-    const irc: Thread = { ...ask, kind: "irc", agentId: "0-Explore", agentName: "Explore" };
+    const irc: Thread = { ...topic, kind: "irc", agentId: "0-Explore", agentName: "Explore" };
     const live = cardLines(
       irc,
       true,
@@ -4576,15 +4576,15 @@ describe("selected card gutter", () => {
     )[3]!;
     expect(live).toContain("▌");
     expect(live).toContain("<live>running read</live>");
-    const selectedStill = cardLines(ask, true, 40, frameTheme.fg, 30, "", "", threadStatus(ask, undefined))[3]!;
+    const selectedStill = cardLines(topic, true, 40, frameTheme.fg, 30, "", "", threadStatus(topic, undefined))[3]!;
     expect(selectedStill).toContain(`${text}waiting for you\x1b[39m`);
-    const plainStill = cardLines(ask, false, 40, frameTheme.fg, 30, "", "", threadStatus(ask, undefined))[3]!;
+    const plainStill = cardLines(topic, false, 40, frameTheme.fg, 30, "", "", threadStatus(topic, undefined))[3]!;
     expect(plainStill).toContain(`${muted}waiting for you\x1b[39m`);
     expect(plainStill).not.toContain("▌");
   });
 
   test("the selected status row clips one cell earlier and still fills the card", () => {
-    const irc: Thread = { ...ask, kind: "irc", agentId: "0-Explore", agentName: "Explore" };
+    const irc: Thread = { ...topic, kind: "irc", agentId: "0-Explore", agentName: "Explore" };
     const long = threadStatus(irc, "w".repeat(300));
     for (const width of [85, 120]) {
       const row = cardLines(irc, true, width, identityTheme.fg, 30, "", "", long)[3]!;
@@ -4622,7 +4622,7 @@ describe("selected card gutter", () => {
   });
 
   test("a selected summary wraps two cells narrower and keeps its last cell", () => {
-    const long: Thread = { ...ask, messages: [{ author: "director", text: "w".repeat(400), at: 10 }] };
+    const long: Thread = { ...topic, messages: [{ author: "director", text: "w".repeat(400), at: 10 }] };
     const source = summaryText(long);
     for (const width of [85, 120]) {
       const status = threadStatus(long, "w".repeat(300));
@@ -4645,7 +4645,7 @@ describe("selected card gutter", () => {
   test("nothing is drawn when nothing is selected and the stride is untouched", () => {
     const empty = harness({ board: createBoard() }).view.render(120);
     expect(leftText(empty)).not.toContain("▌");
-    expect(cardLines(ask, false, 40, identityTheme.fg, 30).join("\n")).not.toContain("▌");
+    expect(cardLines(topic, false, 40, identityTheme.fg, 30).join("\n")).not.toContain("▌");
     expect(cardIndexAt(4, 0)).toBe(0);
     expect(cardIndexAt(5, 0)).toBe(1);
   });
@@ -5127,7 +5127,7 @@ describe("plan threads", () => {
     return board;
   }
 
-  test("a plan thread shows the round since the revision landed, an ask thread every message", () => {
+  test("a plan thread shows the round since the revision landed, a topic thread every message", () => {
     const planHtml = '<form><input name="a"></form>';
     const board = createBoard();
     applyEvent(board, buildOpenEvent(board, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
@@ -5169,13 +5169,13 @@ describe("plan threads", () => {
     expect(decided).toContain("decision: execute");
     expect(refinements(decided)).toBe(1);
     expect(decided).not.toContain("NEW-PLAN-BODY");
-    const askBoard = createBoard();
-    const t1 = open(askBoard, "Ask", "FIRST-MESSAGE", 10);
-    post(askBoard, t1, "SECOND-MESSAGE", 20);
-    applyEvent(askBoard, buildReplyEvent(t1, "MY-ANSWER", 30));
-    post(askBoard, t1, "THIRD-MESSAGE", 40);
-    const ask = rightText(harness({ board: askBoard }).view.render(120));
-    for (const text of ["FIRST-MESSAGE", "MY-ANSWER", "THIRD-MESSAGE"]) expect(ask).toContain(text);
+    const topicBoard = createBoard();
+    const t1 = open(topicBoard, "Topic", "FIRST-MESSAGE", 10);
+    post(topicBoard, t1, "SECOND-MESSAGE", 20);
+    applyEvent(topicBoard, buildReplyEvent(t1, "MY-ANSWER", 30));
+    post(topicBoard, t1, "THIRD-MESSAGE", 40);
+    const topicText = rightText(harness({ board: topicBoard }).view.render(120));
+    for (const text of ["FIRST-MESSAGE", "MY-ANSWER", "THIRD-MESSAGE"]) expect(topicText).toContain(text);
   });
 
   test("plan card paints the PLAN type token accent and the subject text", () => {
@@ -5193,11 +5193,11 @@ describe("plan threads", () => {
     const selected = cardLines(planBoard().threads.get("t1")!, true, 45, frameTheme.fg, now)[0]!;
     expect(selected.match(/\x1b\[38;5;33m/g)).toHaveLength(2);
     expect(selected).toContain(`${text}Auth refresh\x1b[39m`);
-    const askBoard = createBoard();
-    const askId = open(askBoard, "Ask", "question", 20);
-    const ask = cardLines(askBoard.threads.get(askId)!, false, 40, frameTheme.fg, now)[0]!;
-    expect(ask).not.toContain("PLAN");
-    expect(ask.startsWith(`${muted} `)).toBe(true);
+    const topicBoard = createBoard();
+    const topicId = open(topicBoard, "Topic", "question", 20);
+    const topicRow = cardLines(topicBoard.threads.get(topicId)!, false, 40, frameTheme.fg, now)[0]!;
+    expect(topicRow).not.toContain("PLAN");
+    expect(topicRow.startsWith(`${muted} `)).toBe(true);
   });
 
   test("a plan thread card carries the PLAN type token", () => {
@@ -5223,9 +5223,9 @@ describe("plan threads", () => {
     expect(plain(lines.at(-1)!)).toContain("ctrl-f plan review");
   });
 
-test("an ask form still uses the ask title and the review action", () => {
+test("an ask form still uses the topic title and the review action", () => {
     const board = createBoard();
-    open(board, "Ask", "question", 10, '<form><input name="a"></form>');
+    open(board, "Topic", "question", 10, '<form><input name="a"></form>');
     const h = harness({ board });
     const lines = h.view.render(200);
     expect(leftText(lines)).toContain("● ask form");
@@ -5235,15 +5235,15 @@ test("an ask form still uses the ask title and the review action", () => {
 });
 
 test("ask and plan forms walk inside the Input pane at the operator's sizes", () => {
-  const ask = createBoard();
-  const askId = open(ask, "Ask", "question", 10, FORM_HTML);
+  const topic = createBoard();
+  const topicId = open(topic, "Topic", "question", 10, FORM_HTML);
   const plan = createBoard();
   const planOpen = buildOpenEvent(plan, "Plan", "plan it", undefined, 10, { path: "local://auth-plan.md" });
   applyEvent(plan, planOpen);
   applyEvent(plan, buildProposeEvent(planOpen.id, "local://auth-plan.md", "body", planChoiceHtml(), 20));
   const status = () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" });
   const cases = [
-    ["ask", ask, askId, "╭─ Form", ["Which database?", "SQLite", "Postgres", "Other:"]],
+    ["topic", topic, topicId, "╭─ Form", ["Which database?", "SQLite", "Postgres", "Other:"]],
     ["plan", plan, planOpen.id, "╭─ Plan review", ["Execute the plan now", "Compact context, then execute", "Refine the plan", "Save the plan and stop", "Other:", "Feedback for refine"]],
   ] as const;
   for (const [name, board, id, title, controls] of cases) {

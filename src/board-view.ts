@@ -232,10 +232,10 @@ export function threadKindLabel(thread: Thread): string {
   if (thread.kind === "plan") return "PLAN";
   if (thread.kind === "irc") return "IRC";
   if (thread.kind === "oversight") return "OVERSIGHT";
-  return "ASK";
+  return "TOPIC";
 }
 
-/** Per-kind type token color: ASK is the host's custom-message purple, never the IRC green. */
+/** Per-kind type token color: TOPIC is the host's custom-message purple, never the IRC green. */
 export function threadKindColor(thread: Thread): ThemeColor {
   if (thread.kind === "plan") return "accent";
   if (thread.kind === "irc") return "success";
@@ -335,7 +335,7 @@ export interface ThreadStatus {
 
 /**
  * What a thread's fourth row says, with no model calls: the Oversight card and an IRC mirror show
- * their own owner's activity (or `idle`), a plan card its stage, and an ask card who it waits on.
+ * their own owner's activity (or `idle`), a plan card its stage, and a topic card who it waits on.
  */
 export function threadStatus(thread: Thread, activity: string | undefined): ThreadStatus {
   if (thread.kind === "oversight" || thread.kind === "irc") {
@@ -926,7 +926,7 @@ export class BoardView implements Component {
   #focus: PaneFocus;
   #notice: string | undefined;
   #sending = false;
-  #titlePrompt: "ask" | "plan" | false = false;
+  #titlePrompt: "topic" | "plan" | false = false;
   #titleError: string | undefined;
   #titleFocus: PaneFocus | undefined;
   #saveTimer: Timer | undefined;
@@ -1377,7 +1377,7 @@ export class BoardView implements Component {
       return;
     }
     if (matchesKey(data, "ctrl+n")) {
-      this.#openTitlePrompt("ask");
+      this.#openTitlePrompt("topic");
       return;
     }
     if (matchesKey(data, "ctrl+s") && this.#focus === "threads") {
@@ -1711,7 +1711,7 @@ export class BoardView implements Component {
     this.#deps.host.requestRender();
   }
 
-  #openTitlePrompt(mode: "ask" | "plan"): void {
+  #openTitlePrompt(mode: "topic" | "plan"): void {
     const create = mode === "plan" ? this.#deps.createPlanThread : this.#deps.createThread;
     if (this.#titlePrompt || !create) return;
     this.#titleFocus = this.#focus;

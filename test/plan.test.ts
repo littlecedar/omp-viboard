@@ -198,7 +198,7 @@ describe("markers and prompts", () => {
     // A legacy plan event without a stage is drafting; any other kind carries no stage.
     const { planStage: _stage, ...legacy } = planThread("t1", "drafting");
     expect(planStageNote(legacy as Thread)).toContain("Plan stage: drafting");
-    expect(planStageNote({ ...planThread("t1", "drafting"), kind: "ask" })).toBeUndefined();
+    expect(planStageNote({ ...planThread("t1", "drafting"), kind: "topic" })).toBeUndefined();
     expect(planStageNote(undefined)).toBeUndefined();
   });
 });

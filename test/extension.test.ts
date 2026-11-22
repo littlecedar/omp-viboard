@@ -525,7 +525,7 @@ describe("registration", () => {
     expect(tool.description).toContain(
       "The latest form renders automatically in the Input pane, replacing the composer",
     );
-    expect(tool.description).toContain("Put status and questions in the thread that owns the topic");
+    expect(tool.description).toContain("Put status in the thread that owns the topic and questions in a form on that thread");
     expect(command).toBeDefined();
   });
 });
@@ -2330,7 +2330,7 @@ describe("Oversight prose mirror", () => {
     expect((read.content[0]!.text.match(/Round one\./g) ?? []).length).toBe(1);
   });
 
-  test("the same post to an ask thread still appends there", async () => {
+  test("the same post to a topic thread still appends there", async () => {
     const { pi, fake, tool } = setup();
     await seedOversight(pi, fake);
     pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t2", title: "Panes", text: "Fix gap", at: 2 } });
@@ -4300,7 +4300,7 @@ describe("thread spend", () => {
     cost = 0.42;
     // In flight: the card reads the live figure, and nothing is written for it.
     expect(costEntries(pi)).toHaveLength(0);
-    expect(await renderBoard(pi, fake)).toContain("[t1] $0.42 ASK Panes");
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.42 TOPIC Panes");
     expect(costEntries(pi)).toHaveLength(0);
     // Two turns settle; the second folds only what the first did not already bill.
     pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle("0-Fix"));
@@ -4311,7 +4311,7 @@ describe("thread spend", () => {
     const second = costEntries(pi).map(entry => entry.cost!);
     expect(second[0]).toBeCloseTo(0.42, 10);
     expect(second[1]).toBeCloseTo(0.18, 10);
-    expect(await renderBoard(pi, fake)).toContain("[t1] $0.60 ASK Panes");
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.60 TOPIC Panes");
   });
 
   test("every terminal status folds the spend it sees", async () => {
@@ -4326,7 +4326,7 @@ describe("thread spend", () => {
       pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle(runId, status));
     }
     expect(costEntries(pi).map(entry => entry.runId)).toEqual(["0-completed", "0-failed", "0-aborted"]);
-    expect(await renderBoard(pi, fake)).toContain("[t1] $0.33 ASK Panes");
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.33 TOPIC Panes");
   });
 
   test("a plan marker and a task result attribute the same way", async () => {
@@ -4368,7 +4368,7 @@ describe("thread spend", () => {
     for (const runId of ["0-Marked", "0-Bare", "0-Foreign"]) pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle(runId));
     const shown = await renderBoard(pi, fake);
     // Only the marked run lands on a card; the session's own spend plus all three runs is Oversight.
-    expect(shown).toContain("[t2] $0.50 ASK Panes");
+    expect(shown).toContain("[t2] $0.50 TOPIC Panes");
     expect(shown).toContain("$2.00 OVERSIGHT General");
     expect(costEntries(pi).map(entry => entry.runId)).toEqual(["0-Marked"]);
   });
@@ -4384,7 +4384,7 @@ describe("thread spend", () => {
     // The run is gone after a resume: only the stored event can carry its spend back.
     capture();
     await pi.handlers.get("session_start")!({}, fake.ctx);
-    expect(await renderBoard(pi, fake)).toContain("[t1] $0.42 ASK Panes");
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.42 TOPIC Panes");
   });
 
   test("a branch switch drops stale attribution instead of billing the new branch's twin", async () => {
@@ -4421,7 +4421,7 @@ describe("thread spend", () => {
     expect(costEntries(pi)).toHaveLength(0);
     const shown = await renderBoard(pi, fake);
     expect(shown).not.toContain("$0.40");
-    expect(shown).toContain("[t2] ASK Panes again");
+    expect(shown).toContain("[t2] TOPIC Panes again");
     // The spend it does carry shows in the one place a stranger run belongs.
     expect(shown).toContain("$1.70 OVERSIGHT General");
   });
@@ -4551,7 +4551,7 @@ describe("planning threads", () => {
     expect(duplicate.details).toMatchObject({ action: "plan", id: "t1" });
   });
 
-  test("propose refuses an ask thread", async () => {
+  test("propose refuses a topic thread", async () => {
     const { tool, fake } = setup();
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
     const result = await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
@@ -4621,7 +4621,7 @@ describe("planning threads", () => {
       );
       expect(reviewed.content[0]!.text).toContain("Plan stage: review");
       expect(reviewed.content[0]!.text).not.toContain("not proposed yet");
-      // An ask thread carries no stage at all.
+      // A topic thread carries no stage at all.
       const ask = await tool.execute("5", { action: "open", title: "Coffee", text: "tea?" }, undefined, undefined, fake.ctx);
       expect(ask.content[0]!.text).not.toContain("Plan stage:");
     } finally {

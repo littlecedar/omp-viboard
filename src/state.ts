@@ -11,7 +11,7 @@ export const COMPACTION_LABEL = "Compaction";
 export const PLAN_URL = new RegExp(`^local://[A-Za-z0-9_-]{1,${MAX_SLUG}}-plan\\.md$`);
 
 export type Author = "director" | "operator";
-export type ThreadKind = "ask" | "plan" | "irc" | "oversight";
+export type ThreadKind = "topic" | "plan" | "irc" | "oversight";
 export type PlanStage = "drafting" | "review" | "approved";
 
 export const PLAN_DECISIONS = ["execute", "compact", "refine", "save"] as const;
@@ -32,7 +32,7 @@ export interface Message {
   html?: string;
   choice?: "plan";
   data?: Record<string, unknown>;
-  /** Speaker override: IRC rows (`<agent> #1`, `Main`) and the `Compaction` notice; ask/plan rows leave it unset. */
+  /** Speaker override: IRC rows (`<agent> #1`, `Main`) and the `Compaction` notice; topic/plan rows leave it unset. */
   label?: string;
 }
 
@@ -279,7 +279,7 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       status: "open",
       createdAt: event.at,
       messages: [opening],
-      kind: event.plan ? "plan" : oversight ? "oversight" : "ask",
+      kind: event.plan ? "plan" : oversight ? "oversight" : "topic",
       ...(event.plan ? { planPath: event.plan.path, planStage: "drafting" as const } : {}),
     });
     return true;
@@ -342,14 +342,14 @@ export function rebuildBoard(entries: Iterable<unknown>): BoardState {
 
 /**
  * Sessions that predate the flag: after the replay, the newest still-open thread titled exactly
- * "Oversight" becomes the permanent one. Closed history never qualifies, so an old closed ask
+ * "Oversight" becomes the permanent one. Closed history never qualifies, so an old closed topic
  * thread stays closed and a later open one takes the pin.
  */
 function promoteOversight(state: BoardState): void {
   const threads = [...state.threads.values()];
   if (threads.some(thread => thread.kind === "oversight")) return;
   const candidate = threads
-    .filter(thread => thread.status === "open" && thread.kind === "ask" && thread.title.trim() === "Oversight")
+    .filter(thread => thread.status === "open" && thread.kind === "topic" && thread.title.trim() === "Oversight")
     .sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))[0];
   if (candidate) candidate.kind = "oversight";
 }
@@ -470,11 +470,11 @@ export function openThreads(state: BoardState): Thread[] {
 
 export type ThreadSort = "created" | "activity";
 
-/** Fixed group order; ask is the catch-all rank. */
-const KIND_RANK: Record<Thread["kind"], number> = { oversight: 0, plan: 1, ask: 2, irc: 3 };
+/** Fixed group order; topic is the catch-all rank. */
+const KIND_RANK: Record<Thread["kind"], number> = { oversight: 0, plan: 1, topic: 2, irc: 3 };
 
 /**
- * Group by kind (oversight, plan, ask, IRC), then within a group either oldest-created first
+ * Group by kind (oversight, plan, topic, IRC), then within a group either oldest-created first
  * (`created`) or last activity first (`activity`); id breaks ties.
  */
 export function orderedThreads(threads: readonly Thread[], sort: ThreadSort = "activity"): Thread[] {

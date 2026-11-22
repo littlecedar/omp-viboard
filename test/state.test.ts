@@ -321,13 +321,13 @@ describe("events", () => {
 
 describe("ordering and formats", () => {
   test("orderedThreads sorts by last activity, then id, and keeps empty threads last", () => {
-    const ask: Thread = {
+    const topic: Thread = {
       id: "t1",
-      title: "Ask",
+      title: "Topic",
       status: "open",
       createdAt: 300,
       messages: [{ author: "director", text: "first", at: 400 }],
-      kind: "ask",
+      kind: "topic",
     };
     const irc: Thread = {
       id: "0-Explore",
@@ -346,11 +346,11 @@ describe("ordering and formats", () => {
       messages: [{ author: "director", text: "plan it", at: 200 }],
       kind: "plan",
     };
-    // Kind groups are fixed: plan before ask before IRC, whatever the inner sort.
-    expect(orderedThreads([irc, plan, ask], "created").map(thread => thread.id)).toEqual(["t2", "t1", "0-Explore"]);
-    expect(orderedThreads([irc, plan, ask], "activity").map(thread => thread.id)).toEqual(["t2", "t1", "0-Explore"]);
+    // Kind groups are fixed: plan before topic before IRC, whatever the inner sort.
+    expect(orderedThreads([irc, plan, topic], "created").map(thread => thread.id)).toEqual(["t2", "t1", "0-Explore"]);
+    expect(orderedThreads([irc, plan, topic], "activity").map(thread => thread.id)).toEqual(["t2", "t1", "0-Explore"]);
     // Activity mode sorts each group newest first; an empty IRC thread's activity is its creation.
-    expect(orderedThreads([{ ...ask, messages: [{ author: "director", text: "x", at: 900 }] }, irc], "activity").map(thread => thread.id)).toEqual(["t1", "0-Explore"]);
+    expect(orderedThreads([{ ...topic, messages: [{ author: "director", text: "x", at: 900 }] }, irc], "activity").map(thread => thread.id)).toEqual(["t1", "0-Explore"]);
   });
 
   test("created mode orders each kind group oldest first with an id tiebreak", () => {
@@ -365,10 +365,10 @@ describe("ordering and formats", () => {
     });
     const oversight = thread("t4", "oversight", 400);
     const plan = thread("t3", "plan", 300);
-    const askNew = thread("t2", "ask", 200);
-    const askOld = thread("t1", "ask", 100);
+    const topicNew = thread("t2", "topic", 200);
+    const topicOld = thread("t1", "topic", 100);
     const irc = thread("0-Explore", "irc", 50);
-    expect(orderedThreads([askNew, irc, plan, askOld, oversight], "created").map(item => item.id)).toEqual([
+    expect(orderedThreads([topicNew, irc, plan, topicOld, oversight], "created").map(item => item.id)).toEqual([
       "t4",
       "t3",
       "t1",
@@ -376,10 +376,10 @@ describe("ordering and formats", () => {
       "0-Explore",
     ]);
     // Same creation time falls back to the id.
-    const tie = thread("t6", "ask", 100, 900);
-    expect(orderedThreads([askOld, tie], "created").map(item => item.id)).toEqual(["t1", "t6"]);
-    // Activity mode would put the newer ask first inside its group.
-    expect(orderedThreads([askOld, askNew], "activity").map(item => item.id)).toEqual(["t2", "t1"]);
+    const tie = thread("t6", "topic", 100, 900);
+    expect(orderedThreads([topicOld, tie], "created").map(item => item.id)).toEqual(["t1", "t6"]);
+    // Activity mode would put the newer topic first inside its group.
+    expect(orderedThreads([topicOld, topicNew], "activity").map(item => item.id)).toEqual(["t2", "t1"]);
   });
 
   test("session entries never yield an IRC thread", () => {
@@ -614,7 +614,7 @@ describe("oversight thread", () => {
     // The flag alone marks oversight at apply time; a title only promotes after a full replay.
     const plain = createBoard();
     applyEvent(plain, { v: 1, kind: "create", id: "t1", title: "Oversight", at: 5 });
-    expect(plain.threads.get("t1")!.kind).toBe("ask");
+    expect(plain.threads.get("t1")!.kind).toBe("topic");
     // A second flagged create is refused, so a forged transcript cannot add another permanent thread.
     expect(applyEvent(state, { v: 1, kind: "create", id: "t2", title: "Other", at: 6, oversight: true })).toBe(false);
   });
@@ -628,7 +628,7 @@ describe("oversight thread", () => {
       entry({ v: 1, kind: "post", id: "t6", text: "status", at: 31 }),
     ]);
     expect(rebuilt.threads.get("t1")!.status).toBe("closed");
-    expect(rebuilt.threads.get("t1")!.kind).toBe("ask");
+    expect(rebuilt.threads.get("t1")!.kind).toBe("topic");
     expect(rebuilt.threads.get("t6")!.kind).toBe("oversight");
     expect(rebuilt.threads.get("t6")!.messages).toHaveLength(2);
     expect(orderedOpenThreads(rebuilt).map(thread => thread.id)).toEqual(["t6"]);
@@ -639,7 +639,7 @@ describe("oversight thread", () => {
       entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10 }),
       entry({ v: 1, kind: "create", id: "t2", title: "Oversight", at: 20 }),
     ]);
-    expect(rebuilt.threads.get("t1")!.kind).toBe("ask");
+    expect(rebuilt.threads.get("t1")!.kind).toBe("topic");
     expect(rebuilt.threads.get("t2")!.kind).toBe("oversight");
   });
 
@@ -649,7 +649,7 @@ describe("oversight thread", () => {
       entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10 }),
       entry({ v: 1, kind: "create", id: "t2", title: "Other", at: 20, oversight: true }),
     ]);
-    expect(flagged.threads.get("t1")!.kind).toBe("ask");
+    expect(flagged.threads.get("t1")!.kind).toBe("topic");
     expect(flagged.threads.get("t2")!.kind).toBe("oversight");
     const planned = rebuildBoard([
       entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10, plan: { path: planPath } }),
@@ -657,13 +657,13 @@ describe("oversight thread", () => {
     expect(planned.threads.get("t1")!.kind).toBe("plan");
   });
 
-  test("titles that only resemble Oversight stay ask", () => {
+  test("titles that only resemble Oversight stay topic", () => {
     const rebuilt = rebuildBoard([
       entry({ v: 1, kind: "create", id: "t1", title: "oversight", at: 10 }),
       entry({ v: 1, kind: "create", id: "t2", title: "Oversight thread", at: 20 }),
     ]);
-    expect(rebuilt.threads.get("t1")!.kind).toBe("ask");
-    expect(rebuilt.threads.get("t2")!.kind).toBe("ask");
+    expect(rebuilt.threads.get("t1")!.kind).toBe("topic");
+    expect(rebuilt.threads.get("t2")!.kind).toBe("topic");
   });
 
   test("replay retitles a legacy pinned Oversight thread to General", () => {
@@ -695,13 +695,13 @@ describe("oversight thread", () => {
     expect(already.threads.get("t1")!.title).toBe("General");
   });
 
-  test("an Oversight-titled ask thread that is not pinned keeps its title", () => {
+  test("an Oversight-titled topic thread that is not pinned keeps its title", () => {
     const rebuilt = rebuildBoard([
       entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10 }),
       entry({ v: 1, kind: "close", id: "t1", at: 20 }),
       entry({ v: 1, kind: "create", id: "t2", title: "Other", at: 30, oversight: true }),
     ]);
-    expect(rebuilt.threads.get("t1")!.kind).toBe("ask");
+    expect(rebuilt.threads.get("t1")!.kind).toBe("topic");
     expect(rebuilt.threads.get("t1")!.title).toBe("Oversight");
     // The older still-open one loses promotion to the newer one and keeps its title as well.
     const twoOpen = rebuildBoard([
@@ -759,12 +759,12 @@ describe("plan threads", () => {
     expect(thread.planStage).toBe("drafting");
   });
 
-  test("legacy create and open replay as ask threads", () => {
+  test("legacy create and open replay as topic threads", () => {
     const state = createBoard();
     applyEvent(state, buildCreateEvent(state, "Fresh", 5));
     open(state, "One", "first", 10);
-    expect(state.threads.get("t1")!.kind).toBe("ask");
-    expect(state.threads.get("t2")!.kind).toBe("ask");
+    expect(state.threads.get("t1")!.kind).toBe("topic");
+    expect(state.threads.get("t2")!.kind).toBe("topic");
     expect(state.threads.get("t2")!.planPath).toBeUndefined();
   });
 
@@ -848,7 +848,7 @@ describe("plan threads", () => {
     expect(latestFormMessage(thread)).toBe(active);
   });
 
-  test("propose on an ask thread is ignored", () => {
+  test("propose on a topic thread is ignored", () => {
     const state = createBoard();
     open(state, "One", "first", 10);
     expect(applyEvent(state, buildProposeEvent("t1", planPath, "Plan", `<form><input name="a"></form>`, 20))).toBe(false);

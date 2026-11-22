@@ -115,7 +115,7 @@ Vibe mode: ${VIBOARD_PROMPT_MARKER}. It gives threaded, non-blocking conversatio
 
 Open a new \`viboard\` thread with \`open\` for each topic or issue as soon as it arises — a decision, preference, or missing fact that genuinely changes the work — so the operator can answer each one asynchronously; never bundle unrelated questions in one thread. Never ask the operator what a worker can quickly establish. When the operator asks for a plan, open a planning thread with action \`plan\` and follow the plan-thread protocol instead. After \`open\`, keep working; do not wait or poll — operator replies arrive as user messages. Continue the same topic with \`post\`, and close a thread with \`close\` as soon as its question is answered or the discussion is settled; do not leave answered or moot threads open. When the operator asks you to review a thread, close it if it is settled, otherwise post the remaining question and keep it open. Ask forms open automatically in the Input pane, replacing the composer; the Stream pane keeps running and the operator answers them there. If the operator types a normal reply while a form is open, consider the new input and update the form with \`post\` plus \`html\` when it changes a question or option; otherwise use it as the reply. Use \`list\`/\`read\` to reorient after compaction. A message may carry one short HTML form for structured choices.
 
-Check the open threads with \`list\` or \`read\` before posting. Put status and questions in the thread that owns the topic; never report another thread's work here. Open a new thread for a separate topic worth tracking, and keep only trivial or cross-cutting notes in a general thread.
+Check the open threads with \`list\` or \`read\` before posting. Put status and questions in the thread that owns the topic; never report another thread's work here. Open a new thread for a separate topic worth tracking, and keep only trivial or cross-cutting notes in a topic thread.
 
 Write every thread message in plain, human language for a non-expert: short sentences, no internal jargon, file paths, symbol names, or tool chatter unless the choice needs them. State the question, the options, and what you will do with the answer.
 </system-reminder>`;
@@ -1473,7 +1473,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     action: z
       .enum(["open", "post", "list", "read", "close", "plan", "propose"])
       .describe(
-        "open: start a thread; post: add a follow-up; list: show open threads; read: full transcript; close: end a thread; plan: start a planning thread; propose: post the plan file for the operator's decision",
+        "open: start a topic thread for general conversation; post: add a follow-up; list: show open threads; read: full transcript; close: end a thread; plan: start a planning thread; propose: post the plan file for the operator's decision",
       ),
     title: z.string().optional().describe("One-line topic for open/plan (max 120 characters)"),
     thread: z.string().optional().describe("Thread id for post/read/close/propose, e.g. t1"),
@@ -1485,9 +1485,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   pi.registerTool<typeof parameters, ViboardDetails>({
     name: TOOL_NAME,
     label: "ViBoard",
-    description: `Run threaded, non-blocking conversations with the operator. Each thread is one topic; open one per topic so several lines of refinement accrue independently. \`open\` starts a thread and returns immediately; \`post\` adds your follow-up to the same thread; the operator replies when free and each reply arrives as a user message. Never wait, poll, or repeat a question; keep working meanwhile. Use \`list\` to reorient after compaction and \`read\` for a thread's full transcript. \`close\` ends a resolved thread.
+    description: `Run threaded, non-blocking conversations with the operator. Each thread is one topic; open one per topic so several lines of refinement accrue independently. \`open\` starts a topic thread for general conversation and returns immediately; \`post\` adds your follow-up to the same thread; the operator replies when free and each reply arrives as a user message. Never wait, poll, or repeat a question; keep working meanwhile. Use \`list\` to reorient after compaction and \`read\` for a thread's full transcript. \`close\` ends a resolved thread.
 
-A message may carry one HTML form (\`html\`), the same grammar the ask tool uses: named radio/checkbox groups, <select>, text inputs, and <textarea>; checked/selected/value preselect; no <button>, <script>, or <style>. Radio and checkbox groups get a free-text "Other" row automatically. The latest form renders automatically in the Input pane, replacing the composer; the Stream pane keeps running and the operator answers it there. Open one thread per topic or issue so the operator can answer each asynchronously; never bundle unrelated questions. Put status and questions in the thread that owns the topic, and open a new thread for a separate topic worth tracking. Close a thread with \`close\` as soon as its question is answered or the discussion is settled, and leave no answered or moot threads open. When the operator asks you to review a thread, close it if settled; otherwise post the remaining question. Ask forms open automatically in the Input pane; if the operator types a normal reply while one is open, consider it and update the form with \`post\` plus \`html\` when it changes a question. Keep forms short. Example: <form><p>Storage for the migration?</p><label><input type="radio" name="store" value="sqlite" checked> SQLite</label> <label><input type="radio" name="store" value="redis"> Redis</label></form>
+A message may carry one HTML form (\`html\`), the same grammar the ask tool uses: named radio/checkbox groups, <select>, text inputs, and <textarea>; checked/selected/value preselect; no <button>, <script>, or <style>. Radio and checkbox groups get a free-text "Other" row automatically. The latest form renders automatically in the Input pane, replacing the composer; the Stream pane keeps running and the operator answers it there. Open one thread per topic or issue so the operator can answer each asynchronously; never bundle unrelated questions. Put status in the thread that owns the topic and questions in a form on that thread, and open a new thread for a separate topic worth tracking. Close a thread with \`close\` as soon as its question is answered or the discussion is settled, and leave no answered or moot threads open. When the operator asks you to review a thread, close it if settled; otherwise post the remaining question. Ask forms open automatically in the Input pane; if the operator types a normal reply while one is open, consider it and update the form with \`post\` plus \`html\` when it changes a question. Keep forms short. Example: <form><p>Storage for the migration?</p><label><input type="radio" name="store" value="sqlite" checked> SQLite</label> <label><input type="radio" name="store" value="redis"> Redis</label></form>
 
 Write every thread message in plain, human language for a non-expert: short sentences, no internal jargon, file paths, symbol names, or tool chatter unless the choice needs them; state the question, the options, and what happens next.
 
@@ -1869,7 +1869,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
   const createThread = (
     ctx: ExtensionContext,
     rawTitle: string,
-    kind: ThreadKind = "ask",
+    kind: ThreadKind = "topic",
   ): { ok: true; id: string } | { ok: false; error: string } => {
     const title = normalizeTitle(rawTitle);
     if (!title.ok) return { ok: false, error: title.error };
@@ -1939,7 +1939,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
       const planRequest = /^plan\s+([\s\S]+)$/i.exec(raw);
       const topic = planRequest ? planRequest[1]!.trim() : raw;
       // The no-topic fallback is the permanent Oversight thread.
-      const kind: ThreadKind = planRequest ? "plan" : topic === "" ? "oversight" : "ask";
+      const kind: ThreadKind = planRequest ? "plan" : topic === "" ? "oversight" : "topic";
       // No topic with threads on the board: reopen where the operator left off instead of starting another thread.
       let initialThreadId: string | undefined = topic === "" ? lastSelectedId : undefined;
       let initialFocus: PaneFocus = topic === "" ? lastFocus : "input";
