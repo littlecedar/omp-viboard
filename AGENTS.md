@@ -760,7 +760,7 @@ Facts an operator or support reader relied on before the README was split; they 
   same-turn tool `post` of the same text dedupes them, tool-only or empty prose appends nothing, a board
   without an Oversight thread appends nothing and logs nothing, mirrored rows arm no deadline after
   `agent_end`, and a subagent `message_end` or `agent_end` appends nothing), the compaction notice (one labelled
-  `Compaction` row lands in every open ask, plan, and Oversight thread with the long or short token
+  `Compaction` row lands in every open topic, plan, and Oversight thread with the long or short token
   text, a closed thread and an IRC mirror gain none, a subagent session and a non-finite
   `tokensBefore` append nothing, a failed append logs once and the other threads still get rows, the
   row survives replay, arms no deadline after `agent_end`, never changes a topic card's waiting word
@@ -768,14 +768,14 @@ Facts an operator or support reader relied on before the README was split; they 
   successive reminder still lands at the operator reply's deadline) while a thread the operator never
   replied in arms nothing, and renders its label through the stable
   speaker-color path), the form-layout
-rule (an ask or plan form never moves the Conversation/Input boundary, pages inside the normal Input
+rule (a topic or plan form never moves the Conversation/Input boundary, pages inside the normal Input
 pane with its page indicator and PgUp/PgDn, renders correctly on a board mounted with an active
 form, and a form fills the Input pane body whether it is taller than the old cap or shorter than the
 pane, its top border on the first body row and its bottom border on the last body row above the pane's
 trailing blank) and the settled-thread
  deadline gate (a director post's backstop dies with its turn: the stamp rule and the host idle oracle
  both withhold it, so idle time, a missed `agent_end`, and unrelated later turns leave a settled thread silent), the four-row cards (a status row per kind — Oversight activity and
- `idle`, IRC worker activity and `idle`, the three plan stages, ask waiting words — clipped but never
+ `idle`, IRC worker activity and `idle`, the three plan stages, topic waiting words — clipped but never
  wrapped at 85 and 120 columns, with the five-row `cardIndexAt`, selection and scroll stride, and a
  selected card's `accent` `▌` gutter down its four content rows that softens to `muted` when the board
  or the Threads pane is not focused, never touching its trailing blank row, with the selected subject
