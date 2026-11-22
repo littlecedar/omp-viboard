@@ -54,7 +54,7 @@ flowchart LR
   tail; the Oversight card instead sums the session's own spend
   (`usage.cost - usage.subagentCost`) plus every run it saw start, and an IRC card shows its own run
   whatever thread that work served.
-- Lifecycle wiring (`src/extension.ts:2168-2384`): `agent_start`, `message_start`, `message_update`,
+- Lifecycle wiring (`src/extension.ts:2255-2483`): `agent_start`, `message_start`, `message_update`,
   `message_end`, `agent_end`, `session_start`, `session_switch`, `session_branch`, `session_tree`,
   `session_compact`, `mode_changed`, `context`, `before_agent_start`. Stream blocks come from
   `message_update` deltas; the turn
@@ -111,6 +111,17 @@ flowchart LR
   context message sits early in the array, so a per-request difference would invalidate the provider prompt
   cache for the whole conversation. The trade-off is that a host which changes its vibe toolset needs that
   constant updated by hand.
+  One more one-shot rides the prompt: `VIBOARD_AWAIT_NOTE` (marker `VIBE await note:`) fires at most once,
+  on the next prompt, when the last main turn ended in prose and made no successful `viboard` call.
+  `tool_execution_end` sets `turnUsedBoard` on such a call, `agent_start` resets it, and `agent_end`
+  captures `endedTurn = {prose: last text, usedBoard}` and fire-and-forgets `scoreAwait`;
+  `before_agent_start` consumes `endedTurn` and decides on `score >= awaitJudgeThreshold` when a score
+  landed, else on `awaitingInput`. `scoreAwait` is gated by `awaitNudge`, asks `askAwaitJudge` under a 4s
+  timeout (no configured JUDGE role resolves to undefined), writes the score only while
+  `endedTurn === turn` so a late vote is dropped, and on a throw logs one `pi.logger.warn` per
+  `judgeFailureLogged` streak and leaves the heuristic to decide. The four hunger levels score
+  0/33/67/100, so the default 70 admits only a turn that stopped and waited. `endedTurn` and
+  `turnUsedBoard` clear on reload and when vibe goes inactive.
   `agent_end` and every mid-loop `turn_end` also stamp the rename clock (`lastRenamedAt`, reset by
   `reload`), and once `sessionRenameSeconds` (300) have passed they run one `ctx.runEphemeralTurn` (no
   model override, so the side turn uses the session's own model) asking for a short title from the
@@ -583,7 +594,7 @@ the padded run, so `BoardFrame.render` receives the frame width and inserts no s
 run's trailing visible cell is not the horizontal glyph; a run ending in rules (no path/git) continues
 straight into `─╮`, so there is never a blank inside a rule run and text keeps its space before the corner.
 Right parts drop from the tail: git first, then path, then the session name last, each as a whole part;
-the path's own max-length clamp is the only ellipsis. Left parts drop from the tail unchanged (badge, then `sort`, then the IRC count, then
+the path's own max-length clamp is the only ellipsis. Left parts drop from the tail unchanged (badge, then `sort`, then the await count, then
 the open count). When the split is missing or the divider leaves no room for the run start
 (`dividerCol < 2`), the left group fills the single run. In split mode the run leaves a rule cell at the
 junction, so `#patchJunctions` paints `┬` there. A click on row 0 inside the surviving `sort` run toggles
