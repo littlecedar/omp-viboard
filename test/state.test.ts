@@ -22,6 +22,7 @@ import {
   buildProposeEvent,
   buildReplyEvent,
   createBoard,
+  enqueueQueued,
   formatCloseResult,
   formatFormAnswer,
   formatFormInput,
@@ -54,17 +55,20 @@ import {
   parseDraftEvent,
   parseEvent,
   proseOnly,
+  queueCounts,
   rebuildBoard,
   rebuildDrafts,
   REVIEW_REQUEST,
   REVIEW_ROW,
   sanitizeFormData,
   sanitizeText,
+  takeLastQueued,
   type BoardEvent,
   type BoardState,
   type Message,
   type Thread,
   type OpenEvent,
+  type QueuedInput,
 } from "../src/state";
 import { threadStatus } from "../src/board-view";
 
@@ -1121,5 +1125,40 @@ describe("await heuristics", () => {
     for (const candidate of cases) {
       expect(awaitsOperator(candidate)).toBe(threadStatus(candidate, undefined).text === "waiting for you");
     }
+  });
+});
+
+describe("queued input", () => {
+  const item = (message: string, oversight = false): QueuedInput => ({ message, oversight });
+
+  test("ordinary input is FIFO", () => {
+    const queue: QueuedInput[] = [];
+    enqueueQueued(queue, item("a"));
+    enqueueQueued(queue, item("b"));
+    expect(queue.map(entry => entry.message)).toEqual(["a", "b"]);
+  });
+
+  test("an oversight message joins the front, behind earlier oversight ones", () => {
+    const queue: QueuedInput[] = [];
+    enqueueQueued(queue, item("a"));
+    enqueueQueued(queue, item("o1", true));
+    enqueueQueued(queue, item("b"));
+    enqueueQueued(queue, item("o2", true));
+    expect(queue.map(entry => entry.message)).toEqual(["o1", "o2", "a", "b"]);
+  });
+
+  test("takeLastQueued removes the tail and reads empty as undefined", () => {
+    const queue = [item("a"), item("b")];
+    expect(takeLastQueued(queue)).toEqual({ message: "b", oversight: false });
+    expect(queue.map(entry => entry.message)).toEqual(["a"]);
+    expect(takeLastQueued([])).toBeUndefined();
+  });
+
+  test("counts are disjoint", () => {
+    expect(queueCounts([item("o", true), item("a"), item("b"), item("o2", true)])).toEqual({
+      oversight: 2,
+      queued: 2,
+    });
+    expect(queueCounts([])).toEqual({ oversight: 0, queued: 0 });
   });
 });

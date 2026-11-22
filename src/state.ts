@@ -896,3 +896,32 @@ export function sanitizeFormData(data: Record<string, unknown>): Record<string, 
   for (const [key, value] of Object.entries(data)) out[key] = sanitizeFormValue(value);
   return out;
 }
+
+/** Operator input held while the director works; it is delivered at its next wait or turn end. */
+export interface QueuedInput {
+  message: string;
+  oversight: boolean;
+}
+
+/** FIFO; an oversight thread's message joins the front, behind earlier oversight ones. */
+export function enqueueQueued(queue: QueuedInput[], item: QueuedInput): void {
+  if (!item.oversight) {
+    queue.push(item);
+    return;
+  }
+  let at = 0;
+  for (const [index, entry] of queue.entries()) if (entry.oversight) at = index + 1;
+  queue.splice(at, 0, item);
+}
+
+/** The newest item: the tail of delivery order, removed from the queue. */
+export function takeLastQueued(queue: QueuedInput[]): QueuedInput | undefined {
+  return queue.pop();
+}
+
+/** Disjoint counts: oversight items and every other item. */
+export function queueCounts(queue: readonly QueuedInput[]): { oversight: number; queued: number } {
+  let oversight = 0;
+  for (const item of queue) if (item.oversight) oversight += 1;
+  return { oversight, queued: queue.length - oversight };
+}

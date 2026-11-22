@@ -1074,6 +1074,142 @@ describe("command", () => {
     });
   });
 
+  describe("queued operator input", () => {
+    const seedTopic = async (pi: FakePi, fake: FakeCtx): Promise<void> => {
+      pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "Storage choice", at: 1 } });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+    };
+    const drain = async (): Promise<void> => {
+      for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    };
+    const startWait = (pi: FakePi, fake: FakeCtx): void => {
+      pi.handlers.get("tool_execution_start")!({ toolCallId: "w", toolName: "vibe_wait", args: {} }, fake.ctx);
+    };
+
+    test("a reply during a turn is held, then sent at a wait with no options", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendReply("t1", "hello")).toEqual({ ok: true });
+      expect(pi.sent).toHaveLength(0);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent).toHaveLength(1);
+      expect(pi.sent[0]!.text).toBe("[ViBoard thread t1] Storage choice\n\nhello");
+      expect(pi.sent[0]!.options).toBeUndefined();
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      await close();
+    });
+
+    test("a held reply is sent when the turn ends", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t1", "later");
+      expect(pi.sent).toHaveLength(0);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nlater"]);
+      await close();
+    });
+
+    test("an oversight reply is flushed before an ordinary one", async () => {
+      const { pi, fake, deps, close } = await openBoard({
+        seed: async (pi, fake) => {
+          pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "General", oversight: true, at: 1 } });
+          pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t2", title: "Topic", at: 2 } });
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t2", "topic");
+      await deps.sendReply("t1", "over");
+      expect(deps.queueCounts!()).toEqual({ oversight: 1, queued: 1 });
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual([
+        "[ViBoard thread t1] General\n\nover",
+        "[ViBoard thread t2] Topic\n\ntopic",
+      ]);
+      await close();
+    });
+
+    test("a form answer is held and flushed like a reply", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.tools[0]!.execute(
+        "1",
+        {
+          action: "open",
+          title: "Migration",
+          text: "Which store?",
+          html: '<form><p>Which store?</p><input name="store" value="redis"></form>',
+        },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendForm("t2", { store: "redis" })).toEqual({ ok: true });
+      expect(pi.sent).toHaveLength(0);
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent).toHaveLength(1);
+      expect(pi.sent[0]!.text).toContain("User answers:");
+      expect(pi.sent[0]!.options).toBeUndefined();
+      await close();
+    });
+
+    test("an IRC steer is held and flushed like a reply", async () => {
+      const { pi, fake, deps, close } = await openBoard({
+        ircSession: () => ({ subscribe: () => () => {} }) as unknown as IrcSession,
+        seed: seedTopic,
+      });
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "0-Explore", agent: "Explore", agentSource: "user", status: "started", index: 0 });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(deps.sendIrcSteer!("t2", "tighten")).toEqual({ ok: true });
+      expect(pi.sent).toHaveLength(0);
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent).toHaveLength(1);
+      expect(pi.sent[0]!.text).toContain("tighten");
+      await close();
+    });
+
+    test("input sent while a wait already runs goes at once", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      startWait(pi, fake);
+      expect(await deps.sendReply("t1", "now")).toEqual({ ok: true });
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nnow"]);
+      await close();
+    });
+
+    test("the second Enter ships only the newest held reply", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t1", "first");
+      await deps.sendReply("t1", "second");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 2 });
+      deps.flushQueue!();
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nsecond"]);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      await close();
+    });
+
+    test("a session switch drops the queue", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t1", "gone");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      await pi.handlers.get("session_switch")!({}, fake.ctx);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent).toHaveLength(0);
+      await close();
+    });
+  });
+
   test("ctrl-r sends the review request end to end", async () => {
     const { pi, fake, command } = setup({
       actions: [

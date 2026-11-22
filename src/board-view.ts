@@ -132,6 +132,10 @@ export interface BoardViewDeps {
   sendReply(threadId: string, text: string): Promise<{ ok: true } | { ok: false; error: string }>;
   sendIrcSteer?(threadId: string, text: string): { ok: true } | { ok: false; error: string };
   sendForm(threadId: string, data: Record<string, unknown>): Promise<{ ok: true } | { ok: false; error: string }>;
+  /** Held operator input: oversight items and every other item, disjoint counts. */
+  queueCounts?: () => { oversight: number; queued: number };
+  /** Ship the newest held item now (the composer's second Enter). */
+  flushQueue?: () => void;
   createThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
   createPlanThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
   cwd: string;
@@ -1033,10 +1037,20 @@ export class BoardView implements Component {
       this.#deps.host.requestRender();
     };
     this.#editor.placeholder = () =>
-      this.#readOnly() ? "Steer this worker (via the director)" : "Reply to this thread";
+      this.#queuedTotal() > 0
+        ? "press enter again to send your last as a nudge/steer"
+        : this.#readOnly()
+          ? "Steer this worker (via the director)"
+          : "Reply to this thread";
     this.#editor.focused = this.#focus === "input";
     this.#editor.onSubmit = text => {
       this.#editor.clearDraft(text);
+      // A plain Enter over an empty buffer is the second Enter: ship the newest held item.
+      if (text === "" && this.#queuedTotal() > 0) {
+        this.#deps.flushQueue?.();
+        this.#deps.host.requestRender();
+        return;
+      }
       void this.#send(text);
     };
     this.#editor.onChange = () => {
@@ -1591,6 +1605,12 @@ export class BoardView implements Component {
    */
   #readOnly(): boolean {
     return this.#thread()?.kind === "irc";
+  }
+
+  /** Held input the composer's second Enter can ship; self-heals when a wait drains the queue. */
+  #queuedTotal(): number {
+    const counts = this.#deps.queueCounts?.();
+    return counts ? counts.oversight + counts.queued : 0;
   }
 
   /** Board threads only; IRC mirrors count as their own frame part. */

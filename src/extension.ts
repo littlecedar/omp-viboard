@@ -72,6 +72,7 @@ import {
   buildReplyEvent,
   createBoard,
   allocateThreadId,
+  enqueueQueued,
   formatCloseResult,
   formatFormAnswer,
   formatList,
@@ -92,13 +93,16 @@ import {
   normalizeTitle,
   openThreads,
   orderedOpenThreads,
+  queueCounts,
   rebuildBoard,
   rebuildDrafts,
   sanitizeFormData,
+  takeLastQueued,
   type BoardState,
   type PlanDecision,
   type PlanMeta,
   type PlanStage,
+  type QueuedInput,
   type Thread,
   type ThreadKind,
   type Validation,
@@ -116,7 +120,7 @@ export const VIBOARD_PROMPT_MARKER = "`viboard` is active this turn";
 export const VIBOARD_PROMPT = `<system-reminder>
 Vibe mode: ${VIBOARD_PROMPT_MARKER}. It gives threaded, non-blocking conversations with the operator; each thread is one topic and several refine in parallel while you keep working.
 
-Open a new \`viboard\` thread with \`open\` for each topic or issue as soon as it arises — a decision, preference, or missing fact that genuinely changes the work — so the operator can answer each one asynchronously; never bundle unrelated questions in one thread. Never ask the operator what a worker can quickly establish. When the operator asks for a plan, open a planning thread with action \`plan\` and follow the plan-thread protocol instead. After \`open\`, keep working; do not wait or poll — operator replies arrive as user messages. Continue the same topic with \`post\`, and close a thread with \`close\` as soon as its question is answered or the discussion is settled; do not leave answered or moot threads open. When the operator asks you to review a thread, close it if it is settled, otherwise post the remaining question and keep it open. Ask forms open automatically in the Input pane, replacing the composer; the Stream pane keeps running and the operator answers them there. If the operator types a normal reply while a form is open, consider the new input and update the form with \`post\` plus \`html\` when it changes a question or option; otherwise use it as the reply. Use \`list\`/\`read\` to reorient after compaction. A message may carry one short HTML form for structured choices.
+Open a new \`viboard\` thread with \`open\` for each topic or issue as soon as it arises — a decision, preference, or missing fact that genuinely changes the work — so the operator can answer each one asynchronously; never bundle unrelated questions in one thread. Never ask the operator what a worker can quickly establish. When the operator asks for a plan, open a planning thread with action \`plan\` and follow the plan-thread protocol instead. After \`open\`, keep working; do not wait or poll — operator replies are queued while you work and arrive when you call \`vibe_wait\` or your turn ends. Continue the same topic with \`post\`, and close a thread with \`close\` as soon as its question is answered or the discussion is settled; do not leave answered or moot threads open. When the operator asks you to review a thread, close it if it is settled, otherwise post the remaining question and keep it open. Ask forms open automatically in the Input pane, replacing the composer; the Stream pane keeps running and the operator answers them there. If the operator types a normal reply while a form is open, consider the new input and update the form with \`post\` plus \`html\` when it changes a question or option; otherwise use it as the reply. Use \`list\`/\`read\` to reorient after compaction. A message may carry one short HTML form for structured choices.
 
 Check the open threads with \`list\` or \`read\` before posting. Put status and questions in the thread that owns the topic; never report another thread's work here. Open a new thread for a separate topic worth tracking, and keep only trivial or cross-cutting notes in a topic thread.
 
@@ -146,6 +150,9 @@ export const VIBE_TOOLSET_TOOLS = [
 
 /** One authoritative list; a director that reasons about whether a tool exists wastes the turn. */
 export const VIBE_TOOLSET_NOTE = `<system-reminder>\n${VIBE_TOOLSET_NOTE_MARKER} the tools available in vibe mode are ${VIBE_TOOLSET_TOOLS.join(", ")}. That list is authoritative; do not reason about whether a tool exists.\n</system-reminder>`;
+
+/** Tool names that park the director at a yield point, where held operator input is delivered. */
+export const QUEUE_YIELD_TOOLS: Readonly<Record<string, true>> = { vibe_wait: true, wait: true };
 
 /** The host's own vibe directive (`vibe-mode-active.md`); its toolset sentence predates this tool. */
 export const VIBE_CONTEXT_MESSAGE_TYPE = "vibe-mode-context";
@@ -470,6 +477,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   pi.setLabel("ViBoard");
   let board: BoardState = createBoard();
   let drafts = new Map<string, string>();
+  /** Operator input held while the director works; runtime only, cleared by a reload. */
+  const queued: QueuedInput[] = [];
+  /** True while a `vibe_wait` runs: the director is already at a yield point, so input goes at once. */
+  let waitInFlight = false;
   let feed = new StreamFeed();
   const toolBlocks = new Map<string, number>();
   let openView: BoardView | undefined;
@@ -1376,6 +1387,36 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
   };
 
+  /** True while the director works: a turn is open and the host does not report itself idle. */
+  const inFlight = (ctx: ExtensionContext): boolean =>
+    ctx.agent.kind === "main" && turnStartedAt !== undefined && !idleHost(ctx);
+
+  /** Deliver now when idle or already at a yield point; otherwise hold until the next one. */
+  const enqueueInput = (ctx: ExtensionContext, message: string, oversight: boolean, failure: string): void => {
+    if (!inFlight(ctx) || waitInFlight) {
+      void pi.sendUserMessage(message).catch((error: unknown) => {
+        ctx.ui.notify(`${failure} (${messageOf(error)}).`, "error");
+      });
+      return;
+    }
+    enqueueQueued(queued, { message, oversight });
+    bump();
+  };
+
+  /** Send held input in order; `last` ships only the newest item (the double-Enter nudge). */
+  const flushQueued = async (ctx: ExtensionContext, mode: "all" | "last" = "all"): Promise<void> => {
+    if (queued.length === 0) return;
+    const items = mode === "last" ? [takeLastQueued(queued)!] : queued.splice(0, queued.length);
+    bump();
+    for (const item of items) {
+      try {
+        await pi.sendUserMessage(item.message);
+      } catch (error) {
+        ctx.ui.notify(`ViBoard: reply saved locally but could not be delivered (${messageOf(error)}).`, "error");
+      }
+    }
+  };
+
   const sendReplyToThread = async (
     ctx: ExtensionContext,
     threadId: string,
@@ -1396,9 +1437,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     pendingAckThreadId = threadId;
     refreshWidget(ctx);
     bump();
-    void pi.sendUserMessage(message).catch((error: unknown) => {
-      ctx.ui.notify(`ViBoard: reply saved locally but could not be delivered (${messageOf(error)}).`, "error");
-    });
+    enqueueInput(ctx, message, thread.kind === "oversight", "ViBoard: reply saved locally but could not be delivered");
     return { ok: true };
   };
 
@@ -1416,9 +1455,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     bump();
     const workerId = irc.runId(threadId) ?? threadId;
-    void pi.sendUserMessage(ircSteerPrompt(threadId, workerId, normalized.text)).catch((error: unknown) => {
-      ctx.ui.notify(`ViBoard: steer note shown locally but could not be delivered (${messageOf(error)}).`, "error");
-    });
+    enqueueInput(
+      ctx,
+      ircSteerPrompt(threadId, workerId, normalized.text),
+      false,
+      "ViBoard: steer note shown locally but could not be delivered",
+    );
     return { ok: true };
   };
 
@@ -1493,9 +1535,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     refreshWidget(ctx);
     bump();
-    void pi.sendUserMessage(message).catch((error: unknown) => {
-      ctx.ui.notify(`ViBoard: form answer saved locally but could not be delivered (${messageOf(error)}).`, "error");
-    });
+    enqueueInput(
+      ctx,
+      message,
+      latest.kind === "oversight",
+      "ViBoard: form answer saved locally but could not be delivered",
+    );
     return { ok: true };
   };
 
@@ -2021,6 +2066,8 @@ Worker spend lands on the card named by the brief's first words: start every bri
               sendReply: (id, text) => sendReplyToThread(ctx, id, text),
               sendIrcSteer: (id, text) => sendIrcSteer(ctx, id, text),
               sendForm: (id, data) => sendFormToThread(ctx, id, data),
+              queueCounts: () => queueCounts(queued),
+              flushQueue: () => void flushQueued(ctx, "last"),
               createThread: title => createThread(ctx, title),
               createPlanThread: title => createThread(ctx, title, "plan"),
               cwd: ctx.cwd,
@@ -2187,6 +2234,9 @@ Worker spend lands on the card named by the brief's first words: start every bri
     if (deadlineTimer !== undefined && deadlineCtx !== undefined) deadlineCtx.clearTimer(deadlineTimer);
     deadlineTimer = undefined;
     deadlineState.clear();
+    // Held input belongs to the old session: it is never replayed into a branch.
+    queued.length = 0;
+    waitInFlight = false;
     turnTally.reset();
     turnStartedAt = undefined;
     turnOutputTokens = undefined;
@@ -2220,6 +2270,11 @@ Worker spend lands on the card named by the brief's first words: start every bri
   };
 
   pi.on("tool_execution_start", (event, ctx) => {
+    // A wait is a yield point: the director is blocked, so held operator input goes in now.
+    if (ctx.agent.kind === "main" && QUEUE_YIELD_TOOLS[event.toolName] === true) {
+      waitInFlight = true;
+      void flushQueued(ctx);
+    }
     // The brief is the only place a run says which board thread it serves, and it exists only
     // here and in the child's own first message; park the pairing until its result names the run.
     const brief = ctx.agent.kind === "main" ? spawnBrief(event.toolName, event.args) : undefined;
@@ -2235,6 +2290,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
+    if (ctx.agent.kind === "main" && QUEUE_YIELD_TOOLS[event.toolName] === true) waitInFlight = false;
     const brief = spawnBriefs.get(event.toolCallId);
     if (brief !== undefined) {
       spawnBriefs.delete(event.toolCallId);
@@ -2263,6 +2319,8 @@ Worker spend lands on the card named by the brief's first words: start every bri
       turnProse = [];
       mirroredProse.clear();
       turnUsedBoard = false;
+      waitInFlight = false;
+      void flushQueued(ctx);
     }
     void reloadDeadlines(ctx);
     activeSince ??= now;
@@ -2349,6 +2407,11 @@ Worker spend lands on the card named by the brief's first words: start every bri
     if (main) turnProse = [];
     turnStartedAt = undefined;
     workingIntent = undefined;
+    // The turn is over: a held reply starts the next one instead of waiting for another turn.
+    if (main) {
+      waitInFlight = false;
+      void flushQueued(ctx);
+    }
     // Read the turn's own output before the counters reset: an empty turn never renames the session.
     const meaningful = (turnOutputTokens ?? 0) > 0;
     void reloadDeadlines(ctx);

@@ -222,6 +222,8 @@ interface HarnessOptions {
   sendReply?: (id: string, text: string) => Promise<{ ok: true } | { ok: false; error: string }>;
   sendIrcSteer?: (id: string, text: string) => { ok: true } | { ok: false; error: string };
   sendForm?: (id: string, data: Record<string, unknown>) => Promise<{ ok: true } | { ok: false; error: string }>;
+  queueCounts?: () => { oversight: number; queued: number };
+  flushQueue?: () => void;
   createThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
   createPlanThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
   stream?: () => StreamSnapshot;
@@ -303,6 +305,8 @@ function harness(options: HarnessOptions): Harness {
       sentForms.push([id, data]);
       return options.sendForm ? options.sendForm(id, data) : Promise.resolve({ ok: true } as const);
     },
+    queueCounts: options.queueCounts,
+    flushQueue: options.flushQueue,
     createThread: options.createThread,
     createPlanThread: options.createPlanThread,
     cwd: options.cwd ?? "/tmp/viboard",
@@ -2654,6 +2658,39 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     h.view.handleInput(paste);
     expect(h.saved.at(-1)?.[0]).toBe(id);
     expect(h.saved.at(-1)?.[1]).toContain("line 11");
+  });
+
+  test("the composer hint names held input and a second Enter ships it", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    let counts = { oversight: 0, queued: 1 };
+    let flushes = 0;
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      queueCounts: () => counts,
+      flushQueue: () => {
+        flushes += 1;
+        counts = { oversight: 0, queued: 0 };
+      },
+    });
+    expect(rightText(h.view.render(120))).toContain("press enter again to send your last as a nudge/steer");
+    h.view.handleInput("\r");
+    expect(flushes).toBe(1);
+    // The board never sends the held item itself: the extension's flush does.
+    expect(h.sent).toEqual([]);
+    expect(rightText(h.view.render(120))).toContain("Reply to this thread");
+  });
+
+  test("an empty Enter with nothing held keeps the required-message notice", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const h = harness({ board, initialThreadId: id, initialFocus: "input" });
+    h.view.render(120);
+    h.view.handleInput("\r");
+    expect(h.sent).toEqual([]);
+    expect(plain(h.view.render(120).join("\n"))).toContain("message is required");
   });
 
   test("the Input strip leads with the live rate, then the context reading", () => {
