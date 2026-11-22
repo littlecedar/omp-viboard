@@ -730,7 +730,8 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
   the only groups using `beforeEach`/`afterEach`).
-  13 files, 684 tests, 5326 `expect()` calls, 0 failures, measured 2026-11-21 after the await nudge
+  13 files, 694 tests, 5499 `expect()` calls, 0 failures, measured 2026-11-21 after the notice rows
+  and the markup strip, after the await nudge
   and the frame's `K await` count, after the plan close loop
   detecting the host panel chrome and drawing its key-hint row, after operator input moving
   to plain user messages (deadline nudges and `ctrl-u` requests still asides), the
@@ -835,8 +836,10 @@ a scrolled-up viewport left alone by streaming, the host editor's word deletes (
 interception), post-replay oversight promotion, the permanent
 oversight thread (pinned, warning `OVERSIGHT` token over a text-colored subject, and review & close refused end to end — no hint, no click target,
 `ctrl-r` posts nothing), and the
-replayed legacy pin retitled `General`;
-also after director-routed IRC steering, the IRC settle-frame fix, the bar-run form click fix, and the
+replayed legacy pin retitled `General`; also after the hidden-custom skip and the tag-only-line strip (a
+`display: false` custom message appends nothing and never retitles, `display` absent or `true` still
+mirrors as `Director`, bare `<system-reminder>` lines drop outside fences while a fenced example keeps
+its tags, and a markup-only post draws no header); also after director-routed IRC steering, the IRC settle-frame fix, the bar-run form click fix, and the
 successive deadline defaulting to `turn`; also covers the selected IRC mirror switching the Stream pane to
 that worker's own feed and rate (an empty feed reads `no output yet`) while the Stream strip's model and
 thinking-level glyph follow the selected thread (the worker's own on a first render and across up/down
