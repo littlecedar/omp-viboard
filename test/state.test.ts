@@ -34,12 +34,16 @@ import {
   formatReplyMessage,
   formatWidgetLines,
   formHtml,
+  FORM_INPUT_NOTE,
   hasForm,
+  hasFormNote,
   hungerScore,
   isPlanDecision,
   lastAuthor,
   lastMessage,
+  lastReplyMessage,
   latestFormMessage,
+  messageBody,
   messageText,
   normalizeHtml,
   normalizeMessage,
@@ -53,6 +57,7 @@ import {
   rebuildBoard,
   rebuildDrafts,
   REVIEW_REQUEST,
+  REVIEW_ROW,
   sanitizeFormData,
   sanitizeText,
   type BoardEvent,
@@ -157,6 +162,58 @@ describe("events", () => {
     expect(state.threads.get("t1")!.messages[2].html).toBe("<form><input name=b></form>");
   });
 
+  test("notice kinds parse and replay, and anything else reads as absent", () => {
+    const reply = { v: 1 as const, kind: "reply" as const, id: "t1", text: REVIEW_ROW, at: 20, notice: "review" as const };
+    expect(parseEvent(reply)).toEqual(reply);
+    const post = {
+      v: 1 as const,
+      kind: "post" as const,
+      id: "t1",
+      text: "compacted · 100k → 20k tokens",
+      at: 30,
+      notice: "compaction" as const,
+    };
+    expect(parseEvent(post)).toEqual(post);
+    expect(parseEvent({ ...reply, notice: "junk" })).toEqual({
+      v: 1,
+      kind: "reply",
+      id: "t1",
+      text: REVIEW_ROW,
+      at: 20,
+    });
+    expect(buildReplyEvent("t1", "status update requested", 20, undefined, "update").notice).toBe("update");
+    expect(buildPostEvent("t1", "compacted", undefined, 30, COMPACTION_LABEL, "compaction").notice).toBe("compaction");
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 1 }),
+      entry(reply),
+      entry(post),
+    ]);
+    expect(rebuilt.threads.get("t1")!.messages.map(message => message.notice)).toEqual([undefined, "review", "compaction"]);
+  });
+
+  test("lastReplyMessage skips a kind-only compaction notice but keeps update and review rows", () => {
+    const state = createBoard();
+    open(state, "One", "Which?", 10);
+    applyEvent(state, buildReplyEvent("t1", "SATA", 20));
+    applyEvent(state, buildPostEvent("t1", "compacted · 100k → 20k tokens", undefined, 30, COMPACTION_LABEL, "compaction"));
+    expect(lastReplyMessage(state.threads.get("t1")!).text).toBe("SATA");
+    applyEvent(state, buildReplyEvent("t1", "status update requested", 40, undefined, "update"));
+    const requested = lastReplyMessage(state.threads.get("t1")!);
+    expect(requested.notice).toBe("update");
+    expect(requested.author).toBe("operator");
+  });
+
+  test("tool text labels a notice Notice, never a side", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    applyEvent(state, buildPostEvent("t1", "compacted · 100k → 20k tokens", undefined, 20, COMPACTION_LABEL, "compaction"));
+    expect(formatList(state)).toContain("last: Notice");
+    expect(formatReadThread(state.threads.get("t1")!)).toContain("[2] Notice: compacted · 100k → 20k tokens");
+    applyEvent(state, buildReplyEvent("t1", REVIEW_ROW, 30, undefined, "review"));
+    expect(formatList(state)).toContain('last: Notice · "review requested"');
+    expect(formatReadThread(state.threads.get("t1")!)).toContain("[3] Notice: review requested");
+  });
+
   test("latestFormMessage and hasForm find the last director form", () => {
     const state = createBoard();
     open(state, "One", "first", 10);
@@ -217,6 +274,21 @@ describe("events", () => {
     expect(body).toContain("update the form");
     expect(body).toContain("`viboard` `post`");
     expect(REVIEW_REQUEST).toContain("close it if you agree it can be closed");
+  });
+
+  test("messageBody drops the trailing form note and hasFormNote spots it", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    const thread = state.threads.get("t1")!;
+    applyEvent(state, buildReplyEvent("t1", formatFormInput("use sqlite"), 20));
+    const noted = lastMessage(thread);
+    expect(hasFormNote(noted)).toBe(true);
+    expect(messageBody(noted)).toBe("use sqlite");
+    expect(messageText(noted)).toContain(FORM_INPUT_NOTE);
+    applyEvent(state, buildReplyEvent("t1", "plain reply", 30));
+    expect(hasFormNote(lastMessage(thread))).toBe(false);
+    expect(messageBody(lastMessage(thread))).toBe("plain reply");
+    expect(messageBody(thread.messages[0]!)).toBe("first");
   });
 
   test("cost events fold into their thread's sum and replay", () => {

@@ -11,6 +11,8 @@ export const COMPACTION_LABEL = "Compaction";
 export const PLAN_URL = new RegExp(`^local://[A-Za-z0-9_-]{1,${MAX_SLUG}}-plan\\.md$`);
 
 export type Author = "director" | "operator";
+/** A row that marks the session or records an operator gesture; it never speaks for a side. */
+export type NoticeKind = "compaction" | "update" | "review";
 export type ThreadKind = "topic" | "plan" | "irc" | "oversight";
 export type PlanStage = "drafting" | "review" | "approved";
 
@@ -34,6 +36,7 @@ export interface Message {
   data?: Record<string, unknown>;
   /** Speaker override: IRC rows (`<agent> #1`, `Main`) and the `Compaction` notice; topic/plan rows leave it unset. */
   label?: string;
+  notice?: NoticeKind;
 }
 
 export interface Thread {
@@ -79,6 +82,7 @@ export interface PostEvent {
   html?: string;
   /** Speaker label for a notice row that is not the director's own words (`Compaction`). */
   label?: string;
+  notice?: NoticeKind;
   at: number;
 }
 
@@ -88,6 +92,7 @@ export interface ReplyEvent {
   id: string;
   text: string;
   data?: Record<string, unknown>;
+  notice?: NoticeKind;
   at: number;
 }
 
@@ -151,6 +156,11 @@ function optionalString(value: unknown, max: number): string | undefined | false
   if (value === undefined) return undefined;
   if (typeof value !== "string" || value.length > max) return false;
   return value;
+}
+
+/** Exactly the three notice kinds; anything else reads as absent, so an old build drops the field. */
+function optionalNotice(value: unknown): NoticeKind | undefined {
+  return value === "compaction" || value === "update" || value === "review" ? value : undefined;
 }
 
 function optionalData(value: unknown): Record<string, unknown> | undefined | false {
@@ -226,6 +236,7 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       if (html === false) return undefined;
       const label = optionalString(value.label, MAX_TITLE);
       if (label === false) return undefined;
+      const notice = optionalNotice(value.notice);
       return {
         v: EVENT_VERSION,
         kind: "post",
@@ -234,13 +245,23 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
         at,
         ...(html === undefined ? {} : { html }),
         ...(label === undefined ? {} : { label }),
+        ...(notice === undefined ? {} : { notice }),
       };
     }
     case "reply": {
       if (typeof value.text !== "string" || value.text.length > MAX_MESSAGE) return undefined;
       const data = optionalData(value.data);
       if (data === false) return undefined;
-      return { v: EVENT_VERSION, kind: "reply", id, text: value.text, at, ...(data === undefined ? {} : { data }) };
+      const notice = optionalNotice(value.notice);
+      return {
+        v: EVENT_VERSION,
+        kind: "reply",
+        id,
+        text: value.text,
+        at,
+        ...(data === undefined ? {} : { data }),
+        ...(notice === undefined ? {} : { notice }),
+      };
     }
     case "close":
       return { v: EVENT_VERSION, kind: "close", id, at };
@@ -312,12 +333,19 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       at: event.at,
       ...(event.html ? { html: event.html } : {}),
       ...(event.label === undefined ? {} : { label: event.label }),
+      ...(event.notice === undefined ? {} : { notice: event.notice }),
     });
     return true;
   }
   if (event.kind === "reply") {
     const choiceOpen = thread.kind === "plan" && thread.planStage === "review" && activeFormMessage(thread)?.choice === "plan";
-    thread.messages.push({ author: "operator", text: event.text, at: event.at, ...(event.data ? { data: event.data } : {}) });
+    thread.messages.push({
+      author: "operator",
+      text: event.text,
+      at: event.at,
+      ...(event.data ? { data: event.data } : {}),
+      ...(event.notice === undefined ? {} : { notice: event.notice }),
+    });
     if (choiceOpen && isPlanDecision(event.data?.decision)) {
       thread.planStage = event.data.decision === "refine" ? "drafting" : "approved";
     }
@@ -413,12 +441,36 @@ export function buildPostEvent(
   html: string | undefined,
   now: number,
   label?: string,
+  notice?: NoticeKind,
 ): PostEvent {
-  return { v: EVENT_VERSION, kind: "post", id, text, at: now, ...(html ? { html } : {}), ...(label ? { label } : {}) };
+  return {
+    v: EVENT_VERSION,
+    kind: "post",
+    id,
+    text,
+    at: now,
+    ...(html ? { html } : {}),
+    ...(label ? { label } : {}),
+    ...(notice === undefined ? {} : { notice }),
+  };
 }
 
-export function buildReplyEvent(id: string, text: string, now: number, data?: Record<string, unknown>): ReplyEvent {
-  return { v: EVENT_VERSION, kind: "reply", id, text, at: now, ...(data ? { data } : {}) };
+export function buildReplyEvent(
+  id: string,
+  text: string,
+  now: number,
+  data?: Record<string, unknown>,
+  notice?: NoticeKind,
+): ReplyEvent {
+  return {
+    v: EVENT_VERSION,
+    kind: "reply",
+    id,
+    text,
+    at: now,
+    ...(data ? { data } : {}),
+    ...(notice === undefined ? {} : { notice }),
+  };
 }
 
 export function buildCloseEvent(id: string, now: number): CloseEvent {
@@ -508,7 +560,8 @@ export function lastAuthor(thread: Thread): Author {
 export function lastReplyMessage(thread: Thread): Message {
   for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
     const message = thread.messages[i];
-    if (message.label !== COMPACTION_LABEL) return message;
+    if (message.notice === "compaction" || message.label === COMPACTION_LABEL) continue;
+    return message;
   }
   return thread.messages[0];
 }
@@ -573,6 +626,12 @@ export function hungerScore(score: unknown, levels: number): number {
 /** Human-facing speaker label, used by tool text and the conversation pane. */
 export function authorLabel(author: Author): "Director" | "Operator" {
   return author === "director" ? "Director" : "Operator";
+}
+
+/** A notice speaks for neither side, so tool text labels it `Notice`; every other row names its author. */
+export function speakerWord(message: Message): string {
+  if (message.notice !== undefined || message.label === COMPACTION_LABEL) return "Notice";
+  return authorLabel(message.author);
 }
 
 const FORM_BLOCK = /<form\b[\s\S]*?<\/form>/i;
@@ -663,8 +722,22 @@ export function formatFormInput(text: string): string {
   return `${text}\n\n${FORM_INPUT_NOTE}`;
 }
 
+/** Whether this reply's body ends with the form-open instruction the Input pane appends. */
+export function hasFormNote(message: Message): boolean {
+  return message.author === "operator" && messageText(message).endsWith(FORM_INPUT_NOTE);
+}
+
+/** The message body without the trailing form-open instruction; the note draws as its own row. */
+export function messageBody(message: Message): string {
+  const body = messageText(message);
+  return hasFormNote(message) ? body.slice(0, -FORM_INPUT_NOTE.length).trimEnd() : body;
+}
+
 export const REVIEW_REQUEST =
   "Please review this thread and close it if you agree it can be closed. If something is still open, post the remaining question and keep it open.";
+
+/** The stored row of a review request: the delivered message carries `REVIEW_REQUEST`, the thread reads this. */
+export const REVIEW_ROW = "review requested";
 
 export function hasForm(thread: Thread): boolean {
   return latestFormMessage(thread) !== undefined;
@@ -704,7 +777,7 @@ export function formatList(state: BoardState, sort: ThreadSort = "created"): str
           : "";
     const body = messageText(lastMessage(thread)).replace(/\s+/g, " ").trim();
     const snippet = shorten(body || "[form]", 160);
-    lines.push(`- ${thread.id}${tag} "${thread.title}" · ${plural(count, "message")} · last: ${authorLabel(lastAuthor(thread))} · "${snippet}"`);
+    lines.push(`- ${thread.id}${tag} "${thread.title}" · ${plural(count, "message")} · last: ${speakerWord(lastMessage(thread))} · "${snippet}"`);
   }
   return lines.join("\n");
 }
@@ -719,7 +792,7 @@ export function formatReadThread(thread: Thread): string {
   thread.messages.forEach((message, index) => {
     const body = messageText(message);
     lines.push(
-      `[${index + 1}] ${authorLabel(message.author)}:${body ? ` ${body}` : ""}${formHtml(message) ? " [form]" : ""}`,
+      `[${index + 1}] ${speakerWord(message)}:${body ? ` ${body}` : ""}${formHtml(message) ? " [form]" : ""}`,
     );
   });
   return lines.join("\n");

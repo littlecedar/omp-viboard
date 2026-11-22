@@ -84,6 +84,8 @@ import {
   formatWidgetLines,
   isPlanDecision,
   lastReplyMessage,
+  REVIEW_REQUEST,
+  REVIEW_ROW,
   sanitizeText,
   normalizeHtml,
   normalizeMessage,
@@ -222,7 +224,7 @@ export function deadlineConfigFor(knobs: ViboardKnobs): DeadlineConfig {
 export const VIBOARD_UPDATE_MARKER = "ViBoard update request:";
 
 /** The operator-visible row a `ctrl-u` request leaves in the thread, exactly like a review request. */
-export const UPDATE_REQUEST_ROW = "Requested a status update for this thread.";
+export const UPDATE_REQUEST_ROW = "status update requested";
 
 /** `ctrl-u`: one aside asking the director for a short status update on a thread the operator watches. */
 export function updateRequestPrompt(thread: { id: string; title: string }): string {
@@ -860,7 +862,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const thread = orderedOpenThreads(board).find(entry => entry.id === threadId && entry.kind !== "irc");
     if (thread === undefined) return;
     const at = Date.now();
-    const event = buildReplyEvent(thread.id, UPDATE_REQUEST_ROW, at);
+    const event = buildReplyEvent(thread.id, UPDATE_REQUEST_ROW, at, undefined, "update");
     try {
       pi.appendEntry(EVENT_TYPE, event);
     } catch (error) {
@@ -1258,12 +1260,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const tokensAfter = typeof after === "number" && Number.isFinite(after) ? after : undefined;
     const text =
       tokensAfter === undefined
-        ? `📦 context compacted: ${formatTokens(before)} tokens before`
-        : `📦 context compacted: ${formatTokens(before)} → ${formatTokens(tokensAfter)} tokens`;
+        ? `compacted · ${formatTokens(before)} tokens before`
+        : `compacted · ${formatTokens(before)} → ${formatTokens(tokensAfter)} tokens`;
     let appended = false;
     for (const thread of openThreads(board)) {
       if (thread.kind === "irc") continue;
-      const event = buildPostEvent(thread.id, text, undefined, Date.now(), COMPACTION_LABEL);
+      const event = buildPostEvent(thread.id, text, undefined, Date.now(), COMPACTION_LABEL, "compaction");
       try {
         pi.appendEntry(EVENT_TYPE, event);
       } catch (error) {
@@ -1382,7 +1384,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const thread = board.threads.get(threadId);
     if (!thread || thread.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed.` };
     const message = formatReplyMessage(thread, text);
-    const event = buildReplyEvent(threadId, text, Date.now());
+    const review = text === REVIEW_REQUEST;
+    const event = buildReplyEvent(threadId, review ? REVIEW_ROW : text, Date.now(), undefined, review ? "review" : undefined);
     try {
       pi.appendEntry(EVENT_TYPE, event);
     } catch {

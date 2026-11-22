@@ -39,7 +39,7 @@ import { DEFAULT_COMPOSER_SETTINGS } from "../src/composer";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type BoardUsage } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
 import type { IrcSession } from "../src/irc";
-import { DRAFT_TYPE, EVENT_TYPE, REVIEW_REQUEST, formatReplyMessage, type Thread } from "../src/state";
+import { DRAFT_TYPE, EVENT_TYPE, REVIEW_REQUEST, REVIEW_ROW, formatReplyMessage, type Thread } from "../src/state";
 import { PLAN_GATE_MARKER, PLAN_PROMPT_MARKER, formatDecisionReply, planChoiceHtml } from "../src/plan";
 
 /** Widget lines carry the brand gradient SGR on the heading; assertions read the text. */
@@ -90,6 +90,7 @@ interface StoredEvent {
   text?: string;
   html?: string;
   label?: string;
+  notice?: string;
   at?: number;
   data?: unknown;
 }
@@ -1087,6 +1088,8 @@ describe("command", () => {
     await command.handler("Fresh topic", fake.ctx);
     expect(pi.sent).toEqual([{ text: `[ViBoard thread t1] Fresh topic\n\n${REVIEW_REQUEST}` }]);
     expect(pi.sent[0]!.options).toBeUndefined();
+    // The thread stores the short notice row; the director still receives the full instruction.
+    expect(pi.entries.at(-1)!.data).toMatchObject({ kind: "reply", id: "t1", text: REVIEW_ROW, notice: "review" });
   });
 
   test("stream turn summary reaches the board and clears on next start", async () => {
@@ -2713,7 +2716,8 @@ describe("compaction notice", () => {
     expect(rows.map(row => row.id)).toEqual(["t1", "t2", "t3"]);
     for (const row of rows) {
       expect(row.label).toBe("Compaction");
-      expect(row.text).toBe("📦 context compacted: 182.4k → 40k tokens");
+      expect(row.notice).toBe("compaction");
+      expect(row.text).toBe("compacted · 182.4k → 40k tokens");
     }
   });
 
@@ -2721,7 +2725,7 @@ describe("compaction notice", () => {
     const { pi, fake } = setup();
     await seedBoard(pi, fake);
     pi.handlers.get("session_compact")!(compact(182_400), fake.ctx);
-    expect(posts(pi).map(row => row.text)).toEqual(Array(3).fill("📦 context compacted: 182.4k tokens before"));
+    expect(posts(pi).map(row => row.text)).toEqual(Array(3).fill("compacted · 182.4k tokens before"));
   });
 
   test("a non-finite tokensBefore appends nothing", async () => {
@@ -2776,7 +2780,7 @@ describe("compaction notice", () => {
       expect(pi.sent.filter(entry => entry.text.includes(VIBE_DEADLINE_MARKER))).toHaveLength(0);
       const read = await tool.execute("1", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
       expect(read.content[0]!.text).toContain("(open, 4 messages)");
-      expect(read.content[0]!.text).toContain("📦 context compacted: 100k → 20k tokens");
+      expect(read.content[0]!.text).toContain("compacted · 100k → 20k tokens");
     } finally {
       vi.useRealTimers();
     }
@@ -3149,7 +3153,7 @@ describe("deadline", () => {
     deps.requestUpdate!("t1");
     // The request is visible in the thread first, exactly like a review request's operator row…
     expect(pi.entries).toHaveLength(entries + 1);
-    expect(stored(pi, entries)).toMatchObject({ kind: "reply", id: "t1", text: UPDATE_REQUEST_ROW });
+    expect(stored(pi, entries)).toMatchObject({ kind: "reply", id: "t1", text: UPDATE_REQUEST_ROW, notice: "update" });
     // …then the director gets one aside.
     const asked = pi.sent.filter(entry => entry.text.includes(VIBOARD_UPDATE_MARKER));
     expect(asked).toHaveLength(1);
