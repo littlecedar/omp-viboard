@@ -513,6 +513,57 @@ export function lastReplyMessage(thread: Thread): Message {
   return thread.messages[0];
 }
 
+/** Fenced code dropped, inline code blanked: code is not prose the operator is asked about. */
+export function proseOnly(text: string): string {
+  return text
+    .split(FENCED)
+    .map((part, index) => (index % 2 === 1 ? "" : part.replace(/`[^`\n]*`/g, " ")))
+    .join("");
+}
+
+/** Phrases that ask the operator for a decision even without a trailing question mark. */
+const ASK_PHRASES = [
+  "should i",
+  "shall i",
+  "do you want me to",
+  "would you like me to",
+  "your call",
+  "your preference",
+  "your decision",
+  "which one",
+  "which do you",
+  "pick one",
+  "choose one",
+  "need your",
+  "awaiting your",
+  "waiting on you",
+  "waiting for your",
+  "confirm which",
+] as const;
+
+/** Whether the turn's last non-empty prose line asks the operator something. */
+export function awaitingInput(text: string): boolean {
+  const line = proseOnly(text)
+    .split("\n")
+    .map(part => part.trim())
+    .filter(part => part !== "")
+    .at(-1);
+  if (line === undefined) return false;
+  const lower = line.toLowerCase();
+  return line.endsWith("?") || ASK_PHRASES.some(phrase => lower.includes(phrase));
+}
+
+/**
+ * Whether the operator's move comes next: never on Oversight or an IRC mirror, a plan in review,
+ * and on a topic an open form or a director message with no reply after it.
+ */
+export function awaitsOperator(thread: Thread): boolean {
+  if (thread.kind === "oversight" || thread.kind === "irc") return false;
+  if (thread.kind === "plan") return thread.planStage === "review";
+  if (activeFormMessage(thread) !== undefined) return true;
+  return lastReplyMessage(thread).author === "director";
+}
+
 /** Human-facing speaker label, used by tool text and the conversation pane. */
 export function authorLabel(author: Author): "Director" | "Operator" {
   return author === "director" ? "Director" : "Operator";

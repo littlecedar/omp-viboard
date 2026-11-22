@@ -8,8 +8,11 @@ import {
   MAX_SLUG,
   MAX_TITLE,
   PLAN_URL,
+  COMPACTION_LABEL,
   activeFormMessage,
   applyEvent,
+  awaitingInput,
+  awaitsOperator,
   buildCloseEvent,
   buildCostEvent,
   buildCreateEvent,
@@ -45,6 +48,7 @@ import {
   orderedThreads,
   parseDraftEvent,
   parseEvent,
+  proseOnly,
   rebuildBoard,
   rebuildDrafts,
   REVIEW_REQUEST,
@@ -52,9 +56,11 @@ import {
   sanitizeText,
   type BoardEvent,
   type BoardState,
+  type Message,
   type Thread,
   type OpenEvent,
 } from "../src/state";
+import { threadStatus } from "../src/board-view";
 
 function entry(data: unknown): unknown {
   return { type: "custom", customType: EVENT_TYPE, data };
@@ -917,5 +923,97 @@ describe("plan threads", () => {
   test("isPlanDecision accepts exactly the four decisions", () => {
     for (const decision of ["execute", "compact", "refine", "save"]) expect(isPlanDecision(decision)).toBe(true);
     for (const value of ["", "keep", null, 3, undefined]) expect(isPlanDecision(value)).toBe(false);
+  });
+});
+
+describe("await heuristics", () => {
+  const FORM = `<form><input name="pick" value="a"></form>`;
+  const thread = (kind: Thread["kind"], extra: Partial<Thread> = {}): Thread => ({
+    id: "t1",
+    title: "Auth",
+    status: "open",
+    createdAt: 10,
+    messages: [{ author: "director", text: "Which?", at: 10 }],
+    kind,
+    ...(kind === "plan" ? { planPath: "local://auth-plan.md", planStage: "review" as const } : {}),
+    ...extra,
+  });
+
+  test("proseOnly drops fenced code and blanks inline code", () => {
+    expect(proseOnly("before\n```\nWhich?\n```\nafter")).toBe("before\n\nafter");
+    expect(proseOnly("before\n~~~\nWhich?\n~~~\nafter")).toBe("before\n\nafter");
+    expect(proseOnly("Run `why?` to see.")).not.toContain("why?");
+    expect(proseOnly("Run `why?` to see.")).toContain("to see.");
+    expect(proseOnly("plain prose?")).toBe("plain prose?");
+  });
+
+  test("awaitingInput reads only the last non-empty prose line", () => {
+    const cases: Array<[string, boolean]> = [
+      ["Should I take option A?", true],
+      ["Done. Which one?", true],
+      ["Your call on the storage layout.", true],
+      ["Fixed the parser.", false],
+      ["Which is it? I picked the first one.", false],
+      ["Done.\n```\nWhich?\n```", false],
+      ["Run `why?` to see.", false],
+      ["Let me know if you want changes.", false],
+      ["", false],
+    ];
+    for (const [text, expected] of cases) expect(awaitingInput(text)).toBe(expected);
+  });
+
+  test("awaitsOperator names the operator's move per kind", () => {
+    expect(awaitsOperator(thread("oversight"))).toBe(false);
+    expect(awaitsOperator(thread("irc"))).toBe(false);
+    expect(awaitsOperator(thread("plan", { planStage: "review" }))).toBe(true);
+    expect(awaitsOperator(thread("plan", { planStage: "drafting" }))).toBe(false);
+    expect(awaitsOperator(thread("plan", { planStage: "approved" }))).toBe(false);
+    expect(awaitsOperator(thread("topic"))).toBe(true);
+    const answered = thread("topic", { messages: [{ author: "operator", text: "answer", at: 20 }] });
+    expect(awaitsOperator(answered)).toBe(false);
+  });
+
+  test("an open form on a topic waits on the operator", () => {
+    const state = createBoard();
+    const id = open(state, "Ask", "Which?", 10, FORM).id;
+    expect(awaitsOperator(state.threads.get(id)!)).toBe(true);
+    applyEvent(state, buildReplyEvent(id, "answer", 20, { pick: "a" }));
+    expect(awaitsOperator(state.threads.get(id)!)).toBe(false);
+    // A form posted after the answer still blocks the director on the operator.
+    applyEvent(state, buildPostEvent(id, "One more?", FORM, 30));
+    expect(awaitsOperator(state.threads.get(id)!)).toBe(true);
+  });
+
+  test("a compaction notice on top never decides the side", () => {
+    const notice = (at: number): Message => ({ author: "director", text: "compacted", at, label: COMPACTION_LABEL });
+    const answered = thread("topic", {
+      messages: [
+        { author: "director", text: "Which?", at: 10 },
+        { author: "operator", text: "a", at: 20 },
+        notice(30),
+      ],
+    });
+    expect(awaitsOperator(answered)).toBe(false);
+    const waiting = thread("topic", {
+      messages: [
+        { author: "operator", text: "a", at: 20 },
+        { author: "director", text: "Next?", at: 25 },
+        notice(30),
+      ],
+    });
+    expect(awaitsOperator(waiting)).toBe(true);
+  });
+
+  test("awaitsOperator agrees with threadStatus's waiting-for-you word", () => {
+    const cases = [
+      thread("topic"),
+      thread("topic", { messages: [{ author: "operator", text: "a", at: 20 }] }),
+      thread("plan", { planStage: "review" }),
+      thread("plan", { planStage: "drafting" }),
+      thread("plan", { planStage: "approved" }),
+    ];
+    for (const candidate of cases) {
+      expect(awaitsOperator(candidate)).toBe(threadStatus(candidate, undefined).text === "waiting for you");
+    }
   });
 });
