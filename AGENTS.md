@@ -467,7 +467,7 @@ one bump for the series.
 - Settings defaults live in three places (`package.json` `omp.settings`, `DEFAULT_KNOBS` /
   `DEFAULT_PANE_LAYOUT` in `src/settings.ts`, README table); `test/settings.test.ts` enforces the first
   two. `threadSort` and both deadline modes are `type: "enum"` with their `values`, so the settings pane
-  renders select lists and the CLI rejects an out-of-set value; `mouse` is `type: "boolean"`; the numeric
+  renders select lists and the CLI rejects an out-of-set value; `mouse` and `awaitNudge` are `type: "boolean"`; the numeric
   knobs stay free text (no `step` takes effect on the plugin path). Every manifest time knob is seconds
   (`draftSaveDelaySeconds`, `sessionRenameSeconds`, `ircMirrorIdleSeconds`, `initialReplyDeadlineSeconds`,
   `successiveReplyDeadlineSeconds`, `hardUpdateDeadlineSeconds`) with no millisecond key left;
@@ -494,7 +494,7 @@ one bump for the series.
 | `src/stream.ts` | `StreamFeed` block buffer of `text`/`thinking`/`tool` blocks plus `TokenRateMeter` delegation (`rate`, turn summary); also the shared tool-row helpers `toolDetail`, `resultText`, `toolSummary`/`MAX_TOOL_SUMMARY`, and the `toolResult` tail both the director feed and an IRC mirror use |
 | `src/settings.ts` | `PLUGIN_NAME`, `DEFAULT_KNOBS`, `DEFAULT_PANE_LAYOUT`, `readKnobs` clamping |
 | `src/composer.ts` | `ComposerSettings` from host settings, `DEFAULT_COMPOSER_SETTINGS`, `composerAutocomplete` |
-| `package.json` | `omp.extensions: ["./src/extension.ts"]`, fourteen settings knobs, scripts, caret pi dev ranges |
+| `package.json` | `omp.extensions: ["./src/extension.ts"]`, fifteen settings knobs, scripts, caret pi dev ranges |
 | `tsconfig.json` | Typecheck only: ES2022, `module: "Preserve"`, `moduleResolution: "bundler"`, `noEmit`, `types: ["bun"]` |
 
 Layout starts from `DEFAULT_PANE_LAYOUT`: 40% left / 60% right, 70% Threads / 30% Stream, and
@@ -667,7 +667,7 @@ Facts an operator or support reader relied on before the README was split; they 
   Input strip carries only the context reading.
 - `promptNudgeGap` counts quiet turns: 0 reminds on every turn, 2 on turns 1, 4, 7…
 - Settings application timing: layout and most knobs load on the next board open;
-  `promptNudgeGap`, `sessionRenameSeconds`, `ircMirrorIdleSeconds` and the four deadline knobs apply from
+  `promptNudgeGap`, `awaitNudge`, `sessionRenameSeconds`, `ircMirrorIdleSeconds` and the four deadline knobs apply from
   the next turn.
 - Legacy stored settings: `successiveReplyDeadlineMinutes` is read as minutes and multiplied by 60;
   the older `responseDeadlineMinutes` still sets the successive deadline; a stored `draftSaveDelayMs` is
@@ -904,8 +904,9 @@ the bottom border's one right-aligned hints indicator
   40/60 column split, an input pane with no border or title, and the
   `Conversation size: W character columns × H visible rows` hint returned by `open` and `post` (`H` is one larger than before the title row was removed), and the
   `Vibe toolset note:` block rides every vibe turn naming the fixed vibe tool list, its sibling
-  `Vibe delegation:` block that sends reading work to `vibe_spawn`, and the `Vibe deadline:` block naming overdue
-  threads as `t1 "Title" (waiting 14m)`.
+  `Vibe delegation:` block that sends reading work to `vibe_spawn`, the `Vibe deadline:` block naming overdue
+  threads as `t1 "Title" (waiting 14m)`, and the one-shot `Vibe await note:` when the last turn asked in
+  prose without a successful `viboard` call (`awaitNudge`).
 - Known gaps (no direct assertions): `stamp`, `summaryText`, and `conversationLines`
   beyond render; `message_start`, `message_update`, `session_branch`, `session_tree`; `loadRawSettings`
   and `readComposerSettings`; non-40-row terminals; real `@file` completion.

@@ -24,6 +24,8 @@ import viboardExtension, {
   VIBE_CONTEXT_MESSAGE_TYPE,
   rewriteVibeToolset,
   VIBOARD_ACK_PROMPT_MARKER,
+  VIBOARD_AWAIT_NOTE,
+  VIBOARD_AWAIT_NOTE_MARKER,
   VIBOARD_IRC_STEER_MARKER,
   VIBOARD_PROMPT,
   recentSessionWindow,
@@ -2236,6 +2238,93 @@ describe("prompt", () => {
     expect(result.systemPrompt[1]).toContain(VIBOARD_ACK_PROMPT_MARKER);
     expect(result.systemPrompt[1]).toContain("t1");
     expect(result.systemPrompt[1]).toContain("the operator reads threads, not your stream");
+  });
+});
+
+describe("ask nudge", () => {
+  const USAGE = { input: 10, output: 20, cacheWrite: 0, cacheRead: 0, cost: { total: 0 }, reasoningTokens: 0 };
+  const textPart = (text: string) => ({ type: "text", text });
+
+  async function drain(): Promise<void> {
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+  }
+
+  /** One main turn whose single assistant message carries `prose`, then `agent_end`. */
+  async function turn(pi: FakePi, fake: FakeCtx, prose: string, boardCall?: boolean): Promise<void> {
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    if (boardCall !== undefined) {
+      pi.handlers.get("tool_execution_end")!(
+        { toolName: "viboard", toolCallId: "call", result: {}, isError: !boardCall },
+        fake.ctx,
+      );
+    }
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart(prose)], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await drain();
+  }
+
+  const prompt = (pi: FakePi, ctx: ExtensionContext, systemPrompt: string[] = []) =>
+    pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt }, ctx);
+
+  test("a prose question without a board call rides the next prompt once", async () => {
+    const { pi, fake } = setup();
+    await turn(pi, fake, "Should I take option A?");
+    expect(await prompt(pi, fake.ctx, ["base"])).toEqual({
+      systemPrompt: ["base", VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBOARD_AWAIT_NOTE],
+    });
+    expect(VIBOARD_AWAIT_NOTE).toContain(VIBOARD_AWAIT_NOTE_MARKER);
+    expect(VIBOARD_AWAIT_NOTE).toContain("do not wait in prose");
+    // One shot: the next turn's prompt carries no await note.
+    expect(await prompt(pi, fake.ctx)).toEqual({
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE],
+    });
+  });
+
+  test("a successful board call in the turn suppresses the note", async () => {
+    const { pi, fake } = setup();
+    await turn(pi, fake, "Should I take option A?", true);
+    expect(await prompt(pi, fake.ctx)).toEqual({
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE],
+    });
+  });
+
+  test("a failed board call still leaves the question in prose", async () => {
+    const { pi, fake } = setup();
+    await turn(pi, fake, "Should I take option A?", false);
+    expect(await prompt(pi, fake.ctx)).toEqual({
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBOARD_AWAIT_NOTE],
+    });
+  });
+
+  test("plain prose earns no note", async () => {
+    const { pi, fake } = setup();
+    await turn(pi, fake, "Fixed the parser and ran the suite.");
+    expect(await prompt(pi, fake.ctx)).toEqual({
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE],
+    });
+  });
+
+  test("awaitNudge false consumes the turn without firing", async () => {
+    const { pi, fake } = setup({ settings: async () => ({ awaitNudge: false }) });
+    await turn(pi, fake, "Should I take option A?");
+    expect(await prompt(pi, fake.ctx)).toEqual({
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE],
+    });
+    expect(await prompt(pi, fake.ctx)).toEqual({
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE],
+    });
+  });
+
+  test("subagent turns never fire", async () => {
+    const { pi, fake } = setup();
+    const sub = fakeCtx(pi, { kind: "sub" });
+    await turn(pi, sub, "Should I take option A?");
+    expect(await prompt(pi, fake.ctx)).toEqual({
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE],
+    });
   });
 });
 

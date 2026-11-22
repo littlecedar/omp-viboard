@@ -1,6 +1,6 @@
 {
   "name": "omp-viboard",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Threaded, non-blocking question board with HTML forms for omp vibe mode",
   "private": true,
   "type": "module",
@@ -102,6 +102,11 @@
         "type": "boolean",
         "default": true,
         "description": "Mouse support — enable mouse wheel and click in the ViBoard page; turn off to keep the terminal's native text selection."
+      },
+      "awaitNudge": {
+        "type": "boolean",
+        "default": true,
+        "description": "Await nudge — when a turn ends by asking the operator something in prose without a viboard call, the next turn's prompt says to ask in the thread that owns it."
       },
       "leftColumnPercent": {
         "type": "number",

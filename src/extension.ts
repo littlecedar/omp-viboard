@@ -61,6 +61,7 @@ import {
   MAX_SLUG,
   activeFormMessage,
   applyEvent,
+  awaitingInput,
   buildCloseEvent,
   buildCostEvent,
   buildCreateEvent,
@@ -165,8 +166,12 @@ export const VIBE_DELEGATE_NOTE = `<system-reminder>
 ${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool, so every read tempts you to do a worker's job. Delegate investigation to \`vibe_spawn\`: anything needing more than a couple of reads, any multi-file or "how does X work" question, any audit, and all implementation belongs to a worker briefed with files, constraints, and what to report back. Keep the judgment: what to ask the operator, which worker, reading results, deciding. Read to verify a claim or answer a fact you already almost have; never page through files to answer a question a worker could. Open every brief with the board thread it serves, \`[ViBoard thread <id>]\` (a plan research brief may carry \`[ViBoard plan <id> <slug>]\` instead): that marker is what puts the worker's spend on the card, and an unmarked brief lands only in the Oversight total.
 </system-reminder>`;
 
-export const VIBOARD_IRC_STEER_MARKER = "ViBoard IRC steer:";
+export const VIBOARD_AWAIT_NOTE_MARKER = "Vibe await note:";
 
+/** One-shot reminder after a turn that asked the operator in prose without touching the board. */
+export const VIBOARD_AWAIT_NOTE = `<system-reminder>\n${VIBOARD_AWAIT_NOTE_MARKER} your last turn ended by asking the operator something in prose, but the operator answers in the board. Put the question in the thread that owns it with \`viboard\` \`open\` (new topic) or \`post\` (add \`html\` when there is a choice to make); do not wait in prose.\n</system-reminder>`;
+
+export const VIBOARD_IRC_STEER_MARKER = "ViBoard IRC steer:";
 /** A steer note goes to the director only; the worker sees the director's relay. */
 export function ircSteerPrompt(threadId: string, runId: string, text: string): string {
   return `<system-reminder>\n${VIBOARD_IRC_STEER_MARKER} the operator wrote in IRC thread ${sanitizeText(threadId)} (worker session ${sanitizeText(runId)}) — "${sanitizeText(text)}". Relay it to that worker with vibe_send unless it conflicts with the brief or the run is over; the worker sees your relay, not this note.\n</system-reminder>`;
@@ -483,6 +488,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let pendingAckThreadId: string | undefined;
   /** A plan decision's own one-shot reminder; decisions are choices, so the reply ack never fires. */
   let pendingPlanAck: string | undefined;
+  /** The last main turn's ending prose and whether it touched the board; consumed at the next prompt. */
+  let endedTurn: { prose: string; usedBoard: boolean } | undefined;
+  let turnUsedBoard = false;
   // The agents option seam stays (a future host may expose `task` again); no prompt names them.
   let planAgents: string[] = [];
   let lastVibe: boolean | undefined;
@@ -2166,6 +2174,8 @@ Worker spend lands on the card named by the brief's first words: start every bri
     renameFailureLogged = false;
     pendingAckThreadId = undefined;
     pendingPlanAck = undefined;
+    endedTurn = undefined;
+    turnUsedBoard = false;
     activeMs = 0;
     activeSince = undefined;
     gitFacts = null;
@@ -2210,6 +2220,8 @@ Worker spend lands on the card named by the brief's first words: start every bri
         foldRun(runId);
       }
     }
+    // A successful board call anywhere in the turn is the turn asking through the board.
+    if (event.toolName === TOOL_NAME && !event.isError && ctx.agent.kind === "main") turnUsedBoard = true;
     if (event.toolName === TOOL_NAME) return;
     const id = toolBlocks.get(event.toolCallId);
     if (id === undefined) return;
@@ -2224,6 +2236,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     if (ctx.agent.kind === "main") {
       turnProse = [];
       mirroredProse.clear();
+      turnUsedBoard = false;
     }
     void reloadDeadlines(ctx);
     activeSince ??= now;
@@ -2322,6 +2335,12 @@ Worker spend lands on the card named by the brief's first words: start every bri
     turnTally.reset();
     turnOutputTokens = undefined;
     mirrorTurnProse(ctx, turnStart, prose);
+    // The next prompt may remind a turn that asked in prose without touching the board.
+    endedTurn =
+      main && vibeActive(ctx) && prose.length > 0
+        ? { prose: prose.at(-1)!, usedBoard: turnUsedBoard }
+        : undefined;
+    turnUsedBoard = false;
     void renameWhenDue(ctx, meaningful);
     bump();
     armShimmer(ctx);
@@ -2350,6 +2369,8 @@ Worker spend lands on the card named by the brief's first words: start every bri
       turnCount = 0;
       pendingAckThreadId = undefined;
       pendingPlanAck = undefined;
+      endedTurn = undefined;
+      turnUsedBoard = false;
     }
   });
   // Rewrite only the per-request copy: the host keeps its own stored message, and the array is a deep clone.
@@ -2380,6 +2401,8 @@ Worker spend lands on the card named by the brief's first words: start every bri
     const delegateNote = event.systemPrompt.some(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))
       ? undefined
       : VIBE_DELEGATE_NOTE;
+    const turn = endedTurn;
+    endedTurn = undefined;
     const knobs = await knobsFor(ctx);
     const remind = turnCount % (knobs.promptNudgeGap + 1) === 0;
     turnCount += 1;
@@ -2406,6 +2429,15 @@ Worker spend lands on the card named by the brief's first words: start every bri
     if (planAck !== undefined) additions.push(planAck);
     if (toolsetNote !== undefined) additions.push(toolsetNote);
     if (delegateNote !== undefined) additions.push(delegateNote);
+    if (
+      knobs.awaitNudge &&
+      turn !== undefined &&
+      !turn.usedBoard &&
+      awaitingInput(turn.prose) &&
+      !event.systemPrompt.some(block => block.includes(VIBOARD_AWAIT_NOTE_MARKER))
+    ) {
+      additions.push(VIBOARD_AWAIT_NOTE);
+    }
     // Turn-mode deadlines only surface at a boundary; the hard backstop still rides its own timer.
     const config = deadlineConfigFor(knobs);
     const now = Date.now();

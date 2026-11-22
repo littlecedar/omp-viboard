@@ -30,6 +30,8 @@ export interface ViboardKnobs extends PaneLayout {
   successiveReplyDeadlineMode: DeadlineMode;
   threadSort: ThreadSort;
   mouse: boolean;
+  /** One-shot reminder when the last turn asked the operator in prose without a board call. */
+  awaitNudge: boolean;
 }
 
 export const DEFAULT_KNOBS: ViboardKnobs = {
@@ -45,6 +47,7 @@ export const DEFAULT_KNOBS: ViboardKnobs = {
   successiveReplyDeadlineMode: "turn",
   threadSort: "created",
   mouse: true,
+  awaitNudge: true,
 };
 
 /** Raw merged plugin settings (global + project overrides). */
@@ -98,6 +101,8 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   knobs.threadSort = raw.threadSort === "activity" ? "activity" : "created";
   if (typeof raw.mouse === "boolean") knobs.mouse = raw.mouse;
   else if (raw.mouse === "true" || raw.mouse === "false") knobs.mouse = raw.mouse === "true";
+  if (typeof raw.awaitNudge === "boolean") knobs.awaitNudge = raw.awaitNudge;
+  else if (raw.awaitNudge === "true" || raw.awaitNudge === "false") knobs.awaitNudge = raw.awaitNudge === "true";
   const percent = (value: unknown, fallback: number): number => {
     const parsed = numeric(value);
     return parsed === undefined ? fallback : Math.max(20, Math.min(80, Math.floor(parsed)));

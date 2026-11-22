@@ -37,6 +37,7 @@ describe("settings", () => {
     expect(defaults.threadSort).toBe("created");
     expect(defaults.successiveReplyDeadlineMode).toBe(DEFAULT_KNOBS.successiveReplyDeadlineMode);
     expect(defaults.mouse).toBe(DEFAULT_KNOBS.mouse);
+    expect(defaults.awaitNudge).toBe(DEFAULT_KNOBS.awaitNudge);
     expect(defaults.leftColumnPercent).toBe(DEFAULT_KNOBS.leftColumnPercent);
     expect(defaults.threadsPercent).toBe(DEFAULT_KNOBS.threadsPercent);
     expect(defaults.conversationPercent).toBe(DEFAULT_KNOBS.conversationPercent);
@@ -126,7 +127,7 @@ describe("settings", () => {
 test("the manifest no longer exposes single-deadline key", () => {
     expect(manifest.omp.settings.responseDeadlineMinutes).toBeUndefined();
     expect(manifest.omp.settings.successiveReplyDeadlineMinutes).toBeUndefined();
-    expect(Object.keys(manifest.omp.settings)).toHaveLength(14);
+    expect(Object.keys(manifest.omp.settings)).toHaveLength(15);
   });
 
   test("initialReplyDeadlineSeconds floors, accepts numeric strings, and clamps", () => {
@@ -207,6 +208,14 @@ test("the manifest no longer exposes single-deadline key", () => {
     expect(readKnobs({ mouse: "true" }).mouse).toBe(true);
     expect(readKnobs({ mouse: 0 }).mouse).toBe(true);
     expect(readKnobs({ mouse: "no" }).mouse).toBe(true);
+  });
+
+  test("awaitNudge accepts booleans and boolean strings only", () => {
+    expect(readKnobs({ awaitNudge: false }).awaitNudge).toBe(false);
+    expect(readKnobs({ awaitNudge: "false" }).awaitNudge).toBe(false);
+    expect(readKnobs({ awaitNudge: "true" }).awaitNudge).toBe(true);
+    expect(readKnobs({ awaitNudge: 0 }).awaitNudge).toBe(true);
+    expect(readKnobs({ awaitNudge: "no" }).awaitNudge).toBe(true);
   });
 
   test("unknown keys are ignored", () => {
