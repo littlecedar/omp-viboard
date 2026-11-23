@@ -281,8 +281,9 @@ Stream strip's right edge carries a rule-inset `─┤ 12.3 t/s ├─` segment 
 custom-preset extras from the tail first, then the `form` marker, then truncates the model to the
 remaining room when at least `MODEL_MIN_CELLS` (12) remain, else drops the model entirely, because the
 rate wins. Cost is never drawn. The Input strip is the
-context reading alone, with the held-input indicator on its right edge: `─┤ 1 oversight  3 queued`
-(disjoint counts, each hidden at zero, the whole segment hidden when the queue is empty). Both
+context reading alone, with the held-input indicator on its right edge: `─┤ 1 oversight  3 queued ─`
+(disjoint counts, each hidden at zero, the whole segment hidden when the queue is empty; the trailing
+rule cell keeps the count off the frame). Both
 `INPUT_BASE` and `INPUT_EXTRAS` are empty: a custom preset cannot add an Input extra, and the session
 name moved to the top border. `form` renders `● ask form` /
 `● plan review` only while a form is open; `model` is the name in `statusLineModel`, preceded by the

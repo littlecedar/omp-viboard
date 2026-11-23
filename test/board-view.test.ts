@@ -2807,7 +2807,8 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
       });
       const lines = h.view.render(width);
       const strip = rightText(lines).split("\n").find(row => row.includes("oversight"))!;
-      expect(strip.endsWith("─┤ 1 oversight  3 queued")).toBe(true);
+      expect(strip.endsWith("─┤ 1 oversight  3 queued ─")).toBe(true);
+      expect(plain(lines.find(row => row.includes("oversight"))!).endsWith("queued ─┤")).toBe(true);
       // The context gauge survives beside the indicator.
       expect(strip).toContain("%");
       for (const line of inner(lines)) expect(visibleWidth(line)).toBe(width);
@@ -2826,10 +2827,10 @@ test("orch plus Tab completes a magic keyword in the editor", async () => {
     expect(empty).not.toContain("oversight");
     expect(empty).not.toContain("queued");
     const queued = stripRow({ oversight: 0, queued: 2 });
-    expect(queued).toContain("─┤ 2 queued");
+    expect(queued.endsWith("─┤ 2 queued ─")).toBe(true);
     expect(queued).not.toContain("oversight");
     const oversight = stripRow({ oversight: 1, queued: 0 });
-    expect(oversight).toContain("─┤ 1 oversight");
+    expect(oversight.endsWith("─┤ 1 oversight ─")).toBe(true);
     expect(oversight).not.toContain("queued");
   });
 

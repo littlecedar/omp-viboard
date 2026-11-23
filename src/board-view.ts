@@ -2219,7 +2219,7 @@ export class BoardView implements Component {
     )} ${this.#style("borderMuted", `${glyphs.teeRight}${glyphs.horizontal}`)}`;
   }
 
-  /** Held input on the Input strip's right: `─┤ 1 oversight  3 queued`, hidden when empty. */
+  /** Held input on the Input strip's right: `─┤ 1 oversight  3 queued ─`, hidden when empty. */
   #queueSegment(glyphs: FrameGlyphs): string {
     const counts = this.#deps.queueCounts?.();
     const parts: string[] = [];
@@ -2229,7 +2229,7 @@ export class BoardView implements Component {
     return `${this.#style("borderMuted", `${glyphs.horizontal}${glyphs.teeLeft}`)} ${this.#style(
       "dim",
       parts.join("  "),
-    )}`;
+    )}${this.#style("borderMuted", ` ${glyphs.horizontal}`)}`;
   }
 
   #dividerAt(event: SgrMouseEvent): "columns" | "threads" | "conversation" | "cross" | undefined {
