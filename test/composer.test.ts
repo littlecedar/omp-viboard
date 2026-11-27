@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
   composerAutocomplete,
@@ -41,9 +42,9 @@ describe("composer settings", () => {
       spelling: { typoDetection: false, autocorrect: true, autocomplete: "off" },
       imeSafeCursor: true,
     });
-    expect(settings.magicKeywords.map(keyword => keyword.word)).toContain("ultrathink");
-    expect(settings.magicKeywords.map(keyword => keyword.word)).toContain("chillax");
-    expect(settings.magicKeywords.map(keyword => keyword.word)).not.toContain("orchestrate");
+    expect(settings.magicKeywords).toContain("ultrathink");
+    expect(settings.magicKeywords).toContain("chillax");
+    expect(settings.magicKeywords).not.toContain("orchestrate");
   });
 
   test("disabled magic keywords are empty", () => {
@@ -59,13 +60,13 @@ describe("composer settings", () => {
       spelling: { typoDetection: true, autocorrect: false, autocomplete: "auto" },
       imeSafeCursor: false,
     });
-    expect(DEFAULT_COMPOSER_SETTINGS.magicKeywords.map(keyword => keyword.word)).toContain("orchestrate");
+    expect(DEFAULT_COMPOSER_SETTINGS.magicKeywords).toContain("orchestrate");
   });
 });
 
 describe("composer autocomplete", () => {
   test("offers and applies magic keyword completions on Tab", async () => {
-    const provider = composerAutocomplete(DEFAULT_COMPOSER_SETTINGS, process.cwd());
+    const provider: AutocompleteProvider = composerAutocomplete(DEFAULT_COMPOSER_SETTINGS, process.cwd());
     const found = await provider.getForceFileSuggestions!(["say orch"], 0, 8);
     expect(found).toMatchObject({
       prefix: "orch",
@@ -98,5 +99,30 @@ describe("composer autocomplete", () => {
     const provider = composerAutocomplete({ ...DEFAULT_COMPOSER_SETTINGS, magicKeywords: [] }, process.cwd());
     const found = await provider.getForceFileSuggestions!(["say orch"], 0, 8);
     expect(found === null || !found.items.some(item => item.description === "magic keyword")).toBe(true);
+  });
+
+  test("lists a directory, applies files with a space and directories without, and matches commands", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "viboard-composer-"));
+    try {
+      await mkdir(join(cwd, "src"));
+      await writeFile(join(cwd, "src", "alpha.ts"), "");
+      const settings = { ...DEFAULT_COMPOSER_SETTINGS, magicKeywords: [] };
+      const provider = composerAutocomplete(settings, cwd, [{ name: "model", description: "Pick model" }]);
+      const directory = await provider.getSuggestions(["@src/"], 0, 5);
+      expect(directory).toMatchObject({
+        prefix: "@src/",
+        items: [expect.objectContaining({ value: "@src/alpha.ts" })],
+      });
+      expect(provider.applyCompletion(["@src/"], 0, 5, { value: "@src/alpha.ts", label: "alpha.ts" }, "@src/").lines).toEqual([
+        "@src/alpha.ts ",
+      ]);
+      expect(provider.applyCompletion(["@s"], 0, 2, { value: "@src/", label: "src/" }, "@s").lines).toEqual(["@src/"]);
+      expect(await provider.getSuggestions(["/mod"], 0, 4)).toMatchObject({
+        prefix: "/mod",
+        items: [expect.objectContaining({ value: "/model" })],
+      });
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 });

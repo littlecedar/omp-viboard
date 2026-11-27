@@ -1,6 +1,11 @@
-import { CombinedAutocompleteProvider, type AutocompleteProvider } from "@oh-my-pi/pi-tui/autocomplete";
-import type { SpellingFeatures } from "@oh-my-pi/pi-tui/prompt/custom-editor";
-import type { MagicKeywordSpec } from "@oh-my-pi/pi-tui/prompt/magic-keywords";
+import { readdirSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { fuzzyFind } from "@oh-my-pi/pi-natives";
+import type {
+  AutocompleteItem,
+  AutocompleteProvider,
+  SlashCommand,
+} from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { findScopedSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
   cfgAutocompleteMaxVisible,
@@ -15,8 +20,18 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { MAGIC_KEYWORDS, type MagicKeyword } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
 
-const MAGIC_KEYWORD_SPECS: readonly MagicKeywordSpec[] = (MAGIC_KEYWORDS as readonly MagicKeyword[]).map(
-  ({ word, hue, lightness }) => ({ word, hue, lightness }),
+// shortcut: the host composer's internals are not exported, so the board's own editor draws no
+// vim mode, spelling or IME-safe caret. The settings stay read (and visible) but inert.
+export interface SpellingFeatures {
+  typoDetection: boolean;
+  autocorrect: boolean;
+  /** The host's backend name (`auto`, `off`, a local model); inert here. */
+  autocomplete: string;
+}
+
+/** Words the host's magic keywords would complete; kept for the settings contract. */
+const MAGIC_KEYWORD_WORDS: readonly string[] = (MAGIC_KEYWORDS as readonly MagicKeyword[]).map(
+  keyword => keyword.word,
 );
 
 export interface ComposerSettings {
@@ -26,7 +41,7 @@ export interface ComposerSettings {
   spelling: SpellingFeatures;
   imeSafeCursor: boolean;
   /** Empty when `magicKeywords.enabled` is off or every keyword is disabled. */
-  magicKeywords: readonly MagicKeywordSpec[];
+  magicKeywords: readonly string[];
 }
 
 export const DEFAULT_COMPOSER_SETTINGS: ComposerSettings = {
@@ -35,14 +50,14 @@ export const DEFAULT_COMPOSER_SETTINGS: ComposerSettings = {
   vimModeDisplay: "text",
   spelling: { typoDetection: true, autocorrect: false, autocomplete: "auto" },
   imeSafeCursor: false,
-  magicKeywords: MAGIC_KEYWORD_SPECS,
+  magicKeywords: MAGIC_KEYWORD_WORDS,
 };
 
 export function composerSettingsFrom(settings: Settings): ComposerSettings {
   const magicKeywords = cfgMagicKeywordsEnabled.get(settings)
     ? (MAGIC_KEYWORDS as readonly MagicKeyword[])
         .filter(keyword => cfgMagicKeyword[keyword.id as keyof typeof cfgMagicKeyword].get(settings))
-        .map(({ word, hue, lightness }) => ({ word, hue, lightness }))
+        .map(keyword => keyword.word)
     : [];
   return {
     autocompleteMaxVisible: cfgAutocompleteMaxVisible.get(settings),
@@ -63,9 +78,97 @@ export async function readComposerSettings(cwd: string): Promise<ComposerSetting
   return composerSettingsFrom(settings);
 }
 
-export function composerAutocomplete(settings: ComposerSettings, cwd: string): AutocompleteProvider {
-  const base = new CombinedAutocompleteProvider([], cwd);
-  const words = settings.magicKeywords.map(keyword => keyword.word);
+/**
+ * `@` file and `/` command completion. The host's combined provider is not an importable
+ * surface in compiled omp (its module is absent from the bundled registry and its
+ * `pi-natives` import fails under the extension graph's `?mtime` paths), so this keeps
+ * the same contract over the host's native fuzzy finder.
+ */
+function fileAutocomplete(cwd: string, commands: readonly SlashCommand[]): AutocompleteProvider {
+  const directoryEntries = (prefix: string): AutocompleteItem[] => {
+    try {
+      const items = readdirSync(resolve(cwd, prefix), { withFileTypes: true }).map(entry => {
+        const isDirectory = entry.isDirectory();
+        const relative = prefix === "" ? entry.name : `${prefix.replace(/\/$/, "")}/${entry.name}`;
+        return {
+          value: `@${relative}${isDirectory ? "/" : ""}`,
+          label: `${entry.name}${isDirectory ? "/" : ""}`,
+        };
+      });
+      return items
+        .sort((a, b) => Number(b.value.endsWith("/")) - Number(a.value.endsWith("/")) || a.label.localeCompare(b.label))
+        .slice(0, 100);
+    } catch {
+      return [];
+    }
+  };
+  const files = async (prefix: string, signal?: AbortSignal): Promise<AutocompleteItem[]> => {
+    const query = prefix.slice(1);
+    if (query === "" || query.endsWith("/")) return directoryEntries(query);
+    const result = await fuzzyFind({
+      query,
+      path: cwd,
+      maxResults: 50,
+      hidden: true,
+      gitignore: true,
+      cache: true,
+      timeoutMs: 1_500,
+      ...(signal ? { signal } : {}),
+    });
+    return result.matches.map(match => ({
+      value: `@${match.path}${match.isDirectory ? "/" : ""}`,
+      label: `${basename(match.path)}${match.isDirectory ? "/" : ""}`,
+      description: match.path,
+    }));
+  };
+  const commandItems = (prefix: string): AutocompleteItem[] => {
+    const query = prefix.slice(1).toLowerCase();
+    return commands
+      .filter(command =>
+        [command.name, ...(command.aliases ?? [])].some(name => name.toLowerCase().startsWith(query)),
+      )
+      .map(command => ({
+        value: `/${command.name}`,
+        label: `/${command.name}`,
+        ...(command.description === undefined ? {} : { description: command.description }),
+      }));
+  };
+  return {
+    // shortcut: only a whitespace-delimited `@token` is recognized; `@"quoted paths"` complete up to the first space.
+    getSuggestions: async (lines, cursorLine, cursorCol, signal) => {
+      const line = lines[cursorLine] ?? "";
+      const at = /(?:^|\s)(@[^\s]*)$/.exec(line.slice(0, cursorCol))?.[1];
+      if (at !== undefined) return { items: await files(at, signal), prefix: at };
+      const slash = line.slice(0, cursorCol);
+      if (/^\/[^\s]*$/.test(slash)) return { items: commandItems(slash), prefix: slash };
+      return null;
+    },
+    getForceFileSuggestions: async (lines, cursorLine, cursorCol, signal) => {
+      const at = /(?:^|\s)(@[^\s]*)$/.exec((lines[cursorLine] ?? "").slice(0, cursorCol))?.[1];
+      return at === undefined ? null : { items: await files(at, signal), prefix: at };
+    },
+    applyCompletion: (lines, cursorLine, cursorCol, item, prefix) => {
+      const current = lines[cursorLine] ?? "";
+      const before = current.slice(0, cursorCol - prefix.length);
+      const suffix = item.value.endsWith("/") ? "" : " ";
+      const next = `${before}${item.value}${suffix}${current.slice(cursorCol)}`;
+      return {
+        lines: lines.map((line, index) => (index === cursorLine ? next : line)),
+        cursorLine,
+        cursorCol: before.length + item.value.length + suffix.length,
+      };
+    },
+  };
+}
+
+/** The board's provider: host file/slash completion plus Tab completion for magic keywords. */
+export function composerAutocomplete(
+  settings: ComposerSettings,
+  cwd: string,
+  commands: SlashCommand[] = [],
+): AutocompleteProvider {
+  const base = fileAutocomplete(cwd, commands);
+  const words = settings.magicKeywords;
   const tokenAt = (line: string, cursorCol: number): string =>
     line.slice(0, cursorCol).match(/[a-z][a-z-]*$/)?.[0] ?? "";
   const hotwords = (token: string) => ({

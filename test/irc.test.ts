@@ -98,9 +98,12 @@ describe("irc threads", () => {
     expect(changed).toBe(1);
     fake.send(main("from the director"));
     expect(changed).toBe(2);
-    // A settled run appends nothing, so it asks for no repaint of its own.
+    // A yield appends no row, but it starts the card's expiry countdown, so it repaints once.
     fake.send(yielded());
-    expect(changed).toBe(2);
+    expect(changed).toBe(3);
+    // A repeat yield changes nothing on the card.
+    fake.send(yielded());
+    expect(changed).toBe(3);
   });
 
   test("a model namer replaces the interim briefing line exactly once per run", async () => {
@@ -443,6 +446,28 @@ describe("irc threads", () => {
     expect(irc.has("0-Explore")).toBe(true);
     expect(irc.prune(parkedAt + 300_000, 300_000)).toBe(true);
     expect(irc.has("0-Explore")).toBe(false);
+  });
+
+  test("parkedAt exposes the yield clock and clears on unpark", () => {
+    const irc = new IrcThreads();
+    const bus = fakeSession();
+    irc.start({ id: "0-Explore", agent: "Explore" }, bus.session);
+    expect(irc.parkedAt("0-Explore")).toBeUndefined();
+    const before = Date.now();
+    bus.send(yielded());
+    const after = Date.now();
+    const at = irc.parkedAt("0-Explore")!;
+    expect(at).toBeGreaterThanOrEqual(before);
+    expect(at).toBeLessThanOrEqual(after);
+    // The board id resolves to the same clock as the run id.
+    expect(irc.parkedAt(irc.threads()[0]!.id)).toBe(at);
+    bus.send(assistant("Woke on the director's steer."));
+    expect(irc.parkedAt("0-Explore")).toBeUndefined();
+    bus.send(yielded());
+    expect(irc.parkedAt("0-Explore")).toBeDefined();
+    bus.send(yielded(false));
+    expect(irc.parkedAt("0-Explore")).toBeUndefined();
+    expect(irc.parkedAt("missing")).toBeUndefined();
   });
 
   test("a silent turn that has not yielded never expires", () => {

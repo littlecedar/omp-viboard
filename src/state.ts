@@ -12,7 +12,7 @@ export const PLAN_URL = new RegExp(`^local://[A-Za-z0-9_-]{1,${MAX_SLUG}}-plan\\
 
 export type Author = "director" | "operator";
 /** A row that marks the session or records an operator gesture; it never speaks for a side. */
-export type NoticeKind = "compaction" | "update" | "review";
+export type NoticeKind = "compaction" | "update" | "review" | "gate";
 export type ThreadKind = "topic" | "plan" | "irc" | "oversight";
 export type PlanStage = "drafting" | "review" | "approved";
 
@@ -158,9 +158,11 @@ function optionalString(value: unknown, max: number): string | undefined | false
   return value;
 }
 
-/** Exactly the three notice kinds; anything else reads as absent, so an old build drops the field. */
+/** Exactly the four notice kinds; anything else reads as absent, so an old build drops the field. */
 function optionalNotice(value: unknown): NoticeKind | undefined {
-  return value === "compaction" || value === "update" || value === "review" ? value : undefined;
+  return value === "compaction" || value === "update" || value === "review" || value === "gate"
+    ? value
+    : undefined;
 }
 
 function optionalData(value: unknown): Record<string, unknown> | undefined | false {
@@ -556,11 +558,14 @@ export function lastAuthor(thread: Thread): Author {
   return lastMessage(thread).author;
 }
 
-/** Newest message that is not a compaction notice; notices mark the session, they never speak for a side. */
+/**
+ * Newest message that is not a session notice; a compaction or gate row marks the session, it
+ * never speaks for a side. Update and review rows are operator gestures and do count.
+ */
 export function lastReplyMessage(thread: Thread): Message {
   for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
     const message = thread.messages[i];
-    if (message.notice === "compaction" || message.label === COMPACTION_LABEL) continue;
+    if (message.notice === "compaction" || message.notice === "gate" || message.label === COMPACTION_LABEL) continue;
     return message;
   }
   return thread.messages[0];

@@ -8,28 +8,13 @@ A plain vibe-mode session is one stream — a question stops everything until yo
 
 ## At a glance
 
-```text
-╭─ ViBoard · 4 open · 2 await · sort created ──┬─ ~/src/app › ⑂ main › Auth refresh ─╮
-│ ▌ [t1] $0.42 TOPIC Auth refresh    │ Conversation: the selected thread,  │
-│   [t2] 04:59 $0.42 PLAN Auth ...   │ rendered as markdown                │
-│   [t3] $0.11 IRC pane-spacer ...   │                                     │
-│   [t4] $2.00 OVERSIGHT General     ├─────────────────────────────────────┤
-│ Stream: live answer, thinking,     │ Input: your reply, or the selected  │
-│ tool calls, turn summary           │ thread's active form                │
-╰────────────────────────────────────┴─ ctrl-u request update · ctrl-r … ─╯
-```
+![ViBoard at 120 columns: thread cards and the live stream on the left, the selected thread's conversation and the composer on the right](docs/board.png)
 
-The thread list at 120 columns — one title line per card. The selected card wears an accent `▌` down its
-four rows and softens while another pane has focus; its subject lifts while unselected subjects dim:
+The board at 120 columns. Cards carry their type token (`OVERSIGHT`, `PLAN`, `TOPIC`, `IRC`), their spend and a status row; the selected card wears the accent `▌` gutter, and while a thread owes you a reply its `mm:ss` countdown sits right after the id — a parked `IRC` mirror counts its remaining time before expiry in that same slot. The top border carries the open and awaiting counts, the sort order, the working directory, the git branch and the session name; above Stream sit the model, the advisor mark and the live token rate, and above Input the context usage.
 
-```text
-▌ [t1] $0.42 TOPIC Auth refresh                                                                                    12:30
-  [t2] 04:59 $0.42 PLAN Auth refresh                                                                               12:30
-  [t3] $0.11 IRC pane-spacer task Audit the auth flow                                                              12:30
-  [t4] $2.00 OVERSIGHT General                                                                                     12:30
-```
+![The same board with a release-window form open in the Input pane](docs/form.png)
 
-The countdown only appears while the thread owes you a reply, and the spend only once its workers have cost something.
+A form takes over the Input pane: each field is its own framed block, the active field wears the accent border, and the footer swaps to the form keys. `Tab` walks fields, `Enter`/`Space` choose or keep a value and move on, `Ctrl+Enter` submits, `Esc` leaves the form.
 
 ## Install
 
@@ -52,10 +37,10 @@ Restart omp. For a one-off development run without linking: `omp --extension ./s
 ## Core ideas
 
 - **Threads.** One topic per thread. Several refine in parallel while the director works; settled ones get closed.
-- **Kinds.** `TOPIC` a general conversation, `PLAN` a planning thread, `IRC` a read-only looking glass into a running subagent, `OVERSIGHT` the one permanent cross-cutting thread.
+- **Kinds.** `TOPIC` a general conversation, `PLAN` a planning thread, `IRC` a read-only looking glass into a running subagent, `OVERSIGHT` the one permanent cross-cutting thread. A plan is not approved while drafting or in review: the director is told not to spawn or steer implementation workers for it, and if a marked worker edits or writes anyway, the thread records a notice row.
 - **Forms.** A message can carry a form — radios, checkboxes, selects, text fields. The selected thread's latest form takes over the Input pane; fill it when convenient and Submit.
 - **Replies are queued while it works.** A reply is held and delivered when the director calls `vibe_wait` or its turn ends, so it never cuts off a tool mid-step. A reply sent while a wait already runs goes in at once. Press Enter again on an empty line to ship the newest held reply now. A form answer also asks it to answer in that thread, since you read threads and not the stream. Deadline nudges and the `ctrl-u` status request stay asides, so they wait for a step boundary.
-- **Stream is live, Conversation is the record.** Stream shows the current answer, thinking and tool calls; Conversation keeps the thread's messages and survives a reload. The director's prose lands in `Oversight` as each assistant message finishes, not only when the turn ends. System rows — a compaction, a `ctrl-u` status request, a `ctrl-r` review request, a reply typed while a form is open — draw as a labelled notice rule, never as a speaker. A failed send or form submit shows as a notice row in that thread's conversation.
+- **Stream is live, Conversation is the record.** Stream shows the current answer, thinking and tool calls; Conversation keeps the thread's messages and survives a reload. The director's prose lands in `Oversight` as each assistant message finishes, not only when the turn ends. System rows — a compaction, a `ctrl-u` status request, a `ctrl-r` review request, a reply sent from the composer while the thread's form is still active — draw as a labelled notice rule, never as a speaker. A failed send or form submit shows as a notice row in that thread's conversation.
 
 ## Everyday tasks
 
@@ -88,11 +73,11 @@ Restart omp. For a one-off development run without linking: `omp --extension ./s
 | `Enter` | Focus Input; in Input, send (`Shift+Enter` for a newline); on an empty line with input held, send the newest held reply now; in a form, choose or advance |
 | `Esc` | Leave a form, then Input, then close the board |
 
-Typing a letter while the Threads pane has focus moves straight into Input. Replies use omp's own composer, so undo/redo, `@file` completion, paste chips and Vim mode all work.
+Typing a letter while the Threads pane has focus moves straight into Input. Input is the board's own editor on a host `<editor>` field: undo (`ctrl+z`), selection, word deletes, yank and up/down history work; `@file` and `/command` completion pop up above the composer (`up`/`down`, `tab`/`enter` accept, `esc` dismiss). A large paste (over 1000 characters or 10 lines) stays whole in the draft and the sent reply but draws as one `pasted N lines · X.X KB` chip until the next edit. Vim mode is not available to extensions on this host and stays inert.
 
 ## Settings
 
-All sixteen knobs live in `/settings` → Plugins → omp-viboard, or from the shell with `omp plugin config set omp-viboard <knob> <value>` (read one back with `… get`).
+All fifteen knobs live in `/settings` → Plugins → omp-viboard, or from the shell with `omp plugin config set omp-viboard <knob> <value>` (read one back with `… get`).
 
 | Knob | Default | Meaning |
 | --- | --- | --- |
@@ -105,13 +90,12 @@ All sixteen knobs live in `/settings` → Plugins → omp-viboard, or from the s
 | `hardUpdateDeadlineSeconds` | 600 | Ceiling on silence: one reminder after this long, whatever the delivery mode |
 | `initialReplyDeadlineMode` | `nudge` | `nudge` reminds inside the running turn; `turn` waits for the next turn |
 | `successiveReplyDeadlineMode` | `turn` | Same choice for later reminders |
-| `mouse` | on | Wheel and click in the board; off keeps the terminal's own text selection |
 | `awaitNudge` | on | One reminder on the next turn when the agent asked you in prose without a board call |
 | `awaitJudgeThreshold` | 70 | With a `judge` role, the 0–100 hunger score at or above which that reminder fires |
 | `leftColumnPercent` | 40 | Starting width of the left column (20–80) |
 | `threadsPercent` | 70 | Starting share of the left column taken by Threads (20–80) |
 | `conversationPercent` | 70 | Starting share of the right column taken by Conversation (20–80) |
-| `threadSort` | `created` | `created` runs each kind group oldest first; `activity` puts the busiest on top |
+| `threadSort` | `activity` | `activity` (default) puts the busiest on top; `created` runs each kind group oldest first |
 
 Drag any internal divider to resize for the session; grab the `┼` in the middle to move both splits together. The percentages set the starting layout on the next open. Most other settings also apply on the next board open — the prompt and await nudges, rename, mirror and deadline knobs apply from the next turn.
 
@@ -133,16 +117,21 @@ brand:
 glow:
   cells: 6          # 0..12 cells of accent fading out beside each junction
   enabled: true
+frame:
+  focus: live       # live (default): the focused pane, and Stream only while it produces output
+                    # always: the focused pane and the Stream pane, even at rest
+                    # off: the whole frame, the old look
 ```
 
-Malformed values fall back to these defaults, out-of-range values are clamped, unknown keys are ignored, and `cells: 0` or `enabled: false` turns the fade off. The file is read when a session loads, so edits land on a new session or an omp restart.
+Malformed values fall back to these defaults, out-of-range values are clamped, unknown keys are ignored, and `cells: 0` or `enabled: false` turns the fade off. `frame.focus` defaults to `live`: the accent lights the focused pane's boundary (Threads, Conversation, or Input where a form draws) and Stream's, the latter only while the stream is producing output. `always` keeps Stream lit at rest too, `off` restores the old whole-frame accent byte for byte, and junk falls back to `live`. The file is read when a session loads, so edits land on a new session or an omp restart.
 
 ## Troubleshooting
 
-- **Mouse does nothing.** Terminal mouse reporting must be on; in tmux run `set -g mouse on`. Keyboard reaches every pane without it.
+- **Mouse does nothing.** The board turns terminal mouse capture on for as long as it is open, so wheel, click, divider drags, scrollbar thumb drags and track clicks (a click above or below the thumb pages) work without touching any setting: the write is in-memory only (the host's runtime-override layer for `tui.mouse`), and closing the board puts the setting back exactly as your config has it — `omp config get tui.mouse` still reports the file's value while the board is open. If nothing responds, the terminal is not delivering reports: tmux needs no setting — it forwards the app's requested mouse modes even with its own `mouse` option off (verified on tmux 3.8 with a pty probe; the forwarding path exists since 2.9), and `set -g mouse on` is optional and only adds tmux's own bindings. With capture on, shift-drag selects text. Keyboard reaches every pane without any of it.
 - **My reply seems ignored.** While the director works, a reply is queued and the composer hint says `press enter again to send your last as a nudge/steer`; it arrives at the director's next `vibe_wait` or when its turn ends, and a second Enter ships the newest one at once. `ctrl-u` asks for a status line; the `waiting` count in the heading means a form is blocking the director.
 - **The director keeps nagging me.** That is the reply deadlines. Raise `initialReplyDeadlineSeconds` / `successiveReplyDeadlineSeconds`, or set them to 0. `hardUpdateDeadlineSeconds` is the backstop that fires even in `turn` mode.
 - **A setting did nothing.** Layout and most knobs apply on the next board open; a code change needs a restart of omp to load.
+- **Shift+Enter submits instead of adding a line.** Under tmux without `extended-keys on`, shift+Enter arrives as a plain Enter, which sends. Use `alt+enter` or `ctrl+j` for a newline, or enable extended keys (`set -g extended-keys on`, with a tmux new enough to forward them).
 - **Keys conflict with tmux.** No board key uses tmux's `C-b` or byobu's `C-a` prefix, so `Tab`, arrows, `PgUp`/`PgDn` and `Esc` arrive directly.
 - **My form vanished.** Only the newest active form per thread is painted; an answered or superseded form does not come back. Ask the director to post it again.
 - **Threads are missing after a resume.** Ask, plan and Oversight threads persist in the session; `IRC` mirrors are runtime-only and start empty.

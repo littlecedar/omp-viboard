@@ -4,11 +4,10 @@ import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Theme } from "@oh-my-pi/pi-tui";
-import { ensureThemeSync, setSymbolPreset, theme } from "@oh-my-pi/pi-tui";
-import { SYMBOL_PRESETS } from "@oh-my-pi/pi-tui/theme/symbols";
-import { setShimmerMode } from "@oh-my-pi/pi-tui/theme/shimmer";
-import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
+import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -70,7 +69,6 @@ interface FakeTool {
   name: string;
   defaultInactive?: boolean;
   renderCall: (args: ViboardParams, options: unknown, theme: Theme) => { render(width: number): readonly string[] };
-  describeCall: (args: ViboardParams) => { tool?: { title?: string; target?: string } };
   loadMode?: string;
   approval?: string;
   description: string;
@@ -200,43 +198,39 @@ function fakePi(): FakePi {
   return fake;
 }
 
-const GLYPHS: Record<string, string> = {
-  "boxRound.topLeft": "╭",
-  "boxRound.topRight": "╮",
-  "boxRound.bottomLeft": "╰",
-  "boxRound.bottomRight": "╯",
-  "boxRound.horizontal": "─",
-  "boxRound.vertical": "│",
-  "boxSharp.teeDown": "┬",
-  "boxSharp.teeUp": "┴",
-  "boxSharp.teeLeft": "┤",
-  "boxSharp.teeRight": "├",
-  "boxSharp.cross": "┼",
-};
-const ICONS = {
-  model: "⬢",
-  advisor: "👁",
-  advisorClosed: "🙈",
-  folder: "📁",
-  branch: "⑂",
-  context: "◫",
-  tokens: "🪙",
-  throughput: "⚡",
-  cost: "💲",
-  time: "⏱",
-  input: "⤵",
-  output: "⤴",
-  cache: "cache",
-  git: "git",
-  agents: "👥",
-};
-const identityTheme = {
-  fg: (_color: string, text: string) => text,
-  bold: (text: string) => text,
-  symbol: (key: string) => GLYPHS[key] ?? "",
-  icon: ICONS,
-} as unknown as Theme;
+/** The extension's own theme: plain text, the host's unicode symbols, and the text attributes it asks for. */
+function testTheme(preset: "unicode" | "nerd" | "ascii" = "unicode"): Theme {
+  return {
+    name: "test",
+    dark: true,
+    depth: "truecolor",
+    style: (_tokens: string | undefined, text: string) => text,
+    fg: (_color: string, text: string) => text,
+    fgResolved: (_color: string, text: string) => text,
+    bg: (_color: string, text: string) => text,
+    palette: (_slot: number, text: string) => text,
+    has: () => false,
+    fgSgr: () => "",
+    hex: () => {
+      throw new Error("no hex");
+    },
+    symbols: new ThemeSymbols({ preset }),
+    bold: (text: string) => text,
+  } as Theme & { bold: (text: string) => string };
+}
+const identityTheme = testTheme();
+/** A theme whose hexes resolve, so the widget's brand gradient paints. */
+const widgetTheme = { ...testTheme(), has: () => true, hex: () => "#303030" } as Theme;
 const fakeKeybindings = { matches: () => false };
+
+/** The host's own theme at load; the board reads the live theme, so tests pin a plain one. */
+const hostTheme = currentTheme();
+beforeEach(() => {
+  setCurrentTheme(identityTheme as never);
+});
+afterEach(() => {
+  setCurrentTheme(hostTheme);
+});
 
 interface Driven {
   view: BoardView;
@@ -259,6 +253,10 @@ interface FakeCtxOptions {
   sessionName?: string;
   /** Side-turn seam; absent stands for a host without `runEphemeralTurn`. */
   ephemeral?: (request: { promptText: string }) => Promise<{ replyText: string }>;
+  /** The board view `boardView` filled in, for the fake custom UI (set by `setup`). */
+  viewRef?: { view?: BoardView };
+  /** The host shimmer style the extension reads for this board open. */
+  shimmer?: () => Promise<"classic" | "kitt" | undefined>;
   contextUsage?: { tokens: number; contextWindow: number; percent: number };
   subscription?: boolean;
   subagents?: () => number;
@@ -280,7 +278,7 @@ interface FakeCtxOptions {
 
 interface CustomOptions {
   overlay?: boolean;
-  overlayOptions?: unknown;
+  fullscreen?: boolean;
 }
 
 interface FakeCtx {
@@ -345,9 +343,15 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
     },
     notify: (message: string, type?: string) => result.notes.push({ message, type }),
     input: async () => inputs.shift(),
+    size: () => ({ rows: 40, columns: 120 }),
+    requestRender: () => {
+      result.renders += 1;
+    },
+    suspend: async (run: () => Promise<unknown>) => await run(),
+    theme: widgetTheme,
     custom: async (
       factory: (
-        tui: unknown,
+        ui: unknown,
         theme: Theme,
         keybindings: unknown,
         done: (value: BoardViewResult | undefined) => void,
@@ -361,14 +365,17 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
       if (next === undefined) return undefined;
       if (typeof next !== "function") return next;
       const { promise, resolve } = Promise.withResolvers<BoardViewResult | undefined>();
-      const tui = {
-        terminal: { rows: 40, columns: 120 },
+      const uiHost = {
+        size: () => ({ rows: 40, columns: 120 }),
         requestRender: () => {
           result.renders += 1;
         },
+        suspend: async (run: () => Promise<unknown>) => await run(),
       };
-      const view = (await factory(tui, identityTheme, fakeKeybindings, value => resolve(value))) as BoardView;
-      view.focused = true;
+      const node = await factory(uiHost, identityTheme, fakeKeybindings, value => resolve(value));
+      void node;
+      const view = options.viewRef?.view;
+      if (!view) throw new Error("the board view was not built");
       resolve(await next({ view, done: value => resolve(value) }));
       return promise;
     },
@@ -467,7 +474,8 @@ async function openBoard(
 
 function setup(options: FakeCtxOptions = {}) {
   const pi = fakePi();
-  const fake = fakeCtx(pi, options);
+  const viewRef: { view?: BoardView } = {};
+  const fake = fakeCtx(pi, { ...options, viewRef });
   viboardExtension(pi.api, {
     settings: options.settings ?? (async () => ({})),
     composer: async () => DEFAULT_COMPOSER_SETTINGS,
@@ -481,6 +489,10 @@ function setup(options: FakeCtxOptions = {}) {
     awaitJudge: options.awaitJudge,
     ircSession: options.ircSession,
     boardDeps: options.boardDeps,
+    boardView: view => {
+      viewRef.view = view;
+    },
+    shimmer: options.shimmer ?? (async () => "classic"),
     applyRole: async (_ctx, role) => {
       fake.appliedRoles.push(role);
       return options.applyRole ? await options.applyRole(role) : true;
@@ -489,7 +501,7 @@ function setup(options: FakeCtxOptions = {}) {
   });
   const tool = pi.tools[0];
   const command = pi.commands.get("viboard")!;
-  return { pi, fake, tool, command };
+  return { pi, fake, tool, command, viewRef };
 }
 
 function stored(pi: FakePi, index: number): StoredEvent {
@@ -600,7 +612,10 @@ describe("session reload", () => {
 
   test("session_start reads the style seam once and survives a throwing reader", async () => {
     let calls = 0;
-    const style: StyleSettings = { brand: { from: "#00ff00", capBoost: 0.5 }, glow: { cells: 2, enabled: false } };
+    const style: StyleSettings = {
+      brand: { from: "#00ff00", capBoost: 0.5 },
+      glow: { cells: 2, enabled: false },
+    };
     const { pi } = setup({
       style: async () => {
         calls += 1;
@@ -855,6 +870,19 @@ describe("command", () => {
     expect(text).toContain("Operator: Fresh topic");
     expect(stored(pi, 0)).toMatchObject({ kind: "create", id: "t1", title: "Fresh topic" });
     expect(fake.customCalls).toBe(1);
+  });
+
+  test("the mount focuses the board and teardown clears it", async () => {
+    const release = Promise.withResolvers<undefined>();
+    const { fake, command, viewRef } = setup({ actions: [async () => await release.promise] });
+    const opening = command.handler("", fake.ctx);
+    for (let step = 0; step < 40; step += 1) await Promise.resolve();
+    const view = viewRef.view;
+    if (!view) throw new Error("the board view was not built");
+    expect(view.focused).toBe(true);
+    release.resolve(undefined);
+    await opening;
+    expect(view.focused).toBe(false);
   });
 
   test("reopens the board without creating a thread when the topic is omitted", async () => {
@@ -1414,12 +1442,7 @@ describe("command", () => {
     expect(fake.customCalls).toBe(1);
     const options = fake.customOptions[0]!;
     expect(options.overlay).toBe(true);
-    const overlay = (options.overlayOptions as () => Record<string, unknown>)();
-    expect(overlay.fullscreen).toBe(true);
-    expect(overlay.mouseTracking).toBe(true);
-    expect(overlay.margin).toBe(0);
-    expect(overlay.width).toBe("100%");
-    expect(overlay.maxHeight).toBe("100%");
+    expect(options.fullscreen).toBe(true);
     expect(pi.sent).toHaveLength(0);
   });
 
@@ -1483,13 +1506,14 @@ describe("command", () => {
       return text;
     };
     expect((await render(true)).split("\n").join("")).toContain("mock-model 👁");
-    expect((await render(false)).split("\n").join("")).not.toContain(theme.icon.advisor);
+    expect((await render(false)).split("\n").join("")).not.toContain("👁");
   });
 
   test("a symbol preset change after the board opens reaches the next render", async () => {
-    ensureThemeSync();
-    await setSymbolPreset("unicode");
-    const nerdEye = SYMBOL_PRESETS.nerd["icon.advisor"];
+    const unicode = testTheme("unicode");
+    const nerd = testTheme("nerd");
+    setCurrentTheme(unicode as never);
+    const nerdEye = nerd.symbols.icon("advisor");
     let text = "";
     const { fake, command } = setup({
       advisor: () => true,
@@ -1497,7 +1521,7 @@ describe("command", () => {
       actions: [
         async ({ view }) => {
           view.render(120);
-          await setSymbolPreset("nerd");
+          setCurrentTheme(nerd as never);
           text = view.render(120).join("\n");
           return { kind: "close" };
         },
@@ -1506,7 +1530,7 @@ describe("command", () => {
     try {
       await command.handler("Fresh topic", fake.ctx);
     } finally {
-      await setSymbolPreset("unicode");
+      setCurrentTheme(unicode as never);
     }
     expect(text).toContain(nerdEye);
   });
@@ -1736,17 +1760,6 @@ describe("command", () => {
         throw new Error("handle went away");
       }),
     ).toEqual({});
-  });
-
-  test("mouse tracking follows the settings knob", async () => {
-    const { pi, tool, fake, command } = setup({
-      actions: [{ kind: "close" }],
-      settings: async () => ({ mouse: false }),
-    });
-    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
-    await command.handler("Fresh topic", fake.ctx);
-    const overlay = (fake.customOptions[0]!.overlayOptions as () => Record<string, unknown>)();
-    expect(overlay.mouseTracking).toBe(false);
   });
 
   test("inline form submit sends answers, appends a reply, and keeps the board mounted", async () => {
@@ -2254,9 +2267,6 @@ describe("prompt", () => {
     expect(rendered).not.toContain("<form>");
     expect(rendered).not.toContain("do-not-render");
     expect(rendered).not.toContain("Private message body");
-    const native = tool.describeCall(args);
-    expect(native.tool).toEqual({ title: "ViBoard", target: "open Migration storage [form]" });
-    expect(JSON.stringify(native)).not.toContain("do-not-render");
   });
   test("promptNudgeGap spaces reminders and reload resets the cadence", async () => {
     const { pi } = setup({ settings: async () => ({ promptNudgeGap: 2 }) });
@@ -3367,6 +3377,54 @@ describe("deadline", () => {
     await close();
   });
 
+  test("a visible countdown repaints the board every second", async () => {
+    const { pi, fake, deps, close } = await openBoard({ seed: (pi, fake) => operatorThread(pi, fake) });
+    // The operator's reply armed the 30s initial deadline, so the card shows a countdown.
+    expect(deps.updateCountdown?.("t1")).toBe(30_000);
+    const before = fake.renders;
+    await tick(1_000);
+    expect(fake.renders).toBeGreaterThan(before);
+    expect(deps.updateCountdown?.("t1")).toBe(29_000);
+    // Closing the thread drops its countdown; the re-arm finds nothing and stops the clock.
+    await pi.tools[0]!.execute("1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    await tick(0);
+    expect(fake.timers.size).toBe(0);
+    const frozen = fake.renders;
+    await tick(1_000);
+    expect(fake.renders).toBe(frozen);
+    await close();
+  });
+
+  test("a board without a countdown arms no clock tick", async () => {
+    const { fake, close } = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "open", id: "t1", title: "Scope", text: "Pick one", at: Date.now() },
+        });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    expect(fake.timers.size).toBe(0);
+    const before = fake.renders;
+    await tick(60_000);
+    expect(fake.renders).toBe(before);
+    await close();
+  });
+
+  test("the countdown tick never postpones the deadline nudge", async () => {
+    const { pi, close } = await openBoard({
+      settings: async () => ({ successiveReplyDeadlineMode: "nudge" }),
+      seed: (pi, fake) => operatorThread(pi, fake),
+    });
+    // Thirty clock ticks run before the nudge; the nudge still lands on its own second.
+    await tick(29_000);
+    expect(nudges(pi)).toHaveLength(0);
+    await tick(1_000);
+    expect(nudges(pi)).toHaveLength(1);
+    await close();
+  });
+
   test("zero deadlines never nudge or block", async () => {
     const { pi, tool, fake } = setup({
       settings: async () => ({
@@ -4350,10 +4408,9 @@ expect(selected).toBe("t2");
 
     test("a disabled shimmer mode keeps the timer off while a mirror works", async () => {
       vi.useFakeTimers();
-      setShimmerMode("disabled");
       try {
         const bus = fakeIrcSession();
-        const { pi, fake, command } = setup({ ircSession: () => bus.session });
+        const { pi, fake, command } = setup({ ircSession: () => bus.session, shimmer: async () => undefined });
         runRef("0-Explore", "running read");
         let renders = 0;
         let card = "";
@@ -4370,7 +4427,6 @@ expect(selected).toBe("t2");
         expect(renders).toBe(0);
         expect(card).toContain("running read");
       } finally {
-        setShimmerMode("classic");
         vi.useRealTimers();
       }
     });
@@ -4514,6 +4570,113 @@ expect(selected).toBe("t2");
       const widgets = fake.widget.length;
       vi.advanceTimersByTime(60 * 60_000);
       expect(fake.widget.length).toBe(widgets);
+    });
+
+    /** Seed board thread t1 so the mirror takes t2, the id the IRC tests already select. */
+    const seedThread = async (pi: FakePi, fake: FakeCtx): Promise<void> => {
+      pi.entries.push({
+        customType: EVENT_TYPE,
+        data: { v: 1, kind: "create", id: "t1", title: "Storage choice", at: Date.now() },
+      });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+    };
+
+    test("a countdown tick never prunes while mirror expiry is off", async () => {
+      const bus = fakeIrcSession();
+      const { pi, deps, close } = await openBoard({
+        ircSession: () => bus.session,
+        settings: async () => ({ ircMirrorIdleSeconds: 0 }),
+        seed: async (pi, fake) => {
+          pi.entries.push({
+            customType: EVENT_TYPE,
+            data: { v: 1, kind: "create", id: "t1", title: "Storage choice", at: Date.now() },
+          });
+          pi.entries.push({
+            customType: EVENT_TYPE,
+            data: { v: 1, kind: "reply", id: "t1", text: "Which one?", at: Date.now() },
+          });
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      });
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      bus.send({ type: "agent_end", yielded: true });
+      // The board deadline keeps the clock at 1s; `0` still keeps every mirror.
+      expect(deps.updateCountdown?.("t1")).toBe(30_000);
+      vi.advanceTimersByTime(60_000);
+      expect(deps.ircThreads?.().some(thread => thread.kind === "irc")).toBe(true);
+      await close();
+    });
+
+    test("a parked mirror's countdown is its remaining idle window", async () => {
+      const registry = AgentRegistry.global();
+      registry.register({ id: "0-Explore", displayName: "Explore", kind: "sub", session: null });
+      try {
+        const bus = fakeIrcSession();
+        const { pi, deps, close } = await openBoard({
+          ircSession: () => bus.session,
+          settings: async () => ({ ircMirrorIdleSeconds: 120 }),
+          seed: seedThread,
+        });
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+        // A running mirror has no expiry, so no countdown.
+        expect(deps.updateCountdown?.("t2")).toBeUndefined();
+        bus.send({ type: "agent_end", yielded: true });
+        expect(deps.updateCountdown?.("t2")).toBe(120_000);
+        vi.advanceTimersByTime(30_000);
+        expect(deps.updateCountdown?.("t2")).toBe(90_000);
+        // The registry still reports the run running, so the card outlives its window and clamps at zero.
+        vi.advanceTimersByTime(120_000);
+        expect(deps.updateCountdown?.("t2")).toBe(0);
+        await close();
+      } finally {
+        registry.unregister("0-Explore");
+      }
+    });
+
+    test("a zero idle knob leaves a parked mirror without a countdown", async () => {
+      const bus = fakeIrcSession();
+      const { pi, fake, deps, close } = await openBoard({
+        ircSession: () => bus.session,
+        settings: async () => ({ ircMirrorIdleSeconds: 0 }),
+        seed: seedThread,
+      });
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      bus.send({ type: "agent_end", yielded: true });
+      expect(deps.updateCountdown?.("t2")).toBeUndefined();
+      expect(fake.timers.size).toBe(0);
+      await close();
+    });
+
+    test("a parked mirror arms a 1s sweep, an unparked one a fifth of the window", async () => {
+      const bus = fakeIrcSession();
+      const { pi, fake, close } = await openBoard({
+        ircSession: () => bus.session,
+        settings: async () => ({ ircMirrorIdleSeconds: 300 }),
+        seed: seedThread,
+      });
+      const delays: number[] = [];
+      const schedule = fake.ctx.setTimeout;
+      fake.ctx.setTimeout = ((callback: (...args: unknown[]) => void, ms?: number) => {
+        delays.push(ms ?? 0);
+        return schedule(callback, ms);
+      }) as typeof fake.ctx.setTimeout;
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      // A running mirror has no countdown: the sweep samples a fifth of the 300s window.
+      expect(delays.at(-1)).toBe(60_000);
+      const running = fake.renders;
+      vi.advanceTimersByTime(1_000);
+      expect(fake.renders).toBe(running);
+      bus.send({ type: "agent_end", yielded: true });
+      expect(delays.at(-1)).toBe(1_000);
+      const parked = fake.renders;
+      vi.advanceTimersByTime(1_000);
+      // The countdown tick repainted the board; nothing pruned, so it re-arms at 1s.
+      expect(fake.renders).toBeGreaterThan(parked);
+      expect(delays.at(-1)).toBe(1_000);
+      // A later row unparks the mirror; the next arm returns to the fifth-of-window sample.
+      bus.send(agentMessage("Back at it."));
+      expect(delays.at(-1)).toBe(60_000);
+      await close();
     });
   });
 
@@ -5555,6 +5718,153 @@ describe("plan gate", () => {
     expect(blocks[0]).toContain(`t1 ("Auth refresh", ${PLAN_PATH})`);
     expect(blocks[0]).toContain("approved: implement it, then close it with `viboard` `close`");
     expect(JSON.stringify(result ?? [])).not.toContain(PLAN_PROMPT_MARKER);
+  });
+});
+
+describe("plan gate record", () => {
+  function gateSession(): { session: IrcSession; send: (event: unknown) => void; listeners: () => number } {
+    const listeners = new Set<(event: AgentSessionEvent) => void>();
+    return {
+      session: {
+        subscribe: listener => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      },
+      send: event => {
+        for (const listener of [...listeners]) listener(event as AgentSessionEvent);
+      },
+      listeners: () => listeners.size,
+    };
+  }
+
+  const toolStart = (toolName: string, callId = "tool-1"): unknown => ({
+    type: "tool_execution_start",
+    toolName,
+    toolCallId: callId,
+    args: {},
+  });
+
+  /** Drive one spawn through both hooks, the way the director's turn does. */
+  function spawnMarked(pi: FakePi, fake: FakeCtx, runId: string, brief: string): void {
+    pi.handlers.get("tool_execution_start")!(
+      { type: "tool_execution_start", toolCallId: "spawn-1", toolName: "vibe_spawn", args: { prompt: brief } },
+      fake.ctx,
+    );
+    pi.handlers.get("tool_execution_end")!(
+      {
+        type: "tool_execution_end",
+        toolCallId: "spawn-1",
+        toolName: "vibe_spawn",
+        result: { details: { spawned: { id: runId } } },
+        isError: false,
+      },
+      fake.ctx,
+    );
+  }
+
+  const gateRows = (pi: FakePi): Array<{ id?: string; text?: string; notice?: string }> =>
+    pi.entries
+      .map(entry => entry.data as { kind?: string; id?: string; text?: string; notice?: string })
+      .filter(data => data.kind === "reply" && data.notice === "gate");
+
+  const MARKED = "[ViBoard plan t1 auth-refresh] research";
+
+  test("a marked run's first edit while the plan is drafting appends one row", async () => {
+    const run = gateSession();
+    const { pi, fake } = setup({ ircSession: () => run.session });
+    await seed(pi, fake, DRAFTING_PLAN);
+    spawnMarked(pi, fake, "0-Plan", MARKED);
+    expect(run.listeners()).toBe(1);
+    run.send(toolStart("edit"));
+    const rows = gateRows(pi);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ id: "t1", text: "worker 0-Plan made changes before the plan decision" });
+    // A second write is the same run, not a second row.
+    run.send(toolStart("write", "tool-2"));
+    expect(gateRows(pi)).toHaveLength(1);
+  });
+
+  test("the same write while the plan is in review appends one row", async () => {
+    const run = gateSession();
+    const { pi, fake } = setup({ ircSession: () => run.session });
+    await seed(pi, fake, planEvents(planChoiceHtml()));
+    spawnMarked(pi, fake, "0-Review", MARKED);
+    run.send(toolStart("write"));
+    expect(gateRows(pi).map(row => row.text)).toEqual([
+      "worker 0-Review made changes before the plan decision",
+    ]);
+  });
+
+  test("read-only work is never recorded, and an edit after it still is", async () => {
+    const run = gateSession();
+    const { pi, fake } = setup({ ircSession: () => run.session });
+    await seed(pi, fake, DRAFTING_PLAN);
+    spawnMarked(pi, fake, "0-Research", MARKED);
+    for (const toolName of ["read", "grep", "glob", "bash"]) run.send(toolStart(toolName));
+    expect(gateRows(pi)).toHaveLength(0);
+    run.send(toolStart("edit"));
+    expect(gateRows(pi)).toHaveLength(1);
+  });
+
+  test("an approved plan and an unmarked brief are never recorded", async () => {
+    const approved = gateSession();
+    const first = setup({ ircSession: () => approved.session });
+    await seed(first.pi, first.fake, [
+      ...DRAFTING_PLAN,
+      ...planEvents(planChoiceHtml()).slice(1),
+      { v: 1, kind: "reply", id: "t1", text: "go", data: { decision: "execute" }, at: 40 },
+    ]);
+    spawnMarked(first.pi, first.fake, "0-Approved", MARKED);
+    expect(approved.listeners()).toBe(0);
+    approved.send(toolStart("edit"));
+    expect(gateRows(first.pi)).toHaveLength(0);
+
+    const bare = gateSession();
+    const second = setup({ ircSession: () => bare.session });
+    await seed(second.pi, second.fake, DRAFTING_PLAN);
+    spawnMarked(second.pi, second.fake, "0-Bare", "no marker here");
+    expect(bare.listeners()).toBe(0);
+    bare.send(toolStart("edit"));
+    expect(gateRows(second.pi)).toHaveLength(0);
+  });
+
+  test("the row survives replay, reads as a notice, and the watcher dies on reload", async () => {
+    const run = gateSession();
+    const { pi, fake, tool } = setup({ ircSession: () => run.session });
+    await seed(pi, fake, DRAFTING_PLAN);
+    spawnMarked(pi, fake, "0-Plan", MARKED);
+    run.send(toolStart("edit"));
+    expect(gateRows(pi)).toHaveLength(1);
+    // A reload rebuilds the board from the stored events and drops the old run's watcher.
+    await seed(pi, fake, []);
+    expect(run.listeners()).toBe(0);
+    const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain("Notice: worker 0-Plan made changes before the plan decision");
+    let shown = "";
+    fake.actions.push(async ({ view }) => {
+      shown = view.render(120).join("\n");
+      return undefined;
+    });
+    await pi.commands.get("viboard")!.handler("", fake.ctx);
+    expect(shown).toContain("worker 0-Plan made changes before the plan decision");
+    expect(shown).not.toContain("Operator ·");
+  });
+
+  test("the registry's removal drops the run's watcher", async () => {
+    const registry = AgentRegistry.global();
+    registry.register({ id: "0-Gate-Gone", displayName: "0-Gate-Gone", kind: "sub", session: null });
+    try {
+      const run = gateSession();
+      const { pi, fake } = setup({ ircSession: () => run.session });
+      await seed(pi, fake, DRAFTING_PLAN);
+      spawnMarked(pi, fake, "0-Gate-Gone", MARKED);
+      expect(run.listeners()).toBe(1);
+      registry.unregister("0-Gate-Gone");
+      expect(run.listeners()).toBe(0);
+    } finally {
+      registry.unregister("0-Gate-Gone");
+    }
   });
 });
 

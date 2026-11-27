@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { visibleWidth, type Theme } from "@oh-my-pi/pi-tui";
+import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
+import { presetSymbols, ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
+import { visibleWidth } from "../src/tui/text";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ContextLineMode } from "@oh-my-pi/pi-tui/status-line";
-import { SYMBOL_PRESETS } from "@oh-my-pi/pi-tui/theme/symbols";
-import { getSessionAccentAnsi } from "@oh-my-pi/pi-tui/theme/session-color";
-import { colorToAnsi } from "@oh-my-pi/pi-tui/theme/color";
+import type { ContextLineMode } from "@oh-my-pi/pi-coding-agent/config/status-line-schema";
+import { fakeTheme } from "./helpers/tui";
 import {
   DEFAULT_STATUS_SETTINGS,
   inlineContextText,
@@ -28,63 +29,14 @@ function fakeSettings(values: Record<string, unknown>): Settings {
   } as unknown as Settings;
 }
 
-const ICONS = {
-  model: "⬢",
-  advisor: "👁",
-  advisorClosed: "🙈",
-  folder: "📁",
-  branch: "⑂",
-  context: "◫",
-  tokens: "🪙",
-  throughput: "⚡",
-  cost: "💲",
-  time: "⏱",
-  input: "⤵",
-  output: "⤴",
-  cache: "cache",
-  git: "git",
-};
-
-const theme = {
-  fg: (_color: string, text: string) => text,
-  symbol: (key: string) => SYMBOL_PRESETS.unicode[key as keyof (typeof SYMBOL_PRESETS)["unicode"]] ?? "",
-  icon: ICONS,
-  thinking: {
-    minimal: "○ min",
-    low: "◔ low",
-    medium: "◑ med",
-    high: "◒ high",
-    xhigh: "◕ xhi",
-    max: "◉ max",
-    autoPending: "⟳",
-  },
-  status: { disabled: "⦸" },
-  getSymbolPreset: () => "unicode",
-  sep: {
-    powerline: "◀",
-    powerlineThin: "›",
-    powerlineLeft: "◀",
-    powerlineRight: "▶",
-    powerlineThinLeft: "›",
-    powerlineThinRight: "‹",
-    powerlineCapLeft: "",
-    block: "█",
-    space: " ",
-    asciiLeft: ">",
-    asciiRight: "<",
-    dot: " · ",
-    slash: "/",
-    pipe: "|",
-  },
-} as unknown as Theme;
-
+const UNICODE = presetSymbols("unicode");
+const theme = fakeTheme();
 const style = (_color: string, text: string) => text;
 /** Colour-capable theme for the accent gauge ramp. */
-const accentTheme = {
-  ...theme,
-  getColorMode: () => "truecolor",
-  getColorHex: (color: string) => (color === "borderMuted" ? "#303030" : color === "borderAccent" ? "#3b82f6" : "#e5e5e7"),
-} as unknown as Theme;
+const accentTheme = fakeTheme({
+  has: () => true,
+  hex: (color: string) => (color === "borderMuted" ? "#303030" : color === "borderAccent" ? "#3b82f6" : "#e5e5e7"),
+});
 const ACCENT = { accent: "#22d3ee", quiet: "#2c4952" };
 /** SGR active at a visible cell of a single-line styled string. */
 function sgrAt(line: string, col: number): string {
@@ -104,31 +56,9 @@ function plain(line: string): string {
   return line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
 }
 
-/** Theme whose symbols come straight from the host's preset families, like a resolved host Theme. */
-function presetTheme(preset: keyof typeof SYMBOL_PRESETS): Theme {
-  const symbols = SYMBOL_PRESETS[preset];
-  return {
-    fg: (_color: string, text: string) => text,
-    symbol: (key: string) => symbols[key as keyof typeof symbols] ?? "",
-    icon: {
-      ...ICONS,
-      context: symbols["icon.context"],
-      advisor: symbols["icon.advisor"],
-      advisorClosed: symbols["icon.advisorClosed"],
-    },
-    thinking: {
-      minimal: symbols["thinking.minimal"],
-      low: symbols["thinking.low"],
-      medium: symbols["thinking.medium"],
-      high: symbols["thinking.high"],
-      xhigh: symbols["thinking.xhigh"],
-      max: symbols["thinking.max"],
-      autoPending: symbols["thinking.autoPending"],
-    },
-    status: { disabled: symbols["status.disabled"] },
-    getSymbolPreset: () => preset,
-    sep: theme.sep,
-  } as unknown as Theme;
+/** Theme whose symbols come straight from a host preset family, like a resolved host Theme. */
+function presetTheme(preset: "unicode" | "nerd" | "ascii"): Theme {
+  return fakeTheme({ symbols: new ThemeSymbols({ preset }) });
 }
 
 function usage(overrides: Partial<BoardUsage> = {}): BoardUsage {
@@ -293,7 +223,7 @@ describe("status strips", () => {
     // Host compact form: the leading glyph of the level's own display sits left of the model name.
     const levels = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
     for (const level of levels) {
-      const glyph = theme.thinking[level].split(" ")[0];
+      const glyph = presetSymbols("unicode")[`thinking.${level}`]!.split(" ")[0];
       expect(streamText({ model: "m", thinkingLevel: level })).toBe(`${glyph} m`);
     }
     expect(streamText({ model: "m", thinkingLevel: "off" })).toBe("⦸ m");
@@ -304,7 +234,7 @@ describe("status strips", () => {
 
   test("each host symbol preset drives the effort glyph and the advisor icon", () => {
     for (const preset of ["unicode", "nerd", "ascii"] as const) {
-      const symbols = SYMBOL_PRESETS[preset];
+      const symbols = presetSymbols(preset);
       const text = (facts: Partial<BoardStatusFacts>) =>
         streamStatusText({
           facts: { cwd: "/tmp/viboard", ...facts },
@@ -382,13 +312,13 @@ describe("status strips", () => {
       compactionPercent: 85,
       speculationPercent: 58,
     };
-    const inline = (preset: keyof typeof SYMBOL_PRESETS, width = 80): string =>
+    const inline = (preset: "unicode" | "nerd" | "ascii", width = 80): string =>
       inlineContextText(
         { facts, settings: DEFAULT_STATUS_SETTINGS, form: false, theme: presetTheme(preset), style },
         width,
       );
     for (const preset of ["unicode", "nerd", "ascii"] as const) {
-      const symbols = SYMBOL_PRESETS[preset];
+      const symbols = presetSymbols(preset);
       const gauge = inline(preset);
       expect(visibleWidth(gauge)).toBe(40);
       expect(gauge).toContain(symbols["boxRound.horizontal"]);
@@ -420,22 +350,22 @@ describe("status strips", () => {
         width,
       );
     const percentage = inline(80, "percentage");
-    expect(percentage).toContain(SYMBOL_PRESETS.unicode["boxRound.horizontal"]);
+    expect(percentage).toContain(UNICODE["boxRound.horizontal"]);
     expect(percentage).not.toContain("42%");
     expect(percentage).not.toContain("200K");
-    expect(percentage).not.toContain(SYMBOL_PRESETS.unicode["context.speculation"]);
+    expect(percentage).not.toContain(UNICODE["context.speculation"]);
     const annotated = inline(80, "annotated");
     expect(annotated).not.toContain("42%");
     expect(annotated).not.toContain("200K");
-    expect(annotated).toContain(SYMBOL_PRESETS.unicode["context.speculation"]);
-    expect(annotated).toContain(SYMBOL_PRESETS.unicode["context.compaction"]);
+    expect(annotated).toContain(UNICODE["context.speculation"]);
+    expect(annotated).toContain(UNICODE["context.compaction"]);
 expect(inline(80, "off")).toBe("");
     // The strip gauge starts at 15 cells; below that the plain reading stays whole.
     const narrow = inline(14);
     expect(narrow).toContain("42.0%");
     expect(narrow).toContain("200K");
-    expect(narrow).not.toContain(SYMBOL_PRESETS.unicode["boxRound.horizontal"]);
-    expect(inline(15)).toContain(SYMBOL_PRESETS.unicode["boxRound.horizontal"]);
+    expect(narrow).not.toContain(UNICODE["boxRound.horizontal"]);
+    expect(inline(15)).toContain(UNICODE["boxRound.horizontal"]);
     expect(inline(7)).toBe("42.0%");
     expect(inline(4)).toBe("");
   });
@@ -453,8 +383,8 @@ expect(inline(80, "off")).toBe("");
     );
     expect(gauge).toContain("42%");
     expect(gauge).toContain("200K");
-    expect(gauge).not.toContain(SYMBOL_PRESETS.unicode["context.speculation"]);
-    expect(gauge).not.toContain(SYMBOL_PRESETS.unicode["context.compaction"]);
+    expect(gauge).not.toContain(UNICODE["context.speculation"]);
+    expect(gauge).not.toContain(UNICODE["context.compaction"]);
   });
 
   test("gauge marker cells round mid-window points and keep clamp edges", () => {
@@ -477,14 +407,14 @@ expect(inline(80, "off")).toBe("");
         80,
       );
     const mid = inline(85.4, 58.6);
-    expect(mid.indexOf(SYMBOL_PRESETS.unicode["context.speculation"])).toBe(21);
-    expect(mid.indexOf(SYMBOL_PRESETS.unicode["context.compaction"])).toBe(30);
+    expect(mid.indexOf(UNICODE["context.speculation"])).toBe(21);
+    expect(mid.indexOf(UNICODE["context.compaction"])).toBe(30);
     const edges = inline(99, 0);
-    expect(edges.indexOf(SYMBOL_PRESETS.unicode["context.speculation"])).toBe(0);
-    expect(edges.indexOf(SYMBOL_PRESETS.unicode["context.compaction"])).toBe(34);
+    expect(edges.indexOf(UNICODE["context.speculation"])).toBe(0);
+    expect(edges.indexOf(UNICODE["context.compaction"])).toBe(34);
     const hardOnly = inline(85, undefined);
-    expect(hardOnly).toContain(SYMBOL_PRESETS.unicode["context.compaction"]);
-    expect(hardOnly).not.toContain(SYMBOL_PRESETS.unicode["context.speculation"]);
+    expect(hardOnly).toContain(UNICODE["context.compaction"]);
+    expect(hardOnly).not.toContain(UNICODE["context.speculation"]);
   });
 
   test("context_total keeps the preset context icons", () => {
@@ -494,7 +424,7 @@ expect(inline(80, "off")).toBe("");
       contextTokens: 84_000,
       contextWindow: 200_000,
     };
-    const total = (preset: keyof typeof SYMBOL_PRESETS): string =>
+    const total = (preset: "unicode" | "nerd" | "ascii"): string =>
       streamStatusText({
         facts,
         settings: { ...DEFAULT_STATUS_SETTINGS, stream: ["context_total"] },
@@ -540,7 +470,7 @@ expect(inline(80, "off")).toBe("");
       theme: accentTheme,
       style,
     };
-    const accent = getSessionAccentAnsi(ACCENT.accent);
+    const accent = fgSgr(ACCENT.accent, "truecolor");
     expect(accent).toBeDefined();
     expect(statusSessionNameText({ ...input, accent: ACCENT })).toBe(`${accent}Fix context rows\x1b[39m`);
     // Without stops the name keeps today's themed style; an unnamed session paints nothing.
@@ -568,19 +498,14 @@ expect(inline(80, "off")).toBe("");
     expect(sgrAt(accented, 0)).toMatch(/^\x1b\[38;2;/);
     expect(sgrAt(accented, 0)).not.toBe(sgrAt(accented, 14));
     // The embedded label carries the bright stop.
-    expect(sgrAt(accented, 15)).toBe(colorToAnsi(ACCENT.accent, "truecolor"));
+    expect(sgrAt(accented, 15)).toBe(fgSgr(ACCENT.accent, "truecolor"));
     // Remainder and boundary ticks keep today's paints (a band's reset reads as the default colour).
     const tone = (sgr: string): string => (sgr === "\x1b[39m" || sgr === "\x1b[0m" ? "" : sgr);
     expect(tone(sgrAt(accented, 18))).toBe(tone(sgrAt(plainGauge, 18)));
     expect(tone(sgrAt(accented, 20))).toBe(tone(sgrAt(plainGauge, 20)));
     expect(tone(sgrAt(accented, 30))).toBe(tone(sgrAt(plainGauge, 30)));
-    // A theme without a colour mode keeps the flat borderAccent run.
-    const noMode = { ...accentTheme } as Record<string, unknown>;
-    delete noMode.getColorMode;
-    const flat = inlineContextText(
-      { facts, settings: DEFAULT_STATUS_SETTINGS, form: false, theme: noMode as unknown as Theme, style, accent: ACCENT },
-      80,
-    );
+    // Stops that will not blend keep the flat borderAccent run.
+    const flat = gauge({ accent: "not-a-hex", quiet: "#2c4952" });
     expect(plain(flat)).toBe(plain(plainGauge));
     expect(tone(sgrAt(flat, 0))).toBe(tone(sgrAt(plainGauge, 0)));
     expect(tone(sgrAt(flat, 14))).toBe(tone(sgrAt(plainGauge, 14)));
@@ -615,7 +540,7 @@ expect(inline(80, "off")).toBe("");
       theme,
       style,
     });
-    expect(text).toBe("demo-model | 🪙 1.2K");
+    expect(text).toBe("demo-model │ 🪙 1.2K");
   });
 
   test("an empty separator glyph joins segments with a single space", () => {

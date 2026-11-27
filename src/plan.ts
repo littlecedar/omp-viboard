@@ -9,6 +9,14 @@ export const PLAN_GATE_MARKER = "ViBoard plan gate:";
 export const PLAN_GATE_SENTENCE =
   "do not implement the plan and do not schedule its implementation — draft the plan and call `viboard` `propose` with the markdown; the operator decides from the review form";
 
+/**
+ * The gate's prompt-level half: no implementation worker is spawned or steered for a plan thread
+ * before the operator decides. Wording, not enforcement — the extension records a marked run's
+ * first `edit`/`write` as a notice row instead.
+ */
+export const PLAN_GATE_WORKER_SENTENCE =
+  "do not spawn or steer implementation workers for a plan thread before the operator's decision — drafting means not proposed yet, review means decision pending";
+
 export const PLAN_CHOICES: ReadonlyArray<{ id: PlanDecision; label: string }> = [
   { id: "execute", label: "Execute the plan now" },
   { id: "compact", label: "Compact context, then execute" },
@@ -108,11 +116,11 @@ export function formatPlanPrompt(threads: readonly Thread[]): string {
 function planDuty(stage: PlanStage): string {
   switch (stage) {
     case "review":
-      return "review: waiting on the operator's decision, so do not implement it yet";
+      return `review: waiting on the operator's decision; ${PLAN_GATE_WORKER_SENTENCE}`;
     case "approved":
       return "approved: implement it, then close it with `viboard` `close` when the work lands";
     default:
-      return `drafting: not proposed yet, so ${PLAN_GATE_SENTENCE}`;
+      return `drafting: not proposed yet; ${PLAN_GATE_WORKER_SENTENCE}; ${PLAN_GATE_SENTENCE}`;
   }
 }
 

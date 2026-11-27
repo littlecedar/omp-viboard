@@ -93,9 +93,9 @@ export class StreamFeed {
     this.#meter.begin(at);
   }
 
-  generationDelta(text: string, at: number = Date.now()): boolean {
+  generationDelta(text: string, at: number = Date.now(), kind: StreamKind = "text"): boolean {
     if (text === "") return false;
-    this.#meter.push(text, at);
+    this.#meter.push(text, kind === "thinking" ? "thinking_delta" : kind === "tool" ? "toolcall_delta" : "text_delta", at);
     return true;
   }
 
@@ -135,7 +135,7 @@ export class StreamFeed {
     const trailing = this.#blocks.at(-1);
     if (trailing && trailing.kind === kind) trailing.text = clipTail(trailing.text + text);
     else this.#blocks.push({ id: this.#nextId++, kind, text: clipTail(text) });
-    this.generationDelta(text, at);
+    this.generationDelta(text, at, kind);
     this.#trim();
     return true;
   }

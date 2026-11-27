@@ -29,7 +29,6 @@ export interface ViboardKnobs extends PaneLayout {
   initialReplyDeadlineMode: DeadlineMode;
   successiveReplyDeadlineMode: DeadlineMode;
   threadSort: ThreadSort;
-  mouse: boolean;
   /** One-shot reminder when the last turn asked the operator in prose without a board call. */
   awaitNudge: boolean;
   /** JUDGE-role hunger score (0-100) at or above which the await note fires. */
@@ -47,8 +46,7 @@ export const DEFAULT_KNOBS: ViboardKnobs = {
   hardUpdateDeadlineSeconds: 600,
   initialReplyDeadlineMode: "nudge",
   successiveReplyDeadlineMode: "turn",
-  threadSort: "created",
-  mouse: true,
+  threadSort: "activity",
   awaitNudge: true,
   awaitJudgeThreshold: 70,
 };
@@ -101,9 +99,8 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   };
   knobs.initialReplyDeadlineMode = mode(raw.initialReplyDeadlineMode, knobs.initialReplyDeadlineMode);
   knobs.successiveReplyDeadlineMode = mode(raw.successiveReplyDeadlineMode, knobs.successiveReplyDeadlineMode);
-  knobs.threadSort = raw.threadSort === "activity" ? "activity" : "created";
-  if (typeof raw.mouse === "boolean") knobs.mouse = raw.mouse;
-  else if (raw.mouse === "true" || raw.mouse === "false") knobs.mouse = raw.mouse === "true";
+  knobs.threadSort =
+    raw.threadSort === "created" || raw.threadSort === "activity" ? raw.threadSort : knobs.threadSort;
   if (typeof raw.awaitNudge === "boolean") knobs.awaitNudge = raw.awaitNudge;
   else if (raw.awaitNudge === "true" || raw.awaitNudge === "false") knobs.awaitNudge = raw.awaitNudge === "true";
   const percent = (value: unknown, fallback: number): number => {

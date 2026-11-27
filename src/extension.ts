@@ -1,22 +1,25 @@
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, onThemeChange } from "@oh-my-pi/pi-coding-agent";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isAgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { getSessionCompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
-import { Text, ensureThemeSync, getThemeEpoch, theme, type Component } from "@oh-my-pi/pi-tui";
-import { getRunningSubagentBadgeAgentIds } from "@oh-my-pi/pi-tui/overlays/running-subagent-badge";
-import { shimmerEnabled } from "@oh-my-pi/pi-tui/theme/shimmer";
-import { thinkingLevelWord } from "@oh-my-pi/pi-tui/status-line/segments";
+import { getRunningSubagentBadgeAgentIds } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/running-subagent-badge";
 import {
   TASK_SUBAGENT_LIFECYCLE_CHANNEL,
   type SubagentLifecyclePayload,
-} from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
-import type { NativeToolView } from "@oh-my-pi/pi-tui/tools/renderer";
+} from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import { TurnUsageTally } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import type { ShimmerMode } from "@oh-my-pi/pi-tui/text/shimmer";
+import { signal } from "@oh-my-pi/pi-tui";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgDisplayShimmer, cfgTuiMotion } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { normalizePlanTitle, planFileUrlForSlug } from "@oh-my-pi/pi-coding-agent/plan-mode/approved-plan";
 import { readPlanFile } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { invalidate, readFile } from "@oh-my-pi/pi-coding-agent/capability/fs";
 import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import { applyPlanRole, askAwaitJudge, readAgentNames, readPlanRoles } from "./host";
+import { applyPlanRole, askAwaitJudge, borrowMouseCaptureFor, readAgentNames, readPlanRoles } from "./host";
 import {
   PLAN_PROMPT_MARKER,
   formatDecisionReply,
@@ -43,7 +46,7 @@ function toolCallSummary(args: { action?: string; title?: string; thread?: strin
 }
 
 import { BoardView, type BoardViewDeps, type BoardViewResult, type PaneFocus } from "./board-view";
-import { DEFAULT_COMPOSER_SETTINGS, readComposerSettings, type ComposerSettings } from "./composer";
+import { composerAutocomplete, DEFAULT_COMPOSER_SETTINGS, readComposerSettings, type ComposerSettings } from "./composer";
 import {
   DEFAULT_STATUS_SETTINGS,
   readStatusSettings,
@@ -110,7 +113,7 @@ import {
 import { StreamFeed, toolDetail, toolSummary } from "./stream";
 import { IrcThreads, MAX_IRC_TITLE, type IrcSession } from "./irc";
 import { brandWord } from "./brand";
-import { formatTurnUsage, TurnUsageTally } from "@oh-my-pi/pi-tui/overlays/usage-row";
+import { formatTurnUsage } from "./tui/format";
 
 const TOOL_NAME = "viboard";
 const WIDGET_KEY = "omp-viboard";
@@ -463,6 +466,10 @@ export interface ViboardExtensionOptions {
   ircSession?: (id: string) => IrcSession | null;
   /** Observes the dependency object handed to the board view (a test seam, like `settings`). */
   boardDeps?: (deps: BoardViewDeps) => void;
+  /** Observes the built board view (a test seam, like `boardDeps`). */
+  boardView?: (view: BoardView) => void;
+  /** The host's shimmer style for this board open; default reads `display.shimmer` and `tui.motion`. */
+  shimmer?: (ctx: ExtensionContext) => Promise<ShimmerMode | undefined>;
   compact?: (ctx: ExtensionContext) => Promise<void>;
 }
 
@@ -601,6 +608,16 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       return DEFAULT_STATUS_SETTINGS;
     }
   };
+  /** The host's own shimmer switch: off under reduced/no motion or a disabled style. */
+  const shimmerModeFor = async (ctx: ExtensionContext): Promise<ShimmerMode | undefined> => {
+    try {
+      const settings = await Settings.loadReadOnly({ cwd: ctx.cwd });
+      const mode = cfgDisplayShimmer.get(settings);
+      return cfgTuiMotion.get(settings) === "full" && mode !== "disabled" ? mode : undefined;
+    } catch {
+      return "classic";
+    }
+  };
   const readStyleSettings = async (ctx: ExtensionContext): Promise<StyleSettings> => {
     const paths = styleFilePaths(ctx.cwd);
     try {
@@ -671,22 +688,18 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
   };
   /** The strip's thinking-level adapter shape, reused for a mirror's own handle. */
-  type StripSession = Parameters<typeof thinkingLevelWord>[0];
+  type StripSession = {
+    state: { model?: { thinking?: unknown; name?: string; id?: string } | undefined; messages: [] };
+  };
   /**
    * The host's own thinking-effort word for a model and level. The extension API exposes the session's
    * concrete level only — no `isAutoThinking` or resolver — so auto mode reads as that level here; the
    * status strip still renders the host `⟳ auto` form if facts ever carry `auto`.
    */
-  const thinkingWord = (model: StripSession["state"]["model"], level: unknown): string | undefined =>
-    thinkingLevelWord({
-      state: {
-        model,
-        thinkingLevel: (typeof level === "string" ? level : undefined) as StripSession["state"]["thinkingLevel"],
-        messages: [],
-      },
-      isAutoThinking: false,
-      autoResolvedThinkingLevel: () => undefined,
-    });
+  const thinkingWord = (model: StripSession["state"]["model"], level: unknown): string | undefined => {
+    if (model?.thinking === undefined) return undefined;
+    return typeof level === "string" && level !== "" ? level : "off";
+  };
   const statusFacts = (ctx: ExtensionContext): BoardStatusFacts => {
     const usage = ctx.sessionManager.getUsageStatistics();
     const context = ctx.getContextUsage?.();
@@ -750,8 +763,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     for (const thread of orderedOpenThreads(board)) {
       if (thread.kind === "irc" || activeFormMessage(thread) !== undefined) continue;
       // The opening message is the thread's own (title for `create`, director's question for `open`);
-      // only a later operator reply means someone waits on the agent.
-      if (!thread.messages.some((message, index) => index > 0 && message.author === "operator")) continue;
+      // only a later operator reply means someone waits on the agent — a gate row is a record, not one.
+      if (
+        !thread.messages.some(
+          (message, index) => index > 0 && message.author === "operator" && message.notice !== "gate",
+        )
+      ) {
+        continue;
+      }
       const last = lastReplyMessage(thread);
       // A director post speaks only for the turn that made it: once that turn ends, or any later turn
       // starts, the thread is settled and its backstop must not be re-anchored on the old post. The
@@ -810,6 +829,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (config) deadlineConfig = config;
     if (deadlineTimer !== undefined && deadlineCtx !== undefined) deadlineCtx.clearTimer(deadlineTimer);
     deadlineTimer = undefined;
+    // The countdown tick rides the same deadline state, so this one hook covers every caller's change.
+    armClock();
     if (deadlineCtx === undefined) return;
     const now = Date.now();
     let next: number | undefined;
@@ -829,9 +850,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     deadlineCtx = ctx;
     ircCtx = ctx;
     ircIdleMs = knobs.ircMirrorIdleSeconds * 1_000;
+    // Re-arms the countdown tick too; an unchanged cadence keeps its running timer.
     armDeadlines(deadlineConfigFor(knobs));
-    // Arm only when idle: a busy board must not keep postponing the sweep it already has.
-    if (ircTimer === undefined || ircIdleMs <= 0) armIrcSweep();
   };
   let ircNameFailureLogged = false;
   const nameIrcThread = async (thread: Thread, briefing: string): Promise<string | undefined> => {
@@ -857,10 +877,17 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const irc = new IrcThreads({
     nextId: () => allocateThreadId(board),
     name: nameIrcThread,
-    changed: bump,
+    changed: () => {
+      bump();
+      // A yield (or the event that unparks it) changes the sweep's cadence; nothing else does.
+      if (countdownVisible() !== clockTicking) armClock();
+    },
   });
   /** Milliseconds until this thread's next reminder, normal or hard whichever is sooner; absent without one. */
   const updateCountdown = (threadId: string): number | undefined => {
+    // A parked mirror counts down to its own expiry; a running one has no countdown at all.
+    const parkedAt = irc.parkedAt(threadId);
+    if (parkedAt !== undefined && ircIdleMs > 0) return Math.max(0, parkedAt + ircIdleMs - Date.now());
     const wait = deadlineWaits(deadlineConfig).find(entry => entry.thread.id === threadId);
     if (wait === undefined) return undefined;
     const next = Math.min(wait.state.nextAt, wait.state.hardAt);
@@ -981,6 +1008,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const runCost = new Map<string, number>();
   /** Tool call id → the brief that spawned it, from `tool_execution_start` until its result names the run. */
   const spawnBriefs = new Map<string, string>();
+  /** Run id → the unapproved plan thread its marked brief named; that run's own session is watched. */
+  const gateRuns = new Map<string, string>();
+  /** Runs already recorded for writable activity before the plan decision; one row per run. */
+  const gateFlagged = new Set<string>();
+  /** Run id → the gate watcher's unsubscribe, dropped on reload or the registry's removal. */
+  const gateSubscriptions = new Map<string, () => void>();
 
   /** Ask and plan briefs open with this, the way plan research briefs carry `[ViBoard plan tN slug]`. */
   const THREAD_MARKER = /\[ViBoard thread (t\d+)\]/;
@@ -1041,6 +1074,57 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (spawned !== undefined) return spawned;
     const results = Reflect.get(details, "results");
     return Array.isArray(results) ? textField(results[0], "id") : undefined;
+  };
+
+  /** An unapproved, open plan thread on this board, or undefined so nothing is watched. */
+  const unapprovedPlan = (threadId: string): Thread | undefined => {
+    const thread = board.threads.get(threadId);
+    return thread?.kind === "plan" && thread.status === "open" && thread.planStage !== "approved" ? thread : undefined;
+  };
+
+  /**
+   * The gate's enforceable half: the first `edit`/`write` from a run whose marked brief names an
+   * unapproved plan thread becomes one notice row there. Read-only tools never count, and a plan
+   * approved before the write is left alone.
+   */
+  const noteGateWrite = (runId: string, toolName: string): void => {
+    if (toolName !== "edit" && toolName !== "write") return;
+    if (gateFlagged.has(runId)) return;
+    const threadId = gateRuns.get(runId);
+    if (threadId === undefined || unapprovedPlan(threadId) === undefined) return;
+    gateFlagged.add(runId);
+    const who = sanitizeText(runId).replace(/\s+/g, " ").trim() || "a worker";
+    const event = buildReplyEvent(threadId, `worker ${who} made changes before the plan decision`, Date.now(), undefined, "gate");
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not record the plan gate row for run ${runId}: ${messageOf(error)}`);
+    }
+    applyEvent(board, event);
+    bump();
+  };
+
+  /** Watch a marked run's own session; a missing, parked, or throwing handle just means no watch. */
+  const watchGateRun = (runId: string, threadId: string): void => {
+    if (gateRuns.has(runId)) return;
+    gateRuns.set(runId, threadId);
+    try {
+      const session = ircSessionFor(runId);
+      if (session === null || session === undefined) return;
+      const unsubscribe = session.subscribe(event => {
+        try {
+          if (typeof event !== "object" || event === null) return;
+          if (Reflect.get(event, "type") !== "tool_execution_start") return;
+          const toolName = Reflect.get(event, "toolName");
+          if (typeof toolName === "string") noteGateWrite(runId, toolName);
+        } catch (error) {
+          pi.logger.warn(`ViBoard: could not check run ${runId} against the plan gate: ${messageOf(error)}`);
+        }
+      });
+      if (typeof unsubscribe === "function") gateSubscriptions.set(runId, unsubscribe);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not watch run ${runId} for the plan gate: ${messageOf(error)}`);
+    }
   };
 
   /**
@@ -1107,7 +1191,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     // The run id is the subagent's session name (the `vibe_spawn` name, final before this frame);
     // `payload.agent` is only the definition label (`task`, `sonic`) and rides beside it.
     if (irc.start({ id: payload.id, agent: payload.agent, name: payload.id }, ircSessionFor(payload.id))) {
-      armIrcSweep();
+      armClock();
       bump();
     }
   });
@@ -1118,9 +1202,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (event.type === "removed") {
       // A killed run may never emit a settle frame; this is its last readable moment.
       foldRun(event.ref.id);
+      gateSubscriptions.get(event.ref.id)?.();
+      gateSubscriptions.delete(event.ref.id);
       irc.finish(event.ref.id);
       // The last mirror gone leaves nothing to expire.
-      armIrcSweep();
+      armClock();
     }
     bump();
   });
@@ -1199,8 +1285,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     try {
       const lines = formatWidgetLines(board);
       if (lines) {
-        ensureThemeSync();
-        lines[0] = `${brandWord(theme, "ViBoard", styleSettings.brand)}${lines[0]!.slice("ViBoard".length)}`;
+        lines[0] = `${brandWord(ctx.ui.theme, "ViBoard", styleSettings.brand)}${lines[0]!.slice("ViBoard".length)}`;
       }
       ctx.ui.setWidget(WIDGET_KEY, lines, { placement: "aboveEditor" });
     } catch (error) {
@@ -1302,6 +1387,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const SHIMMER_REPAINT_MS = 66;
   let shimmerTimer: Timer | undefined;
   let shimmerCtx: ExtensionContext | undefined;
+  /** The board's shimmer style for this open board; undefined paints the rows statically. */
+  let shimmerMode: ShimmerMode | undefined;
   /**
    * Whether any card's live activity line is animating: the main session's streaming turn, or a
    * displayed mirror whose run still works — selected or not, since every mirror carries its own row.
@@ -1309,7 +1396,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const shimmerWorking = (): boolean => {
     if (openView === undefined) return false;
     // A disabled mode (or reduced motion) paints the rows statically; our timer must not animate them.
-    if (!shimmerEnabled()) return false;
+    if (shimmerMode === undefined) return false;
     // The same oracle `statusFacts` reads, applied to the session's own line only: a missed run-end
     // leaves `feed.active` set while the host reports idle. Mirrors below are unaffected.
     if (feed.active && !idleHost(shimmerCtx)) return true;
@@ -1335,23 +1422,58 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     shimmerTimer = ctx.setTimeout(tick, SHIMMER_REPAINT_MS);
   };
 
-  /** Drop expired mirrors, repaint them away, then keep sweeping while any mirror remains. */
-  const fireIrcSweep = (): void => {
+  /** Whether any mirror is parked, i.e. a card is counting down to its expiry. */
+  const ircParked = (): boolean => irc.threads().some(thread => irc.parkedAt(thread.id) !== undefined);
+  /**
+   * Whether a displayed card counts down: a board deadline (the same `min(nextAt, hardAt)` test
+   * `updateCountdown` makes) or a parked mirror's expiry. Without an open board a deadline needs no
+   * frame; the mirror tick still runs so expiry stays punctual.
+   */
+  const countdownVisible = (): boolean =>
+    (openView !== undefined &&
+      deadlineWaits(deadlineConfig).some(wait => Number.isFinite(Math.min(wait.state.nextAt, wait.state.hardAt)))) ||
+    (ircIdleMs > 0 && ircParked());
+  /** Whether the armed timer is the 1s countdown tick rather than the idle-window sample. */
+  let clockTicking = false;
+  /** The cadence the running timer was armed with, so an unchanged one keeps its timer. */
+  let clockMs: number | undefined;
+
+  /** Drop expired mirrors, repaint a countdown, then keep ticking while the clock has work. */
+  const fireClock = (): void => {
     ircTimer = undefined;
     // A run the registry still reports running keeps its card: a parked stamp alone must not drop it.
-    const running = new Set(getRunningSubagentBadgeAgentIds(AgentRegistry.global()));
-    if (irc.prune(Date.now(), ircIdleMs, id => running.has(id))) {
+    // `0` keeps every mirror, so a countdown tick must not prune when expiry is off.
+    const running = ircIdleMs > 0 ? new Set(getRunningSubagentBadgeAgentIds(AgentRegistry.global())) : undefined;
+    if (running !== undefined && irc.prune(Date.now(), ircIdleMs, id => running.has(id))) {
       bump();
       if (ircCtx !== undefined) refreshWidget(ircCtx);
+    } else if (clockTicking) {
+      // Nothing expired, but a card's second tick still needs a frame.
+      bump();
     }
-    armIrcSweep();
+    armClock();
   };
-  /** A fifth of the idle window: a parked card goes within 1.2x of it, floored at 1s and capped at 60s. */
-  const armIrcSweep = (): void => {
-    if (ircTimer !== undefined && ircCtx !== undefined) ircCtx.clearTimer(ircTimer);
+  /**
+   * A visible countdown ticks each second; otherwise a fifth of the idle window, so a parked card
+   * goes within 1.2x of it (floored at 1s, capped at 60s). An unchanged cadence keeps its running
+   * timer, so a busy board never postpones the sweep it already has.
+   */
+  const armClock = (ctx?: ExtensionContext): void => {
+    if (ctx !== undefined) ircCtx = ctx;
+    if (ircCtx === undefined) return;
+    const ticking = countdownVisible();
+    const delay = ticking
+      ? 1_000
+      : ircIdleMs > 0 && irc.threads().length > 0
+        ? Math.min(60_000, Math.max(1_000, ircIdleMs / 5))
+        : undefined;
+    if (ircTimer !== undefined && delay === clockMs && ticking === clockTicking) return;
+    if (ircTimer !== undefined) ircCtx.clearTimer(ircTimer);
     ircTimer = undefined;
-    if (ircCtx === undefined || ircIdleMs <= 0 || irc.threads().length === 0) return;
-    ircTimer = ircCtx.setTimeout(fireIrcSweep, Math.min(60_000, Math.max(1_000, ircIdleMs / 5)));
+    clockMs = delay;
+    clockTicking = ticking;
+    if (delay === undefined) return;
+    ircTimer = ircCtx.setTimeout(fireClock, delay);
   };
 
   const syncTool = async (ctx: ExtensionContext): Promise<void> => {
@@ -1595,15 +1717,9 @@ Actions:
 Planning threads: the worker drafting the plan is read-only and answers only about the plan; other threads, workers, and changes continue normally, that worker is never steered into unrelated work, and nothing is implemented before the operator approves. Brief vibe workers for exploration and for drafting the plan itself — once the scope and the operator's preferences are known, a \`good\` vibe worker drafts it (research, exact files and symbols, ordered steps, Verification, Assumptions, no repo edits) while you keep working; verify its critical claims, then call propose with its markdown in text. On refine, update the brief and re-propose the revised markdown. The operator's decision arrives as a reply, and a plan thread cannot close before it: propose it and let the operator choose Save to close it unexecuted, or ask the operator to abandon the plan.
 
 Worker spend lands on the card named by the brief's first words: start every brief with \`[ViBoard thread <id>]\` (for example \`[ViBoard thread t2] Fix the pane gap …\`) naming the thread that worker serves, and a plan research brief may instead carry the plan marker \`[ViBoard plan <id> <slug>]\`. Cards show what their own workers cost, and the Oversight total carries everything else; a brief with no marker is counted only in Oversight, never on a thread card.`,
-    renderCall(args, _options, theme): Component {
-      return new Text(
-        `${theme.fg("toolTitle", theme.bold("ViBoard"))} ${theme.fg("muted", toolCallSummary(args))}`,
-        0,
-        0,
-      );
-    },
-    describeCall(args): NativeToolView {
-      return { tool: { title: "ViBoard", target: toolCallSummary(args) }, inline: true };
+    renderCall(args, _options, theme) {
+      const line = `${theme.fg("toolTitle", theme.bold("ViBoard"))} ${theme.fg("muted", toolCallSummary(args))}`;
+      return { render: () => [line] };
     },
     parameters,
 
@@ -2050,21 +2166,45 @@ Worker spend lands on the card named by the brief's first words: start every bri
       const knobs = await knobsFor(ctx);
       const composer = await composerFor(ctx);
       statusSettings = await statusSettingsFor(ctx);
+      shimmerMode = await (options.shimmer ?? shimmerModeFor)(ctx);
       // Snapshot for this board session: `statusLine.sessionAccent` (like every strip setting)
       // applies on the next board open; the host emits no settings-change event.
       void refreshGit(ctx);
+      // The board paints through the host's node cache: a repaint is a read of this signal.
+      const revision = signal(0);
+      const requestRender = (): void => revision.set(revision.peek() + 1);
+      let themeEpoch = 0;
+      let offTheme: (() => void) | undefined;
+      // The board's node takes pointer reports; the terminal only sends them while capture is on.
+      const releaseMouse = borrowMouseCaptureFor(ctx.cwd);
       try {
         await ctx.ui.custom<BoardViewResult | undefined>(
-          (tui, initialTheme, _keybindings, done) => {
-            // A preset/theme swap builds a new Theme and reassigns the module binding; the factory
-            // argument is a snapshot, so refresh per render once the host bumps its theme epoch.
-            const openedEpoch = getThemeEpoch();
+          (ui, _initialTheme, _keybindings, done) => {
             let view!: BoardView;
+            // One provider per board open; a host failure only costs the popup, never typing.
+            let autocomplete: BoardViewDeps["autocomplete"];
+            try {
+              autocomplete = composerAutocomplete(composer, ctx.cwd, pi.getCommands());
+            } catch (error) {
+              pi.logger.warn(`ViBoard: composer autocomplete unavailable: ${messageOf(error)}`);
+            }
             const deps: BoardViewDeps = {
-              host: tui,
-              get theme() {
-                return getThemeEpoch() === openedEpoch ? initialTheme : theme;
+              host: {
+                get terminal() {
+                  return ui.size();
+                },
+                requestRender: () => {
+                  requestRender();
+                  ui.requestRender();
+                },
               },
+              // The active theme is a live signal: a switch repaints with the new tokens.
+              get theme() {
+                return currentTheme();
+              },
+              themeEpoch: () => themeEpoch,
+              revision: () => revision(),
+              shimmer: () => shimmerMode,
               board: () => board,
               threadCost: id => cardCost(id, ctx),
               requestUpdate,
@@ -2076,6 +2216,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
               drafts: () => drafts,
               stream: () => feed.snapshot(),
               saveDraft: persistDraft,
+              autocomplete,
               sendReply: (id, text) => sendReplyToThread(ctx, id, text),
               sendIrcSteer: (id, text) => sendIrcSteer(ctx, id, text),
               sendForm: (id, data) => sendFormToThread(ctx, id, data),
@@ -2104,20 +2245,21 @@ Worker spend lands on the card named by the brief's first words: start every bri
             };
             options.boardDeps?.(deps);
             view = new BoardView(deps);
+            // The host never sets this field; without it the editor paints no caret and gets no focus.
+            view.focused = true;
             openView = view;
+            options.boardView?.(view);
+            offTheme = onThemeChange(() => {
+              themeEpoch += 1;
+              requestRender();
+              ui.requestRender();
+            });
             armShimmer(ctx);
-            return view;
+            // A card's countdown needs a frame each second; the clock is board-gated for deadlines.
+            armClock(ctx);
+            return view.node;
           },
-          {
-            overlay: true,
-            overlayOptions: () => ({
-              fullscreen: true,
-              width: "100%",
-              maxHeight: "100%",
-              margin: 0,
-              mouseTracking: knobs.mouse,
-            }),
-          },
+          { overlay: true, fullscreen: true },
         );
       } catch (error) {
         pi.logger.warn(`ViBoard: board failed to open: ${messageOf(error)}`);
@@ -2135,7 +2277,14 @@ Worker spend lands on the card named by the brief's first words: start every bri
         const suffix = openedId === undefined ? "." : `; closed thread ${openedId}.`;
         ctx.ui.notify(`ViBoard: the board could not open (${messageOf(error)})${suffix}`, "warning");
       } finally {
+        releaseMouse();
+        offTheme?.();
+        if (openView) openView.focused = false;
+        openView?.dispose();
         openView = undefined;
+        // A deadline no longer needs frames; the mirror sweep (if any) keeps its own cadence.
+        armClock();
+        shimmerMode = undefined;
         if (shimmerTimer !== undefined && shimmerCtx !== undefined) shimmerCtx.clearTimer(shimmerTimer);
         shimmerTimer = undefined;
       }
@@ -2242,6 +2391,10 @@ Worker spend lands on the card named by the brief's first words: start every bri
     for (const runId of runThread.keys()) runThread.set(runId, null);
     foldedCost.clear();
     spawnBriefs.clear();
+    for (const unsubscribe of gateSubscriptions.values()) unsubscribe();
+    gateSubscriptions.clear();
+    gateRuns.clear();
+    gateFlagged.clear();
     if (ircTimer !== undefined && ircCtx !== undefined) ircCtx.clearTimer(ircTimer);
     ircTimer = undefined;
     if (deadlineTimer !== undefined && deadlineCtx !== undefined) deadlineCtx.clearTimer(deadlineTimer);
@@ -2314,6 +2467,10 @@ Worker spend lands on the card named by the brief's first words: start every bri
         // A task spawn settles before its own tool result lands, so its attribution only exists
         // now; folding here covers it, and covers the partial spend of a run still in flight.
         foldRun(runId);
+        const marked = matchPlanMarker(brief);
+        if (marked !== undefined && unapprovedPlan(marked.threadId) !== undefined) {
+          watchGateRun(runId, marked.threadId);
+        }
       }
     }
     // A successful board call anywhere in the turn is the turn asking through the board.

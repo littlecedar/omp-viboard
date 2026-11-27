@@ -6,7 +6,9 @@ import { isAgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-sess
 import { findScopedSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgCycleOrder } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { getKnownRoleIds, getRoleInfo } from "@oh-my-pi/pi-coding-agent/config/model-roles";
+import { cfgTuiMouse } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { discoverAgents } from "@oh-my-pi/pi-coding-agent/task/discovery";
+import { logger } from "@oh-my-pi/pi-utils";
 import { hungerScore } from "./state";
 
 /**
@@ -78,4 +80,51 @@ export async function askAwaitJudge(ctx: ExtensionContext, prose: string): Promi
     { signal: AbortSignal.timeout(AWAIT_JUDGE_TIMEOUT_MS) },
   );
   return hungerScore(answers.hunger.score, AWAIT_HUNGER_LEVELS.length);
+}
+
+/** The `tui.mouse` handle's surface; production always passes the host's own `cfgTuiMouse`. */
+export interface MouseCaptureSetting {
+  get(settings: Settings): boolean;
+  override(settings: Settings, value: boolean): void;
+  clearOverride(settings: Settings): void;
+}
+
+/**
+ * Turn the terminal's mouse capture on until the returned release runs, once.
+ *
+ * Host-private, checked against @oh-my-pi/pi-coding-agent 19.2.1: `Setting.override` writes only
+ * the runtime-override layer (never config.yml), and `modes/interactive-mode.ts` listens on the
+ * session's own instance — `cfgTuiMouse.listen(this.settings, on => this.shell.setInlineMouse(on
+ * ? "any" : "off"))` — so the override enables capture live and `clearOverride` restores the
+ * persisted value.
+ *
+ * shortcut: restoring clears the override, so a runtime `tui.mouse` override set by an SDK/CLI
+ * embedder is dropped too; upgrade when the host exposes its override layer.
+ */
+export function borrowMouseCapture(settings: Settings, handle: MouseCaptureSetting = cfgTuiMouse): () => void {
+  try {
+    if (handle.get(settings)) return () => {};
+    handle.override(settings, true);
+  } catch (error) {
+    logger.warn(`ViBoard: could not borrow mouse capture: ${error instanceof Error ? error.message : String(error)}`);
+    return () => {};
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    try {
+      handle.clearOverride(settings);
+    } catch (error) {
+      logger.warn(
+        `ViBoard: could not restore the mouse setting: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  };
+}
+
+/** Borrow mouse capture for the board opened in `cwd`; a no-op release when no live instance resolves. */
+export function borrowMouseCaptureFor(cwd: string): () => void {
+  const settings = findScopedSettings(cwd);
+  return settings ? borrowMouseCapture(settings) : () => {};
 }

@@ -3,10 +3,11 @@ import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { DEFAULT_STYLE_SETTINGS, parseStyleYaml, styleFilePaths, styleFrom } from "../src/style";
 
 describe("style settings", () => {
-  test("defaults are the built-in magenta brand and six glow cells", () => {
+  test("defaults are the built-in magenta brand, six glow cells and the live frame mask", () => {
     expect(DEFAULT_STYLE_SETTINGS).toEqual({
       brand: { from: "#ff2fd6", capBoost: 0.35 },
       glow: { cells: 6, enabled: true },
+      frame: { focus: "live" },
     });
     expect(styleFrom({})).toEqual(DEFAULT_STYLE_SETTINGS);
   });
@@ -32,6 +33,7 @@ describe("style settings", () => {
     expect(styleFrom(parseStyleYaml(text))).toEqual({
       brand: { from: "#00ff00", capBoost: 0.5 },
       glow: { cells: 3, enabled: false },
+      frame: { focus: "live" },
     });
   });
 
@@ -56,10 +58,12 @@ describe("style settings", () => {
     expect(styleFrom({ brand: { capBoost: 2 }, glow: { cells: 99 } })).toEqual({
       brand: { from: "#ff2fd6", capBoost: 1 },
       glow: { cells: 12, enabled: true },
+      frame: { focus: "live" },
     });
     expect(styleFrom({ brand: { capBoost: -1 }, glow: { cells: -3 } })).toEqual({
       brand: { from: "#ff2fd6", capBoost: 0 },
       glow: { cells: 0, enabled: true },
+      frame: { focus: "live" },
     });
     expect(styleFrom({ glow: { cells: 4.6 } }).glow.cells).toBe(5);
   });
@@ -70,7 +74,20 @@ describe("style settings", () => {
     ).toEqual({
       brand: { from: "#abcdef", capBoost: 0.35 },
       glow: { cells: 2, enabled: true },
+      frame: { focus: "live" },
     });
+  });
+
+  test("frame.focus takes off, always or live and falls back to live", () => {
+    expect(styleFrom({ frame: { focus: "off" } }).frame).toEqual({ focus: "off" });
+    expect(styleFrom({ frame: { focus: "always" } }).frame).toEqual({ focus: "always" });
+    expect(styleFrom({ frame: { focus: "live" } }).frame).toEqual({ focus: "live" });
+    expect(styleFrom(parseStyleYaml("frame:\n  focus: live\n")).frame).toEqual({ focus: "live" });
+    // Junk in either shape falls back to the default live mask.
+    expect(styleFrom({ frame: { focus: "sometimes" } }).frame).toEqual({ focus: "live" });
+    expect(styleFrom({ frame: { focus: 3 } }).frame).toEqual({ focus: "live" });
+    expect(styleFrom({ frame: "live" }).frame).toEqual({ focus: "live" });
+    expect(styleFrom({}).frame).toEqual({ focus: "live" });
   });
 
   test("parses the documented README example", () => {
@@ -81,6 +98,10 @@ describe("style settings", () => {
       "glow:",
       "  cells: 6          # 0..12 border cells fading accent into muted each side of a junction",
       "  enabled: true",
+      "frame:",
+      "  focus: live       # live (default): the focused pane, and Stream only while it produces output",
+      "                    # always: the focused pane and the Stream pane, even at rest",
+      "                    # off: the whole frame, the old look",
     ].join("\n");
     expect(styleFrom(parseStyleYaml(example))).toEqual(DEFAULT_STYLE_SETTINGS);
   });

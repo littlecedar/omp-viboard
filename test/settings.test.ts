@@ -34,9 +34,8 @@ describe("settings", () => {
     expect(defaults.successiveReplyDeadlineSeconds).toBe(DEFAULT_KNOBS.successiveReplyDeadlineSeconds);
     expect(defaults.hardUpdateDeadlineSeconds).toBe(DEFAULT_KNOBS.hardUpdateDeadlineSeconds);
     expect(defaults.initialReplyDeadlineMode).toBe(DEFAULT_KNOBS.initialReplyDeadlineMode);
-    expect(defaults.threadSort).toBe("created");
+    expect(defaults.threadSort).toBe("activity");
     expect(defaults.successiveReplyDeadlineMode).toBe(DEFAULT_KNOBS.successiveReplyDeadlineMode);
-    expect(defaults.mouse).toBe(DEFAULT_KNOBS.mouse);
     expect(defaults.awaitNudge).toBe(DEFAULT_KNOBS.awaitNudge);
     expect(defaults.awaitJudgeThreshold).toBe(DEFAULT_KNOBS.awaitJudgeThreshold);
     expect(defaults.leftColumnPercent).toBe(DEFAULT_KNOBS.leftColumnPercent);
@@ -128,7 +127,7 @@ describe("settings", () => {
 test("the manifest no longer exposes single-deadline key", () => {
     expect(manifest.omp.settings.responseDeadlineMinutes).toBeUndefined();
     expect(manifest.omp.settings.successiveReplyDeadlineMinutes).toBeUndefined();
-    expect(Object.keys(manifest.omp.settings)).toHaveLength(16);
+    expect(Object.keys(manifest.omp.settings)).toHaveLength(15);
   });
 
   test("initialReplyDeadlineSeconds floors, accepts numeric strings, and clamps", () => {
@@ -184,11 +183,11 @@ test("the manifest no longer exposes single-deadline key", () => {
     expect(readKnobs({ responseDeadlineMinutes: 12 }).initialReplyDeadlineSeconds).toBe(30);
   });
 
-  test("threadSort accepts created or activity and falls back to created", () => {
+  test("threadSort accepts created or activity and falls back to the default", () => {
     expect(readKnobs({ threadSort: "activity" }).threadSort).toBe("activity");
     expect(readKnobs({ threadSort: "created" }).threadSort).toBe("created");
     for (const junk of ["newest", "", null, 1, true, {}]) {
-      expect(readKnobs({ threadSort: junk }).threadSort).toBe("created");
+      expect(readKnobs({ threadSort: junk }).threadSort).toBe(DEFAULT_KNOBS.threadSort);
     }
   });
 
@@ -201,14 +200,6 @@ test("the manifest no longer exposes single-deadline key", () => {
       expect(readKnobs({ initialReplyDeadlineMode: junk }).initialReplyDeadlineMode).toBe("nudge");
       expect(readKnobs({ successiveReplyDeadlineMode: junk }).successiveReplyDeadlineMode).toBe("nudge");
     }
-  });
-
-  test("mouse accepts booleans and boolean strings only", () => {
-    expect(readKnobs({ mouse: false }).mouse).toBe(false);
-    expect(readKnobs({ mouse: "false" }).mouse).toBe(false);
-    expect(readKnobs({ mouse: "true" }).mouse).toBe(true);
-    expect(readKnobs({ mouse: 0 }).mouse).toBe(true);
-    expect(readKnobs({ mouse: "no" }).mouse).toBe(true);
   });
 
   test("awaitNudge accepts booleans and boolean strings only", () => {

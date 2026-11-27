@@ -1,0 +1,555 @@
+/**
+ * The board's HTML form: the host's parsed form AST drawn as rows in the Input
+ * pane, with a row cursor, per-field editors and a submit row. The host's
+ * dialog model is not exported, so the board drives the AST itself.
+ */
+import type { KeyEvent, PasteEvent, UiNode } from "@oh-my-pi/pi-tui";
+import type { PaintEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { padTo } from "@oh-my-pi/pi-tui/text/width";
+import {
+  choiceValue,
+  defaultFormData,
+  fieldQuestions,
+  type HtmlFormData,
+  textValue,
+} from "@oh-my-pi/pi-coding-agent/tools/html-form/data";
+import {
+  type ChoiceField,
+  type FormField,
+  type FormSpan,
+  type HtmlForm,
+  spansText,
+} from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
+import { Ellipsis, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./text";
+import { EditorModel } from "./editor";
+import type { BoardTheme } from "./theme";
+
+/** The host's tool-block surface: the form reads as a panel, not rows floating on the transcript. */
+const FORM_BG = "toolPendingBg";
+
+/** A rounded box titled ` title ` on its top edge; rows wider than the inside are cut. */
+function boxRows(theme: BoardTheme, title: string, content: readonly string[], width: number): string[] {
+  const box = theme.symbols.box;
+  const inner = Math.max(0, width - 4);
+  const edge = (text: string) => theme.fg("border", text);
+  const label = title === "" ? "" : truncateToWidth(` ${title} `, inner, theme.symbols.ellipsis);
+  const fill = Math.max(0, width - 3 - visibleWidth(label));
+  const rows = [
+    `${edge(`${box.topLeft}${box.horizontal}`)}${label && theme.style("strong", theme.fg("accent", label))}${edge(`${box.horizontal.repeat(fill)}${box.topRight}`)}`,
+  ];
+  for (const row of content) {
+    rows.push(`${edge(box.vertical)} ${padTo(truncateToWidth(row, inner, ""), inner)} ${edge(box.vertical)}`);
+  }
+  rows.push(edge(`${box.bottomLeft}${box.horizontal.repeat(Math.max(0, width - 2))}${box.bottomRight}`));
+  return rows;
+}
+
+export interface BoardFormOptions {
+  onSubmit: (data: HtmlFormData) => void;
+  onCancel: () => void;
+  /** Called after any edit in a field editor, so the board repaints what the form now shows. */
+  onChange?: () => void;
+  theme: BoardTheme;
+  /** Heading word: `Form` for an ask form, `Plan review` for a plan decision. */
+  title?: string;
+}
+
+/** One clickable row: the field and option it belongs to, or the submit row. */
+export interface FormHit {
+  row: number;
+  col: number;
+  width: number;
+  field: number;
+  option?: number;
+  submit?: true;
+}
+
+interface FieldState {
+  checked: Set<number>;
+  /** The automatic free-text Other answer. */
+  other: EditorModel;
+  /** A text field's value. */
+  text?: EditorModel;
+}
+
+/** A drawn row; interactive rows name the field and option the cursor and pointer act on. */
+interface Row {
+  text: string;
+  field?: number;
+  option?: number;
+  /** The Submit row: a click submits, it never selects a field. */
+  submit?: true;
+  /** The active editor's caret row: the one the pane scrolls to keep visible. */
+  caret?: boolean;
+}
+
+/** The box glyphs the form's panel and field blocks draw with. */
+interface BoxGlyphs {
+  topLeft: string;
+  topRight: string;
+  bottomLeft: string;
+  bottomRight: string;
+  horizontal: string;
+  vertical: string;
+}
+
+export class BoardForm {
+  readonly #form: HtmlForm;
+  readonly #options: BoardFormOptions;
+  readonly #questions: Map<FormField, string>;
+  readonly #state: FieldState[] = [];
+  /** The field the cursor is in, the row within it, and whether it sits on the submit row. */
+  #field = 0;
+  #row = 0;
+  #onSubmitRow = false;
+  #scroll = 0;
+  #height = 1;
+  #width = 1;
+  #hits: FormHit[] = [];
+
+  constructor(form: HtmlForm, options: BoardFormOptions) {
+    this.#form = form;
+    this.#options = options;
+    this.#questions = fieldQuestions(form);
+    for (const field of form.fields) {
+      const checked = new Set<number>();
+      if (field.kind === "choice") {
+        field.options.forEach((option, index) => {
+          if (option.checked) checked.add(index);
+        });
+      }
+      const text =
+        field.kind === "text"
+          ? new EditorModel({
+              onSubmit: () => {},
+              placeholder: field.placeholder || undefined,
+              onChange: () => this.#options.onChange?.(),
+            })
+          : undefined;
+      if (field.kind === "text") text?.setText(field.value);
+      this.#state.push({
+        checked,
+        other: new EditorModel({ onSubmit: () => {}, onChange: () => this.#options.onChange?.() }),
+        text,
+      });
+    }
+  }
+
+  /** Rows at `width` within `height` cells, scrolled to keep the cursor visible under a fixed frame. */
+  render(width: number, height: number, env: PaintEnvironment): readonly string[] {
+    this.#width = Math.max(1, Math.floor(width));
+    this.#height = Math.max(1, Math.floor(height));
+    const rows = this.#rows(env);
+    // The panel's own edges stay put: only the body between them scrolls.
+    const framed = rows.length >= 2 && this.#height >= 3;
+    const body = framed ? rows.slice(1, -1) : rows;
+    const bodyHeight = framed ? this.#height - 2 : this.#height;
+    const active = this.#cursorRow(body);
+    if (active < this.#scroll) this.#scroll = active;
+    else if (active >= this.#scroll + bodyHeight) this.#scroll = active - bodyHeight + 1;
+    this.#scroll = Math.max(0, Math.min(this.#scroll, Math.max(0, body.length - bodyHeight)));
+    const visible = body.slice(this.#scroll, this.#scroll + bodyHeight);
+    this.#hits = [];
+    for (const [index, row] of visible.entries()) {
+      if (row.field === undefined) continue;
+      this.#hits.push({
+        row: index + (framed ? 1 : 0),
+        col: 0,
+        width: this.#width,
+        field: row.field,
+        option: row.option,
+        ...(row.submit === true ? { submit: true as const } : {}),
+      });
+    }
+    if (!framed) return visible.map(row => row.text);
+    return [rows[0]!.text, ...visible.map(row => row.text), rows.at(-1)!.text];
+  }
+
+  /** The editor the cursor is on: the paint environment focuses it so the caret shows. */
+  activeEditor(): UiNode | undefined {
+    const field = this.#form.fields[this.#field];
+    return field === undefined ? undefined : this.#editorOf(field)?.node;
+  }
+
+  /** The click target drawn at `row` of the last render. */
+  hitAt(row: number): FormHit | undefined {
+    return this.#hits.find(hit => hit.row === row);
+  }
+
+  handleMouse(hit: FormHit): void {
+    this.#field = Math.min(hit.field, Math.max(0, this.#form.fields.length - 1));
+    this.#onSubmitRow = hit.submit === true;
+    this.#row = hit.option ?? 0;
+    if (hit.submit === true) {
+      this.#submit();
+      return;
+    }
+    const field = this.#form.fields[this.#field];
+    // A click on an answer picks it; a click on an editor or legend row only moves the cursor there.
+    if (field?.kind === "choice" && !(field.select && !field.multi) && hit.option !== undefined && hit.option < field.options.length) {
+      this.#activate(false);
+    }
+  }
+
+  handleKey(key: KeyEvent): boolean {
+    if (key.id === "escape") {
+      this.#options.onCancel();
+      return true;
+    }
+    if (key.id === "ctrl+enter") {
+      this.#submit();
+      return true;
+    }
+    const field = this.#form.fields[this.#field];
+    const editor = field === undefined ? undefined : this.#editorOf(field);
+    if (editor && !this.#onSubmitRow && this.#row === this.#editorRow(field!)) {
+      if (key.id === "enter" && !(field!.kind === "text" && field!.multiline)) {
+        this.#submit();
+        return true;
+      }
+      if (key.id === "tab" || key.id === "shift+tab") return this.#stepField(key.id === "tab" ? 1 : -1);
+      // Up/down leave the editor from its first/last line; elsewhere they move the caret.
+      const width = Math.max(1, this.#width - (field!.kind === "text" ? 2 : 4));
+      if (key.id === "up" && editor.caretRow(width) === 0) {
+        this.#stepRow(-1);
+        return true;
+      }
+      if (key.id === "down" && editor.caretRow(width) === editor.rows(width) - 1) {
+        this.#stepRow(1);
+        return true;
+      }
+      return editor.handleKey(key);
+    }
+    switch (key.id) {
+      case "up":
+        this.#stepRow(-1);
+        return true;
+      case "down":
+        this.#stepRow(1);
+        return true;
+      case "tab":
+        return this.#stepField(1);
+      case "shift+tab":
+        return this.#stepField(-1);
+      case "pageUp":
+        this.#scroll = Math.max(0, this.#scroll - this.#height);
+        return true;
+      case "pageDown":
+        this.#scroll += this.#height;
+        return true;
+      case "space":
+      case "enter":
+        this.#activate(key.id === "enter");
+        return true;
+      case "left":
+      case "right": {
+        // A select's one line steps through its options with the horizontal arrows.
+        const select = this.#form.fields[this.#field];
+        if (select?.kind !== "choice" || !select.select || select.multi) return true;
+        const count = Math.max(1, select.options.length);
+        const state = this.#state[this.#field]!;
+        const current = Math.max(0, select.options.findIndex((_option, at) => state.checked.has(at)));
+        const step = key.id === "right" ? 1 : -1;
+        state.checked = new Set([(((current + step) % count) + count) % count]);
+        return true;
+      }
+      default:
+        // A printable key on a choice row is swallowed: the row holds no text of its own.
+        return key.text !== undefined && key.text !== "";
+    }
+  }
+
+  handlePaste(paste: PasteEvent): boolean {
+    const field = this.#form.fields[this.#field];
+    return field === undefined ? false : (this.#editorOf(field)?.handlePaste(paste) ?? false);
+  }
+
+  /** Hidden inputs, preselected options and prefilled text, then what the operator answered. */
+  data(): HtmlFormData {
+    const data = defaultFormData(this.#form);
+    this.#form.fields.forEach((field, index) => {
+      if (!field.name) return;
+      const state = this.#state[index]!;
+      if (field.kind === "text") {
+        data[field.name] = textValue(field, state.text?.text() ?? "");
+        return;
+      }
+      const value = choiceValue(field, state.checked, state.other.text());
+      if (value === undefined) delete data[field.name];
+      else data[field.name] = value;
+    });
+    return data;
+  }
+
+  /** Whether the form's fields paint their carets (the Input pane has focus). */
+  setCaret(visible: boolean): void {
+    for (const state of this.#state) {
+      state.other.setCaret(visible);
+      state.text?.setCaret(visible);
+    }
+  }
+
+  dispose(): void {
+    for (const state of this.#state) {
+      state.other.dispose();
+      state.text?.dispose();
+    }
+  }
+
+  #editorOf(field: FormField): EditorModel | undefined {
+    const state = this.#state[this.#form.fields.indexOf(field)]!;
+    if (field.kind === "text") return state.text;
+    return field.other ? state.other : undefined;
+  }
+
+  /** The last row index of the field's own rows (its options, or its one select line). */
+  #optionRows(field: FormField): number {
+    if (field.kind === "text") return 0;
+    if (field.select && !field.multi) return 0;
+    return Math.max(0, field.options.length - 1 + (field.other ? 1 : 0));
+  }
+
+  /** The row holding the field's editor, or -1 when the field has none. */
+  #editorRow(field: FormField): number {
+    if (field.kind === "text") return 0;
+    if (field.select && !field.multi) return -1;
+    return field.other ? field.options.length : -1;
+  }
+
+  #paint(color: string, text: string): string {
+    return this.#options.theme.fg(color, text);
+  }
+
+  #marker(field: ChoiceField, checked: boolean): string {
+    const key = field.multi
+      ? checked
+        ? "checkbox.checked"
+        : "checkbox.unchecked"
+      : checked
+        ? "radio.selected"
+        : "radio.unselected";
+    return this.#options.theme.symbols.symbol(key);
+  }
+
+  /** The theme's box glyphs: the panel and its field blocks share the board's frame set. */
+  #box(): BoxGlyphs {
+    const box = this.#options.theme.symbols.box;
+    return {
+      topLeft: box.topLeft,
+      topRight: box.topRight,
+      bottomLeft: box.bottomLeft,
+      bottomRight: box.bottomRight,
+      horizontal: box.horizontal,
+      vertical: box.vertical,
+    };
+  }
+
+  /** A block edge `╭─ legend ────╮` (or its bottom) at `width`, painted `tone`. */
+  #edge(legend: string, tone: string, width: number, top: boolean): string {
+    const glyphs = this.#box();
+    const left = top ? glyphs.topLeft : glyphs.bottomLeft;
+    const right = top ? glyphs.topRight : glyphs.bottomRight;
+    const room = Math.max(0, width - 2);
+    if (legend === "") return this.#paint(tone, `${left}${glyphs.horizontal.repeat(room)}${right}`);
+    const label = truncateToWidth(legend, Math.max(0, room - 4), Ellipsis.Omit);
+    const fill = glyphs.horizontal.repeat(Math.max(0, room - 3 - visibleWidth(label)));
+    return this.#paint(tone, `${left}${glyphs.horizontal} ${label} ${fill}${right}`);
+  }
+
+  /** A block body row `│ content… │` at `width`, painted `tone`. */
+  #line(content: string, tone: string, width: number): string {
+    const glyphs = this.#box();
+    return `${this.#paint(tone, glyphs.vertical)} ${padTo(content, Math.max(0, width - 4))} ${this.#paint(tone, glyphs.vertical)}`;
+  }
+
+  /** One field as a framed block: its question on the top edge, its controls inside. */
+  #fieldBlock(field: FormField, index: number, env: PaintEnvironment): Row[] {
+    const state = this.#state[index]!;
+    const active = !this.#onSubmitRow && this.#field === index;
+    const tone = active ? "accent" : "borderMuted";
+    const width = Math.max(6, this.#width - 4);
+    const contentWidth = Math.max(1, width - 4);
+    const rows: Row[] = [];
+    const question = this.#questions.get(field) ?? field.name;
+    // A group whose question is just its lone option's label draws the label once, as the option.
+    const repeatsOption = field.kind === "choice" && field.options.some(option => spansText(option.label) === question);
+    rows.push({ text: this.#edge(repeatsOption ? "" : question, tone, width, true), field: index });
+    const line = (text: string, extra: Partial<Row> = {}): void => {
+      rows.push({ ...extra, text: this.#line(text, tone, width) });
+    };
+    const editorRows = (editor: EditorModel, option: number, indent: string): void => {
+      const room = Math.max(1, contentWidth - indent.length);
+      const caret = active && this.#row === option ? editor.caretRow(room) : -1;
+      for (const [at, text] of editor.render(room, env).entries())
+        line(`${indent}${text}`, { field: index, option, ...(at === caret ? { caret: true } : {}) });
+    };
+    if (field.kind === "text") {
+      editorRows(state.text!, 0, "  ");
+    } else if (field.select && !field.multi) {
+      const chosen = field.options.findIndex((_option, at) => state.checked.has(at));
+      const label = chosen < 0 ? "Select…" : spansText(field.options[chosen]!.label);
+      const text = `${this.#options.theme.symbols.symbol("nav.expand")} ${label}`;
+      line(this.#paint(active ? "accent" : "text", text), { field: index, option: 0 });
+    } else {
+      field.options.forEach((option, at) => {
+        const text = `${this.#marker(field, state.checked.has(at))} ${spansText(option.label)}`;
+        const rowTone = option.disabled ? "dim" : active && this.#row === at ? "accent" : "text";
+        line(this.#paint(rowTone, text), { field: index, option: at });
+      });
+      if (field.other) {
+        const at = field.options.length;
+        line(this.#paint(active && this.#row === at ? "accent" : "muted", `${this.#marker(field, false)} Other`), {
+          field: index,
+          option: at,
+        });
+        editorRows(state.other, at, "    ");
+      }
+    }
+    rows.push({ text: this.#edge("", tone, width, false) });
+    return rows;
+  }
+
+  #rows(env: PaintEnvironment): Row[] {
+    const content: Row[] = [];
+    const total = this.#form.fields.length;
+    const answers = this.data();
+    const answered = this.#form.fields.filter(field => field.name !== "" && answers[field.name] !== undefined).length;
+    // A block that only repeats a field's question draws once, as the question.
+    const questions = new Set(this.#questions.values());
+    const blank = (): void => {
+      content.push({ text: "" });
+    };
+    const text = (rows: readonly string[]): void => {
+      for (const row of rows) content.push({ text: row });
+    };
+    const inner = Math.max(1, this.#width - 4);
+    for (const section of this.#form.sections) {
+      const title = spansText(section.title);
+      if (title !== "") {
+        blank();
+        text(wrapTextWithAnsi(this.#paint("muted", title), inner));
+      }
+      for (const block of section.blocks) {
+        if (block.kind !== "field") {
+          const body =
+            block.kind === "text"
+              ? spansText(block.spans)
+              : block.kind === "pre"
+                ? block.text
+                : block.kind === "list"
+                  ? block.items.map(item => `• ${spansText(item)}`).join("\n")
+                  : "";
+          if (body !== "" && !questions.has(body)) {
+            blank();
+            text(wrapTextWithAnsi(body, inner));
+          }
+          continue;
+        }
+        const index = this.#form.fields.indexOf(block.field);
+        if (index < 0) continue;
+        blank();
+        content.push(...this.#fieldBlock(block.field, index, env));
+      }
+    }
+    blank();
+    content.push({
+      text: this.#paint(this.#onSubmitRow ? "accent" : "muted", `${this.#onSubmitRow ? "❯ " : "  "}Submit`),
+      submit: true,
+      field: Math.max(0, this.#field),
+    });
+    content.push({ text: this.#paint("dim", "enter choose · tab next · ctrl+enter submit · esc cancel") });
+    const title = `${this.#options.title ?? "Form"} · ${answered} of ${total} answered`;
+    const panel = boxRows(this.#options.theme, title, content.map(row => row.text), this.#width);
+    // The panel owns its rows: every one carries the surface background across the pane's width.
+    return panel.map((row, at) => {
+      const source = at > 0 && at <= content.length ? content[at - 1] : undefined;
+      return { ...source, text: this.#options.theme.bg(FORM_BG, padTo(row, this.#width)) };
+    });
+  }
+
+  /** The row the cursor is on, for scrolling it into view. */
+  #cursorRow(rows: readonly Row[]): number {
+    if (this.#onSubmitRow) {
+      const submit = rows.findIndex(row => row.submit === true);
+      if (submit >= 0) return submit;
+    }
+    const caret = rows.findIndex(row => row.caret === true);
+    if (caret >= 0) return caret;
+    for (const [index, row] of rows.entries()) {
+      if (row.field === this.#field && row.option === this.#row) return index;
+    }
+    return 0;
+  }
+
+  #activate(confirm: boolean): void {
+    if (this.#onSubmitRow) {
+      this.#submit();
+      return;
+    }
+    const field = this.#form.fields[this.#field];
+    if (field === undefined) return;
+    if (field.kind === "text") {
+      if (confirm) this.#submit();
+      return;
+    }
+    if (field.select && !field.multi) {
+      // Left/right pick the value; enter and space keep it and move on.
+      this.#stepField(1);
+      return;
+    }
+    const state = this.#state[this.#field]!;
+    if (this.#row >= field.options.length) {
+      // The Other row: its text is the answer, so choosing it only moves the cursor into its editor.
+      return;
+    }
+    if (field.multi) {
+      if (state.checked.has(this.#row)) state.checked.delete(this.#row);
+      else state.checked.add(this.#row);
+    } else {
+      state.checked = new Set([this.#row]);
+    }
+    // Enter on an answer moves on to the next field, or to Submit after the last one.
+    if (confirm) this.#stepField(1);
+  }
+
+  #stepRow(delta: number): void {
+    if (this.#onSubmitRow) {
+      if (delta < 0) this.#onSubmitRow = false;
+      return;
+    }
+    const field = this.#form.fields[this.#field];
+    if (field === undefined) {
+      this.#onSubmitRow = true;
+      return;
+    }
+    const next = this.#row + delta;
+    if (next < 0) {
+      if (this.#field === 0) return;
+      this.#field -= 1;
+      this.#row = Math.max(0, this.#optionRows(this.#form.fields[this.#field]!) - 1);
+      return;
+    }
+    if (next > this.#optionRows(field)) {
+      if (this.#field >= this.#form.fields.length - 1) {
+        this.#onSubmitRow = true;
+        return;
+      }
+      this.#field += 1;
+      this.#row = 0;
+      return;
+    }
+    this.#row = next;
+  }
+
+  #stepField(delta: number): boolean {
+    const next = this.#field + delta;
+    this.#onSubmitRow = next >= this.#form.fields.length;
+    this.#field = Math.max(0, Math.min(next, Math.max(0, this.#form.fields.length - 1)));
+    this.#row = 0;
+    return true;
+  }
+
+  #submit(): void {
+    this.#options.onSubmit(this.data());
+  }
+}

@@ -1,44 +1,30 @@
-import type {
-  Component,
-  DefaultTextStyle,
-  EditorTheme,
-  HeightConstrainedComponent,
-  MarkdownTheme,
-  MouseRoutable,
-  SgrMouseEvent,
-  Theme,
-} from "@oh-my-pi/pi-tui";
+import { createRoot, type KeyEvent, type PasteEvent, type UiNode } from "@oh-my-pi/pi-tui";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { shimmerText, type ShimmerMode } from "@oh-my-pi/pi-tui/text/shimmer";
+import { FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
+import { staticEnvironment, type StaticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { parseHtmlForm } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
+import type { HtmlFormData } from "@oh-my-pi/pi-coding-agent/tools/html-form/data";
+import { sessionAccentSgr } from "./tui/accent";
+import { boardNode } from "./tui/board-node";
+import { EditorModel, type AutocompleteView, type ComposerAutocomplete } from "./tui/editor";
+import { BoardForm } from "./tui/form";
+import { billingSummary } from "./tui/format";
+import { type BoardMouseEvent, decodeInput, type MouseEvent, toBoardMouse } from "./tui/keys";
+import { ColumnSplit, type LayoutChild, RowStack } from "./tui/layout";
+import { markdownRows } from "./tui/markdown";
 import {
-  CURSOR_MARKER,
   Ellipsis,
-  Markdown,
-  ScrollView,
-  SplitPane,
-  Stack,
-  ensureThemeSync,
-  extractSegments,
-  getEditorTheme,
-  getMarkdownTheme,
-  matchesKey,
+  replaceCell,
+  replaceCells,
   replaceTabs,
-  routeSgrMouseInput,
   sliceWithWidth,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
-} from "@oh-my-pi/pi-tui";
-import { colorToAnsi, FG_RESET } from "@oh-my-pi/pi-tui/theme/color";
-import { DEFAULT_SHIMMER_PALETTE, shimmerText } from "@oh-my-pi/pi-tui/theme/shimmer";
-import { getSessionAccentAnsi, getSessionAccentHex } from "@oh-my-pi/pi-tui/theme/session-color";
-import { getThemeEpoch, theme as activeTheme } from "@oh-my-pi/pi-tui/theme/theme";
-import type { ColorMode, ThemeColor } from "@oh-my-pi/pi-tui/theme/schema";
-import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
-import { setMagicKeywords } from "@oh-my-pi/pi-tui/prompt/magic-keywords";
-import { HtmlFormDialog } from "@oh-my-pi/pi-tui/html-form/dialog";
-import type { ChoiceField, FormField, HtmlForm } from "@oh-my-pi/pi-tui/html-form/parse";
-import { parseHtmlForm } from "@oh-my-pi/pi-tui/html-form/parse";
-import type { NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
-import { formatBillingSummary } from "@oh-my-pi/pi-tui/status-line";
+} from "./tui/text";
+import { shimmerTiers, themeHex, type ThemeColor } from "./tui/theme";
+import { Viewport } from "./tui/viewport";
 import {
   activeFormMessage,
   awaitsOperator,
@@ -58,9 +44,9 @@ import {
   type Thread,
   type ThreadSort,
 } from "./state";
-import { composerAutocomplete, DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "./composer";
+import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "./composer";
 import { DEFAULT_PANE_LAYOUT, type PaneLayout } from "./settings";
-import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "./style";
+import { DEFAULT_FRAME_FOCUS, DEFAULT_STYLE_SETTINGS, type StyleSettings } from "./style";
 import { blendHex, brandWord, gradientWord, scrollbarPaints, sessionAccentStops, type SessionAccentStops } from "./brand";
 import {
   DEFAULT_STATUS_SETTINGS,
@@ -104,18 +90,32 @@ const FORM_OPEN_ROW = "typed while the form is open";
 /** Shown when a selected mirror has no live feed left; never the director's blocks. */
 const EMPTY_STREAM: StreamSnapshot = { blocks: [], active: false, updatedAt: undefined };
 
+/** Rendered Markdown bodies kept before the cache resets; content-keyed, so any entry is reusable. */
+const MARKDOWN_CACHE_LIMIT = 500;
+
 export interface BoardViewHost {
   readonly terminal: { readonly rows: number; readonly columns: number };
   requestRender(): void;
 }
 
+/** Rows of a Markdown body at a width; the test seam replaces the host renderer. */
+export type MarkdownFn = (text: string, width: number, theme: Theme, textStyle?: string) => readonly string[];
+
 export interface BoardViewDeps {
   host: BoardViewHost;
   theme: Theme;
+  /** Bumped by the host on every theme switch; markdown and frame caches key on it. */
+  themeEpoch?: () => number;
+  /** A host repaint request as a reactive read: the mounted node repaints when it changes. */
+  revision?: () => number;
+  /** Markdown renderer; the default is the host's own. */
+  markdown?: MarkdownFn;
+  /** The host's shimmer style; undefined paints activity rows statically. */
+  shimmer?: () => ShimmerMode | undefined;
   board(): BoardState;
   /** Settled spend accrued for a thread, as the card title shows it; absent draws no cost segment. */
   threadCost?: (id: string) => number | undefined;
-  /** Milliseconds until a thread's next nudge; an armed thread draws `mm:ss` on its card. */
+  /** Milliseconds until a thread's next nudge, or a parked IRC mirror's expiry; the card draws `mm:ss`. */
   updateCountdown?: (threadId: string) => number | undefined;
   /** Ask the selected thread for a status update; the extension owns the aside and ignores unknown ids. */
   requestUpdate?: (threadId: string) => void;
@@ -130,6 +130,8 @@ export interface BoardViewDeps {
   drafts(): ReadonlyMap<string, string>;
   stream(): StreamSnapshot;
   saveDraft(threadId: string, text: string): void;
+  /** Host autocomplete for the composer; absent disables the suggestion popup. */
+  autocomplete?: ComposerAutocomplete;
   sendReply(threadId: string, text: string): Promise<{ ok: true } | { ok: false; error: string }>;
   sendIrcSteer?(threadId: string, text: string): { ok: true } | { ok: false; error: string };
   sendForm(threadId: string, data: Record<string, unknown>): Promise<{ ok: true } | { ok: false; error: string }>;
@@ -149,8 +151,6 @@ export interface BoardViewDeps {
   initialThreadId?: string;
   initialFocus?: PaneFocus;
   saveDelayMs?: number;
-  markdownTheme?: MarkdownTheme;
-  editorTheme?: EditorTheme;
   onConversationSizeChange?: (size: ConversationSize) => void;
 }
 
@@ -169,26 +169,7 @@ function collapse(text: string): string {
 }
 
 function plainText(line: string): string {
-  // The hardware-cursor marker is zero cells but not zero characters; column math needs it gone.
-  return line.replaceAll(CURSOR_MARKER, "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
-}
-
-/** Replace `texts.length` cells at once: one segment extraction instead of one per cell. */
-function replaceCells(line: string, start: number, texts: readonly string[]): string {
-  const count = texts.length;
-  if (count === 0) return line;
-  const width = visibleWidth(line);
-  if (start < 0 || start >= width) return line;
-  const end = Math.min(width, start + count);
-  const { before, after } = extractSegments(line, start, end, width - end, true);
-  const body = texts.join("");
-  return after === "" ? `${before}${body}` : `${before}${body}\x1b[0m${after}`;
-}
-
-/** Replace one cell; `extractSegments` keeps the tail's own style state, and a full reset stops the
- * replaced cell's style from tinting the rest of the row. */
-function replaceCell(line: string, col: number, text: string): string {
-  return replaceCells(line, col, [text]);
+  return line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
 }
 
 function formatValue(value: unknown): string {
@@ -241,6 +222,27 @@ function noticeRow(
   return `  ${style("dim", cell.repeat(left))}${style(tone, label)}${style("dim", cell.repeat(remaining - left))}`;
 }
 
+/**
+ * A card's summary reads as one line of prose: markdown syntax drops and its words stay.
+ * Block markers strip per line before collapsing, so a prose dash or `C#` survives.
+ * An empty result falls back to the raw text, so a card never loses its summary entirely.
+ */
+export function plainSummary(text: string): string {
+  const clean = sanitizeText(text)
+    .replace(/^[ \t]{0,3}#{1,6}[ \t]+/gm, "")
+    .replace(/^[ \t]{0,3}>[ \t]?/gm, "")
+    .replace(/^[ \t]{0,3}[-*+][ \t]+/gm, "")
+    .replace(/^[ \t]{0,3}\d+[.)][ \t]+/gm, "");
+  const stripped = clean
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\*\*|__/g, "")
+    .replace(/(^|[^\w*])\*(?=\S)([^*]*?\S)\*(?![\w*])/g, "$1$2")
+    .replace(/(^|[^\w_])_(?=\S)([^_]*?\S)_(?![\w_])/g, "$1$2")
+    .replace(/`+/g, "");
+  return collapse(stripped) || collapse(clean);
+}
+
 export function summaryText(thread: Thread): string {
   const message = thread.messages.at(-1);
   if (!message) return "starting…";
@@ -248,11 +250,11 @@ export function summaryText(thread: Thread): string {
   const label = speakerLabel(message);
   if (message.author === "operator" && message.data && Object.keys(message.data).length > 0) {
     const answers = Object.entries(message.data)
-      .map(([key, value]) => `${collapse(sanitizeText(key))}: ${formatValue(value)}`)
+      .map(([key, value]) => `${collapse(sanitizeText(key))}: ${plainSummary(formatValue(value))}`)
       .join(", ");
     return `${label}: answers: ${answers}`;
   }
-  const body = collapse(sanitizeText(messageBody(message)));
+  const body = plainSummary(messageBody(message));
   const form = formHtml(message) ? " [form]" : "";
   return `${label}: ${body || "[form]"}${body ? form : ""}`;
 }
@@ -329,9 +331,9 @@ export function threadCostText(cost: number | undefined, theme: Theme): string {
   if (cost === undefined || !Number.isFinite(cost)) return "";
   const rounded = Math.round(cost * 100) / 100;
   if (!(rounded > 0)) return "";
-  const text = formatBillingSummary(
-    { cost: rounded, usingSubscription: false, premiumRequests: 0, fractionDigits: 2 },
-    theme,
+  const text = billingSummary(
+    { cost: rounded, usingSubscription: false, premiumRequests: 0, digits: 2 },
+    theme.symbols,
   );
   return text === undefined ? "" : `${text} `;
 }
@@ -345,13 +347,12 @@ const MONEY_LIFT = 0.35;
  * the plain `success` token.
  */
 function spendPaint(theme: Theme | undefined, style: StyleFn, text: string): string {
-  if (theme === undefined || typeof theme.getColorHex !== "function" || typeof theme.getColorMode !== "function") {
-    return style("success", text);
-  }
+  if (theme === undefined) return style("success", text);
   try {
-    const lifted = blendHex(theme.getColorHex("success"), "#ffffff", MONEY_LIFT);
+    const base = themeHex(theme, "success");
+    const lifted = base === undefined ? undefined : blendHex(base, "#ffffff", MONEY_LIFT);
     if (lifted === undefined) return style("success", text);
-    return `${colorToAnsi(lifted, theme.getColorMode())}${text}${FG_RESET}`;
+    return `${fgSgr(lifted, theme.depth)}${text}${FG_DEFAULT}`;
   } catch {
     return style("success", text);
   }
@@ -552,7 +553,7 @@ function speakerPaint(label: string, style: StyleFn, theme?: Theme): string {
     );
   if (theme === undefined) return accentLabel(label, style);
   try {
-    const ansi = getSessionAccentAnsi(getSessionAccentHex(label, theme.sessionAccentInputs));
+    const ansi = sessionAccentSgr(theme, label);
     if (ansi !== undefined) return `${ansi}${label}\x1b[39m`;
   } catch {
     // A partial or throwing theme (or an unsupported hex) keeps the old accent label.
@@ -564,17 +565,15 @@ export function conversationLines(
   thread: Thread,
   width: number,
   style: StyleFn,
-  markdownTheme: MarkdownTheme,
-  marks: Map<string, Markdown>,
+  render: (text: string, textStyle?: string) => readonly string[],
   now: number,
   theme?: Theme,
 ): string[] {
   const lines: string[] = [];
-  const bodyWidth = Math.max(1, width - 2);
   const start = turnStart(thread);
   const messages = thread.messages.slice(start);
-  const glyph = theme?.symbol("status.info") || "·";
-  const rule = theme?.symbol("boxRound.horizontal") || "─";
+  const glyph = theme?.symbols.symbol("status.info") || "·";
+  const rule = theme?.symbols.box.horizontal || "─";
   messages.forEach((message, offset) => {
     const index = start + offset;
     if (isNotice(message)) {
@@ -601,13 +600,7 @@ export function conversationLines(
         for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 4))) lines.push(`    ${wrapped}`);
       }
     } else if (body) {
-      const mark = `${thread.id}:${index}`;
-      let markdown = marks.get(mark);
-      if (!markdown) {
-        markdown = new Markdown(sanitizeText(body), 0, 0, markdownTheme);
-        marks.set(mark, markdown);
-      }
-      for (const line of markdown.render(bodyWidth)) lines.push(`  ${line}`);
+      for (const line of render(sanitizeText(body))) lines.push(`  ${line}`);
     }
     if (form) lines.push(style("muted", "  [form]"));
     if (note) lines.push(noticeRow(FORM_OPEN_ROW, width, style, glyph, rule));
@@ -620,8 +613,7 @@ function streamLines(
   snapshot: StreamSnapshot,
   width: number,
   style: StyleFn,
-  markdownTheme: MarkdownTheme,
-  marks: Map<number, Markdown>,
+  render: (text: string, textStyle?: string) => readonly string[],
   theme: Theme,
 ): string[] {
   const lines: string[] = [];
@@ -630,37 +622,17 @@ function streamLines(
     else lines.push(style("muted", snapshot.turn));
     return lines;
   }
-  const thinkingStyle: DefaultTextStyle = { color: text => style("thinkingText", text), italic: true };
-  const proseStyle: DefaultTextStyle | undefined =
-    typeof theme.hasColor === "function" && theme.hasColor("assistantMessageText")
-      ? { color: text => style("assistantMessageText", text), proseFg: true }
-      : undefined;
-  const live = new Set<number>();
+  const proseStyle = theme.has("assistantMessageText") ? "assistantMessageText" : undefined;
   for (const block of snapshot.blocks) {
-    live.add(block.id);
     // One condensed row per tool call; truncating here keeps the pane from wrapping it.
     if (block.kind === "tool") {
       lines.push(truncateToWidth(style("dim", `▸ ${block.text}`), Math.max(1, width)));
       continue;
     }
     if (block.kind === "thinking") lines.push(style("thinkingText", " · thinking"));
-    let markdown = marks.get(block.id);
-    if (!markdown) {
-      markdown = new Markdown(
-        block.text,
-        0,
-        0,
-        markdownTheme,
-        block.kind === "thinking" ? thinkingStyle : proseStyle,
-      );
-      marks.set(block.id, markdown);
-    } else {
-      markdown.setText(block.text);
-    }
-    for (const line of markdown.render(Math.max(1, width))) lines.push(line);
+    for (const line of render(block.text, block.kind === "thinking" ? "thinkingText em" : proseStyle)) lines.push(line);
     lines.push("");
   }
-  for (const id of [...marks.keys()]) if (!live.has(id)) marks.delete(id);
   if (snapshot.turn) lines.push("", style("muted", snapshot.turn));
   // A one-row viewport must show the newest content row, not the block spacer above it.
   while (lines.at(-1) === "") lines.pop();
@@ -669,22 +641,23 @@ function streamLines(
 
 interface PaneOptions {
   body: (width: number, height: number) => readonly string[];
-  onMouse?: (event: SgrMouseEvent, line: number, col: number) => boolean;
+  onMouse?: (event: BoardMouseEvent, line: number, col: number, width: number) => boolean;
 }
 
 /** Exact-height pane: the body, then one blank row above the pane's bottom edge. */
-class Pane implements Component, HeightConstrainedComponent, MouseRoutable {
+class Pane {
   #height = 1;
+  #width = 1;
 
   constructor(private readonly options: PaneOptions) {}
 
-  setHeight(height: number | undefined): void {
-    if (height === undefined) return;
+  setHeight(height: number): void {
     this.#height = Math.max(0, Math.floor(height));
   }
 
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, width);
+    this.#width = safeWidth;
     const height = this.#height;
     if (height <= 0) return [];
     const lines: string[] = [];
@@ -704,135 +677,13 @@ class Pane implements Component, HeightConstrainedComponent, MouseRoutable {
     return lines;
   }
 
-  routeMouse(event: SgrMouseEvent, line: number, col: number): void {
-    this.options.onMouse?.(event, line, col);
+  routeMouse(event: BoardMouseEvent, line: number, col: number): void {
+    this.options.onMouse?.(event, line, col, this.#width);
   }
 }
-
-/** What a rendered form row draws: an option/Other row, a field value row, or the Submit row. */
-function formRowKind(line: string): { kind: "option" | "bar" | "submit"; text: string } | undefined {
-  const host = activeTheme;
-  const inner = plainText(line).slice(2);
-  const body = inner.slice(inner.startsWith(host.nav.cursor) ? visibleWidth(host.nav.cursor) : 0).trimStart();
-  if (body.startsWith("Submit")) return { kind: "submit", text: "" };
-  if (inner.startsWith(`  ${host.boxRound.vertical}`)) return { kind: "bar", text: "" };
-  const markers = [host.radio.selected, host.radio.unselected, host.checkbox.checked, host.checkbox.unchecked];
-  const marker = markers.find(glyph => body.startsWith(glyph));
-  if (marker === undefined) return undefined;
-  return { kind: "option", text: body.slice(visibleWidth(marker)).trim() };
-}
-
-/** Labels match when one is the other or its truncated head; rows clip wide labels with `…`. */
-function labelMatches(row: string, label: string): boolean {
-  const shown = row.replace(/…$/, "").trim();
-  const wanted = collapse(label);
-  return shown !== "" && wanted !== "" && (wanted.startsWith(shown) || shown.startsWith(wanted));
-}
-
-/**
- * Row → the event the dialog's own native surface would send for the control drawn there. Walks the
- * rendered rows against the parsed form in order; a page that starts mid-form re-anchors on labels.
- */
-function formRowActions(lines: readonly string[], spec: HtmlForm): Map<number, NativeUiEvent> {
-  const actions = new Map<number, NativeUiEvent>();
-  const pick = (field: number, option: number, multi: boolean): NativeUiEvent => ({
-    type: multi ? "select" : "activate",
-    key: `f${field}`,
-    item: `o${option}`,
-  });
-  let field = 0;
-  let option = 0;
-  let other = false;
-  let barField: number | undefined;
-  const leaveBar = (): void => {
-    if (barField === undefined) return;
-    field = barField + 1;
-    option = 0;
-    other = false;
-    barField = undefined;
-  };
-  for (const [row, line] of lines.entries()) {
-    const kind = formRowKind(line);
-    if (kind === undefined) {
-      // A label or error row between two bar runs ends the first field's rows.
-      leaveBar();
-      continue;
-    }
-    if (kind.kind === "bar") {
-      if (barField === undefined) {
-        while (field < spec.fields.length && formRowKindIsChoiceRow(spec.fields[field]!)) field += 1;
-        if (field >= spec.fields.length) continue;
-        barField = field;
-        actions.set(row, { type: "action", key: "", act: `open:${field}`, mods: [] });
-      } else {
-        actions.set(row, actions.get(barField)!);
-      }
-      continue;
-    }
-    leaveBar();
-    if (kind.kind === "submit") {
-      actions.set(row, { type: "action", key: "", act: "submit", mods: [] });
-      continue;
-    }
-    while (field < spec.fields.length) {
-      const candidate = spec.fields[field]!;
-      if (!formRowKindIsChoiceRow(candidate)) {
-        field += 1;
-        option = 0;
-        other = false;
-        continue;
-      }
-      if (other) {
-        // The Other row is the field's last row, so a non-Other row means the page skipped it.
-        if (kind.text.startsWith("Other")) {
-          actions.set(row, { type: "activate", key: `f${field}`, item: "other" });
-          field += 1;
-          option = 0;
-          other = false;
-        }
-        break;
-      }
-      if (option >= candidate.options.length) {
-        field += 1;
-        option = 0;
-        continue;
-      }
-      const choice = candidate.options[option]!;
-      if (!labelMatches(kind.text, choice.label.map(span => span.text).join(""))) {
-        // The page may start further down this field's options.
-        option += 1;
-        continue;
-      }
-      if (!choice.disabled) actions.set(row, pick(field, option, candidate.multi));
-      option += 1;
-      if (option === candidate.options.length) {
-        if (candidate.other) other = true;
-        else {
-          field += 1;
-          option = 0;
-        }
-      }
-      break;
-    }
-  }
-  return actions;
-}
-
-/** A choice field that draws option rows rather than a one-row dropdown. */
-function formRowKindIsChoiceRow(field: FormField): field is ChoiceField {
-  return field.kind === "choice" && !(field.select && !field.multi);
-}
-
-/**
- * Host-private shape of `HtmlFormDialog`'s body cap (pi-tui 19.0.1): 70% of the terminal rows it is
- * told, less two chrome rows, and never more than `rows - 8` (the composer/status reservation).
- * `#formTerminalRows` inverts both clamps; the form-pane tests fail if the host changes either.
- */
-const FORM_DIALOG_HEIGHT_RATIO = 0.7;
-const FORM_DIALOG_RESERVED_ROWS = 8;
 
 /** One-row labelled rule above pane. */
-class StatusStrip implements Component {
+class StatusStrip {
   constructor(private readonly line: (width: number) => string) {}
 
   render(width: number): readonly string[] {
@@ -854,25 +705,36 @@ interface FrameGlyphs {
   cross: string;
 }
 
+/** Which frame cells carry the accent this render, and each cell's place inside its lit run. */
+interface FrameMask {
+  lit: Uint8Array;
+  /** 0 at the start of the cell's lit horizontal run, 1 at its end. */
+  across: Float32Array;
+  /** Same, down the cell's lit vertical run. */
+  down: Float32Array;
+}
+
+/** A pane's cells in board coordinates, both edges inclusive. */
+interface PaneRect {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
 /** One-cell border around the fullscreen board; the border rows carry status and footer. */
-class BoardFrame implements Component, HeightConstrainedComponent, MouseRoutable {
+class BoardFrame {
   #height = 1;
 
   constructor(
-    private readonly content: Component &
-      MouseRoutable & {
-        setHeight?: (height: number | undefined) => void;
-        invalidate?: () => void;
-        dispose?: () => void;
-      },
+    private readonly content: LayoutChild,
     private readonly top: (width: number) => string,
     private readonly bottom: (width: number) => string,
     private readonly glyphs: () => FrameGlyphs,
     private readonly style: StyleFn,
   ) {}
 
-  setHeight(height: number | undefined): void {
-    if (height === undefined) return;
+  setHeight(height: number): void {
     this.#height = Math.max(2, Math.floor(height));
     this.content.setHeight?.(this.#height - 2);
   }
@@ -914,13 +776,9 @@ class BoardFrame implements Component, HeightConstrainedComponent, MouseRoutable
     return lines;
   }
 
-  routeMouse(event: SgrMouseEvent, line: number, col: number): void {
+  routeMouse(event: BoardMouseEvent, line: number, col: number): void {
     if (line <= 0 || line >= this.#height - 1 || col <= 0) return;
-    this.content.routeMouse(event, line - 1, col - 1);
-  }
-
-  invalidate(): void {
-    this.content.invalidate?.();
+    this.content.routeMouse?.(event, line - 1, col - 1);
   }
 
   dispose(): void {
@@ -929,24 +787,25 @@ class BoardFrame implements Component, HeightConstrainedComponent, MouseRoutable
 }
 
 /** Fullscreen four-pane board: threads, stream, conversation, input. */
-export class BoardView implements Component {
-  /** Set by TUI focus changes; the board routes focus internally. */
+export class BoardView {
+  /** Set by the host mount; the board routes focus internally. */
   focused = false;
 
   readonly #deps: BoardViewDeps;
   readonly #style: StyleFn;
   readonly #saveDelayMs: number;
-  readonly #markdownTheme: MarkdownTheme;
+  readonly #markdown: MarkdownFn;
+  /** Read for the settings contract; the board's own editor draws none of it (see `composer.ts`). */
   readonly #settings: ComposerSettings;
-  readonly #editor: CustomEditor;
-  readonly #titleEditor: CustomEditor;
+  readonly #editor: EditorModel;
+  readonly #titleEditor: EditorModel;
   readonly #root: BoardFrame;
-  readonly #threadsView: ScrollView;
-  readonly #conversationView: ScrollView;
-  readonly #streamView: ScrollView;
-  readonly #right: Stack;
-  readonly #left: Stack;
-  readonly #split: SplitPane;
+  readonly #threadsView: Viewport;
+  readonly #conversationView: Viewport;
+  readonly #streamView: Viewport;
+  readonly #right: RowStack;
+  readonly #left: RowStack;
+  readonly #split: ColumnSplit;
   readonly #statusSettings: StatusSettings;
   readonly #threadsPane: Pane;
   readonly #streamPane: Pane;
@@ -954,16 +813,23 @@ export class BoardView implements Component {
   readonly #rightStrip: StatusStrip;
   readonly #conversationPane: Pane;
   readonly #inputPane: Pane;
+  /** The paint environment the mounted node's rows are drawn in: theme, focus, clock. */
+  readonly #paint: StaticEnvironment;
+  /** The host mount: one fullscreen canvas of the board's own role. */
+  readonly #node: UiNode;
   #leftRatio: number;
   #threadsRatio: number;
   #conversationRatio: number;
   #drag: "columns" | "threads" | "conversation" | "cross" | undefined;
+  /** A live scrollbar-thumb grab: the view, its render width, the pointer's grip and pane-top row. */
+  #scrollDrag: { view: Viewport; width: number; grab: number; origin: number } | undefined;
   #lastWidth = 0;
   #lastHeight = 0;
   /** Threads content width from the last render; the reveal runs before the next one. */
   #threadsWidth = 1;
   /** This render's session accent stops; absent leaves every gradient on today's tokens. */
   #accent: SessionAccentStops | undefined;
+  #disposed = false;
 
   #selected: string | undefined;
   #sort: ThreadSort;
@@ -979,36 +845,31 @@ export class BoardView implements Component {
   #saveTimer: Timer | undefined;
   #dirtyText: string | undefined;
   #loadingDraft = false;
-  #useTerminalCursor = false;
   #conversationHeight = 1;
   #conversationSize: ConversationSize | undefined;
   #pendingScroll: "bottom" | number | undefined;
-  #conversationCache: { key: string; theme: Theme; epoch: number; lines: string[] } | undefined;
+  #conversationCache: { key: string; epoch: number; lines: string[] } | undefined;
+  /** Rendered Markdown bodies by `width | epoch | textStyle | text`; content-keyed, so it never goes stale. */
+  #markdownCache = new Map<string, readonly string[]>();
   /** The thread list, its counts and status facts for the frame being rendered: all die with it. */
   #threadsCache: { list: Thread[]; board: number; awaiting: number } | undefined;
   #statusCache: BoardStatusFacts | undefined;
-  #marks = new Map<string, Markdown>();
-  #streamMarks = new Map<number, Markdown>();
-  #streamSource = "";
-  #form: HtmlFormDialog | undefined;
+  /** The Stream snapshot for this frame; the pane and the live focus gate read the same copy. */
+  #streamCache: StreamSnapshot | undefined;
+  #form: BoardForm | undefined;
+  /** Disposer of the detached owner that keeps the form's nodes alive across paints. */
+  #formRoot: (() => void) | undefined;
   #formThreadId: string | undefined;
   #formMessage: Message | undefined;
-  /** The parsed form the dialog draws, so a click can name the control it hit. */
-  #formSpec: HtmlForm | undefined;
   #formVisible = false;
-  /** Lines the form rendered last, so a click can map its row to a focus stop. */
-  #formLines: readonly string[] = [];
-  /** Host key hints drawn under the panel (pi-tui 19.x); empty when the panel carries its own footer. */
-  #formHintLines: readonly string[] = [];
   #autoFocusForm = false;
-  #formBodyHeight = 0;
 
   constructor(deps: BoardViewDeps) {
     this.#deps = deps;
     this.#style = (color, text) => deps.theme.fg(color, text);
     this.#saveDelayMs = Math.max(0, Math.floor(deps.saveDelayMs ?? 800));
-    this.#sort = deps.threadSort ?? "created";
-    this.#markdownTheme = deps.markdownTheme ?? getMarkdownTheme();
+    this.#sort = deps.threadSort ?? "activity";
+    this.#markdown = deps.markdown ?? markdownRows;
     this.#settings = deps.composer ?? DEFAULT_COMPOSER_SETTINGS;
     this.#statusSettings = deps.statusSettings ?? DEFAULT_STATUS_SETTINGS;
     const layout = deps.layout ?? DEFAULT_PANE_LAYOUT;
@@ -1018,77 +879,51 @@ export class BoardView implements Component {
     this.#conversationRatio = ratio(layout.conversationPercent);
     this.#selected = deps.initialThreadId;
     this.#focus = deps.initialFocus ?? "threads";
-    const editorTheme = deps.editorTheme ?? getEditorTheme();
-    this.#editor = new CustomEditor(editorTheme);
-    this.#editor.setBorderVisible(false);
-    this.#editor.setPromptGutter(undefined);
-    this.#editor.setPaddingX(0);
-    this.#editor.setAutocompleteMaxVisible(this.#settings.autocompleteMaxVisible);
-    this.#editor.setSpellingFeatures(this.#settings.spelling);
-    this.#editor.setImeSafeCursorLayout(this.#settings.imeSafeCursor);
-    this.#editor.setVimMode(this.#settings.vimMode);
-    this.#editor.setAutocompleteProvider(composerAutocomplete(this.#settings, deps.cwd));
-    this.#editor.magicKeywordsEnabled = () => this.#settings.magicKeywords.length > 0;
-    setMagicKeywords(this.#settings.magicKeywords);
-    this.#editor.onLargePaste = text => {
-      this.#editor.insertTextAttachment(text);
-      return true;
-    };
-    this.#editor.onVimModeChange = () => {
-      this.#deps.host.requestRender();
-    };
-    this.#editor.placeholder = () =>
-      this.#queuedTotal() > 0
-        ? "press enter again to send your last as a nudge/steer"
-        : this.#readOnly()
-          ? "Steer this worker (via the director)"
-          : "Reply to this thread";
-    this.#editor.focused = this.#focus === "input";
-    this.#editor.onSubmit = text => {
-      this.#editor.clearDraft(text);
-      // A plain Enter over an empty buffer is the second Enter: ship the newest held item.
-      if (text === "" && this.#queuedTotal() > 0) {
-        this.#deps.flushQueue?.();
-        this.#deps.host.requestRender();
-        return;
-      }
-      void this.#send(text);
-    };
-    this.#editor.onChange = () => {
-      if (this.#loadingDraft) return;
-      this.#dirtyText = this.#editor.getExpandedText();
-      this.#scheduleDraftSave();
-    };
+    this.#paint = staticEnvironment(deps.theme);
+    this.#editor = new EditorModel({
+      placeholder: "Reply to this thread",
+      autocomplete: deps.autocomplete,
+      onChange: () => {
+        if (this.#loadingDraft) return;
+        this.#dirtyText = this.#editor.text();
+        this.#scheduleDraftSave();
+      },
+      onSubmit: text => {
+        this.#editor.clearDraft();
+        // A plain Enter over an empty buffer is the second Enter: ship the newest held item.
+        if (text === "" && this.#queuedTotal() > 0) {
+          this.#deps.flushQueue?.();
+          this.#deps.host.requestRender();
+          return;
+        }
+        void this.#send(text);
+      },
+    });
     this.#loadText(this.#selected === undefined ? "" : (deps.drafts().get(this.#selected) ?? ""));
     this.#pendingScroll = "bottom";
 
-    this.#titleEditor = new CustomEditor(editorTheme);
-    this.#titleEditor.setBorderVisible(false);
-    this.#titleEditor.setPromptGutter(undefined);
-    this.#titleEditor.setPaddingX(0);
-    this.#titleEditor.placeholder = () => "Thread title";
-    this.#titleEditor.onSubmit = text => this.#submitTitle(text);
+    this.#titleEditor = new EditorModel({ placeholder: "Thread title", onSubmit: text => this.#submitTitle(text) });
 
     // Resolved per render from the live theme, so a theme swap repaints the scrollbars.
     const scrollbarTheme = {
       track: (text: string) => scrollbarPaints(this.#deps.theme)?.track(text) ?? text,
       thumb: (text: string) => scrollbarPaints(this.#deps.theme)?.thumb(text) ?? text,
     };
-    this.#threadsView = new ScrollView([], {
+    this.#threadsView = new Viewport({
       height: 1,
       scrollbar: "auto",
       ellipsis: Ellipsis.Omit,
       theme: scrollbarTheme,
     });
     // Always-on scrollbar owns the gutter, keeping the Markdown width stable when content overflows.
-    this.#conversationView = new ScrollView([], {
+    this.#conversationView = new Viewport({
       height: 1,
       scrollbar: "always",
       anchor: "end",
       ellipsis: Ellipsis.Omit,
       theme: scrollbarTheme,
     });
-    this.#streamView = new ScrollView([], {
+    this.#streamView = new Viewport({
       height: 1,
       scrollbar: "auto",
       followTail: true,
@@ -1098,50 +933,45 @@ export class BoardView implements Component {
 
     this.#threadsPane = new Pane({
       body: (width, height) => this.#renderThreads(width, height),
-      onMouse: (event, line) => this.#threadsMouse(event, line),
+      onMouse: (event, line, col, width) => this.#threadsMouse(event, line, col, width),
     });
     this.#streamPane = new Pane({
       body: (width, height) => {
         if (this.#titlePrompt) return this.#renderTitlePrompt(width);
         return this.#renderStream(width, height);
       },
-      onMouse: event => this.#scrollMouse(this.#streamView, event),
+      onMouse: (event, line, col, width) => this.#scrollMouse(this.#streamView, event, line, col, width),
     });
     this.#conversationPane = new Pane({
       body: (width, height) => this.#renderConversation(width, height),
-      onMouse: event => this.#conversationMouse(event),
+      onMouse: (event, line, col, width) => this.#conversationMouse(event, line, col, width),
     });
     this.#inputPane = new Pane({
       body: (width, height) => {
-        if (this.#formVisible && this.#form) {
-          this.#formBodyHeight = height;
-          this.#formHintLines = this.#formKeyHints(this.#form);
-          // Forms use the software caret, so no marker may move the terminal cursor off it.
-          const lines = this.#form.render(width).map(line => line.replaceAll(CURSOR_MARKER, ""));
-          this.#formLines = this.#fillForm(lines, height, width);
-          return this.#formLines;
-        }
-        const chips = this.#composerChipLines(width);
-        this.#editor.setMaxHeight(Math.max(1, height - chips.length));
+        if (this.#formVisible && this.#form) return this.#form.render(width, height, this.#paint);
+        const popup =
+          this.focused && this.#focus === "input" && this.#titlePrompt === false
+            ? this.#editor.autocompleteView()
+            : { items: [], selected: 0, offset: 0 };
+        const popupRows = Math.min(popup.items.length, Math.max(0, height - 1));
+        const editorRows = Math.max(1, height - popupRows);
+        this.#editor.setMaxLines(editorRows);
+        this.#editor.setPageRows(editorRows);
+        // A large paste draws as one chip row (display only; the draft keeps the text) until an edit.
+        const chip = popupRows === 0 ? this.#editor.chip() : undefined;
+        if (chip !== undefined) return [truncateToWidth(this.#style("accent", chip), Math.max(1, width), Ellipsis.Omit)];
         // Prompt pip from the theme's nav cursor symbol: ❯ unicode, nerd chevron, > ascii.
-        const prefix = this.#style("accent", `${this.#deps.theme.symbol("nav.cursor")} `);
-        const lines = this.#editor.render(Math.max(1, width - visibleWidth(prefix)));
-        let [first = "", ...rest] = lines;
-        // An empty composer keeps its caret on the first text cell: the hardware marker sits
-        // directly after the pip, and the software fallback draws a visible thin caret there.
-        if (this.#focus === "input" && this.#editor.getText() === "" && !first.includes(CURSOR_MARKER)) {
-          if (this.#useTerminalCursor) first = `${CURSOR_MARKER}${first}`;
-          else if (!first.includes("\x1b[7m")) first = `${this.#style("muted", "▏")}${first}`;
-        }
-        return [...chips, `${prefix}${first}`, ...rest];
+        const prefix = this.#style("accent", `${this.#deps.theme.symbols.symbol("nav.cursor")} `);
+        const [first = "", ...rest] = this.#editor.render(Math.max(1, width - visibleWidth(prefix)), this.#paint);
+        const composer = [`${prefix}${first}`, ...rest];
+        return popupRows === 0 ? composer : [...this.#renderSuggestions(popup, width, popupRows), ...composer];
       },
-      onMouse: (event, line, col) => {
+      onMouse: (event, line) => {
         if (!event.leftClick) return false;
         if (this.#formVisible && this.#form) {
           this.#focus = "form";
-          const form = this.#form as HtmlFormDialog & Partial<MouseRoutable>;
-          if (form.routeMouse) form.routeMouse(event, line, col);
-          else this.#formClick(line);
+          const hit = this.#form.hitAt(line);
+          if (hit) this.#form.handleMouse(hit);
           this.#deps.host.requestRender();
           return true;
         }
@@ -1152,6 +982,11 @@ export class BoardView implements Component {
           return true;
         }
         this.#focus = "input";
+        // The popup's first row is body row 0, above the composer; it is only drawn while focused.
+        if (this.focused && this.#titlePrompt === false) {
+          const popup = this.#editor.autocompleteView();
+          if (line < popup.items.length) this.#editor.autocompleteAccept(popup.offset + line);
+        }
         this.#deps.host.requestRender();
         return true;
       },
@@ -1159,15 +994,12 @@ export class BoardView implements Component {
 
     this.#leftStrip = new StatusStrip(width => this.#streamStrip(width));
     this.#rightStrip = new StatusStrip(width => this.#inputStrip(width));
-    this.#left = new Stack({ children: [] });
-    this.#right = new Stack({ children: [] });
-    this.#split = new SplitPane({
-      left: this.#left,
-      right: this.#right,
-      leftSize: { ratio: this.#leftRatio, min: 24 },
-      rightMinWidth: 24,
-      divider: () => this.#style("borderMuted", this.#frameGlyphs().vertical),
-    });
+    this.#left = new RowStack();
+    this.#right = new RowStack();
+    this.#split = new ColumnSplit(this.#left, this.#right, () =>
+      this.#style("borderMuted", this.#frameGlyphs().vertical),
+    );
+    this.#split.setLeftSize({ ratio: this.#leftRatio, min: 24 }, 24);
     this.#root = new BoardFrame(
       this.#split,
       width => this.#frameStatusLayout(width).text,
@@ -1176,23 +1008,34 @@ export class BoardView implements Component {
       this.#style,
     );
     this.#applyLayout();
+    this.#node = boardNode({
+      paint: width => this.render(width),
+      key: key => this.#handleKey(key),
+      paste: paste => this.#handlePaste(paste),
+      mouse: event => this.#mouse(event),
+    });
+  }
+
+  /** The board's node: what the host mounts, paints and feeds. */
+  get node(): UiNode {
+    return this.#node;
   }
 
   /** Frame glyphs from the resolved theme, read per render so a symbol-preset swap repaints the border. */
   #frameGlyphs(): FrameGlyphs {
-    const symbol = (key: Parameters<Theme["symbol"]>[0]): string => this.#deps.theme.symbol(key);
+    const symbols = this.#deps.theme.symbols;
     return {
-      topLeft: symbol("boxRound.topLeft"),
-      topRight: symbol("boxRound.topRight"),
-      bottomLeft: symbol("boxRound.bottomLeft"),
-      bottomRight: symbol("boxRound.bottomRight"),
-      horizontal: symbol("boxRound.horizontal"),
-      vertical: symbol("boxRound.vertical"),
-      teeDown: symbol("boxSharp.teeDown"),
-      teeUp: symbol("boxSharp.teeUp"),
-      teeLeft: symbol("boxSharp.teeLeft"),
-      teeRight: symbol("boxSharp.teeRight"),
-      cross: symbol("boxSharp.cross"),
+      topLeft: symbols.box.topLeft,
+      topRight: symbols.box.topRight,
+      bottomLeft: symbols.box.bottomLeft,
+      bottomRight: symbols.box.bottomRight,
+      horizontal: symbols.box.horizontal,
+      vertical: symbols.box.vertical,
+      teeDown: symbols.sharp.teeDown,
+      teeUp: symbols.sharp.teeUp,
+      teeLeft: symbols.sharp.teeLeft,
+      teeRight: symbols.sharp.teeRight,
+      cross: symbols.sharp.cross,
     };
   }
 
@@ -1205,23 +1048,15 @@ export class BoardView implements Component {
   #bandTable: { key: string; ansi: (string | undefined)[] } = { key: "", ansi: [] };
 
   /** A band with no ANSI string means an unblendable color there: the cell keeps its own paint. */
-  #bandAnsi(
-    stops: SessionAccentStops,
-    mode: ColorMode,
-    row: number,
-    col: number,
-    vertical: boolean,
-    width: number,
-    height: number,
-  ): string | undefined {
-    const t = vertical ? row / Math.max(1, height - 1) : col / Math.max(1, width - 1);
+  #bandAnsi(stops: SessionAccentStops, t: number): string | undefined {
     const band = Math.min(7, Math.floor(t * 8));
-    const key = `${stops.accent}|${stops.quiet}|${mode}`;
+    const depth = this.#deps.theme.depth;
+    const key = `${stops.accent}|${stops.quiet}|${depth}`;
     if (this.#bandTable.key !== key) {
       const ansi: (string | undefined)[] = [];
       for (let step = 0; step <= 7; step += 1) {
         const hex = blendHex(stops.accent, stops.quiet, step / 7);
-        ansi.push(hex === undefined ? undefined : colorToAnsi(hex, mode));
+        ansi.push(hex === undefined ? undefined : fgSgr(hex, depth));
       }
       this.#bandTable = { key, ansi };
     }
@@ -1229,33 +1064,35 @@ export class BoardView implements Component {
   }
 
   /** Repaint the frame's own rule cells from the accent ramp; text and the gauge keep their tokens. */
-  #paintFrame(lines: string[], width: number, stops: SessionAccentStops | undefined): void {
+  #paintFrame(
+    lines: string[],
+    width: number,
+    stops: SessionAccentStops | undefined,
+    mask: FrameMask | undefined,
+  ): void {
     if (!stops) return;
     const theme = this.#deps.theme;
-    let mode: ColorMode | undefined;
-    if (typeof theme.getColorMode === "function") {
-      try {
-        mode = theme.getColorMode();
-      } catch {
-        mode = undefined;
-      }
+    let flat: string | undefined;
+    try {
+      flat = fgSgr(stops.accent, theme.depth);
+    } catch {
+      flat = undefined;
     }
-    const flat = getSessionAccentAnsi(stops.accent);
-    if (mode === undefined && flat === undefined) return;
+    if (flat === undefined) return;
     const glyphs = this.#frameGlyphs();
-    const rules = new Set([
-      glyphs.horizontal,
-      glyphs.vertical,
-      glyphs.topLeft,
-      glyphs.topRight,
-      glyphs.bottomLeft,
-      glyphs.bottomRight,
-      glyphs.teeDown,
-      glyphs.teeUp,
-      glyphs.teeLeft,
-      glyphs.teeRight,
-      glyphs.cross,
-    ]);
+    const rules: Readonly<Record<string, true>> = {
+      [glyphs.horizontal]: true,
+      [glyphs.vertical]: true,
+      [glyphs.topLeft]: true,
+      [glyphs.topRight]: true,
+      [glyphs.bottomLeft]: true,
+      [glyphs.bottomRight]: true,
+      [glyphs.teeDown]: true,
+      [glyphs.teeUp]: true,
+      [glyphs.teeLeft]: true,
+      [glyphs.teeRight]: true,
+      [glyphs.cross]: true,
+    };
     // Only borderMuted rule cells repaint: the gauge's used run and remainder carry their own paints.
     const sentinel = "\u0000";
     const styledMuted = this.#style("borderMuted", sentinel);
@@ -1301,12 +1138,20 @@ export class BoardView implements Component {
           glyph === glyphs.topRight ||
           glyph === glyphs.bottomLeft ||
           glyph === glyphs.bottomRight;
-        const repaint = rules.has(glyph) && (corner || sgr === muted);
+        const repaint = rules[glyph] === true && (corner || sgr === muted);
         if (repaint) {
+          const at = row * width + col;
+          // A masked, unlit cell restates the frame's own chrome, so a lit run's reset cannot
+          // leak into it; a lit cell ramps inside its own run. Unmasked keeps the whole-frame ramp.
           const ansi =
-            mode === undefined
-              ? flat
-              : this.#bandAnsi(stops, mode, row, col, glyph === glyphs.vertical, width, height);
+            mask !== undefined && mask.lit[at] !== 1
+              ? muted || undefined
+              : this.#bandAnsi(
+                  stops,
+                  glyph === glyphs.vertical
+                    ? (mask?.down[at] ?? row / Math.max(1, height - 1))
+                    : (mask?.across[at] ?? col / Math.max(1, width - 1)),
+                );
           if (ansi !== undefined) {
             if (paint === ansi && run === glyph) cells += 1;
             else {
@@ -1328,8 +1173,78 @@ export class BoardView implements Component {
     }
   }
 
+  /** One pane's cells in board coordinates: its stack rows inside the border, its column's cells. */
+  #paneRect(stack: RowStack, index: number, left: boolean, width: number): PaneRect | undefined {
+    const rect = stack.childRect(index);
+    if (rect === undefined || rect.height <= 0) return undefined;
+    const { leftWidth } = this.#split.measure(Math.max(1, width - 2));
+    return {
+      top: rect.row + 1,
+      bottom: rect.row + rect.height,
+      left: left ? 1 : leftWidth + 2,
+      right: left ? leftWidth : width - 2,
+    };
+  }
+
+  /**
+   * The accent mask for this render. A pane's boundary is the one-cell ring around its rect: the
+   * outer border over its column, the divider column beside it, the strip row toward its neighbour.
+   * The divider column is shared by both columns and a strip row lights when either neighbour is
+   * lit. `undefined` keeps the whole-frame paint (off, or no session accent).
+   */
+  #frameMask(width: number, height: number): FrameMask | undefined {
+    const focus = this.#deps.style?.frame?.focus ?? DEFAULT_FRAME_FOCUS;
+    if (focus === "off" || this.#accent === undefined) return undefined;
+    const lit = new Uint8Array(width * height);
+    const light = (rect: PaneRect | undefined): void => {
+      if (rect === undefined) return;
+      for (let row = Math.max(0, rect.top - 1); row <= Math.min(height - 1, rect.bottom + 1); row += 1) {
+        for (let col = Math.max(0, rect.left - 1); col <= Math.min(width - 1, rect.right + 1); col += 1) {
+          if (row >= rect.top && row <= rect.bottom && col >= rect.left && col <= rect.right) continue;
+          lit[row * width + col] = 1;
+        }
+      }
+    };
+    light(
+      this.#focus === "threads"
+        ? this.#paneRect(this.#left, 0, true, width)
+        : this.#focus === "conversation"
+          ? this.#paneRect(this.#right, 0, false, width)
+          : this.#paneRect(this.#right, 2, false, width), // input, and the form drawn in it
+    );
+    // Stream is the left column's lower pane; `live` lights it only while its feed is producing.
+    if (focus === "always" || this.#streamSnapshot().active) {
+      light(this.#paneRect(this.#left, 2, true, width));
+    }
+    const across = new Float32Array(width * height);
+    const down = new Float32Array(width * height);
+    // Every lit run ramps on its own: bright at its start, quiet at its end.
+    const ramp = (cells: Float32Array, from: number, step: number, count: number, span: number): void => {
+      for (let index = 0; index < count; index += 1) cells[from + step * index] = index / span;
+    };
+    for (let row = 0; row < height; row += 1) {
+      for (let col = 0; col < width; col += 1) {
+        if (lit[row * width + col] === 0) continue;
+        let end = col;
+        while (end + 1 < width && lit[row * width + end + 1] === 1) end += 1;
+        ramp(across, row * width + col, 1, end - col + 1, Math.max(1, end - col));
+        col = end;
+      }
+    }
+    for (let col = 0; col < width; col += 1) {
+      for (let row = 0; row < height; row += 1) {
+        if (lit[row * width + col] === 0) continue;
+        let end = row;
+        while (end + 1 < height && lit[(end + 1) * width + col] === 1) end += 1;
+        ramp(down, row * width + col, width, end - row + 1, Math.max(1, end - row));
+        row = end;
+      }
+    }
+    return { lit, across, down };
+  }
+
   #applyLayout(): void {
-    this.#split.setLeftSize({ ratio: this.#leftRatio, min: 24 });
+    this.#split.setLeftSize({ ratio: this.#leftRatio, min: 24 }, 24);
     this.#left.setChildren([
       { content: this.#threadsPane, grow: this.#threadsRatio * 100 },
       { content: this.#leftStrip, height: 1 },
@@ -1351,13 +1266,6 @@ export class BoardView implements Component {
     return this.#focus;
   }
 
-  /** Keep the composer and title editor on TUI's hardware-cursor preference; forms opt out. */
-  setUseTerminalCursor(useTerminalCursor: boolean): void {
-    this.#useTerminalCursor = useTerminalCursor;
-    this.#editor.setUseTerminalCursor(useTerminalCursor);
-    this.#titleEditor.setUseTerminalCursor(useTerminalCursor);
-  }
-
   /** Markdown body width and visible row count of the last conversation render. */
   get conversationSize(): ConversationSize | undefined {
     return this.#conversationSize;
@@ -1368,193 +1276,263 @@ export class BoardView implements Component {
   }
 
   dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
     this.#flushDraft();
     this.#cancelSave();
-    this.#form?.dispose();
-    this.#form = undefined;
+    this.#releaseForm();
     this.#titlePrompt = false;
     this.#titleError = undefined;
-    this.#titleEditor.clearDraft();
-    this.#titleEditor.setText("");
+    this.#editor.dispose();
+    this.#titleEditor.dispose();
     this.#drag = undefined;
-    // The registry is process-global and the host composer shares it.
-    setMagicKeywords(DEFAULT_COMPOSER_SETTINGS.magicKeywords);
+    this.#scrollDrag = undefined;
+    this.#node.dispose();
+  }
+
+  /** The composer's placeholder: the second-Enter nudge, a steer hint on a mirror, else the reply prompt. */
+  #placeholder(): string {
+    return this.#queuedTotal() > 0
+      ? "press enter again to send your last as a nudge/steer"
+      : this.#readOnly()
+        ? "Steer this worker (via the director)"
+        : "Reply to this thread";
+  }
+
+  /** The composer popup: label, then dim detail, the selected row in the accent token. */
+  #renderSuggestions(view: AutocompleteView, width: number, rows: number): string[] {
+    const lines: string[] = [];
+    for (let index = 0; index < rows; index += 1) {
+      const item = view.items[index];
+      if (!item) break;
+      const label = view.offset + index === view.selected ? this.#style("accent", item.label) : item.label;
+      const detail = item.description ?? item.nativeDetail;
+      const row = detail === undefined ? label : `${label} ${this.#style("dim", detail)}`;
+      lines.push(truncateToWidth(` ${row}`, Math.max(1, width), Ellipsis.Omit));
+    }
+    return lines;
   }
 
   render(width: number): readonly string[] {
+    // A host repaint request is a reactive read: the mounted node repaints when it changes.
+    this.#deps.revision?.();
     // Both memos belong to one frame: a selection or board change inside a render refills them.
     this.#threadsCache = undefined;
     this.#statusCache = undefined;
+    this.#streamCache = undefined;
     this.#resolveSelection();
     this.#syncForm();
     this.#applyLayout();
-    this.#editor.focused = this.focused && this.#focus === "input" && !this.#titlePrompt;
-    this.#titleEditor.focused = this.focused && this.#titlePrompt !== false;
-    if (this.#form) this.#form.focused = this.focused && this.#focus === "form" && !this.#titlePrompt;
+    this.#paint.setTheme(this.#deps.theme);
+    this.#editor.setPlaceholder(this.#placeholder());
+    // The Input pane draws the form while one is visible: its editor, not the hidden composer, holds the caret.
+    const formVisible = this.#formVisible && this.#form !== undefined;
+    const formFocused =
+      this.focused &&
+      this.#titlePrompt === false &&
+      (this.#focus === "form" || (formVisible && this.#focus === "input"));
+    this.#form?.setCaret(formFocused);
+    this.#editor.setCaret(this.focused && this.#focus === "input" && !formVisible && this.#titlePrompt === false);
+    this.#titleEditor.setCaret(this.focused && this.#titlePrompt !== false);
+    const formEditor = formFocused ? this.#form?.activeEditor() : undefined;
+    const inputEditor =
+      this.#titlePrompt !== false
+        ? this.#titleEditor.node
+        : this.#focus === "input" && !formVisible
+          ? this.#editor.node
+          : undefined;
+    this.#paint.setFocus(this.focused ? (formEditor ?? inputEditor ?? null) : null);
     this.#root.setHeight(Math.max(1, Math.floor(this.#deps.host.terminal.rows)));
     const safeWidth = Math.max(1, width);
     this.#lastWidth = safeWidth;
     this.#lastHeight = Math.max(1, Math.floor(this.#deps.host.terminal.rows));
     this.#accent = this.#accentStops();
     const lines = [...this.#root.render(safeWidth)];
-    this.#paintFrame(lines, safeWidth, this.#accent);
-    return this.#patchJunctions(lines, safeWidth);
+    const mask = this.#frameMask(safeWidth, lines.length);
+    this.#paintFrame(lines, safeWidth, this.#accent, mask);
+    return this.#patchJunctions(lines, safeWidth, mask);
   }
 
+  /** Raw terminal input, as the rows contract and the tests feed it: every event decoded and dispatched. */
   handleInput(data: string): void {
+    for (const event of decodeInput(data, { kitty: true })) {
+      if (event.type === "key") this.#handleKey(event.key);
+      else if (event.type === "paste") this.#handlePaste(event.paste);
+      else if (event.type === "mouse") this.#mouse(event.mouse);
+    }
+  }
+
+  /** One key; true keeps it from the host (the board is a fullscreen modal). */
+  #handleKey(key: KeyEvent): boolean {
     if (this.#titlePrompt) {
-      if (matchesKey(data, "escape")) {
+      if (key.id === "escape") {
         this.#closeTitlePrompt();
         this.#deps.host.requestRender();
-        return;
+        return true;
       }
-      this.#titleEditor.handleInput(data);
+      this.#titleEditor.handleKey(key);
       this.#deps.host.requestRender();
-      return;
+      return true;
     }
-    if (data.startsWith("\x1b[<")) {
-      routeSgrMouseInput(data, event => {
-        if (this.#dragMouse(event)) {
-          this.#deps.host.requestRender();
-          return true;
-        }
-        if (this.#sortClick(event)) return true;
-        if (this.#reviewClick(event)) {
-          this.#requestReview();
-          return true;
-        }
-        this.#root.routeMouse(event, event.row, event.col);
+    // The open composer popup owns up/down/tab/enter/escape; every other key flows as today.
+    if (this.#focus === "input" && !(this.#formVisible && this.#form) && this.#editor.autocompleteKey(key)) {
+      this.#deps.host.requestRender();
+      return true;
+    }
+    if (key.id === "ctrl+p") {
+      this.#openTitlePrompt("plan");
+      return true;
+    }
+    if (key.id === "ctrl+n") {
+      this.#openTitlePrompt("topic");
+      return true;
+    }
+    if (key.id === "ctrl+s" && this.#focus === "threads") {
+      this.#toggleSort();
+      return true;
+    }
+    if (key.id === "escape") {
+      const form = this.#formVisible ? this.#form : undefined;
+      if (form && (this.#focus === "form" || this.#focus === "input")) {
+        form.handleKey(key);
         this.#deps.host.requestRender();
         return true;
-      });
-      return;
-    }
-    if (matchesKey(data, "ctrl+p")) {
-      this.#openTitlePrompt("plan");
-      return;
-    }
-    if (matchesKey(data, "ctrl+n")) {
-      this.#openTitlePrompt("topic");
-      return;
-    }
-    if (matchesKey(data, "ctrl+s") && this.#focus === "threads") {
-      this.#toggleSort();
-      return;
-    }
-    if (
-      this.#focus === "input" &&
-      matchesKey(data, "escape") &&
-      (this.#editor.isShowingAutocomplete() || (this.#editor.vimEnabled && this.#editor.vimConsumesEscape()))
-    ) {
-      this.#editor.handleInput(data);
-      this.#deps.host.requestRender();
-      return;
-    }
-    if (matchesKey(data, "escape")) {
-      if (this.#focus === "form") {
-        this.#leaveForm();
-        this.#deps.host.requestRender();
-        return;
       }
       if (this.#focus === "input") {
         this.#focus = "threads";
         this.#deps.host.requestRender();
-        return;
+        return true;
       }
       this.dispose();
       this.#deps.done({ kind: "close" });
-      return;
+      return true;
     }
-    if (matchesKey(data, "ctrl+f")) {
+    if (key.id === "ctrl+f") {
       this.#cueForm();
-      return;
+      return true;
     }
-    if (matchesKey(data, "ctrl+r")) {
+    if (key.id === "ctrl+r") {
       this.#requestReview();
-      return;
+      return true;
     }
-    if (matchesKey(data, "ctrl+u")) {
+    if (key.id === "ctrl+u") {
       const thread = this.#thread();
       if (thread && thread.kind !== "irc" && this.#deps.requestUpdate !== undefined) {
         this.#deps.requestUpdate(thread.id);
-        return;
+        return true;
       }
     }
-    if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
+    const visibleForm = this.#formVisible ? this.#form : undefined;
+    const formFocused = visibleForm !== undefined && (this.#focus === "form" || this.#focus === "input");
+    if (key.id === "tab" || key.id === "shift+tab") {
       if (this.#focus === "form") {
-        this.#form?.handleInput(data);
+        this.#form?.handleKey(key);
         this.#deps.host.requestRender();
-        return;
+        return true;
       }
-      if (this.#focus === "input" && matchesKey(data, "tab") && this.#editor.getText().trim().length > 0) {
-        this.#editor.handleInput(data);
-        return;
+      if (this.#focus === "input" && key.id === "tab" && this.#editor.text().trim().length > 0) {
+        this.#editor.handleKey(key);
+        return true;
       }
       const order = this.#focusOrder();
-      const step = matchesKey(data, "shift+tab") ? -1 : 1;
+      const step = key.id === "shift+tab" ? -1 : 1;
       const at = order.indexOf(this.#focus);
       const next = order[(at + step + order.length) % order.length]!;
       this.#focus = next;
       if (next === "form") this.#formVisible = true;
       this.#deps.host.requestRender();
-      return;
+      return true;
     }
-    if (this.#focus === "form") {
-      this.#form?.handleInput(data);
+    if (formFocused) {
+      visibleForm.handleKey(key);
       this.#deps.host.requestRender();
-      return;
+      return true;
     }
     if (this.#focus === "input") {
-      this.#editor.handleInput(data);
-      return;
+      this.#editor.handleKey(key);
+      this.#deps.host.requestRender();
+      return true;
     }
-    if (matchesKey(data, "up") || data === "k") {
+    if (key.id === "up" || key.id === "k") {
       this.#move(-1);
-      return;
+      return true;
     }
-    if (matchesKey(data, "down") || data === "j") {
+    if (key.id === "down" || key.id === "j") {
       this.#move(1);
-      return;
+      return true;
     }
-    if (matchesKey(data, "pageUp")) {
+    if (key.id === "pageUp") {
       if (this.#focus === "threads") this.#threadsView.page(-1);
       else this.#conversationView.scroll(-this.#conversationHeight);
       this.#deps.host.requestRender();
-      return;
+      return true;
     }
-    if (matchesKey(data, "pageDown")) {
+    if (key.id === "pageDown") {
       if (this.#focus === "threads") this.#threadsView.page(1);
       else this.#conversationView.scroll(this.#conversationHeight);
       this.#deps.host.requestRender();
-      return;
+      return true;
     }
     if (this.#focus === "threads" || this.#focus === "conversation") {
       const view = this.#focus === "threads" ? this.#threadsView : this.#conversationView;
-      if (matchesKey(data, "home")) {
+      if (key.id === "home") {
         view.scrollToTop();
         this.#deps.host.requestRender();
-        return;
+        return true;
       }
-      if (matchesKey(data, "end")) {
+      if (key.id === "end") {
         view.scrollToBottom();
         this.#deps.host.requestRender();
-        return;
+        return true;
       }
     }
-    if (matchesKey(data, "enter")) {
+    if (key.id === "enter") {
       if (this.#selected) {
         this.#focus = this.#formVisible && this.#form ? "form" : "input";
         this.#deps.host.requestRender();
       }
-      return;
+      return true;
     }
-    if (this.#selected && /^[^\x00-\x1f\x7f]/.test(data) && !data.startsWith("\x1b")) {
+    if (this.#selected && key.text !== undefined && key.text !== "") {
       const form = this.#formVisible ? this.#form : undefined;
       this.#focus = form ? "form" : "input";
-      if (form) form.handleInput(data);
-      else this.#editor.handleInput(data);
+      if (form) form.handleKey(key);
+      else this.#editor.handleKey(key);
       this.#deps.host.requestRender();
+      return true;
     }
+    return true;
+  }
+
+  /** A paste goes where the cursor is: the title prompt, the form's field, or the composer. */
+  #handlePaste(paste: PasteEvent): boolean {
+    if (this.#titlePrompt) return this.#titleEditor.handlePaste(paste);
+    const form = this.#formVisible ? this.#form : undefined;
+    if (form && (this.#focus === "form" || this.#focus === "input")) return form.handlePaste(paste);
+    if (this.#focus === "input") return this.#editor.handlePaste(paste);
+    if (!this.#selected) return false;
+    this.#focus = form ? "form" : "input";
+    return form ? form.handlePaste(paste) : this.#editor.handlePaste(paste);
+  }
+
+  /** A pointer report in board cells: a divider or thumb drag wins, then the frame's click targets. */
+  #mouse(event: MouseEvent): void {
+    const board = toBoardMouse(event);
+    if (this.#dragMouse(board)) {
+      this.#deps.host.requestRender();
+      return;
+    }
+    if (this.#scrollbarDragMouse(board)) {
+      this.#deps.host.requestRender();
+      return;
+    }
+    if (this.#sortClick(board)) return;
+    if (this.#reviewClick(board)) {
+      this.#requestReview();
+      return;
+    }
+    this.#root.routeMouse(board, board.row, board.col);
+    this.#deps.host.requestRender();
   }
 
   #focusOrder(): PaneFocus[] {
@@ -1565,7 +1543,6 @@ export class BoardView implements Component {
 
   #leaveForm(): void {
     this.#formVisible = false;
-    this.#formLines = [];
     this.#focus = "input";
   }
 
@@ -1644,6 +1621,7 @@ export class BoardView implements Component {
   }
 
   #select(id: string | undefined, requestRender = true): void {
+    this.#scrollDrag = undefined;
     if (id === this.#selected) {
       this.#revealSelection();
       if (requestRender) this.#deps.host.requestRender();
@@ -1652,7 +1630,6 @@ export class BoardView implements Component {
     this.#flushDraft();
     this.#selected = id;
     this.#threadsCache = undefined;
-    this.#marks.clear();
     this.#conversationCache = undefined;
     this.#notice = undefined;
     this.#autoFocusForm = false;
@@ -1815,58 +1792,30 @@ export class BoardView implements Component {
   #renderTitlePrompt(width: number): readonly string[] {
     // The Stream pane has no title row, so the prompt names itself on its first line.
     const name = this.#style("accent", this.#titlePrompt === "plan" ? "New plan" : "New thread");
-    const lines = [name, this.#style("muted", "Thread title:"), ...this.#titleEditor.render(width)];
+    const lines = [name, this.#style("muted", "Thread title:"), ...this.#titleEditor.render(width, this.#paint)];
     if (this.#titleError !== undefined) lines.push(this.#style("error", this.#titleError));
     lines.push(this.#style("muted", "Enter to create · Esc to cancel"));
     return lines;
   }
 
-  /** Drop the dialog and its click map, hide the form, and hand focus back to the composer. */
+  /** Drop the form, hide it, and hand focus back to the composer. */
   #dropForm(): void {
-    this.#form?.dispose();
-    this.#form = undefined;
-    this.#formSpec = undefined;
+    this.#releaseForm();
     this.#formVisible = false;
-    this.#formLines = [];
-    this.#formHintLines = [];
     if (this.#focus === "form") this.#focus = "input";
   }
 
-  /** Terminal rows to report so the dialog's own cap fills the pane body, leaving the hint row. */
-  #formTerminalRows(bodyHeight: number): number {
-    const body = Math.max(1, bodyHeight - this.#formHintLines.length);
-    return Math.max(1, Math.ceil(body / FORM_DIALOG_HEIGHT_RATIO), body + FORM_DIALOG_RESERVED_ROWS);
-  }
-
-  /** The host's key-hint line, when it moved the panel footer out of `render()` (pi-tui 19.x). */
-  #formKeyHints(form: HtmlFormDialog): readonly string[] {
-    const hints = (form as HtmlFormDialog & { keyHints?: () => string }).keyHints;
-    return typeof hints === "function" ? [hints.call(form)] : [];
-  }
-
-  /** Trailing panel rows that stay at the bottom: the bottom border, plus an in-panel divider and footer. */
-  #formChrome(lines: readonly string[]): number {
-    const glyphs = this.#frameGlyphs();
-    const bottom = plainText(lines[lines.length - 1] ?? "");
-    if (!bottom.startsWith(glyphs.bottomLeft)) return 0;
-    const divider = plainText(lines[lines.length - 3] ?? "");
-    return divider.startsWith(glyphs.teeRight) ? 3 : 1;
-  }
-
-  /** Blank body rows above the chrome, so a form shorter than the pane still fills the box it draws in. */
-  #fillForm(lines: readonly string[], height: number, width: number): readonly string[] {
-    const hints = this.#formHintLines.map(line => truncateToWidth(line, width, Ellipsis.Omit));
-    const budget = Math.max(0, height - hints.length);
-    // A one-row hidden form is not a box; a box that already reaches the budget keeps its rows.
-    if (lines.length <= 4 || lines.length >= budget) {
-      return lines.length + hints.length <= height ? [...lines, ...hints] : lines;
-    }
-    const chrome = this.#formChrome(lines);
-    if (chrome === 0) return [...lines, ...hints].slice(0, height);
-    const bar = this.#style("border", this.#frameGlyphs().vertical);
-    const blank = `${bar}${" ".repeat(Math.max(0, width - 2))}${bar}`;
-    const fill = Array.from({ length: budget - lines.length }, () => blank);
-    return [...lines.slice(0, lines.length - chrome), ...fill, ...lines.slice(lines.length - chrome), ...hints];
+  /**
+   * Retire the form's nodes and the detached owner that keeps them alive. A form is built
+   * during a paint, so its editor nodes must not be owned by that paint: the paint's cleanup
+   * would dispose them, freezing their props (the textarea stopped painting, and the field
+   * widget's stale snapshot got the next edit rejected).
+   */
+  #releaseForm(): void {
+    this.#form?.dispose();
+    this.#formRoot?.();
+    this.#formRoot = undefined;
+    this.#form = undefined;
   }
 
   #syncForm(): void {
@@ -1880,44 +1829,33 @@ export class BoardView implements Component {
       return;
     }
     if (this.#form && this.#formThreadId === thread.id && this.#formMessage === message) return;
-    // The replaced dialog goes now, but the operator's form focus stays for the new one.
-    this.#form?.dispose();
-    this.#form = undefined;
-    this.#formSpec = undefined;
+    // The replaced form goes now, but the operator's form focus stays for the new one.
+    this.#releaseForm();
     this.#formThreadId = thread.id;
     this.#formMessage = message;
-    this.#formLines = [];
     const html = formHtml(message);
     if (!html) {
       this.#autoFocusForm = false;
       this.#dropForm();
       return;
     }
-    ensureThemeSync();
-    const owner = this;
-    const formHost = {
-      terminal: {
-        get rows() {
-          // The dialog caps its body from the rows it is told; report the pane body through the
-          // host-private mapping in #formTerminalRows, never the body itself.
-          return owner.#formTerminalRows(owner.#formBodyHeight);
-        },
-      },
-      requestRender: () => this.#deps.host.requestRender(),
-    };
-    let dialog: HtmlFormDialog;
-    const parsed = parseHtmlForm(html);
+    let form: BoardForm;
     try {
-      dialog = new HtmlFormDialog(parsed, {
-        title: message.choice === "plan" ? "Plan review" : "Form",
-        tui: formHost,
-        onSubmit: data => {
-          void this.#submitForm(data);
-        },
-        onCancel: () => {
-          this.#leaveForm();
-          this.#deps.host.requestRender();
-        },
+      // Detached owner: the form lives until `#releaseForm`, not until this paint reruns.
+      form = createRoot(dispose => {
+        this.#formRoot = dispose;
+        return new BoardForm(parseHtmlForm(html), {
+          title: message.choice === "plan" ? "Plan review" : "Form",
+          theme: this.#deps.theme,
+          onChange: () => this.#deps.host.requestRender(),
+          onSubmit: data => {
+            void this.#submitForm(data);
+          },
+          onCancel: () => {
+            this.#leaveForm();
+            this.#deps.host.requestRender();
+          },
+        });
       });
     } catch {
       this.#dropForm();
@@ -1927,12 +1865,8 @@ export class BoardView implements Component {
       };
       return;
     }
-    this.#form = dialog;
-    this.#formSpec = parsed;
+    this.#form = form;
     this.#formVisible = true;
-    // Forms stay on the software caret: their controls draw the cursor cell and the board
-    // strips the markers, so the Other input line cannot lose its caret to the host cursor.
-    dialog.setUseTerminalCursor(false);
     // Auto-open must not steal focus from an operator already typing a reply or a title,
     // but a form landing after our own submit is this thread's next turn.
     if (!this.#titlePrompt && (this.#autoFocusForm || (this.#focus !== "input" && this.#focus !== "form"))) {
@@ -1941,14 +1875,13 @@ export class BoardView implements Component {
     this.#autoFocusForm = false;
   }
 
-  async #submitForm(data: Record<string, unknown>): Promise<void> {
+  async #submitForm(data: HtmlFormData): Promise<void> {
     const threadId = this.#formThreadId;
     if (threadId === undefined || this.#busy) return;
     const refocusForm = this.#focus === "form";
     this.#progress = data.decision === "compact" ? COMPACTING_NOTICE : "sending…";
     // The decision is submitted: take the form off screen now, not after the host's compaction delay.
     this.#formVisible = false;
-    this.#formLines = [];
     if (refocusForm) this.#focus = "input";
     this.#deps.host.requestRender();
     const result = await this.#deps.sendForm(threadId, data);
@@ -1959,7 +1892,7 @@ export class BoardView implements Component {
       this.#autoFocusForm = true;
       this.#notice = undefined;
     } else {
-      // Keep the dialog usable: the same form comes back with the operator's answers and the error.
+      // Keep the form usable: the same answers come back with the error.
       this.#formVisible = this.#form !== undefined;
       if (refocusForm && this.#form !== undefined) this.#focus = "form";
       this.#showNotice(result.error, threadId);
@@ -1976,11 +1909,12 @@ export class BoardView implements Component {
     this.#deps.host.requestRender();
   }
 
-  #threadsMouse(event: SgrMouseEvent, line: number): boolean {
+  #threadsMouse(event: BoardMouseEvent, line: number, col: number, width: number): boolean {
     if (event.wheel !== null) {
       this.#selectIndex(Math.max(0, this.#indexOfSelected()) + event.wheel);
       return true;
     }
+    if (this.#scrollbarPress(this.#threadsView, event, line, col, width)) return true;
     if (!event.leftClick) return false;
     const threads = this.#threads();
     const index = cardIndexAt(line, this.#threadsView.getScrollOffset());
@@ -1990,19 +1924,24 @@ export class BoardView implements Component {
     return true;
   }
 
-  #scrollMouse(view: ScrollView, event: SgrMouseEvent): boolean {
-    if (event.wheel === null) return false;
-    view.scroll(event.wheel * 3);
-    this.#deps.host.requestRender();
-    return true;
+  #scrollMouse(view: Viewport, event: BoardMouseEvent, line: number, col: number, width: number): boolean {
+    if (event.wheel !== null) {
+      view.scroll(event.wheel * 3);
+      this.#deps.host.requestRender();
+      return true;
+    }
+    // The title prompt replaces the stream body, so the bar it would hit is not drawn.
+    if (this.#titlePrompt) return false;
+    return this.#scrollbarPress(view, event, line, col, width);
   }
 
-  #conversationMouse(event: SgrMouseEvent): boolean {
+  #conversationMouse(event: BoardMouseEvent, line: number, col: number, width: number): boolean {
     if (event.wheel !== null) {
       this.#conversationView.scroll(event.wheel * 3);
       this.#deps.host.requestRender();
       return true;
     }
+    if (this.#scrollbarPress(this.#conversationView, event, line, col, width)) return true;
     if (event.leftClick) {
       this.#focus = "conversation";
       this.#deps.host.requestRender();
@@ -2011,23 +1950,31 @@ export class BoardView implements Component {
     return false;
   }
 
-  /** Click a form row: send the dialog's own native event for the control drawn there. */
-  #formClick(line: number): void {
-    const form = this.#form;
-    if (!form || !this.#formSpec) return;
-    const event = formRowActions(this.#formLines, this.#formSpec).get(line);
-    if (event) form.handleNativeEvent(event);
+  /** A press on a viewport's scrollbar cell: the thumb grabs, the track pages by one screen. */
+  #scrollbarPress(view: Viewport, event: BoardMouseEvent, line: number, col: number, width: number): boolean {
+    if (!event.leftClick || col !== width - 1) return false;
+    const hit = view.scrollbarHit(width, line);
+    if (hit === undefined) return false;
+    const thumb = view.scrollbarThumb(width)!;
+    if (hit === "thumb") {
+      // Board rows map to viewport rows through the pane top, so the grab survives leaving the pane.
+      this.#scrollDrag = { view, width, grab: line - thumb.start, origin: event.row - line };
+    } else {
+      view.page(line < thumb.start ? -1 : 1);
+      this.#deps.host.requestRender();
+    }
+    return true;
   }
 
   #renderThreads(width: number, height: number): readonly string[] {
-    // Reserve auto-scrollbar column so content never hits ScrollView's truncation.
+    // Reserve auto-scrollbar column so content never hits the viewport's truncation.
     const contentWidth = Math.max(1, width - 1);
     this.#threadsWidth = contentWidth;
     const lines: string[] = [];
     const now = Date.now();
     const threadsFocus = this.focused && this.#focus === "threads";
     for (const thread of this.#threads()) {
-      const delay = thread.kind === "irc" ? undefined : this.#deps.updateCountdown?.(thread.id);
+      const delay = this.#deps.updateCountdown?.(thread.id);
       const countdown = typeof delay === "number" && Number.isFinite(delay) ? nextUpdateLabel(delay) : "";
       // Only the owner's own card carries activity: the Oversight card the session's, a mirror its worker's.
       const activity =
@@ -2058,44 +2005,57 @@ export class BoardView implements Component {
     return this.#threadsView.render(width);
   }
 
-  /**
-   * The stream the pane shows: a selected IRC mirror's own worker feed, else the director's.
-   * Worker block ids can reuse the director's, so the markdown cache is dropped on a source switch.
-   */
+  /** The stream the pane shows: a selected IRC mirror's own worker feed, else the director's; one copy per frame. */
   #streamSnapshot(): StreamSnapshot {
+    if (this.#streamCache !== undefined) return this.#streamCache;
     const thread = this.#thread();
-    const source = thread?.kind === "irc" ? thread.id : "";
-    if (source !== this.#streamSource) {
-      this.#streamSource = source;
-      this.#streamMarks.clear();
-    }
-    if (thread?.kind !== "irc") return this.#deps.stream();
-    return this.#deps.ircStream?.(thread.id) ?? EMPTY_STREAM;
+    const snapshot =
+      thread?.kind !== "irc" ? this.#deps.stream() : (this.#deps.ircStream?.(thread.id) ?? EMPTY_STREAM);
+    this.#streamCache = snapshot;
+    return snapshot;
   }
 
   #renderStream(width: number, height: number): readonly string[] {
+    const contentWidth = Math.max(1, width - 1);
     this.#streamView.setHeight(height);
     this.#streamView.setLines(
       streamLines(
         this.#streamSnapshot(),
-        Math.max(1, width - 1),
+        contentWidth,
         this.#style,
-        this.#markdownTheme,
-        this.#streamMarks,
+        (text, textStyle) => this.#markdownRows(text, textStyle, contentWidth),
         this.#deps.theme,
       ),
     );
     return this.#streamView.render(width);
   }
 
+  /** Markdown rows at a width, cached by content: a re-render never re-lexes a body. */
+  #markdownRows(text: string, textStyle: string | undefined, width: number): readonly string[] {
+    const key = `${width}\0${this.#deps.themeEpoch?.() ?? 0}\0${textStyle ?? ""}\0${text}`;
+    const cached = this.#markdownCache.get(key);
+    if (cached !== undefined) return cached;
+    const rows = this.#markdown(text, Math.max(1, width), this.#deps.theme, textStyle);
+    if (this.#markdownCache.size >= MARKDOWN_CACHE_LIMIT) this.#markdownCache.clear();
+    this.#markdownCache.set(key, rows);
+    return rows;
+  }
+
   #conversationContent(width: number, thread: Thread): string[] {
+    const bodyWidth = Math.max(1, width - 2);
     const key = `${thread.id}|${turnStart(thread)}|${thread.messages.length}|${thread.messages.at(-1)?.at ?? thread.createdAt}|${width}`;
-    const theme = this.#deps.theme;
-    const epoch = getThemeEpoch();
+    const epoch = this.#deps.themeEpoch?.() ?? 0;
     const cache = this.#conversationCache;
-    if (cache?.key === key && cache.theme === theme && cache.epoch === epoch) return cache.lines;
-    const lines = conversationLines(thread, width, this.#style, this.#markdownTheme, this.#marks, Date.now(), theme);
-    this.#conversationCache = { key, theme, epoch, lines };
+    if (cache?.key === key && cache.epoch === epoch) return cache.lines;
+    const lines = conversationLines(
+      thread,
+      width,
+      this.#style,
+      (text, textStyle) => this.#markdownRows(text, textStyle, bodyWidth),
+      Date.now(),
+      this.#deps.theme,
+    );
+    this.#conversationCache = { key, epoch, lines };
     return lines;
   }
 
@@ -2110,8 +2070,8 @@ export class BoardView implements Component {
     const notice = this.#notice;
     if (!notice || notice.threadId !== this.#selected) return [];
     const theme = this.#deps.theme;
-    const glyph = theme.symbol("status.info");
-    const rule = theme.symbol("boxRound.horizontal");
+    const glyph = theme.symbols.symbol("status.info");
+    const rule = theme.symbols.box.horizontal;
     return ["", noticeRow(notice.text, width, this.#style, glyph, rule, "error")];
   }
 
@@ -2219,7 +2179,7 @@ export class BoardView implements Component {
     )} ${this.#style("borderMuted", `${glyphs.teeRight}${glyphs.horizontal}`)}`;
   }
 
-  /** Held input on the Input strip's right: `─┤ 1 oversight  3 queued ─`, hidden when empty. */
+  /** Held input on the Input strip's right: `─┤ 1 oversight  3 queued ├─`, hidden when empty. */
   #queueSegment(glyphs: FrameGlyphs): string {
     const counts = this.#deps.queueCounts?.();
     const parts: string[] = [];
@@ -2229,13 +2189,11 @@ export class BoardView implements Component {
     return `${this.#style("borderMuted", `${glyphs.horizontal}${glyphs.teeLeft}`)} ${this.#style(
       "dim",
       parts.join("  "),
-    )}${this.#style("borderMuted", ` ${glyphs.horizontal}`)}`;
+    )}${this.#style("borderMuted", ` ${glyphs.teeRight}${glyphs.horizontal}`)}`;
   }
 
-  #dividerAt(event: SgrMouseEvent): "columns" | "threads" | "conversation" | "cross" | undefined {
-    const geometry = this.#split.measure(Math.max(1, this.#lastWidth - 2));
-    if (geometry.mode !== "split" || geometry.dividerCol === undefined) return undefined;
-    const divider = geometry.dividerCol + 1;
+  #dividerAt(event: BoardMouseEvent): "columns" | "threads" | "conversation" | "cross" | undefined {
+    const divider = this.#split.measure(Math.max(1, this.#lastWidth - 2)).dividerCol + 1;
     const leftRow = this.#left.childRect(1)?.row;
     const rightRow = this.#right.childRect(1)?.row;
     // Both strips on one row: their `┼` is the only cell that drags both axes.
@@ -2248,7 +2206,7 @@ export class BoardView implements Component {
     return undefined;
   }
 
-  #resize(event: SgrMouseEvent): void {
+  #resize(event: BoardMouseEvent): void {
     const innerWidth = Math.max(1, this.#lastWidth - 2);
     const innerHeight = Math.max(1, this.#lastHeight - 2);
     const cross = this.#drag === "cross";
@@ -2270,7 +2228,7 @@ export class BoardView implements Component {
     this.#applyLayout();
   }
 
-  #dragMouse(event: SgrMouseEvent): boolean {
+  #dragMouse(event: BoardMouseEvent): boolean {
     if (this.#drag !== undefined) {
       if (event.release) {
         this.#drag = undefined;
@@ -2289,26 +2247,45 @@ export class BoardView implements Component {
     return true;
   }
 
-  #patchJunctions(lines: string[], width: number): string[] {
-    const geometry = this.#split.measure(Math.max(1, width - 2));
-    if (geometry.mode !== "split" || geometry.dividerCol === undefined) return lines;
-    const col = geometry.dividerCol + 1;
+  /** A live thumb grab: motion maps the pointer to an offset, release drops the grab. */
+  #scrollbarDragMouse(event: BoardMouseEvent): boolean {
+    const drag = this.#scrollDrag;
+    if (!drag) return false;
+    if (event.release) {
+      this.#scrollDrag = undefined;
+      return true;
+    }
+    if (event.motion) {
+      drag.view.setScrollOffset(drag.view.scrollbarOffsetForRow(drag.width, event.row - drag.origin, drag.grab));
+      return true;
+    }
+    // A press or wheel with no release behind it: drop the grab rather than let it steer later.
+    this.#scrollDrag = undefined;
+    return false;
+  }
+
+  #patchJunctions(lines: string[], width: number, mask: FrameMask | undefined): string[] {
+    const col = this.#split.measure(Math.max(1, width - 2)).dividerCol + 1;
     const glyphs = this.#frameGlyphs();
-    const hot = this.#accent ? getSessionAccentAnsi(this.#accent.accent) : undefined;
+    let hot: string | undefined;
+    try {
+      hot = this.#accent ? fgSgr(this.#accent.accent, this.#deps.theme.depth) : undefined;
+    } catch {
+      hot = undefined;
+    }
     const patch = (row: number, at: number, glyph: string): void => {
       if (row < 0 || row >= lines.length) return;
-      // Frame rows may carry status/hint text across the divider; only paint a rule cell.
+      // A masked cell outside the lit segments keeps the frame's borderMuted bytes: no tee.
+      if (mask !== undefined && mask.lit[row * width + at] !== 1) return;
+      // Frame rows may carry status/hint text across the divider; only paint a rule cell. Both
+      // borders hold the horizontal rule at the junction column, so an unlit tee leaves a muted rule.
       if (row === 0 || row === lines.length - 1) {
         const cell = lines[row]!.replace(/\x1b\[[0-9;]*m/g, "")[at];
-        // Top text run may cross the junction; only paint a rule cell there. Bottom keeps
-        // its centre gap cell, which is a space.
-        if (cell !== glyphs.horizontal && !(row !== 0 && cell === " ")) return;
+        if (cell !== glyphs.horizontal) return;
       }
-      lines[row] = replaceCell(
-        lines[row]!,
-        at,
-        hot === undefined ? this.#style("borderAccent", glyph) : `${hot}${glyph}\x1b[39m`,
-      );
+      const paint =
+        hot === undefined ? this.#style("borderAccent", glyph) : `${hot}${glyph}\x1b[39m`;
+      lines[row] = replaceCell(lines[row]!, at, paint);
     };
     patch(0, col, glyphs.teeDown);
     patch(lines.length - 1, col, glyphs.teeUp);
@@ -2324,27 +2301,26 @@ export class BoardView implements Component {
       if (!shared) patch(rightRow + 1, col, glyphs.teeRight);
       patch(rightRow + 1, width - 1, glyphs.teeLeft);
     }
-    this.#glowJunctions(lines, width, col);
+    this.#glowJunctions(lines, width, col, mask);
     return lines;
   }
 
   /** Fade border cells outward from each junction, horizontally and vertically; text stops the walk. */
-  #glowJunctions(lines: string[], width: number, col: number): void {
+  #glowJunctions(lines: string[], width: number, col: number, mask: FrameMask | undefined): void {
     const { cells, enabled } = this.#deps.style?.glow ?? DEFAULT_STYLE_SETTINGS.glow;
     if (!enabled || cells <= 0) return;
     const theme = this.#deps.theme;
-    if (typeof theme.getColorHex !== "function" || typeof theme.getColorMode !== "function") return;
     const stops = this.#accent;
-    let hot: string;
-    let far: string;
-    let mode: ColorMode;
+    let hot: string | undefined;
+    let far: string | undefined;
+    const depth = theme.depth;
     try {
-      hot = stops?.accent ?? theme.getColorHex("borderAccent");
-      far = stops?.quiet ?? theme.getColorHex("borderMuted");
-      mode = theme.getColorMode();
+      hot = stops?.accent ?? themeHex(theme, "borderAccent");
+      far = stops?.quiet ?? themeHex(theme, "borderMuted");
     } catch {
       return;
     }
+    if (hot === undefined || far === undefined) return;
     const glyphs = this.#frameGlyphs();
     const horizontal = glyphs.horizontal;
     const vertical = glyphs.vertical;
@@ -2356,20 +2332,17 @@ export class BoardView implements Component {
         plain = plainText(lines[row]!);
         plainRows.set(row, plain);
       }
-      return sliceWithWidth(plain, at, 1).text;
+      return sliceWithWidth(plain, at, 1);
     };
     const glow = (row: number, from: number, step: 1 | -1): void => {
       const texts: string[] = [];
       for (let distance = 1; distance <= cells; distance += 1) {
         const at = from + step * distance;
-        if (glyphAt(row, at) !== horizontal) break;
-        // No session accent: fade from the theme's hot/far hexes with the same bands.
-        const hex = stops ? undefined : blendHex(hot, far, distance / (cells + 1));
-        const ansi = stops
-          ? this.#bandAnsi(stops, mode, row, at, false, width, lines.length)
-          : hex === undefined
-            ? undefined
-            : colorToAnsi(hex, mode);
+        // The glow belongs to lit segments only; an unmasked frame glows along every border cell.
+        if (glyphAt(row, at) !== horizontal || (mask !== undefined && mask.lit[row * width + at] !== 1)) break;
+        // Fade by distance from the junction, so the cell beside it is the brightest halo.
+        const hex = blendHex(hot, far, distance / (cells + 1));
+        const ansi = hex === undefined ? undefined : fgSgr(hex, depth);
         if (ansi === undefined) break;
         texts.push(`${ansi}${horizontal}`);
       }
@@ -2382,13 +2355,9 @@ export class BoardView implements Component {
     const glowColumn = (at: number, from: number, step: 1 | -1): void => {
       for (let distance = 1; distance <= verticalCells; distance += 1) {
         const row = from + step * distance;
-        if (glyphAt(row, at) !== vertical) return;
-        const hex = stops ? undefined : blendHex(hot, far, distance / (verticalCells + 1));
-        const ansi = stops
-          ? this.#bandAnsi(stops, mode, row, at, true, width, lines.length)
-          : hex === undefined
-            ? undefined
-            : colorToAnsi(hex, mode);
+        if (glyphAt(row, at) !== vertical || (mask !== undefined && mask.lit[row * width + at] !== 1)) return;
+        const hex = blendHex(hot, far, distance / (verticalCells + 1));
+        const ansi = hex === undefined ? undefined : fgSgr(hex, depth);
         if (ansi === undefined) return;
         lines[row] = replaceCell(lines[row]!, at, `${ansi}${vertical}`);
       }
@@ -2439,13 +2408,11 @@ export class BoardView implements Component {
   } {
     const total = Math.max(3, totalWidth);
     const runWidth = topRunWidth(total);
-    const geometry = this.#split.measure(Math.max(1, total - 2));
-    const split = geometry.mode === "split" && geometry.dividerCol !== undefined;
     // 0-based line cells: the run starts at 3, the left column ends at the divider, the junction is
     // divider+1, the pane edge divider+2, and the indicator divider+3 after TOP_RIGHT_INSET.
-    const divider = split ? geometry.dividerCol! : 0;
-    const leftLimit = split ? Math.max(0, divider - 2) : runWidth;
-    const rightLimit = split ? Math.max(0, total - divider - 5 - TOP_RIGHT_INSET) : 0;
+    const divider = this.#split.measure(Math.max(1, total - 2)).dividerCol;
+    const leftLimit = Math.max(0, divider - 2);
+    const rightLimit = Math.max(0, total - divider - 5 - TOP_RIGHT_INSET);
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
     const facts = this.#status();
     type FramePart = { key: "brand" | "open" | "await" | "sort" | "badge"; text: string };
@@ -2461,7 +2428,13 @@ export class BoardView implements Component {
     const subagents = facts.subagents ?? 0;
     const badge =
       subagents > 0
-        ? { key: "badge" as const, text: this.#style("statusLineSubagents", `${this.#deps.theme.icon.agents} ${subagents}`) }
+        ? {
+            key: "badge" as const,
+            text: this.#style(
+              "statusLineSubagents",
+              `${this.#deps.theme.symbols.icon("agents")} ${subagents}`,
+            ),
+          }
         : undefined;
     const joinedWidth = (kept: readonly FramePart[]): number =>
       kept.length === 0 ? 0 : visibleWidth(kept.map(part => part.text).join(separator));
@@ -2477,7 +2450,7 @@ export class BoardView implements Component {
       return { text, sort };
     };
     // Without a column split there is no right segment; the left run fills the frame.
-    if (!split || divider < 2) return settle([brand, open, awaitPart, sortPart, badge], runWidth);
+    if (divider < 2) return settle([brand, open, awaitPart, sortPart, badge], runWidth);
     const left = settle([brand, open, awaitPart, sortPart, badge], leftLimit);
     const statusInput = {
       facts,
@@ -2508,17 +2481,6 @@ export class BoardView implements Component {
     const air = left.text !== "" && visibleWidth(left.text) < leftLimit ? 1 : 0;
     const text = `${left.text}${" ".repeat(air)}${rule(leftLimit - air - visibleWidth(left.text))}${rule(1 + TOP_RIGHT_INSET)}${rightText}`;
     return { text, sort: left.sort };
-  }
-
-  #composerChipLines(width: number): string[] {
-    const chips = this.#editor.composerChips();
-    if (chips.length === 0) return [];
-    const labels = chips.map(chip =>
-      chip.kind === "paste"
-        ? `${chip.text.label} ${chip.text.lineCount > 1 ? `${chip.text.lineCount} lines` : `${chip.text.charCount} chars`}`
-        : `${chip.kind} ${chip.n}`,
-    );
-    return [truncateToWidth(this.#style("muted", `staged: ${labels.join(" · ")}`), Math.max(1, width))];
   }
 
   /** Ctrl-F: focus the selected thread's active form, else the newest open thread that has one. */
@@ -2561,8 +2523,7 @@ export class BoardView implements Component {
    */
   #footerLayout(width: number): { line: string; review: { start: number; end: number } | undefined } {
     const inner = Math.max(1, width);
-    const geometry = this.#split.measure(inner);
-    const divider = geometry.mode === "split" && geometry.dividerCol !== undefined ? geometry.dividerCol : inner - 1;
+    const divider = this.#split.measure(inner).dividerCol;
     const usable = Math.max(0, inner - 2);
     const leftRoom = Math.max(0, divider - 2);
     const rightStart = Math.max(0, divider - 1);
@@ -2596,7 +2557,8 @@ export class BoardView implements Component {
       }
     }
     const horizontal = this.#frameGlyphs().horizontal;
-    // Left segment runs to the pane's last column (`divider - 2`), then the junction cell the patch paints.
+    // Left segment runs to the pane's last column (`divider - 2`); the junction cell carries the rule
+    // and `#patchJunctions` overwrites it with a tee when the mask lights it.
     const leftGap = Math.max(0, leftRoom - visibleWidth(leftText));
     const leftCells =
       leftText === ""
@@ -2605,7 +2567,7 @@ export class BoardView implements Component {
             "borderMuted",
             leftGap === 0 ? "" : leftGap === 1 ? horizontal : ` ${horizontal.repeat(leftGap - 1)}`,
           )}`;
-    const middle = this.#style("borderMuted", " ");
+    const middle = this.#style("borderMuted", horizontal);
     const rightTail =
       rightTailWidth === 2
         ? this.#style("borderMuted", ` ${horizontal}`)
@@ -2622,12 +2584,11 @@ export class BoardView implements Component {
     return { line: `${lead}${leftCells}${middle}${rightCells}`, review };
   }
 
-  /** Host shimmer over the working text; theme doubles without ANSI helpers fall back to muted text. */
+  /** The host's shimmer over the working text; a disabled style keeps it a static muted word. */
   #workingText(text: string): string {
-    const theme = this.#deps.theme;
-    return typeof theme.getFgAnsi === "function" && typeof theme.bold === "function"
-      ? shimmerText(text, theme, DEFAULT_SHIMMER_PALETTE)
-      : this.#style("muted", text);
+    const mode = this.#deps.shimmer?.();
+    if (mode === undefined) return this.#style("muted", text);
+    return shimmerText(text, Date.now(), mode, shimmerTiers(this.#deps.theme));
   }
 
   /** Key hints, highest priority first: the right packer keeps the head and drops the tail. */
@@ -2664,7 +2625,7 @@ export class BoardView implements Component {
   }
 
   /** Clicking the `sort <mode>` run flips the mode exactly like ctrl-s. */
-  #sortClick(event: SgrMouseEvent): boolean {
+  #sortClick(event: BoardMouseEvent): boolean {
     if (!event.leftClick || event.row !== 0) return false;
     const { sort } = this.#frameStatusLayout(this.#lastWidth);
     if (sort === undefined || event.col < sort.start || event.col >= sort.end) return false;
@@ -2680,12 +2641,11 @@ export class BoardView implements Component {
   }
 
   /** The review hint lives on the bottom border now; its rect is measured from the drawn run. */
-  #reviewClick(event: SgrMouseEvent): boolean {
+  #reviewClick(event: BoardMouseEvent): boolean {
     if (!event.leftClick || this.#selected === undefined || this.#busy) return false;
     // Mouse rows are frame-local 0-based; the bottom border is the last one.
     if (event.row !== this.#lastHeight - 1) return false;
     const { review } = this.#footerLayout(Math.max(1, this.#lastWidth - 2));
     return review !== undefined && event.col >= review.start && event.col < review.end;
   }
-
 }

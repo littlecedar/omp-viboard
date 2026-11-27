@@ -187,12 +187,20 @@ describe("events", () => {
     });
     expect(buildReplyEvent("t1", "status update requested", 20, undefined, "update").notice).toBe("update");
     expect(buildPostEvent("t1", "compacted", undefined, 30, COMPACTION_LABEL, "compaction").notice).toBe("compaction");
+    const gate = buildReplyEvent("t1", "worker 0-Fix made changes before the plan decision", 25, undefined, "gate");
+    expect(parseEvent(gate)).toEqual(gate);
     const rebuilt = rebuildBoard([
       entry({ v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 1 }),
       entry(reply),
+      entry(gate),
       entry(post),
     ]);
-    expect(rebuilt.threads.get("t1")!.messages.map(message => message.notice)).toEqual([undefined, "review", "compaction"]);
+    expect(rebuilt.threads.get("t1")!.messages.map(message => message.notice)).toEqual([
+      undefined,
+      "review",
+      "gate",
+      "compaction",
+    ]);
   });
 
   test("lastReplyMessage skips a kind-only compaction notice but keeps update and review rows", () => {
@@ -205,6 +213,9 @@ describe("events", () => {
     const requested = lastReplyMessage(state.threads.get("t1")!);
     expect(requested.notice).toBe("update");
     expect(requested.author).toBe("operator");
+    // A gate row is a session record, not the operator's reply.
+    applyEvent(state, buildReplyEvent("t1", "worker 0-Fix made changes before the plan decision", 50, undefined, "gate"));
+    expect(lastReplyMessage(state.threads.get("t1")!).text).toBe("status update requested");
   });
 
   test("tool text labels a notice Notice, never a side", () => {
@@ -216,6 +227,10 @@ describe("events", () => {
     applyEvent(state, buildReplyEvent("t1", REVIEW_ROW, 30, undefined, "review"));
     expect(formatList(state)).toContain('last: Notice · "review requested"');
     expect(formatReadThread(state.threads.get("t1")!)).toContain("[3] Notice: review requested");
+    applyEvent(state, buildReplyEvent("t1", "worker 0-Fix made changes before the plan decision", 40, undefined, "gate"));
+    expect(formatReadThread(state.threads.get("t1")!)).toContain(
+      "[4] Notice: worker 0-Fix made changes before the plan decision",
+    );
   });
 
   test("latestFormMessage and hasForm find the last director form", () => {

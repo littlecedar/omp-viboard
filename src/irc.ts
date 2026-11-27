@@ -133,7 +133,9 @@ export class IrcThreads {
     this.#subscriptions.set(
       runId,
       session.subscribe(event => {
-        if (this.event(runId, event)) this.#options.changed?.();
+        const wasParked = this.#parked.has(runId);
+        // A yield starts or stops the card's countdown, so it repaints even without a new row.
+        if (this.event(runId, event) || this.#parked.has(runId) !== wasParked) this.#options.changed?.();
       }),
     );
   }
@@ -162,6 +164,12 @@ export class IrcThreads {
   /** The live run behind a board thread id, for notes that name the worker session. */
   runId(id: string): string | undefined {
     return this.#lookup(id)?.runId;
+  }
+
+  /** When this mirror's worker yielded, in ms; undefined while it runs or once it is gone. */
+  parkedAt(id: string): number | undefined {
+    const entry = this.#lookup(id);
+    return entry === undefined ? undefined : this.#parked.get(entry.runId);
   }
 
   /** That worker's live stream for the Stream pane; undefined once the mirror is gone. */

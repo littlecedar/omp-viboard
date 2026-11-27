@@ -1,20 +1,26 @@
-import type { Theme, ThemeColor } from "@oh-my-pi/pi-tui/theme";
-import {
-  formatContextUsage,
-  getContextUsageLevel,
-  getContextUsageThemeColor,
-} from "@oh-my-pi/pi-tui/chrome/context-thresholds";
-import { formatBillingSummary, getPreset, getSeparator } from "@oh-my-pi/pi-tui/status-line";
-import { getSessionAccentAnsi } from "@oh-my-pi/pi-tui/theme/session-color";
-import { colorToAnsi } from "@oh-my-pi/pi-tui/theme/color";
-import type { ColorMode } from "@oh-my-pi/pi-tui/theme/schema";
-import { SYMBOL_PRESETS } from "@oh-my-pi/pi-tui/theme/symbols";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
+import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { adjustHsv } from "@oh-my-pi/pi-utils/color";
-import { formatDuration, formatNumber, shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { thinkingLevelToken } from "@oh-my-pi/pi-tui/theme/theme-class";
-import { Ellipsis, truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui";
-import type { ContextLineMode, StatusLineSegmentId, StatusLineSeparatorStyle } from "@oh-my-pi/pi-tui/status-line";
+import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
+import { shortenPath } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import type {
+  ContextLineMode,
+  StatusLineSegmentId,
+  StatusLineSeparatorStyle,
+} from "@oh-my-pi/pi-coding-agent/config/status-line-schema";
 import { findScopedSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+  billingSummary,
+  contextColor,
+  contextLevel,
+  formatContextUsage,
+  getPreset,
+  separatorGlyphs,
+  thinkingToken,
+} from "./tui/format";
+import { Ellipsis, truncateToWidth, visibleWidth } from "./tui/text";
+import type { StyleFn, ThemeColor } from "./tui/theme";
 import { blendHex, type SessionAccentStops } from "./brand";
 import {
   cfgGitEnabled,
@@ -28,7 +34,7 @@ import {
   cfgStatusLineSessionAccent,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
-export type StyleFn = (color: ThemeColor, text: string) => string;
+export type { StyleFn };
 
 export type StripSegmentId =
   | "form"
@@ -228,10 +234,21 @@ function withIcon(icon: string, text: string): string {
   return icon ? `${icon} ${text}` : text;
 }
 
+/** Thinking levels the theme paints a label for (`max` shares the highest token). */
+const THINKING_LEVELS: Readonly<Record<string, true>> = {
+  minimal: true,
+  low: true,
+  medium: true,
+  high: true,
+  xhigh: true,
+  max: true,
+};
+
 function contextIcon(theme: Theme): string {
   // Operator-chosen overrides: bucket for unicode, Nerd Font glyph for nerd.
-  if (theme.icon.context === SYMBOL_PRESETS.unicode["icon.context"]) return "🪣";
-  return theme.icon.context === SYMBOL_PRESETS.nerd["icon.context"] ? "󰨾" : theme.icon.context;
+  const glyph = theme.symbols.icon("context");
+  if (glyph === presetSymbols("unicode")["icon.context"]) return "🪣";
+  return glyph === presetSymbols("nerd")["icon.context"] ? "󰨾" : glyph;
 }
 
 function clampPathLength(pwd: string, maxLen: number): string {
@@ -244,7 +261,8 @@ function gitText(facts: BoardStatusFacts, settings: StatusSettings, input: Statu
   const git = facts.git;
   if (!settings.git.enabled || !git) return undefined;
   const dirty = git.staged > 0 || git.unstaged > 0 || git.untracked > 0;
-  let content = settings.git.showBranch && git.branch ? withIcon(input.theme.icon.branch, git.branch) : "";
+  let content =
+    settings.git.showBranch && git.branch ? withIcon(input.theme.symbols.icon("branch"), git.branch) : "";
   const indicators: string[] = [];
   if (settings.git.showUnstaged && git.unstaged > 0) {
     indicators.push(input.style("statusLineDirty", `*${git.unstaged}`));
@@ -257,7 +275,7 @@ function gitText(facts: BoardStatusFacts, settings: StatusSettings, input: Statu
   }
   if (indicators.length > 0) {
     const indicatorText = indicators.join(" ");
-    content = content ? `${content} ${indicatorText}` : withIcon(input.theme.icon.git, indicatorText);
+    content = content ? `${content} ${indicatorText}` : withIcon(input.theme.symbols.icon("git"), indicatorText);
   }
   if (!content) return undefined;
   return input.style(dirty ? "statusLineGitDirty" : "statusLineGitClean", content);
@@ -274,19 +292,20 @@ function segment(id: StripSegmentId, input: StatusTextInput, contextLine: Contex
     case "model": {
       if (!facts.model) return undefined;
       // Host advisor icon: presence only, in the model's own token, with no status colour.
-      const advisor = facts.advisor && theme.icon.advisor ? ` ${style("statusLineModel", theme.icon.advisor)}` : "";
+      const advisorGlyph = theme.symbols.icon("advisor");
+      const advisor = facts.advisor && advisorGlyph ? ` ${style("statusLineModel", advisorGlyph)}` : "";
       // Labels come from the resolved theme's symbol map, like the host's own model segment, so the
       // user's symbol preset (unicode/nerd/ascii) shows through. Auto has no resolved level yet
       // through the extension API, so it keeps the host's pending glyph + `auto` form.
       const level = settings.showThinkingLevel ? facts.thinkingLevel : undefined;
-      const known = level === "off" || level === "auto" || (level !== undefined && level in theme.thinking);
+      const known = level === "off" || level === "auto" || (level !== undefined && THINKING_LEVELS[level] === true);
       if (level === undefined || !known) return `${style("statusLineModel", facts.model)}${advisor}`;
       const label =
         level === "auto"
-          ? `${theme.thinking.autoPending} auto`
+          ? `${theme.symbols.symbol("thinking.autoPending")} auto`
           : level === "off"
-            ? `${theme.status.disabled} off`
-            : theme.thinking[level as keyof Theme["thinking"]];
+            ? `${theme.symbols.symbol("status.disabled")} off`
+            : theme.symbols.symbol(`thinking.${level}`);
       // Host compact form: the level's leading glyph replaces the model icon and the tail disappears.
       if (settings.compactThinkingLevel) {
         const space = label.indexOf(" ");
@@ -294,13 +313,17 @@ function segment(id: StripSegmentId, input: StatusTextInput, contextLine: Contex
         return `${style("statusLineModel", `${glyph} ${facts.model}`)}${advisor}`;
       }
       return `${style("statusLineModel", facts.model)}${advisor}${style("dim", " · ")}${style(
-        thinkingLevelToken(level),
+        thinkingToken(level),
         label,
       )}`;
     }
     case "context_pct": {
       if (!facts.contextWindow || contextLine === "off") return undefined;
-      const usage = formatContextUsage(facts.contextPercent, facts.contextWindow, facts.contextTokens);
+      const usage = formatContextUsage(
+        facts.contextPercent ?? null,
+        facts.contextWindow,
+        facts.contextTokens ?? 0,
+      );
       // `percentage` is the host formatter's own percent head (`<percent>%/<window>`), not a second formatter.
       const cut = usage.indexOf("/");
       const text =
@@ -311,16 +334,20 @@ function segment(id: StripSegmentId, input: StatusTextInput, contextLine: Contex
           : contextLine === "embedded"
             ? withIcon(contextIcon(theme), usage)
             : usage;
-      return style(getContextUsageThemeColor(getContextUsageLevel(facts.contextPercent ?? 0, facts.contextWindow)), text);
+      return style(contextColor(contextLevel(facts.contextPercent ?? 0, facts.contextWindow)), text);
     }
     case "context_total":
       return facts.contextWindow
         ? style("statusLineContext", withIcon(contextIcon(theme), formatNumber(facts.contextWindow)))
         : undefined;
     case "token_in":
-      return usage ? style("statusLineSpend", withIcon(theme.icon.input, formatNumber(usage.input))) : undefined;
+      return usage
+        ? style("statusLineSpend", withIcon(theme.symbols.icon("input"), formatNumber(usage.input)))
+        : undefined;
     case "token_out":
-      return usage ? style("statusLineOutput", withIcon(theme.icon.output, formatNumber(usage.output))) : undefined;
+      return usage
+        ? style("statusLineOutput", withIcon(theme.symbols.icon("output"), formatNumber(usage.output)))
+        : undefined;
     case "token_total": {
       if (!usage) return undefined;
       const total =
@@ -329,46 +356,55 @@ function segment(id: StripSegmentId, input: StatusTextInput, contextLine: Contex
         usage.cacheWrite +
         usage.orchestrationInput +
         usage.orchestrationOutput;
-      return total > 0 ? style("statusLineSpend", withIcon(theme.icon.tokens, formatNumber(total))) : undefined;
+      return total > 0
+        ? style("statusLineSpend", withIcon(theme.symbols.icon("tokens"), formatNumber(total)))
+        : undefined;
     }
     case "cache_read":
       return usage && usage.cacheRead > 0
-        ? style("statusLineSpend", withIcon(theme.icon.cache, formatNumber(usage.cacheRead)))
+        ? style("statusLineSpend", withIcon(theme.symbols.icon("cache"), formatNumber(usage.cacheRead)))
         : undefined;
     case "cache_write":
       return usage && usage.cacheWrite > 0
-        ? style("statusLineOutput", withIcon(theme.icon.cache, formatNumber(usage.cacheWrite)))
+        ? style("statusLineOutput", withIcon(theme.symbols.icon("cache"), formatNumber(usage.cacheWrite)))
         : undefined;
     case "time_spent":
       return facts.activeMs !== undefined && facts.activeMs >= 1_000
-        ? style("text", withIcon(theme.icon.time, formatDuration(facts.activeMs)))
+        ? style("text", withIcon(theme.symbols.icon("time"), formatDuration(facts.activeMs)))
         : undefined;
     case "cost":
       return usage
         ? style(
             "statusLineCost",
-            formatBillingSummary(
+            billingSummary(
               {
                 cost: Math.max(0, usage.cost - usage.subagentCost),
                 subagentCost: usage.subagentCost,
                 usingSubscription: facts.subscription === true,
                 premiumRequests: usage.premiumRequests,
-                fractionDigits: 2,
+                digits: 2,
               },
-              theme,
+              theme.symbols,
             ) ?? `$${usage.cost.toFixed(2)}`,
           )
         : undefined;
     case "path": {
       const display = settings.path.abbreviate ? shortenPath(facts.cwd) : facts.cwd;
-      return style("statusLinePath", withIcon(theme.icon.folder, clampPathLength(display, settings.path.maxLength)));
+      return style(
+        "statusLinePath",
+        withIcon(theme.symbols.icon("folder"), clampPathLength(display, settings.path.maxLength)),
+      );
     }
     case "git":
       return gitText(facts, settings, input);
     case "session_name": {
       if (!facts.sessionName) return undefined;
-      const ansi = input.accent ? getSessionAccentAnsi(input.accent.accent) : undefined;
-      return ansi === undefined ? style("accent", facts.sessionName) : `${ansi}${facts.sessionName}\x1b[39m`;
+      if (!input.accent) return style("accent", facts.sessionName);
+      try {
+        return `${fgSgr(input.accent.accent, theme.depth)}${facts.sessionName}\x1b[39m`;
+      } catch {
+        return style("accent", facts.sessionName);
+      }
     }
   }
 }
@@ -377,10 +413,9 @@ function segment(id: StripSegmentId, input: StatusTextInput, contextLine: Contex
 export function statusSeparator(settings: StatusSettings, theme: Theme, style: StyleFn): string {
   let glyph = "";
   try {
-    const left = getSeparator(settings.separator, theme).left;
-    glyph = typeof left === "string" ? left.trim() : "";
+    glyph = separatorGlyphs(settings.separator, theme).left.trim();
   } catch {
-    // A theme without `sep` glyphs still renders: segments join with a space.
+    // A theme without symbol glyphs still renders: segments join with a space.
   }
   return glyph === "" ? " " : ` ${style("statusLineSep", glyph)} `;
 }
@@ -449,30 +484,27 @@ function contextGaugeMinWidth(percent: number | undefined, contextWindow: number
 function plainContextText(facts: BoardStatusFacts, width: number): string {
   const maxWidth = Math.max(0, Math.floor(width));
   if (!facts.contextWindow || facts.contextWindow <= 0) return "";
-  const reading = formatContextUsage(facts.contextPercent, facts.contextWindow, facts.contextTokens);
+  const reading = formatContextUsage(
+    facts.contextPercent ?? null,
+    facts.contextWindow,
+    facts.contextTokens ?? 0,
+  );
   if (visibleWidth(reading) <= maxWidth) return reading;
   if (facts.contextPercent === undefined) return "";
   const percent = `${facts.contextPercent.toFixed(1)}%`;
   return visibleWidth(percent) <= maxWidth ? percent : "";
 }
 
-/** Used-run accent bands (bright first) and the label stop; undefined without colour mode. */
+/** Used-run accent bands (bright first) and the label stop; undefined when a color will not resolve. */
 function gaugeAccentRamp(
   accent: SessionAccentStops,
   theme: Theme,
   bands: number,
 ): { bands: string[]; bright: string } | undefined {
-  if (typeof theme.getColorMode !== "function") return undefined;
-  let mode: ColorMode;
-  try {
-    mode = theme.getColorMode();
-  } catch {
-    return undefined;
-  }
   const hexes = Array.from({ length: bands }, (_, band) => blendHex(accent.accent, accent.quiet, (band + 1) / bands));
   if (hexes.some(hex => hex === undefined)) return undefined;
   try {
-    return { bands: hexes.map(hex => colorToAnsi(hex!, mode)), bright: colorToAnsi(accent.accent, mode) };
+    return { bands: hexes.map(hex => fgSgr(hex!, theme.depth)), bright: fgSgr(accent.accent, theme.depth) };
   } catch {
     return undefined;
   }
@@ -492,12 +524,7 @@ export function inlineContextText(input: StatusTextInput, width: number): string
   const gaugeWidth = Math.min(maxWidth, CONTEXT_GAUGE_CELLS);
   if (gaugeWidth < CONTEXT_GAUGE_MIN_CELLS) return plainContextText(facts, maxWidth);
 
-  let horizontal = "";
-  try {
-    horizontal = theme.boxRound?.horizontal ?? theme.symbol?.("boxRound.horizontal") ?? "";
-  } catch {
-    horizontal = "";
-  }
+  const horizontal = theme.symbols.box.horizontal;
   if (horizontal === "") return plainContextText(facts, maxWidth);
 
   const usedPaint = (text: string): string => style("borderAccent", text);
@@ -508,9 +535,8 @@ export function inlineContextText(input: StatusTextInput, width: number): string
   const ramp = input.accent ? gaugeAccentRamp(input.accent, theme, bands) : undefined;
   const thresholdPaint = (text: string): string => {
     try {
-      const hex = theme.getColorHex?.("borderAccent");
-      const ansi = hex === undefined ? undefined : getSessionAccentAnsi(adjustHsv(hex, { s: 0.7, v: 0.75 }));
-      if (ansi !== undefined) return `${ansi}${text}\x1b[39m`;
+      const hex = theme.has("borderAccent") ? theme.hex("borderAccent") : undefined;
+      if (hex !== undefined) return `${fgSgr(adjustHsv(hex, { s: 0.7, v: 0.75 }), theme.depth)}${text}\x1b[39m`;
     } catch {
       // A theme without hex/ANSI helpers still draws the gauge in borderAccent.
     }
@@ -579,20 +605,8 @@ export function inlineContextText(input: StatusTextInput, width: number): string
     }
   }
 
-  const speculationGlyph = (() => {
-    try {
-      return theme.symbol?.("context.speculation") ?? "";
-    } catch {
-      return "";
-    }
-  })();
-  const thresholdGlyph = (() => {
-    try {
-      return theme.symbol?.("context.compaction") ?? "";
-    } catch {
-      return "";
-    }
-  })();
+  const speculationGlyph = theme.symbols.symbol("context.speculation");
+  const thresholdGlyph = theme.symbols.symbol("context.compaction");
   const percentEnd = percentStart >= 0 ? percentStart + percentLabel.length : -1;
   const windowEnd = windowStart >= 0 ? windowStart + windowLabel.length : -1;
   let out = "";

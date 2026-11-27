@@ -1,12 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import type { Theme } from "@oh-my-pi/pi-tui";
-import { getSessionAccentHex } from "@oh-my-pi/pi-tui/theme/session-color";
+import { sessionAccentHex } from "../src/tui/accent";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { blendHex, brandWord, sessionAccentStops } from "../src/brand";
+import { fakeTheme } from "./helpers/tui";
 
-const theme = {
-  getColorHex: (color: string) => (color === "borderMuted" ? "#303030" : "#e5e5e7"),
-  getColorMode: () => "truecolor",
-} as unknown as Theme;
+const HEX: Record<string, string> = {
+  borderMuted: "#303030",
+  accent: "#3b82f6",
+  border: "#4b5563",
+  statusLineBg: "#1f2937",
+};
+const theme = fakeTheme({ has: () => true, hex: color => HEX[color] ?? "#e5e5e7" });
 
 const ANSI = /\x1b\[[0-9;]*[A-Za-z]/g;
 
@@ -45,14 +49,15 @@ describe("brand word", () => {
 
   test("falls back to plain text without theme color support", () => {
     expect(brandWord(undefined)).toBe("ViBoard");
-    expect(brandWord({} as Theme)).toBe("ViBoard");
+    expect(brandWord(fakeTheme())).toBe("ViBoard");
     expect(
-      brandWord({
-        getColorHex: () => {
-          throw new Error("no theme");
-        },
-        getColorMode: () => "truecolor",
-      } as unknown as Theme),
+      brandWord(
+        fakeTheme({
+          hex: () => {
+            throw new Error("no theme");
+          },
+        }),
+      ),
     ).toBe("ViBoard");
   });
 
@@ -80,32 +85,26 @@ describe("brand word", () => {
   });
 
   test("session accent stops derive the host accent and settle it toward the rule", () => {
-    const inputs = { accentHex: "#3b82f6", colorHexes: ["#ff2fd6", "#3b82f6"], surfaceLuminance: undefined };
-    const accentTheme = { ...theme, sessionAccentInputs: inputs } as unknown as Theme;
-    const stops = sessionAccentStops(accentTheme, "Fix context rows", true);
-    const accent = getSessionAccentHex("Fix context rows", inputs);
-    expect(stops).toEqual({ accent, quiet: blendHex(accent, "#303030", 0.55)! });
-    // A theme that cannot resolve borderMuted keeps the accent flat.
-    const flat = sessionAccentStops(
-      { ...accentTheme, getColorHex: () => "" } as unknown as Theme,
-      "Fix context rows",
-      true,
-    );
-    expect(flat).toEqual({ accent, quiet: accent });
+    const accent = sessionAccentHex(theme, "Fix context rows")!;
+    // A dark theme ends on one neutral gray at borderMuted's own brightness.
+    expect(sessionAccentStops(theme, "Fix context rows", true)).toEqual({ accent, quiet: "#303030" });
+    // A light theme that cannot resolve borderMuted keeps the accent flat.
+    const flatTheme = fakeTheme({
+      dark: false,
+      has: () => true,
+      hex: color => (color === "statusLineBg" ? "#ffffff" : ""),
+    });
+    const flatAccent = sessionAccentHex(flatTheme, "Fix context rows")!;
+    expect(sessionAccentStops(flatTheme, "Fix context rows", true)).toEqual({
+      accent: flatAccent,
+      quiet: flatAccent,
+    });
   });
 
   test("dark theme stops end neutral while light keeps the tinted blend", () => {
-    const inputs = { accentHex: "#3b82f6", colorHexes: ["#ff2fd6", "#3b82f6"], surfaceLuminance: undefined };
-    const accent = getSessionAccentHex("Fix context rows", inputs);
-    const dark = {
-      ...theme,
-      isLight: false,
-      getColorHex: (color: string) => (color === "borderMuted" ? "#2b3440" : "#e5e5e7"),
-      sessionAccentInputs: inputs,
-    } as unknown as Theme;
-    const stops = sessionAccentStops(dark, "Fix context rows", true)!;
-    // Rec.709 luma of #2b3440 is 51: same quiet brightness, no tint.
-    expect(stops).toEqual({ accent, quiet: "#333333" });
+    const accent = sessionAccentHex(theme, "Fix context rows")!;
+    const stops = sessionAccentStops(theme, "Fix context rows", true)!;
+    // A dark theme ends on one untinted gray at borderMuted's own brightness.
     const [r, g, b] = [stops.quiet.slice(1, 3), stops.quiet.slice(3, 5), stops.quiet.slice(5, 7)];
     expect(new Set([r, g, b]).size).toBe(1);
     const luma = (hex: string): number => {
@@ -114,39 +113,39 @@ describe("brand word", () => {
     };
     expect(luma(stops.quiet)).toBeLessThan(luma(accent));
     // Light mode keeps today's blend byte for byte.
-    const light = { ...dark, isLight: true } as unknown as Theme;
+    const light = fakeTheme({
+      dark: false,
+      has: () => true,
+      hex: color => (color === "statusLineBg" ? "#ffffff" : (HEX[color] ?? "#e5e5e7")),
+    });
+    const lightAccent = sessionAccentHex(light, "Fix context rows")!;
     expect(sessionAccentStops(light, "Fix context rows", true)).toEqual({
-      accent,
-      quiet: blendHex(accent, "#2b3440", 0.55)!,
+      accent: lightAccent,
+      quiet: blendHex(lightAccent, "#303030", 0.55)!,
     });
     // A dark theme without a resolvable borderMuted ends on the constant neutral.
-    const bare = { ...dark, getColorHex: () => "" } as unknown as Theme;
-    expect(sessionAccentStops(bare, "Fix context rows", true)).toEqual({ accent, quiet: "#3a3a3a" });
+    const bare = fakeTheme({ has: () => false, hex: () => "" });
+    expect(sessionAccentStops(bare, "Fix context rows", true)).toEqual({
+      accent: sessionAccentHex(bare, "Fix context rows")!,
+      quiet: "#3a3a3a",
+    });
   });
 
   test("session accent stops stay undefined when off, unnamed, or unresolvable", () => {
-    const inputs = { accentHex: "#3b82f6", colorHexes: [], surfaceLuminance: undefined };
-    const accentTheme = { ...theme, sessionAccentInputs: inputs } as unknown as Theme;
-    expect(sessionAccentStops(accentTheme, "Fix context rows", false)).toBeUndefined();
-    expect(sessionAccentStops(accentTheme, undefined, true)).toBeUndefined();
-    expect(sessionAccentStops(accentTheme, "", true)).toBeUndefined();
-    expect(sessionAccentStops(theme, "Fix context rows", true)).toBeUndefined();
+    expect(sessionAccentStops(theme, "Fix context rows", false)).toBeUndefined();
+    expect(sessionAccentStops(theme, undefined, true)).toBeUndefined();
+    expect(sessionAccentStops(theme, "", true)).toBeUndefined();
+    // A theme with no accent hex cannot name a stop.
+    expect(sessionAccentStops(fakeTheme(), "Fix context rows", true)).toBeUndefined();
     expect(sessionAccentStops(undefined, "Fix context rows", true)).toBeUndefined();
-    const throwing = {
-      ...theme,
-      get sessionAccentInputs(): never {
-        throw new Error("theme unavailable");
-      },
-    } as unknown as Theme;
-    expect(sessionAccentStops(throwing, "Fix context rows", true)).toBeUndefined();
     expect(
       sessionAccentStops(
-        {
-          ...accentTheme,
-          getColorHex: () => {
+        fakeTheme({
+          has: () => true,
+          hex: () => {
             throw new Error("no theme");
           },
-        } as unknown as Theme,
+        }),
         "Fix context rows",
         true,
       ),

@@ -4,6 +4,7 @@ import {
   PLAN_CHOICES,
   PLAN_GATE_MARKER,
   PLAN_GATE_SENTENCE,
+  PLAN_GATE_WORKER_SENTENCE,
   PLAN_PROMPT_MARKER,
   formatDecisionReply,
   formatPlanPrompt,
@@ -158,12 +159,15 @@ describe("markers and prompts", () => {
   test("the gate names the drafting thread, its stage, and the propose step", () => {
     const gate = planGate([planThread("t1", "drafting")]);
     expect(gate).toBe(
-      `<system-reminder>\n${PLAN_GATE_MARKER} t1 ("Auth refresh", local://auth-refresh-plan.md) — drafting: not proposed yet, so ${PLAN_GATE_SENTENCE}. Other threads and unrelated work continue normally.\n</system-reminder>`,
+      `<system-reminder>\n${PLAN_GATE_MARKER} t1 ("Auth refresh", local://auth-refresh-plan.md) — drafting: not proposed yet; ${PLAN_GATE_WORKER_SENTENCE}; ${PLAN_GATE_SENTENCE}. Other threads and unrelated work continue normally.\n</system-reminder>`,
     );
     expect(gate).toContain("do not implement the plan");
     expect(gate).toContain("do not schedule its implementation");
     expect(gate).toContain("call `viboard` `propose` with the markdown");
     expect(gate).toContain("the operator decides from the review form");
+    // The explicit spawn/steer sentence covers both unapproved stages.
+    expect(gate).toContain("do not spawn or steer implementation workers");
+    expect(gate).toContain("drafting means not proposed yet, review means decision pending");
     expect(gate).toContain("Other threads and unrelated work continue normally");
   });
 
@@ -178,9 +182,11 @@ describe("markers and prompts", () => {
     expect(gate).toContain("t1 (");
     expect(gate).toContain("drafting: not proposed yet");
     expect(gate).toContain("t2 (");
-    expect(gate).toContain("review: waiting on the operator's decision, so do not implement it yet");
+    expect(gate).toContain(`review: waiting on the operator's decision; ${PLAN_GATE_WORKER_SENTENCE}`);
     expect(gate).toContain("t3 (");
     expect(gate).toContain("approved: implement it, then close it with `viboard` `close`");
+    // Drafting and review carry the spawn/steer sentence; the approved thread does not.
+    expect(gate.match(/do not spawn or steer implementation workers/g)).toHaveLength(2);
     // A title cannot smuggle terminal escapes into the prompt.
     const dirty = { ...planThread("t3", "drafting"), title: "auth\x1b[31m refresh" };
     expect(planGate([dirty])).not.toContain("\x1b[31m");
