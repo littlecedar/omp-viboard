@@ -103,6 +103,11 @@ export class BoardForm {
   #row = 0;
   #onSubmitRow = false;
   #scroll = 0;
+  /** Whether the next render re-anchors the body on the cursor; a wheel or page key turns it off. */
+  #follow = true;
+  /** The last render's body size, so a wheel clamps against what was drawn. */
+  #bodyRows = 0;
+  #bodyHeight = 1;
   #height = 1;
   #width = 1;
   #hits: FormHit[] = [];
@@ -145,8 +150,12 @@ export class BoardForm {
     const body = framed ? rows.slice(1, -1) : rows;
     const bodyHeight = framed ? this.#height - 2 : this.#height;
     const active = this.#cursorRow(body);
-    if (active < this.#scroll) this.#scroll = active;
-    else if (active >= this.#scroll + bodyHeight) this.#scroll = active - bodyHeight + 1;
+    if (this.#follow) {
+      if (active < this.#scroll) this.#scroll = active;
+      else if (active >= this.#scroll + bodyHeight) this.#scroll = active - bodyHeight + 1;
+    }
+    this.#bodyRows = body.length;
+    this.#bodyHeight = bodyHeight;
     this.#scroll = Math.max(0, Math.min(this.#scroll, Math.max(0, body.length - bodyHeight)));
     const visible = body.slice(this.#scroll, this.#scroll + bodyHeight);
     this.#hits = [];
@@ -165,6 +174,16 @@ export class BoardForm {
     return [rows[0]!.text, ...visible.map(row => row.text), rows.at(-1)!.text];
   }
 
+  /** Scroll the body by wheel notches without moving the cursor; false when it all fits. */
+  wheel(delta: number): boolean {
+    const max = Math.max(0, this.#bodyRows - this.#bodyHeight);
+    if (max === 0) return false;
+    // Three rows a notch, the step the conversation pane scrolls by.
+    this.#scroll = Math.max(0, Math.min(this.#scroll + delta * 3, max));
+    this.#follow = false;
+    return true;
+  }
+
   /** The editor the cursor is on: the paint environment focuses it so the caret shows. */
   activeEditor(): UiNode | undefined {
     const field = this.#form.fields[this.#field];
@@ -177,6 +196,7 @@ export class BoardForm {
   }
 
   handleMouse(hit: FormHit): void {
+    this.#follow = true;
     this.#field = Math.min(hit.field, Math.max(0, this.#form.fields.length - 1));
     this.#onSubmitRow = hit.submit === true;
     this.#row = hit.option ?? 0;
@@ -192,6 +212,8 @@ export class BoardForm {
   }
 
   handleKey(key: KeyEvent): boolean {
+    // Any key but the page pair re-anchors the body on the cursor; a page scroll holds its place.
+    this.#follow = true;
     if (key.id === "escape") {
       this.#options.onCancel();
       return true;
@@ -233,9 +255,11 @@ export class BoardForm {
         return this.#stepField(-1);
       case "pageUp":
         this.#scroll = Math.max(0, this.#scroll - this.#height);
+        this.#follow = false;
         return true;
       case "pageDown":
         this.#scroll += this.#height;
+        this.#follow = false;
         return true;
       case "space":
       case "enter":

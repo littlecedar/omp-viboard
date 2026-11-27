@@ -610,8 +610,8 @@ mouse capture is on, so the board borrows it for its own lifetime: `borrowMouseC
 `src/host.ts` writes the host's runtime-override layer for `tui.mouse` (never config.yml) when the
 board opens and clears it on close, which the host's `interactive-mode` listener applies live to the
 same session settings instance (checked against `@oh-my-pi/pi-coding-agent` 19.2.1). The old plugin
-`mouse` knob is gone. Wheel over Threads steps the selection, wheel over Conversation or Stream
-scrolls, a left click focuses the pane and selects the
+`mouse` knob is gone. Wheel over Threads steps the selection, wheel over Conversation, Stream or a
+visible form scrolls, a left click focuses the pane and selects the
 clicked card, dividers drag, and the sort segment and the review hint stay clickable. A press on a
 pane's scrollbar column grabs the thumb and motion drags the view to the pointer, clamped at both
 track ends, while a press on the track pages one screen. `Viewport.scrollbarThumb`/`scrollbarHit`/
@@ -842,7 +842,7 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror describe, and the stream pane's rate tests,
   the only groups using `beforeEach`/`afterEach`).
-  13 files, 778 tests, 6119 `expect()` calls, 0 failures, measured 2026-11-27 after the omp 19.2.1 TUI
+  13 files, 783 tests, 6164 `expect()` calls, 0 failures, measured 2026-11-27 after the omp 19.2.1 TUI
   port (the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
   vendored accent and billing helpers, the dropped mouse knob), the countdown clock (a board deadline or
   a parked mirror ticks once a second and repaints, no countdown arms no timer, the tick never
@@ -926,10 +926,12 @@ Facts an operator or support reader relied on before the README was split; they 
   instruction out of the body and draws it as its own row, and `summaryText` returns a notice's text
   with no speaker prefix), the form-layout
 rule (a topic or plan form never moves the Conversation/Input boundary, pages inside the normal Input
-pane with its page indicator and PgUp/PgDn, renders correctly on a board mounted with an active
-form, and a form fills the Input pane body whether it is taller than the old cap or shorter than the
-pane, its top border on the first body row and its bottom border on the last body row above the pane's
-trailing blank) and the settled-thread
+pane with its page indicator, PgUp/PgDn and the wheel, the wheel scrolls the body three rows a notch with
+the frame pinned and both ends clamped, the cursor stays put and a keystroke re-anchors, PageDown
+persists across a frame, renders correctly on a board mounted with an active form, and a form fills the
+Input pane body whether it is taller than the old cap or shorter than the pane, its top border on the
+first body row and its bottom border on the last body row above the pane's trailing blank) and the
+settled-thread
  deadline gate (a director post's backstop dies with its turn: the stamp rule and the host idle oracle
  both withhold it, so idle time, a missed `agent_end`, and unrelated later turns leave a settled thread silent), the four-row cards (a status row per kind — Oversight activity and
  `idle`, IRC worker activity and `idle`, the three plan stages, topic waiting words — clipped but never

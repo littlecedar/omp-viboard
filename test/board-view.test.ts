@@ -6396,5 +6396,102 @@ describe("form panel", () => {
     h.view.handleInput("\x1b[C");
     expect(roleName()).toBe("default");
   });
+
+  const TALL_FORM = ["<form>"]
+    .concat(Array.from({ length: 10 }, (_, at) => `<label>Field ${at + 1} <input type="text" name="f${at + 1}"></label>`))
+    .concat("</form>")
+    .join("");
+
+  /** The panel's top and bottom edge rows and the whole right column, as the board draws them. */
+  const panel = (h: Harness): { top: string; bottom: string; rows: string[] } => {
+    const rows = rightText(h.view.render(120)).split("\n");
+    const top = rows.findIndex(row => row.includes("Form ·"));
+    expect(top).toBeGreaterThanOrEqual(0);
+    const bottom = rows.findIndex((row, at) => at > top && row.startsWith("╰"));
+    expect(bottom).toBeGreaterThan(top);
+    return { top: rows[top]!, bottom: rows[bottom]!, rows };
+  };
+
+  /** Wheel `direction` over the open form's body (or the Input pane when `row` is given). */
+  const wheel = (h: Harness, direction: "up" | "down", row?: number): void => {
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const at = row ?? rightRow(lines, "answered") + 3;
+    h.view.handleInput(`\x1b[<${direction === "down" ? 65 : 64};${divider + 4};${at + 1}M`);
+  };
+
+  const tallHarness = (): Harness => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Fill", 10, TALL_FORM);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
+    h.view.render(120);
+    return h;
+  };
+
+  test("the wheel scrolls an open form's body with the frame and the cursor staying put", () => {
+    const h = tallHarness();
+    const before = panel(h);
+    expect(before.rows.join("\n")).toContain("Field 1 ");
+    for (let step = 0; step < 5; step += 1) wheel(h, "down");
+    const down = panel(h);
+    expect(down.rows.join("\n")).not.toContain("Field 1 ");
+    expect(down.rows.join("\n")).toContain("Field 5 ");
+    // The panel's own edges never move: only the body between them scrolls.
+    expect(down.top).toBe(before.top);
+    expect(down.bottom).toBe(before.bottom);
+    for (let step = 0; step < 5; step += 1) wheel(h, "up");
+    expect(panel(h).rows.join("\n")).toContain("Field 1 ");
+  });
+
+  test("the wheel clamps at both ends of the form body", () => {
+    const h = tallHarness();
+    for (let step = 0; step < 40; step += 1) wheel(h, "down");
+    const end = panel(h);
+    expect(end.rows.join("\n")).toContain("Field 10 ");
+    wheel(h, "down");
+    expect(panel(h)).toEqual(end);
+    for (let step = 0; step < 40; step += 1) wheel(h, "up");
+    const start = panel(h);
+    expect(start.rows.join("\n")).toContain("Field 1 ");
+    wheel(h, "up");
+    expect(panel(h)).toEqual(start);
+  });
+
+  test("a wheel leaves the form's cursor alone, and the next keystroke re-anchors on it", () => {
+    const h = tallHarness();
+    for (let step = 0; step < 5; step += 1) wheel(h, "down");
+    expect(panel(h).rows.join("\n")).not.toContain("Field 1 ");
+    h.view.handleInput("z");
+    const after = panel(h);
+    // The caret row is back at the top of the body, holding the letter typed into the first field.
+    expect(after.rows[after.rows.indexOf(after.top) + 1]).toContain("z");
+  });
+
+  test("a wheel over the Input pane with no form visible changes nothing", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "no form here", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
+    const before = h.view.render(120);
+    wheel(h, "down", before.length - 5);
+    expect(h.view.render(120)).toEqual(before);
+  });
+
+  test("PageDown scrolls the form body instead of snapping back on the next render", () => {
+    // A radio row first: a text editor would eat the page key as its own caret movement.
+    const radioFirst = ["<form><fieldset><legend>Pick</legend>"]
+      .concat(['<label><input type="radio" name="r" value="a"> A</label>', "</fieldset>"])
+      .concat(Array.from({ length: 10 }, (_, at) => `<label>Field ${at + 1} <input type="text" name="f${at + 1}"></label>`))
+      .concat("</form>")
+      .join("");
+    const board = createBoard();
+    const t1 = open(board, "One", "Fill", 10, radioFirst);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
+    h.view.render(120);
+    expect(panel(h).rows.join("\n")).toContain("Field 1 ");
+    h.view.handleInput("\x1b[6~");
+    expect(panel(h).rows.join("\n")).not.toContain("Field 1 ");
+    // A second frame with no key keeps the page where it was put.
+    expect(panel(h).rows.join("\n")).not.toContain("Field 1 ");
+  });
 });
 

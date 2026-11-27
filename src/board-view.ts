@@ -967,6 +967,11 @@ export class BoardView {
         return popupRows === 0 ? composer : [...this.#renderSuggestions(popup, width, popupRows), ...composer];
       },
       onMouse: (event, line) => {
+        if (event.wheel !== null && this.#formVisible && this.#form) {
+          this.#form.wheel(event.wheel);
+          this.#deps.host.requestRender();
+          return true;
+        }
         if (!event.leftClick) return false;
         if (this.#formVisible && this.#form) {
           this.#focus = "form";
