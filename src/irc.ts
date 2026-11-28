@@ -1,5 +1,5 @@
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
-import { orderedThreads, type Message, type Thread } from "./state";
+import { ADVISOR_LABEL, advisorNotesOf, formatAdvisorNotes, orderedThreads, type Message, type Thread } from "./state";
 import { StreamFeed, toolDetail, toolSummary, type StreamSnapshot } from "./stream";
 
 /** Older rows drop first so a long worker run keeps the recent conversation. */
@@ -274,6 +274,13 @@ export class IrcThreads {
       const role = field(message, "role");
       // The host's own transcript skips these; a hidden reminder is not conversation and must not retitle.
       if (role === "custom" && field(message, "display") === false) return false;
+      // The host's advisor notes land as their own speaker row: not the Director's words, no retitle.
+      if (role === "custom" && field(message, "customType") === "advisor") {
+        const text = formatAdvisorNotes(advisorNotesOf(message));
+        if (text === "") return false;
+        this.#append(thread, { author: "advisor", text, at: Date.now(), label: ADVISOR_LABEL });
+        return true;
+      }
       const text = messageText(message).trim();
       const label = role === "assistant" ? workerName : role === "user" || role === "custom" ? "Director" : undefined;
       if (role === "assistant") {

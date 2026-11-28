@@ -25,6 +25,7 @@ import {
 } from "../src/board-view";
 import {
   applyEvent,
+  buildAdvisorEvent,
   buildCreateEvent,
   buildProposeEvent,
   buildOpenEvent,
@@ -5440,6 +5441,19 @@ describe("selected card gutter", () => {
     expect(seen.some(body => body.includes("**History:**"))).toBe(true);
     expect(text).toContain("History:");
     expect(text).not.toContain("**History:**");
+  });
+
+  test("an advisor note never becomes the card summary", () => {
+    const board = createBoard();
+    const id = open(board, "One", "Which one?", 10);
+    applyEvent(board, buildReplyEvent(id, "SATA", 20));
+    applyEvent(board, buildAdvisorEvent(id, "**Concern** · Guard the retry path", 30));
+    const thread = board.threads.get(id)!;
+    expect(thread.messages.at(-1)!.author).toBe("advisor");
+    expect(summaryText(thread)).toBe("Operator: SATA");
+    const card = cardLines(thread, false, 60, identityTheme.fg, 30).map(row => plain(row)).join("\n");
+    expect(card).toContain("Operator: SATA");
+    expect(card).not.toContain("Guard the retry path");
   });
 
   test("a selected summary wraps two cells narrower and keeps its last cell", () => {

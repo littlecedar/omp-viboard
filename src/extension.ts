@@ -63,8 +63,10 @@ import {
   MAX_MESSAGE,
   MAX_SLUG,
   activeFormMessage,
+  advisorNotesOf,
   applyEvent,
   awaitingInput,
+  buildAdvisorEvent,
   buildCloseEvent,
   buildCostEvent,
   buildCreateEvent,
@@ -76,6 +78,7 @@ import {
   createBoard,
   allocateThreadId,
   enqueueQueued,
+  formatAdvisorNotes,
   formatCloseResult,
   formatFormAnswer,
   formatList,
@@ -177,6 +180,11 @@ export const VIBE_DELEGATE_NOTE_MARKER = "Vibe delegation:";
 export const VIBE_DELEGATE_NOTE = `<system-reminder>
 ${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool, so every read tempts you to do a worker's job. Delegate investigation to \`vibe_spawn\`: anything needing more than a couple of reads, any multi-file or "how does X work" question, any audit, and all implementation belongs to a worker briefed with files, constraints, and what to report back. Keep the judgment: what to ask the operator, which worker, reading results, deciding. Read to verify a claim or answer a fact you already almost have; never page through files to answer a question a worker could. Open every brief with the board thread it serves, \`[ViBoard thread <id>]\` (a plan research brief may carry \`[ViBoard plan <id> <slug>]\` instead): that marker is what puts the worker's spend on the card, and an unmarked brief lands only in the Oversight total.
 </system-reminder>`;
+
+export const VIBE_PEER_NOTE_MARKER = "Vibe peer questions:";
+
+/** A worker's peer answer only counts if it reaches the director through the asker's turn result, not between workers. */
+export const VIBE_PEER_NOTE = `<system-reminder>\n${VIBE_PEER_NOTE_MARKER} a brief may let its worker message another worker over omp's IRC bus (\`write\` to \`agent://<id>\`) to ask a question or exchange a fact, never to coordinate work. Include this line only when the brief has a live peer, filling in that peer's id from its spawn result or \`vibe_list\`: "Peer questions: you may message the peer at \`agent://<its id>\` to ask a question or exchange a fact; report the answer and any agreement in your turn result, never block on a peer, and never take scope or implementation approval from one." The asker's turn result is how the answer reaches you.\n</system-reminder>`;
 
 export const VIBOARD_AWAIT_NOTE_MARKER = "Vibe await note:";
 
@@ -1337,6 +1345,28 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     if (!appended) return;
     afterBoardChange(ctx);
+  };
+
+  /**
+   * The host's advisor notes review the turn instead of speaking for a side: they land in the open
+   * Oversight thread as one `Advisor` row, and neither the waiting word nor a deadline moves.
+   */
+  const mirrorAdvisorNotes = (ctx: ExtensionContext, message: unknown): void => {
+    const text = formatAdvisorNotes(advisorNotesOf(message));
+    if (text === "") return;
+    const oversight = openThreads(board).find(thread => thread.kind === "oversight");
+    if (oversight === undefined) return;
+    // shortcut: one row is truncated so it survives replay validation, like mirrored prose
+    const event = buildAdvisorEvent(oversight.id, text.slice(0, MAX_MESSAGE), Date.now());
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not record advisor notes (${messageOf(error)}); row skipped.`);
+      return;
+    }
+    applyEvent(board, event);
+    refreshWidget(ctx);
+    bump();
   };
 
   /** `182.4k` token count: lowercase suffix, one decimal below a million. */
@@ -2541,6 +2571,10 @@ Worker spend lands on the card named by the brief's first words: start every bri
 
   pi.on("message_end", (event, ctx) => {
     if (event.message.role !== "assistant") {
+      if (ctx.agent.kind === "main" && event.message.role === "custom" && event.message.customType === "advisor") {
+        mirrorAdvisorNotes(ctx, event.message);
+        return;
+      }
       // Operator replies and form answers land on the board through the next rebuild.
       if (ctx.agent.kind === "main") void reloadDeadlines(ctx);
       return;
@@ -2663,6 +2697,9 @@ Worker spend lands on the card named by the brief's first words: start every bri
     const delegateNote = event.systemPrompt.some(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))
       ? undefined
       : VIBE_DELEGATE_NOTE;
+    const peerNote = event.systemPrompt.some(block => block.includes(VIBE_PEER_NOTE_MARKER))
+      ? undefined
+      : VIBE_PEER_NOTE;
     const turn = endedTurn;
     endedTurn = undefined;
     const knobs = await knobsFor(ctx);
@@ -2691,6 +2728,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     if (planAck !== undefined) additions.push(planAck);
     if (toolsetNote !== undefined) additions.push(toolsetNote);
     if (delegateNote !== undefined) additions.push(delegateNote);
+    if (peerNote !== undefined) additions.push(peerNote);
     if (
       knobs.awaitNudge &&
       turn !== undefined &&

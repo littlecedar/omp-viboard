@@ -8,11 +8,15 @@ import {
   MAX_SLUG,
   MAX_TITLE,
   PLAN_URL,
+  ADVISOR_LABEL,
   COMPACTION_LABEL,
   activeFormMessage,
+  advisorNotesOf,
   applyEvent,
+  authorLabel,
   awaitingInput,
   awaitsOperator,
+  buildAdvisorEvent,
   buildCloseEvent,
   buildCostEvent,
   buildCreateEvent,
@@ -23,6 +27,7 @@ import {
   buildReplyEvent,
   createBoard,
   enqueueQueued,
+  formatAdvisorNotes,
   formatCloseResult,
   formatFormAnswer,
   formatFormInput,
@@ -231,6 +236,99 @@ describe("events", () => {
     expect(formatReadThread(state.threads.get("t1")!)).toContain(
       "[4] Notice: worker 0-Fix made changes before the plan decision",
     );
+  });
+
+  test("advisor events round-trip, replay, and are ignored on a closed thread", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    const event = buildAdvisorEvent("t1", "**Concern** · Guard the retry path", 20);
+    expect(parseEvent(event)).toEqual(event);
+    expect(applyEvent(state, event)).toBe(true);
+    const thread = state.threads.get("t1")!;
+    expect(thread.messages[1]).toEqual({
+      author: "advisor",
+      text: "**Concern** · Guard the retry path",
+      at: 20,
+      label: "Advisor",
+    });
+    expect(ADVISOR_LABEL).toBe("Advisor");
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 }),
+      entry(event),
+    ]);
+    expect(rebuilt.threads.get("t1")!.messages).toEqual(thread.messages);
+    expect(parseEvent({ ...event, text: 7 })).toBeUndefined();
+    expect(parseEvent({ ...event, text: "x".repeat(MAX_MESSAGE + 1) })).toBeUndefined();
+    applyEvent(state, buildCloseEvent("t1", 30));
+    expect(applyEvent(state, buildAdvisorEvent("t1", "late", 40))).toBe(false);
+    expect(thread.messages).toHaveLength(2);
+  });
+
+  test("an advisor row never speaks for a side", () => {
+    const state = createBoard();
+    open(state, "One", "Which?", 10);
+    applyEvent(state, buildReplyEvent("t1", "SATA", 20));
+    applyEvent(state, buildPostEvent("t1", "On it.", undefined, 25));
+    applyEvent(state, buildAdvisorEvent("t1", "**Nit** · Name it", 30));
+    const thread = state.threads.get("t1")!;
+    expect(lastMessage(thread)!.author).toBe("advisor");
+    expect(authorLabel(lastMessage(thread)!.author)).toBe("Advisor");
+    // The director's post still owns the move, so the card keeps waiting for the operator.
+    expect(lastReplyMessage(thread).text).toBe("On it.");
+    expect(threadStatus(thread, undefined).text).toBe("waiting for you");
+    expect(formatReadThread(thread)).toContain("[4] Advisor: **Nit** · Name it");
+  });
+
+  test("an advisor row never carries a form", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    applyEvent(state, buildAdvisorEvent("t1", '<form><input name=a></form>', 20));
+    const thread = state.threads.get("t1")!;
+    expect(formHtml(thread.messages[1]!)).toBeUndefined();
+    expect(latestFormMessage(thread)).toBeUndefined();
+    expect(activeFormMessage(thread)).toBeUndefined();
+    expect(hasForm(thread)).toBe(false);
+  });
+
+  test("formatAdvisorNotes pins the rank words, source, age, and empty result", () => {
+    expect(
+      formatAdvisorNotes([
+        { note: "  Guard\n the retry path ", severity: "concern", advisor: "reviewer", turnsAgo: 2 },
+        { note: "Drop the dead flag", severity: "nit" },
+        { note: "Unhandled abort", severity: "blocker", advisor: "default" },
+        { note: "Plain thought" },
+        { note: " \n " },
+      ]),
+    ).toBe(
+      [
+        "**Concern** · Guard the retry path — reviewer (T-2)",
+        "**Nit** · Drop the dead flag",
+        "**Blocker** · Unhandled abort",
+        "**Note** · Plain thought",
+      ].join("\n"),
+    );
+    expect(formatAdvisorNotes([])).toBe("");
+    expect(formatAdvisorNotes([{ note: "  " }])).toBe("");
+  });
+
+  test("advisorNotesOf reads host details defensively", () => {
+    const message = {
+      details: {
+        notes: [
+          { note: "a", severity: "concern", advisor: "rev", turnsAgo: 1, turn: 9 },
+          { note: 7 },
+          null,
+          { note: "b", severity: 3, advisor: false, turnsAgo: Number.NaN },
+        ],
+      },
+    };
+    expect(advisorNotesOf(message)).toEqual([
+      { note: "a", severity: "concern", advisor: "rev", turnsAgo: 1 },
+      { note: "b" },
+    ]);
+    expect(advisorNotesOf(null)).toEqual([]);
+    expect(advisorNotesOf({})).toEqual([]);
+    expect(advisorNotesOf({ details: { notes: "nope" } })).toEqual([]);
   });
 
   test("latestFormMessage and hasForm find the last director form", () => {

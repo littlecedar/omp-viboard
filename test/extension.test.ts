@@ -18,6 +18,8 @@ import viboardExtension, {
   VIBE_DELEGATE_NOTE,
   VIBE_DELEGATE_NOTE_MARKER,
   VIBE_DEADLINE_MARKER,
+  VIBE_PEER_NOTE,
+  VIBE_PEER_NOTE_MARKER,
   VIBE_TOOLSET_NOTE,
   VIBE_TOOLSET_NOTE_MARKER,
   VIBE_CONTEXT_MESSAGE_TYPE,
@@ -33,12 +35,12 @@ import viboardExtension, {
   VIBOARD_UPDATE_MARKER,
   VIBOARD_PROMPT_MARKER,
 } from "../src/extension";
-import type { BoardView, BoardViewDeps, BoardViewResult } from "../src/board-view";
+import { summaryText, type BoardView, type BoardViewDeps, type BoardViewResult } from "../src/board-view";
 import { DEFAULT_COMPOSER_SETTINGS } from "../src/composer";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type BoardUsage } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
 import type { IrcSession } from "../src/irc";
-import { DRAFT_TYPE, EVENT_TYPE, REVIEW_REQUEST, REVIEW_ROW, formatReplyMessage, type Thread } from "../src/state";
+import { DRAFT_TYPE, EVENT_TYPE, REVIEW_REQUEST, REVIEW_ROW, formatReplyMessage, rebuildBoard, type Thread } from "../src/state";
 import { PLAN_GATE_MARKER, PLAN_PROMPT_MARKER, formatDecisionReply, planChoiceHtml } from "../src/plan";
 
 /** Widget lines carry the brand gradient SGR on the heading; assertions read the text. */
@@ -82,6 +84,7 @@ interface FakeTool {
 }
 
 interface StoredEvent {
+  v?: number;
   kind?: string;
   id?: string;
   title?: string;
@@ -2188,7 +2191,7 @@ describe("prompt", () => {
       { ...startEvent, systemPrompt: ["base"] },
       ctx,
     );
-    expect(result).toEqual({ systemPrompt: ["base", VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+    expect(result).toEqual({ systemPrompt: ["base", VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] });
     expect(VIBOARD_PROMPT).toContain(VIBOARD_PROMPT_MARKER);
     expect(VIBOARD_PROMPT).toContain("do not wait or poll");
     expect(VIBOARD_PROMPT).toContain("plain, human language for a non-expert");
@@ -2235,7 +2238,7 @@ describe("prompt", () => {
     const ctx = fakeCtx(pi).ctx;
     for (let turn = 0; turn < 2; turn++) {
       const result = await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, ctx);
-      expect(result).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+      expect(result).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] });
     }
   });
 
@@ -2243,9 +2246,9 @@ describe("prompt", () => {
     const { pi } = setup({ settings: async () => ({ promptNudgeGap: 2 }) });
     const ctx = fakeCtx(pi).ctx;
     const run = () => pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, ctx);
-    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] });
     const quiet = await run();
-    expect(quiet).toEqual({ systemPrompt: [VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+    expect(quiet).toEqual({ systemPrompt: [VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] });
     const blocks = (quiet as { systemPrompt: string[] }).systemPrompt;
     expect(blocks.filter(block => block.includes(VIBE_TOOLSET_NOTE_MARKER))).toHaveLength(1);
     expect(blocks.join("\n")).not.toContain(VIBOARD_PROMPT_MARKER);
@@ -2272,12 +2275,12 @@ describe("prompt", () => {
     const { pi } = setup({ settings: async () => ({ promptNudgeGap: 2 }) });
     const ctx = fakeCtx(pi).ctx;
     const run = () => pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, ctx);
-    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
-    expect(await run()).toEqual({ systemPrompt: [VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
-    expect(await run()).toEqual({ systemPrompt: [VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
-    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] });
+    expect(await run()).toEqual({ systemPrompt: [VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] });
+    expect(await run()).toEqual({ systemPrompt: [VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] });
+    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] });
     await pi.handlers.get("session_switch")!({}, ctx);
-    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+    expect(await run()).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] });
   });
 
   test("leaving vibe mode resets the cadence", async () => {
@@ -2287,7 +2290,7 @@ describe("prompt", () => {
     await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, ctx);
     await pi.handlers.get("mode_changed")!({}, fakeCtx(pi, { vibe: false }).ctx);
     const result = await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, ctx);
-    expect(result).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+    expect(result).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] });
   });
 
   test("the marker prevents a duplicate block", async () => {
@@ -2296,7 +2299,7 @@ describe("prompt", () => {
       { ...startEvent, systemPrompt: [VIBOARD_PROMPT] },
       fakeCtx(pi).ctx,
     );
-    expect(result).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+    expect(result).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] });
   });
 
   test("the delegation note rides every vibe turn and is never duplicated", async () => {
@@ -2316,13 +2319,47 @@ describe("prompt", () => {
     expect(marked.systemPrompt.filter(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))).toHaveLength(1);
   });
 
+  test("the peer note rides every vibe turn and names the brief line", async () => {
+    const { pi } = setup({ settings: async () => ({ promptNudgeGap: 2 }) });
+    const ctx = fakeCtx(pi).ctx;
+    const run = async (systemPrompt: string[]) =>
+      (await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt }, ctx)) as { systemPrompt: string[] };
+    const first = await run([]);
+    expect(first.systemPrompt.filter(block => block.includes(VIBE_PEER_NOTE_MARKER))).toHaveLength(1);
+    expect(VIBE_PEER_NOTE).toContain("Peer questions: you may message the peer at `agent://<its id>`");
+    expect(VIBE_PEER_NOTE).toContain("only when the brief has a live peer");
+    expect(VIBE_PEER_NOTE).toContain("The asker's turn result is how the answer reaches you");
+    // Independent of the nudge cadence: the quiet turn still carries it.
+    const quiet = await run([]);
+    expect(quiet.systemPrompt).toContain(VIBE_PEER_NOTE);
+    expect(quiet.systemPrompt.join("\n")).not.toContain(VIBOARD_PROMPT_MARKER);
+  });
+
+  test("the peer note is never duplicated", async () => {
+    const { pi } = setup();
+    const result = (await pi.handlers.get("before_agent_start")!(
+      { ...startEvent, systemPrompt: [VIBE_PEER_NOTE] },
+      fakeCtx(pi).ctx,
+    )) as { systemPrompt: string[] };
+    expect(result.systemPrompt.filter(block => block.includes(VIBE_PEER_NOTE_MARKER))).toHaveLength(1);
+  });
+
+  test("the peer note stays out of non-vibe turns", async () => {
+    const { pi } = setup({ vibe: false });
+    const idle = await pi.handlers.get("before_agent_start")!(
+      { ...startEvent, systemPrompt: [] },
+      fakeCtx(pi, { vibe: false }).ctx,
+    );
+    expect(JSON.stringify(idle ?? [])).not.toContain(VIBE_PEER_NOTE_MARKER);
+  });
+
   test("the toolset note is neither duplicated nor injected outside vibe", async () => {
     const { pi } = setup();
     const marked = await pi.handlers.get("before_agent_start")!(
       { ...startEvent, systemPrompt: [VIBE_TOOLSET_NOTE] },
       fakeCtx(pi).ctx,
     );
-    expect(marked).toEqual({ systemPrompt: [VIBE_TOOLSET_NOTE, VIBOARD_PROMPT, VIBE_DELEGATE_NOTE] });
+    expect(marked).toEqual({ systemPrompt: [VIBE_TOOLSET_NOTE, VIBOARD_PROMPT, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] });
     const { pi: idlePi } = setup({ vibe: false });
     const idle = await idlePi.handlers.get("before_agent_start")!(
       { ...startEvent, systemPrompt: [] },
@@ -2352,14 +2389,14 @@ describe("prompt", () => {
         systemPrompt: string[];
       };
     const result = await run([]);
-    expect(result.systemPrompt).toHaveLength(4);
+    expect(result.systemPrompt).toHaveLength(5);
     expect(result.systemPrompt[0]).toBe(VIBOARD_PROMPT);
     expect(result.systemPrompt[1]).toContain(VIBOARD_ACK_PROMPT_MARKER);
     expect(result.systemPrompt[1]).toContain("t1");
     expect(result.systemPrompt[1]).toContain("the operator reads threads, not your stream");
     expect(result.systemPrompt[2]).toBe(VIBE_TOOLSET_NOTE);
     expect(result.systemPrompt[3]).toBe(VIBE_DELEGATE_NOTE);
-    expect(await run([])).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] });
+    expect(await run([])).toEqual({ systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] });
   });
 
   test("a pending form answer appends the ack reminder", async () => {
@@ -2381,7 +2418,7 @@ describe("prompt", () => {
     const result = (await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, fake.ctx)) as {
       systemPrompt: string[];
     };
-    expect(result.systemPrompt).toHaveLength(4);
+    expect(result.systemPrompt).toHaveLength(5);
     expect(result.systemPrompt[1]).toContain(VIBOARD_ACK_PROMPT_MARKER);
     expect(result.systemPrompt[1]).toContain("t1");
   });
@@ -2404,7 +2441,7 @@ describe("prompt", () => {
       { ...startEvent, systemPrompt: [VIBOARD_PROMPT] },
       fake.ctx,
     )) as { systemPrompt: string[] };
-    expect(result.systemPrompt).toHaveLength(4);
+    expect(result.systemPrompt).toHaveLength(5);
     expect(result.systemPrompt[0]).toBe(VIBOARD_PROMPT);
     expect(result.systemPrompt[1]).toContain(VIBOARD_ACK_PROMPT_MARKER);
     expect(result.systemPrompt[1]).toContain("t1");
@@ -2444,13 +2481,13 @@ describe("ask nudge", () => {
     const { pi, fake } = setup();
     await turn(pi, fake, "Should I take option A?");
     expect(await prompt(pi, fake.ctx, ["base"])).toEqual({
-      systemPrompt: ["base", VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBOARD_AWAIT_NOTE],
+      systemPrompt: ["base", VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE, VIBOARD_AWAIT_NOTE],
     });
     expect(VIBOARD_AWAIT_NOTE).toContain(VIBOARD_AWAIT_NOTE_MARKER);
     expect(VIBOARD_AWAIT_NOTE).toContain("do not wait in prose");
     // One shot: the next turn's prompt carries no await note.
     expect(await prompt(pi, fake.ctx)).toEqual({
-      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE],
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE],
     });
   });
 
@@ -2458,7 +2495,7 @@ describe("ask nudge", () => {
     const { pi, fake } = setup();
     await turn(pi, fake, "Should I take option A?", true);
     expect(await prompt(pi, fake.ctx)).toEqual({
-      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE],
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE],
     });
   });
 
@@ -2466,7 +2503,7 @@ describe("ask nudge", () => {
     const { pi, fake } = setup();
     await turn(pi, fake, "Should I take option A?", false);
     expect(await prompt(pi, fake.ctx)).toEqual({
-      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBOARD_AWAIT_NOTE],
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE, VIBOARD_AWAIT_NOTE],
     });
   });
 
@@ -2474,7 +2511,7 @@ describe("ask nudge", () => {
     const { pi, fake } = setup();
     await turn(pi, fake, "Fixed the parser and ran the suite.");
     expect(await prompt(pi, fake.ctx)).toEqual({
-      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE],
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE],
     });
   });
 
@@ -2482,10 +2519,10 @@ describe("ask nudge", () => {
     const { pi, fake } = setup({ settings: async () => ({ awaitNudge: false }) });
     await turn(pi, fake, "Should I take option A?");
     expect(await prompt(pi, fake.ctx)).toEqual({
-      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE],
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE],
     });
     expect(await prompt(pi, fake.ctx)).toEqual({
-      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE],
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE],
     });
   });
 
@@ -2494,7 +2531,7 @@ describe("ask nudge", () => {
     const sub = fakeCtx(pi, { kind: "sub" });
     await turn(pi, sub, "Should I take option A?");
     expect(await prompt(pi, fake.ctx)).toEqual({
-      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE],
+      systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE],
     });
   });
 });
@@ -2502,8 +2539,8 @@ describe("ask nudge", () => {
 describe("judge gate", () => {
   const USAGE = { input: 10, output: 20, cacheWrite: 0, cacheRead: 0, cost: { total: 0 }, reasoningTokens: 0 };
   const textPart = (text: string) => ({ type: "text", text });
-  const noNote = { systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE] };
-  const withNote = { systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBOARD_AWAIT_NOTE] };
+  const noNote = { systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE] };
+  const withNote = { systemPrompt: [VIBOARD_PROMPT, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE, VIBOARD_AWAIT_NOTE] };
 
   async function drain(): Promise<void> {
     for (let step = 0; step < 10; step += 1) await Promise.resolve();
@@ -2847,6 +2884,108 @@ describe("Oversight prose mirror", () => {
     await proseTurn(pi, fake, [[textPart("Same words.")], [textPart("Same words.")]]);
     expect(pi.entries).toHaveLength(2);
     expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "Same words." });
+  });
+});
+
+describe("advisor notes", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const advisorMessage = (notes: unknown[], display = true): unknown => ({
+    role: "custom",
+    customType: "advisor",
+    display,
+    details: { notes },
+    content: "<advisory>Guard the retry path</advisory>",
+    timestamp: Date.now(),
+  });
+
+  async function seedOversight(pi: FakePi, fake: FakeCtx): Promise<void> {
+    pi.entries.push({
+      customType: EVENT_TYPE,
+      data: { v: 1, kind: "create", id: "t1", title: "General", oversight: true, at: 1 },
+    });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+  }
+
+  test("a main-session advisor message appends one Advisor row to Oversight", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    await pi.handlers.get("message_end")!(
+      {
+        message: advisorMessage([
+          { note: "Guard the retry path", severity: "concern", advisor: "reviewer", turnsAgo: 2 },
+          { note: "Drop the dead flag", severity: "nit" },
+        ]),
+      },
+      fake.ctx,
+    );
+    expect(pi.entries).toHaveLength(2);
+    expect(stored(pi, 1)).toEqual({
+      v: 1,
+      kind: "advisor",
+      id: "t1",
+      text: "**Concern** · Guard the retry path — reviewer (T-2)\n**Nit** · Drop the dead flag",
+      at: expect.any(Number),
+    });
+    const read = await tool.execute("1", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain("Advisor: **Concern** · Guard the retry path");
+    expect(read.content[0]!.text).not.toContain("<advisory");
+  });
+
+  test("an advisor message with no Oversight thread or no notes appends and logs nothing", async () => {
+    const { pi, fake } = setup();
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!({ message: advisorMessage([{ note: "Something" }]) }, fake.ctx);
+    expect(pi.entries).toHaveLength(0);
+    expect(pi.logger.warn).toEqual([]);
+
+    await seedOversight(pi, fake);
+    await pi.handlers.get("message_end")!({ message: advisorMessage([]) }, fake.ctx);
+    expect(pi.entries).toHaveLength(1);
+    expect(pi.logger.warn).toEqual([]);
+  });
+
+  test("an advisor row changes neither the card summary nor the deadline anchor", async () => {
+    const { pi, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
+    const at = Date.now();
+    pi.entries.push({
+      customType: EVENT_TYPE,
+      data: { v: 1, kind: "create", id: "t1", title: "General", oversight: true, at },
+    });
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "Which one?", at } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    // A later advisor row has its own stamp, so a wrong anchor would rebuild the deadline state.
+    vi.advanceTimersByTime(10_000);
+    await pi.handlers.get("message_end")!(
+      { message: advisorMessage([{ note: "Guard the retry path" }]) },
+      fake.ctx,
+    );
+    const thread = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t1")!;
+    expect(thread.messages.at(-1)).toMatchObject({ author: "advisor", label: "Advisor" });
+    // The card keeps the operator's reply as its summary; the note never speaks for a side.
+    expect(summaryText(thread)).toBe("Operator: Which one?");
+    // The initial 30s deadline still counts from the reply, not 300s from the advisor row.
+    vi.advanceTimersByTime(20_000);
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    const nudges = pi.sent.filter(entry => entry.text.includes(VIBE_DEADLINE_MARKER));
+    expect(nudges).toHaveLength(1);
+    expect(nudges[0]!.text).toContain('t1 "General" (waiting 30s)');
+  });
+
+  test("a failed advisor append logs once and does not crash", async () => {
+    const { pi, fake } = setup();
+    await seedOversight(pi, fake);
+    pi.api.appendEntry = (() => {
+      throw new Error("disk full");
+    }) as ExtensionAPI["appendEntry"];
+    await pi.handlers.get("message_end")!({ message: advisorMessage([{ note: "Guard the retry path" }]) }, fake.ctx);
+    expect(pi.logger.warn.filter(line => line.includes("advisor"))).toHaveLength(1);
+    expect(pi.entries).toHaveLength(1);
   });
 });
 

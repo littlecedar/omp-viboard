@@ -8,9 +8,11 @@ export const MAX_SLUG = 64;
 export const MAX_RUN_ID = 200;
 /** Speaker label of the compaction notice rows; they mark the session and never speak for a side. */
 export const COMPACTION_LABEL = "Compaction";
+/** Speaker label of the host advisor's note rows; they never speak for a side either. */
+export const ADVISOR_LABEL = "Advisor";
 export const PLAN_URL = new RegExp(`^local://[A-Za-z0-9_-]{1,${MAX_SLUG}}-plan\\.md$`);
 
-export type Author = "director" | "operator";
+export type Author = "director" | "operator" | "advisor";
 /** A row that marks the session or records an operator gesture; it never speaks for a side. */
 export type NoticeKind = "compaction" | "update" | "review" | "gate";
 export type ThreadKind = "topic" | "plan" | "irc" | "oversight";
@@ -34,7 +36,7 @@ export interface Message {
   html?: string;
   choice?: "plan";
   data?: Record<string, unknown>;
-  /** Speaker override: IRC rows (`<agent> #1`, `Main`) and the `Compaction` notice; topic/plan rows leave it unset. */
+  /** Speaker override: IRC rows (`<agent> #1`, `Main`) and the `Compaction`/`Advisor` marker rows; topic/plan rows leave it unset. */
   label?: string;
   notice?: NoticeKind;
 }
@@ -96,6 +98,15 @@ export interface ReplyEvent {
   at: number;
 }
 
+/** One advisor row: the host's notes on a turn, appended as neither side's speech. */
+export interface AdvisorEvent {
+  v: 1;
+  kind: "advisor";
+  id: string;
+  text: string;
+  at: number;
+}
+
 export interface CloseEvent {
   v: 1;
   kind: "close";
@@ -137,7 +148,15 @@ export interface CostEvent {
   at: number;
 }
 
-export type BoardEvent = CreateEvent | OpenEvent | PostEvent | ReplyEvent | CloseEvent | ProposeEvent | CostEvent;
+export type BoardEvent =
+  | CreateEvent
+  | OpenEvent
+  | PostEvent
+  | ReplyEvent
+  | AdvisorEvent
+  | CloseEvent
+  | ProposeEvent
+  | CostEvent;
 
 export type Validation = { ok: true; text: string } | { ok: false; error: string };
 export type HtmlValidation = { ok: true; html: string | undefined } | { ok: false; error: string };
@@ -265,6 +284,10 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
         ...(notice === undefined ? {} : { notice }),
       };
     }
+    case "advisor": {
+      if (typeof value.text !== "string" || value.text.length > MAX_MESSAGE) return undefined;
+      return { v: EVENT_VERSION, kind: "advisor", id, text: value.text, at };
+    }
     case "close":
       return { v: EVENT_VERSION, kind: "close", id, at };
     case "propose": {
@@ -337,6 +360,10 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       ...(event.label === undefined ? {} : { label: event.label }),
       ...(event.notice === undefined ? {} : { notice: event.notice }),
     });
+    return true;
+  }
+  if (event.kind === "advisor") {
+    thread.messages.push({ author: "advisor", text: event.text, at: event.at, label: ADVISOR_LABEL });
     return true;
   }
   if (event.kind === "reply") {
@@ -475,6 +502,10 @@ export function buildReplyEvent(
   };
 }
 
+export function buildAdvisorEvent(id: string, text: string, now: number): AdvisorEvent {
+  return { v: EVENT_VERSION, kind: "advisor", id, text, at: now };
+}
+
 export function buildCloseEvent(id: string, now: number): CloseEvent {
   return { v: EVENT_VERSION, kind: "close", id, at: now };
 }
@@ -559,16 +590,76 @@ export function lastAuthor(thread: Thread): Author {
 }
 
 /**
- * Newest message that is not a session notice; a compaction or gate row marks the session, it
- * never speaks for a side. Update and review rows are operator gestures and do count.
+ * Newest message that is not a session notice or an advisor note; a compaction or gate row marks
+ * the session and an advisor row speaks for no side, so neither decides who moves next. Update and
+ * review rows are operator gestures and do count.
  */
 export function lastReplyMessage(thread: Thread): Message {
   for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
     const message = thread.messages[i];
     if (message.notice === "compaction" || message.notice === "gate" || message.label === COMPACTION_LABEL) continue;
+    if (message.author === "advisor") continue;
     return message;
   }
   return thread.messages[0];
+}
+
+/** One host advisor note as the transcript carries it; unknown fields are dropped on the way in. */
+export interface AdvisorNote {
+  note: string;
+  severity?: string;
+  advisor?: string;
+  turnsAgo?: number;
+}
+
+/**
+ * The notes a custom message's `details` carries; a malformed message or note reads as none.
+ * `details` belongs to the host, so every step is narrowed before use.
+ */
+export function advisorNotesOf(value: unknown): AdvisorNote[] {
+  if (typeof value !== "object" || value === null) return [];
+  const details = Reflect.get(value, "details");
+  if (typeof details !== "object" || details === null) return [];
+  const notes = Reflect.get(details, "notes");
+  if (!Array.isArray(notes)) return [];
+  const out: AdvisorNote[] = [];
+  for (const note of notes) {
+    if (typeof note !== "object" || note === null) continue;
+    const text = Reflect.get(note, "note");
+    if (typeof text !== "string") continue;
+    const severity = Reflect.get(note, "severity");
+    const advisor = Reflect.get(note, "advisor");
+    const turnsAgo = Reflect.get(note, "turnsAgo");
+    out.push({
+      note: text,
+      ...(typeof severity === "string" ? { severity } : {}),
+      ...(typeof advisor === "string" ? { advisor } : {}),
+      ...(typeof turnsAgo === "number" && Number.isFinite(turnsAgo) ? { turnsAgo } : {}),
+    });
+  }
+  return out;
+}
+
+/** The host's rank labels; a note without a severity is its plain `Note` rank. */
+const ADVISOR_RANKS: Readonly<Record<string, string>> = { blocker: "Blocker", concern: "Concern", nit: "Nit" };
+
+/**
+ * One markdown line per note: `**Concern** · <note> — <advisor> (T-2)`, with the source and the
+ * age only when the note carries them. Blank notes are skipped; "" when nothing survives.
+ */
+export function formatAdvisorNotes(notes: readonly AdvisorNote[]): string {
+  const lines: string[] = [];
+  for (const note of notes) {
+    const text = sanitizeText(note.note).replace(/\s+/g, " ").trim();
+    if (text === "") continue;
+    const rank = ADVISOR_RANKS[note.severity ?? ""] ?? "Note";
+    const advisor = note.advisor === undefined ? "" : note.advisor.replace(/\s+/g, " ").trim();
+    // The host's `default` advisor is the implicit one; it never shows as a name.
+    const source = advisor === "" || advisor === "default" ? "" : ` — ${advisor}`;
+    const age = note.turnsAgo === undefined ? "" : ` (T-${note.turnsAgo})`;
+    lines.push(`**${rank}** · ${text}${source}${age}`);
+  }
+  return lines.join("\n");
 }
 
 /** Fenced code dropped, inline code blanked: code is not prose the operator is asked about. */
@@ -629,8 +720,8 @@ export function hungerScore(score: unknown, levels: number): number {
 }
 
 /** Human-facing speaker label, used by tool text and the conversation pane. */
-export function authorLabel(author: Author): "Director" | "Operator" {
-  return author === "director" ? "Director" : "Operator";
+export function authorLabel(author: Author): "Director" | "Operator" | "Advisor" {
+  return author === "director" ? "Director" : author === "advisor" ? "Advisor" : "Operator";
 }
 
 /** A notice speaks for neither side, so tool text labels it `Notice`; every other row names its author. */

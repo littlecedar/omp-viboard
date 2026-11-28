@@ -251,6 +251,45 @@ describe("irc threads", () => {
     expect(thread.messages.map(message => [message.label, message.text])).toEqual([["Director", "visible"]]);
   });
 
+  test("an advisor custom message appends an Advisor row, never a Director row or the raw XML", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    irc.event("0-Explore", {
+      type: "message_end",
+      message: {
+        role: "custom",
+        customType: "advisor",
+        display: true,
+        details: { notes: [{ note: "Guard the retry path", severity: "concern" }] },
+        content: "<advisory severity='concern'>Guard the retry path</advisory>",
+      },
+    });
+    const thread = irc.threads()[0]!;
+    expect(thread.title).toBe("starting…");
+    expect(thread.messages).toHaveLength(1);
+    expect(thread.messages[0]).toMatchObject({ author: "advisor", label: "Advisor" });
+    expect(thread.messages[0]!.text).toBe("**Concern** · Guard the retry path");
+    expect(thread.messages[0]!.text).not.toContain("<advisory");
+    // The note never claimed the card title, so the later real Director message still retitles it.
+    irc.event("0-Explore", main("Audit the auth flow"));
+    expect(thread.title).toBe("Audit the auth flow");
+    expect(thread.messages.map(message => message.label)).toEqual(["Advisor", "Director"]);
+  });
+
+  test("a hidden or empty advisor message appends nothing", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore" }, null);
+    const advisor = (display: boolean, notes: unknown[]): unknown => ({
+      type: "message_end",
+      message: { role: "custom", customType: "advisor", display, details: { notes }, content: "x" },
+    });
+    irc.event("0-Explore", advisor(false, [{ note: "secret" }]));
+    irc.event("0-Explore", advisor(true, [{ note: "  " }]));
+    const thread = irc.threads()[0]!;
+    expect(thread.messages).toHaveLength(0);
+    expect(thread.title).toBe("starting…");
+  });
+
   test("a card leads with the session name and keeps the agent label beside it", () => {
     const irc = new IrcThreads();
     const bus = fakeSession();

@@ -244,7 +244,10 @@ export function plainSummary(text: string): string {
 }
 
 export function summaryText(thread: Thread): string {
-  const message = thread.messages.at(-1);
+  // An advisor note speaks for no side, so the card keeps the newest real message as its summary.
+  let at = thread.messages.length - 1;
+  while (at >= 0 && thread.messages[at]!.author === "advisor") at -= 1;
+  const message = at < 0 ? undefined : thread.messages[at];
   if (!message) return "starting…";
   if (isNotice(message)) return collapse(sanitizeText(messageBody(message)));
   const label = speakerLabel(message);
