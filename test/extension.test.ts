@@ -29,7 +29,7 @@ import viboardExtension, {
   VIBOARD_AWAIT_NOTE_MARKER,
   VIBOARD_IRC_STEER_MARKER,
   VIBOARD_PROMPT,
-  QUESTION_FORM_NOTE,
+  QUESTION_FORM_ERROR,
   recentSessionWindow,
   sessionTitlePrompt,
   UPDATE_REQUEST_ROW,
@@ -721,30 +721,33 @@ describe("tool actions", () => {
     expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "", html: "<form><input name=b></form>" });
   });
 
-  test("a formless question open and post carry the form note and still land", async () => {
+  test("a formless question open and post are refused and append nothing", async () => {
     const { pi, tool, fake } = setup();
-    const opened = await tool.execute(
+    const refusedOpen = await tool.execute(
       "1",
       { action: "open", title: "Choice", text: "Which colour should the header use?" },
       undefined,
       undefined,
       fake.ctx,
     );
-    expect(opened.content[0].text.endsWith(QUESTION_FORM_NOTE)).toBe(true);
-    const posted = await tool.execute(
-      "2",
+    expect(refusedOpen.content[0].text).toBe(QUESTION_FORM_ERROR);
+    expect(refusedOpen.details).toMatchObject({ action: "open", error: "form required", open: 0 });
+    expect(pi.entries).toHaveLength(0);
+    await tool.execute("2", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    const refusedPost = await tool.execute(
+      "3",
       { action: "post", thread: "t1", text: "Pick one: dark or light?" },
       undefined,
       undefined,
       fake.ctx,
     );
-    expect(posted.content[0].text.endsWith(QUESTION_FORM_NOTE)).toBe(true);
-    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "Pick one: dark or light?" });
-    expect(pi.entries).toHaveLength(2);
+    expect(refusedPost.content[0].text).toBe(QUESTION_FORM_ERROR);
+    expect(refusedPost.details).toMatchObject({ action: "post", id: "t1", error: "form required", open: 1 });
+    expect(pi.entries).toHaveLength(1);
   });
 
-  test("a question with a form and a plain statement carry no form note", async () => {
-    const { tool, fake } = setup();
+  test("a question with a form and a plain statement still land", async () => {
+    const { pi, tool, fake } = setup();
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
     const withForm = await tool.execute(
       "2",
@@ -753,7 +756,8 @@ describe("tool actions", () => {
       undefined,
       fake.ctx,
     );
-    expect(withForm.content[0].text).not.toContain(QUESTION_FORM_NOTE);
+    expect(withForm.details).toMatchObject({ action: "post", id: "t1" });
+    expect(withForm.details.error).toBeUndefined();
     const statement = await tool.execute(
       "3",
       { action: "post", thread: "t1", text: "The header is blue." },
@@ -761,7 +765,8 @@ describe("tool actions", () => {
       undefined,
       fake.ctx,
     );
-    expect(statement.content[0].text).not.toContain(QUESTION_FORM_NOTE);
+    expect(statement.details.error).toBeUndefined();
+    expect(pi.entries).toHaveLength(3);
   });
 
   test("post without a thread requires a single open thread", async () => {
@@ -3368,7 +3373,7 @@ describe("deadline", () => {
     await pi.handlers.get("agent_start")!({}, fake.ctx);
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     await pi.handlers.get("message_end")!({ message: { role: "user" } }, fake.ctx);
-    await tool.execute("1", { action: "open", title: "Coffee", text: "tea?" }, undefined, undefined, fake.ctx);
+    await tool.execute("1", { action: "open", title: "Coffee", text: "tea" }, undefined, undefined, fake.ctx);
     await pi.handlers.get("session_start")!({}, fake.ctx);
     await tick(0);
     await tick(30_000);
@@ -3398,7 +3403,7 @@ describe("deadline", () => {
     await operatorThread(pi, fake);
     await pi.handlers.get("agent_start")!({}, timerCtx(fake.ctx).ctx);
     await pi.handlers.get("agent_end")!({}, fake.ctx);
-    await tool.execute("1", { action: "open", title: "Coffee", text: "tea?" }, undefined, undefined, fake.ctx);
+    await tool.execute("1", { action: "open", title: "Coffee", text: "tea" }, undefined, undefined, fake.ctx);
     await tick(0);
     await tick(10 * 60_000);
     expect(nudges(pi)).toHaveLength(1);
@@ -3411,7 +3416,7 @@ describe("deadline", () => {
     pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "Which one?", at: Date.now() } });
     await pi.handlers.get("session_start")!({}, captured.ctx);
     // A board change re-arms while the first handle survives, as a host that already forgot it would.
-    await tool.execute("1", { action: "open", title: "Coffee", text: "tea?" }, undefined, undefined, captured.ctx);
+    await tool.execute("1", { action: "open", title: "Coffee", text: "tea" }, undefined, undefined, captured.ctx);
     await tick(0);
     expect(captured.callbacks).toHaveLength(2);
     await tick(30_000);
@@ -3609,7 +3614,7 @@ describe("deadline", () => {
 
   test("a compaction arms no deadline while the operator never replied", async () => {
     const { pi, tool, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
-    await tool.execute("1", { action: "open", title: "Storage choice", text: "Pick one" }, undefined, undefined, fake.ctx);
+    await tool.execute("1", { action: "open", title: "Storage choice", text: "SATA or NVMe" }, undefined, undefined, fake.ctx);
     await pi.handlers.get("agent_start")!({}, fake.ctx);
     pi.handlers.get("session_compact")!(
       {
@@ -3626,7 +3631,7 @@ describe("deadline", () => {
 
   test("an agent-opened thread arms no deadline", async () => {
     const { pi, tool, fake } = setup();
-    await tool.execute("1", { action: "open", title: "Storage choice", text: "Pick one" }, undefined, undefined, fake.ctx);
+    await tool.execute("1", { action: "open", title: "Storage choice", text: "SATA or NVMe" }, undefined, undefined, fake.ctx);
     expect(fake.timers.size).toBe(0);
     await tick(60 * 60_000);
     expect(nudges(pi)).toHaveLength(0);
@@ -3635,7 +3640,7 @@ describe("deadline", () => {
 
   test("the first operator reply starts the initial deadline on an opened thread", async () => {
     const { pi, tool, fake } = setup();
-    await tool.execute("1", { action: "open", title: "Storage choice", text: "Pick one" }, undefined, undefined, fake.ctx);
+    await tool.execute("1", { action: "open", title: "Storage choice", text: "SATA or NVMe" }, undefined, undefined, fake.ctx);
     await tick(60 * 60_000);
     expect(nudges(pi)).toHaveLength(0);
     pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "SATA", at: Date.now() } });
@@ -3801,7 +3806,7 @@ describe("deadline", () => {
       seed: (pi, fake) => operatorThread(pi, fake),
     });
     // An agent-opened thread with no operator reply has no armed deadline.
-    await pi.tools[0]!.execute("1", { action: "open", title: "Scope", text: "Pick one" }, undefined, undefined, fake.ctx);
+    await pi.tools[0]!.execute("1", { action: "open", title: "Scope", text: "SATA or NVMe" }, undefined, undefined, fake.ctx);
     expect(deps.updateCountdown?.("t1")).toBe(30_000);
     expect(deps.updateCountdown?.("t2")).toBeUndefined();
     expect(deps.updateCountdown?.("t99")).toBeUndefined();
@@ -3837,7 +3842,7 @@ describe("deadline", () => {
       seed: async (pi, fake) => {
         pi.entries.push({
           customType: EVENT_TYPE,
-          data: { v: 1, kind: "open", id: "t1", title: "Scope", text: "Pick one", at: Date.now() },
+          data: { v: 1, kind: "open", id: "t1", title: "Scope", text: "SATA or NVMe", at: Date.now() },
         });
         await pi.handlers.get("session_start")!({}, fake.ctx);
       },
@@ -4889,7 +4894,7 @@ expect(selected).toBe("t2");
       let widgets = 0;
       fake.actions.push(async ({ view }) => {
         // A director-last thread keeps one await on the frame; the mirror must never add another.
-        await tool.execute("seed", { action: "post", thread: "t1", text: "Which database?" }, undefined, undefined, fake.ctx);
+        await tool.execute("seed", { action: "post", thread: "t1", text: "Database chosen." }, undefined, undefined, fake.ctx);
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         bus.send({ type: "agent_end", yielded: true });
         before = view.render(120).join("\n");
@@ -4919,7 +4924,7 @@ expect(selected).toBe("t2");
       await pi.handlers.get("session_start")!({}, fake.ctx);
       let after = "";
       fake.actions.push(async ({ view }) => {
-        await tool.execute("seed", { action: "post", thread: "t1", text: "Which database?" }, undefined, undefined, fake.ctx);
+        await tool.execute("seed", { action: "post", thread: "t1", text: "Database chosen." }, undefined, undefined, fake.ctx);
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         bus.send({ type: "agent_end", yielded: true });
         expect(fake.timers.size).toBe(0);
@@ -4969,7 +4974,7 @@ expect(selected).toBe("t2");
         let kept = "";
         let gone = "";
         fake.actions.push(async ({ view }) => {
-          await tool.execute("seed", { action: "post", thread: "t1", text: "Which database?" }, undefined, undefined, fake.ctx);
+          await tool.execute("seed", { action: "post", thread: "t1", text: "Database chosen." }, undefined, undefined, fake.ctx);
           pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
           bus.send({ type: "agent_end", yielded: true });
           // Past the window while the roster says running: the live card stays.
@@ -5574,7 +5579,7 @@ describe("planning threads", () => {
       expect(proposed.content[0]!.text).toContain("Plan stage: review");
       const reviewed = await tool.execute(
         "4",
-        { action: "post", thread: "t1", text: "waiting on you" },
+        { action: "post", thread: "t1", text: "review underway" },
         undefined,
         undefined,
         fake.ctx,
@@ -5582,7 +5587,7 @@ describe("planning threads", () => {
       expect(reviewed.content[0]!.text).toContain("Plan stage: review");
       expect(reviewed.content[0]!.text).not.toContain("not proposed yet");
       // A topic thread carries no stage at all.
-      const ask = await tool.execute("5", { action: "open", title: "Coffee", text: "tea?" }, undefined, undefined, fake.ctx);
+      const ask = await tool.execute("5", { action: "open", title: "Coffee", text: "tea" }, undefined, undefined, fake.ctx);
       expect(ask.content[0]!.text).not.toContain("Plan stage:");
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -6275,7 +6280,7 @@ describe("plan gate", () => {
     expect(JSON.stringify((await handler({ prompt: "work", systemPrompt: [] }, fake.ctx)) ?? [])).not.toContain(
       PLAN_GATE_MARKER,
     );
-    await seed(pi, fake, [{ v: 1, kind: "open", id: "t1", title: "Coffee", text: "tea?", at: 10 }]);
+    await seed(pi, fake, [{ v: 1, kind: "open", id: "t1", title: "Coffee", text: "tea", at: 10 }]);
     expect(gateBlocks(await handler({ prompt: "work", systemPrompt: [] }, fake.ctx))).toHaveLength(0);
   });
 
