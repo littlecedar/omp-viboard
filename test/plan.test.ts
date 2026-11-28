@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import {
   PLAN_CHOICES,
+  PLAN_FORM_SENTENCE,
   PLAN_GATE_MARKER,
   PLAN_GATE_SENTENCE,
   PLAN_GATE_WORKER_SENTENCE,
@@ -143,6 +144,7 @@ describe("markers and prompts", () => {
     expect(prompt).toContain("a pending review is never approval");
     expect(prompt).toContain("brief a `good` vibe worker to draft the plan");
     expect(prompt).toContain("propose with the returned plan markdown in `text`");
+    expect(prompt).toContain(`- ${PLAN_FORM_SENTENCE}`);
     expect(prompt).toContain("update the worker's brief and propose the revised markdown");
     // The spend marker is how a worker's cost reaches its card.
     expect(prompt).toContain("`[ViBoard plan <id> <slug>]`");
@@ -159,10 +161,12 @@ describe("markers and prompts", () => {
   test("the gate names the drafting thread, its stage, and the propose step", () => {
     const gate = planGate([planThread("t1", "drafting")]);
     expect(gate).toBe(
-      `<system-reminder>\n${PLAN_GATE_MARKER} t1 ("Auth refresh", local://auth-refresh-plan.md) — drafting: not proposed yet; ${PLAN_GATE_WORKER_SENTENCE}; ${PLAN_GATE_SENTENCE}. Other threads and unrelated work continue normally.\n</system-reminder>`,
+      `<system-reminder>\n${PLAN_GATE_MARKER} t1 ("Auth refresh", local://auth-refresh-plan.md) — drafting: not proposed yet; ${PLAN_GATE_WORKER_SENTENCE}; ${PLAN_GATE_SENTENCE}. ${PLAN_FORM_SENTENCE} Other threads and unrelated work continue normally.\n</system-reminder>`,
     );
     expect(gate).toContain("do not implement the plan");
     expect(gate).toContain("do not schedule its implementation");
+    expect(gate).toContain("waiting on the operator's answer");
+    expect(gate).toContain("do not propose or implement it until it is answered");
     expect(gate).toContain("call `viboard` `propose` with the markdown");
     expect(gate).toContain("the operator decides from the review form");
     // The explicit spawn/steer sentence covers both unapproved stages.

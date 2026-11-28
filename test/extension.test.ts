@@ -3334,6 +3334,33 @@ describe("deadline", () => {
     expect(blocks[0]).toContain('t1 "Auth plan" (plan approved, waiting 30s)');
   });
 
+  test("a plan thread with an open form arms no deadline until the answer", async () => {
+    const events = (answered: boolean) => {
+      const at = Date.now();
+      return [
+        { v: 1, kind: "open", id: "t1", title: "Auth plan", text: "plan it", at, plan: { path: PLAN_PATH } },
+        { v: 1, kind: "reply", id: "t1", text: "Which store?", at },
+        { v: 1, kind: "post", id: "t1", text: "", html: "<form><input name=\"store\"></form>", at },
+        ...(answered ? [{ v: 1, kind: "reply", id: "t1", text: "redis", data: { store: "redis" }, at }] : []),
+      ];
+    };
+    const { pi, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
+    for (const data of events(false)) pi.entries.push({ customType: EVENT_TYPE, data });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tick(30_000);
+    expect(nudges(pi)).toHaveLength(0);
+    // Past the hard backstop too: an unanswered form is the operator's turn, not the director's.
+    await tick(30 * 60_000);
+    expect(nudges(pi)).toHaveLength(0);
+
+    // The answer clears the form, so the deadline can arm again.
+    for (const data of events(true).slice(3)) pi.entries.push({ customType: EVENT_TYPE, data });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tick(30_000);
+    expect(nudges(pi)).toHaveLength(1);
+    expect(nudges(pi)[0]!.text).toContain('t1 "Auth plan"');
+  });
+
   test("a director post nudges only while its turn runs", async () => {
     const { pi, tool, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
     await operatorThread(pi, fake);
@@ -5416,7 +5443,7 @@ describe("planning threads", () => {
     }
   });
 
-  test("propose writes the plan from its text, posts it, and re-propose replaces it", async () => {
+  test("propose writes the plan from its text, posts it, and waits for the review answer before another", async () => {
     const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
     try {
       const { pi, tool, fake } = setup({ artifactsDir: dir, roles: ROLES });
@@ -5438,11 +5465,73 @@ describe("planning threads", () => {
       expect(stored(pi, 1).text).toContain("2. Roll back.");
       expect(stored(pi, 1).html).toContain('<select name="role">');
 
+      // Its own review form is unanswered, so a re-propose waits: nothing written, nothing appended.
       const revised = "# Plan\n\n1. Add refresh.\n2. Roll back.\n3. Emit metrics.\n";
       const second = await tool.execute("3", { action: "propose", thread: "t1", text: revised }, undefined, undefined, fake.ctx);
-      expect(second.content[0]!.text).toContain("is in review");
-      expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).text()).toBe(revised.trim());
-      expect(stored(pi, 2).text).toContain("3. Emit metrics.");
+      expect(second.content[0]!.text).toBe(
+        "ViBoard: thread t1 has an open form; wait for the operator's answer before proposing.",
+      );
+      expect(second.details).toMatchObject({ action: "propose", id: "t1", error: "form open" });
+      expect(pi.execCalls.filter(entry => entry.command === "bash")).toHaveLength(1);
+      expect(pi.entries).toHaveLength(2);
+      expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).text()).toBe(body.trim());
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("propose refuses a plan thread with an open question form and appends nothing", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { pi, tool, fake } = setup({ artifactsDir: dir, roles: ROLES });
+      planWriter(pi);
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      await tool.execute(
+        "2",
+        { action: "post", thread: "t1", text: "Which store?", html: "<form><input name=\"store\"></form>" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      const refused = await tool.execute(
+        "3",
+        { action: "propose", thread: "t1", text: "# Plan" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(refused.content[0]!.text).toBe(
+        "ViBoard: thread t1 has an open form; wait for the operator's answer before proposing.",
+      );
+      expect(refused.details).toMatchObject({ action: "propose", id: "t1", error: "form open" });
+      expect(pi.execCalls.filter(entry => entry.command === "bash")).toHaveLength(0);
+      expect(pi.entries).toHaveLength(2);
+      expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).exists()).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("propose lands once the operator answers the form", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { pi, tool, fake } = setup({ artifactsDir: dir, roles: ROLES });
+      planWriter(pi);
+      await seed(pi, fake, [
+        { v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } },
+        { v: 1, kind: "post", id: "t1", text: "Which store?", html: "<form><input name=\"store\"></form>", at: 20 },
+        { v: 1, kind: "reply", id: "t1", text: "redis", data: { store: "redis" }, at: 30 },
+      ]);
+      const proposed = await tool.execute(
+        "1",
+        { action: "propose", thread: "t1", text: "# Plan\n\n1. Add refresh." },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(proposed.content[0]!.text).toContain("is in review");
+      expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).text()).toBe("# Plan\n\n1. Add refresh.");
+      expect(stored(pi, pi.entries.length - 1)).toMatchObject({ kind: "propose", id: "t1", path: PLAN_PATH });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -5918,6 +6007,7 @@ describe("plan gate", () => {
     expect(blocks[0]).toContain("do not schedule its implementation");
     expect(blocks[0]).toContain("call `viboard` `propose` with the markdown");
     expect(blocks[0]).toContain("the operator decides from the review form");
+    expect(blocks[0]).toContain("do not propose or implement it until it is answered");
     expect(blocks[0]).toContain("Other threads and unrelated work continue normally");
   });
 

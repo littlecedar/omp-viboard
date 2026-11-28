@@ -1951,6 +1951,14 @@ Worker spend lands on the card named by the brief's first words: start every bri
             open: open.length,
           });
         }
+        // A form the operator has not answered is the pending question: proposing would replace it
+        // with the review form and lose that answer, so nothing is written or appended.
+        if (activeFormMessage(thread) !== undefined) {
+          return textResult(
+            `ViBoard: thread ${thread.id} has an open form; wait for the operator's answer before proposing.`,
+            { action: "propose", id: thread.id, error: "form open", open: open.length },
+          );
+        }
         const path = thread.planPath;
         const draft = (params.text ?? "").trim() === "" ? undefined : normalizeMessage(params.text);
         if (draft !== undefined && !draft.ok) {

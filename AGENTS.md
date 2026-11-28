@@ -140,7 +140,9 @@ flowchart LR
   Every open plan thread additionally appears in `planGate`, one block naming each thread and its stage
   duty: `drafting` is not proposed yet and nothing implements or schedules it until `propose` lands,
   `review` is waiting on the operator's decision and must not be implemented, and `approved` must be
-  implemented and then closed with `viboard` `close`, because approval never closes the card. That block
+  implemented and then closed with `viboard` `close`, because approval never closes the card. Every
+  block also carries `PLAN_FORM_SENTENCE`: a plan thread with an open form is waiting on the operator's
+  answer, so nothing proposes or implements it until the form is answered. That block
   dedupes on its whole text rather than a marker, because its bytes carry the stages and thread list — a
   stage change must emit a new block while an identical repeat must not — and it costs nothing when no
   plan thread is open. That gate is prompt-level, so a `vibe_spawn`/`task` brief carrying
@@ -797,7 +799,10 @@ Facts an operator or support reader relied on before the README was split; they 
   The note shows as an `Operator` row in the card, reaches only the director, and is relayed with
   `vibe_send`; the worker never receives the operator's message directly.
 - `ctrl-r` only requests a review; closing stays the director's decision and has no timeout.
-- `propose` without `text` posts the existing `local://<slug>-plan.md` as it stands. Its review form offers
+- `propose` without `text` posts the existing `local://<slug>-plan.md` as it stands. It refuses while
+  any form on the plan thread is unanswered (`error: "form open"`, checked before the plan file is
+  written or anything is appended): proposing would replace the operator's question with the review
+  form and lose the answer. Its review form offers
   Execute, Compact then execute, Refine (needs feedback) and Save and stop, plus the role picker
   (the director's role cycle first, then every other configured chat role, resolved against the
   available models and filtered by `getRoleInfo(role).accepts(model)`; the `default` role is preselected

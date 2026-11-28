@@ -17,6 +17,10 @@ export const PLAN_GATE_SENTENCE =
 export const PLAN_GATE_WORKER_SENTENCE =
   "do not spawn or steer implementation workers for a plan thread before the operator's decision — drafting means not proposed yet, review means decision pending";
 
+/** The open-form duty: a plan thread whose question is unanswered blocks `propose` and implementation. */
+export const PLAN_FORM_SENTENCE =
+  "A plan thread with an open form is waiting on the operator's answer; do not propose or implement it until it is answered.";
+
 export const PLAN_CHOICES: ReadonlyArray<{ id: PlanDecision; label: string }> = [
   { id: "execute", label: "Execute the plan now" },
   { id: "compact", label: "Compact context, then execute" },
@@ -102,6 +106,7 @@ export function formatPlanPrompt(threads: readonly Thread[]): string {
     `ViBoard plan thread(s): ${threads.map(thread => `${thread.id} (${thread.planPath}, ${thread.planStage ?? "drafting"})`).join("; ")}.`,
     "A plan is under review, not approved: only the worker holding the plan task is read-only and answers only about the plan, while other threads, workers, and changes continue normally. Never steer that worker into unrelated work — a plan worker steered elsewhere returns changes nobody approved — and do not implement the plan before the operator approves it; a pending review is never approval.",
     "- Ask the operator preference questions as ViBoard forms in the plan thread; never ask what a worker can quickly establish.",
+    `- ${PLAN_FORM_SENTENCE}`,
     "- Once the scope and the operator's preferences are known, brief a `good` vibe worker to draft the plan: research, exact files and symbols, ordered steps, a Verification section, and any Assumptions, with no repo edits. Keep working while it drafts, then verify its critical claims yourself with read.",
     "- Call viboard action propose with the returned plan markdown in `text`: ViBoard writes local://<slug>-plan.md and posts it for review. The operator picks the next step on the board; never ask for approval in a message or form, and keep the thread open until the operator decides.",
     "- A plan thread in review is waiting on the operator: never implement it before the decision arrives; a pending review is never approval.",
@@ -137,7 +142,7 @@ export function planGate(threads: readonly Thread[]): string | undefined {
         `${thread.id} ("${sanitizeText(thread.title)}", ${thread.planPath ?? "no plan file"}) — ${planDuty(thread.planStage ?? "drafting")}`,
     )
     .join("; ");
-  return `<system-reminder>\n${PLAN_GATE_MARKER} ${list}. Other threads and unrelated work continue normally.\n</system-reminder>`;
+  return `<system-reminder>\n${PLAN_GATE_MARKER} ${list}. ${PLAN_FORM_SENTENCE} Other threads and unrelated work continue normally.\n</system-reminder>`;
 }
 
 /** Stage in a tool result, so a stale "still drafting" or "in review" assumption is visible. */
