@@ -116,11 +116,11 @@ export class BoardForm {
     this.#form = form;
     this.#options = options;
     this.#questions = fieldQuestions(form);
-    for (const field of form.fields) {
+    for (const [index, field] of form.fields.entries()) {
       const checked = new Set<number>();
       if (field.kind === "choice") {
-        field.options.forEach((option, index) => {
-          if (option.checked) checked.add(index);
+        field.options.forEach((option, at) => {
+          if (option.checked) checked.add(at);
         });
       }
       const text =
@@ -134,7 +134,13 @@ export class BoardForm {
       if (field.kind === "text") text?.setText(field.value);
       this.#state.push({
         checked,
-        other: new EditorModel({ onSubmit: () => {}, onChange: () => this.#options.onChange?.() }),
+        other: new EditorModel({
+          onSubmit: () => {},
+          onChange: () => {
+            this.#syncOther(index);
+            this.#options.onChange?.();
+          },
+        }),
         text,
       });
     }
@@ -205,8 +211,9 @@ export class BoardForm {
       return;
     }
     const field = this.#form.fields[this.#field];
-    // A click on an answer picks it; a click on an editor or legend row only moves the cursor there.
-    if (field?.kind === "choice" && !(field.select && !field.multi) && hit.option !== undefined && hit.option < field.options.length) {
+    // A click on an answer picks it (the Other row included); a click on an editor or legend row only
+    // moves the cursor there.
+    if (field?.kind === "choice" && !(field.select && !field.multi) && hit.option !== undefined) {
       this.#activate(false);
     }
   }
@@ -333,6 +340,32 @@ export class BoardForm {
     return Math.max(0, field.options.length - 1 + (field.other ? 1 : 0));
   }
 
+  /**
+   * A group's Other answer is chosen by its text: a checkbox group's non-empty text
+   * checks its row and blank text unchecks it, while a radio group's text keeps it
+   * picked because `choiceValue` prefers the text over any option.
+   */
+  #syncOther(index: number): void {
+    const field = this.#form.fields[index];
+    if (field?.kind !== "choice" || !field.other) return;
+    const state = this.#state[index]!;
+    const at = field.options.length;
+    const typed = state.other.text().trim() !== "";
+    if (field.multi) {
+      if (typed) state.checked.add(at);
+      else state.checked.delete(at);
+      return;
+    }
+    if (typed) state.checked = new Set([at]);
+  }
+
+  /** Landing the cursor on a radio group's Other row picks it; its text is the answer. */
+  #selectOther(): void {
+    const field = this.#form.fields[this.#field];
+    if (field?.kind !== "choice" || field.multi || !field.other) return;
+    if (this.#row === field.options.length) this.#state[this.#field]!.checked = new Set([this.#row]);
+  }
+
   /** The row holding the field's editor, or -1 when the field has none. */
   #editorRow(field: FormField): number {
     if (field.kind === "text") return 0;
@@ -422,7 +455,8 @@ export class BoardForm {
       });
       if (field.other) {
         const at = field.options.length;
-        line(this.#paint(active && this.#row === at ? "accent" : "muted", `${this.#marker(field, false)} Other`), {
+        const marker = this.#marker(field, state.checked.has(at));
+        line(this.#paint(active && this.#row === at ? "accent" : "muted", `${marker} Other`), {
           field: index,
           option: at,
         });
@@ -524,6 +558,8 @@ export class BoardForm {
     const state = this.#state[this.#field]!;
     if (this.#row >= field.options.length) {
       // The Other row: its text is the answer, so choosing it only moves the cursor into its editor.
+      // A radio has no marker of its own beyond this row, so picking it is the selection.
+      if (!field.multi) state.checked = new Set([field.options.length]);
       return;
     }
     if (field.multi) {
@@ -531,6 +567,8 @@ export class BoardForm {
       else state.checked.add(this.#row);
     } else {
       state.checked = new Set([this.#row]);
+      // `choiceValue` prefers any Other text over the picked option, so a stale answer must not win.
+      state.other.setText("");
     }
     // Enter on an answer moves on to the next field, or to Submit after the last one.
     if (confirm) this.#stepField(1);
@@ -551,6 +589,7 @@ export class BoardForm {
       if (this.#field === 0) return;
       this.#field -= 1;
       this.#row = Math.max(0, this.#optionRows(this.#form.fields[this.#field]!) - 1);
+      this.#selectOther();
       return;
     }
     if (next > this.#optionRows(field)) {
@@ -563,6 +602,7 @@ export class BoardForm {
       return;
     }
     this.#row = next;
+    this.#selectOther();
   }
 
   #stepField(delta: number): boolean {

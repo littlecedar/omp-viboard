@@ -6463,6 +6463,93 @@ describe("form panel", () => {
     expect(h.sentForms).toEqual([]);
   });
 
+  const CHECKBOX_FORM = [
+    "<form><p>Which extras?</p>",
+    '<label><input type="checkbox" name="extras" value="logs"> Logs</label>',
+    '<label><input type="checkbox" name="extras" value="metrics"> Metrics</label>',
+    "</form>",
+  ].join("");
+
+  /** A form open on `t1` with the Input pane focused, one frame drawn. */
+  const formHarness = (html: string): Harness => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, html);
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input" });
+    h.view.render(120);
+    return h;
+  };
+
+  /** Two downs land on the automatic Other row of a two-option group. */
+  const toOther = (h: Harness): void => {
+    h.view.handleInput("\x1b[B");
+    h.view.handleInput("\x1b[B");
+  };
+
+  test("a radio group's Other row selects itself and its typed text submits", async () => {
+    const h = formHarness(FORM_HTML);
+    toOther(h);
+    expect(rightText(h.view.render(120))).toContain("◉ Other");
+    for (const char of "manual") h.view.handleInput(char);
+    const shown = rightText(h.view.render(120));
+    expect(shown).toContain("◉ Other");
+    expect(shown).toContain("manual");
+    h.view.handleInput("\r");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([["t1", { db: "manual" }]]);
+  });
+
+  test("picking a radio option after typing Other clears the typed answer", async () => {
+    const h = formHarness(FORM_HTML);
+    toOther(h);
+    for (const char of "manual") h.view.handleInput(char);
+    // Up out of the editor, then up to SQLite, and Enter picks it.
+    h.view.handleInput("\x1b[A");
+    h.view.handleInput("\x1b[A");
+    h.view.handleInput("\r");
+    const shown = rightText(h.view.render(120));
+    expect(shown).toContain("◉ SQLite");
+    expect(shown).toContain("○ Other");
+    expect(shown).not.toContain("manual");
+    h.view.handleInput("\r");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([["t1", { db: "sqlite" }]]);
+  });
+
+  test("a checkbox group's Other text checks its row and joins the submitted array", async () => {
+    const h = formHarness(CHECKBOX_FORM);
+    h.view.handleInput(" ");
+    toOther(h);
+    for (const char of "manual") h.view.handleInput(char);
+    expect(rightText(h.view.render(120))).toContain("☑ Other");
+    h.view.handleInput("\r");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([["t1", { extras: ["logs", "manual"] }]]);
+  });
+
+  test("emptying a checkbox group's Other text unchecks its row", async () => {
+    const h = formHarness(CHECKBOX_FORM);
+    toOther(h);
+    for (const char of "manual") h.view.handleInput(char);
+    expect(rightText(h.view.render(120))).toContain("☑ Other");
+    for (let step = 0; step < 6; step += 1) h.view.handleInput("\x7f");
+    expect(rightText(h.view.render(120))).toContain("☐ Other");
+    h.view.handleInput("\r");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([["t1", { extras: [] }]]);
+  });
+
+  test("a click on a radio group's Other row picks it", () => {
+    const h = formHarness(FORM_HTML);
+    clickRow(h.view, "Other");
+    const shown = rightText(h.view.render(120));
+    expect(shown).toContain("◉ Other");
+    expect(shown).not.toContain("○ Other");
+  });
+
   test("a click on a text row focuses it without submitting, and Submit still submits", async () => {
     const board = createBoard();
     const t1 = open(board, "One", "Notes?", 10, TEXT_FORM);

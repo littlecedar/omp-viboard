@@ -435,13 +435,16 @@ input behind the fullscreen overlay.
   first body row: the panel edge is `borderMuted` chrome — the same dark grey as the board frame and an
   inactive field block — with the title label in `accent`; the host's `parseHtmlForm` AST drawn by hand,
   each field its own `╭─ question ──╮` block with an accent border on the active field, `◉`/`☑` option
-  rows, a `▸` select line, text fields as inset editor lines, an automatic `Other` row inside its group,
-  a `Submit` row and a hint row. The panel pins its frame and scrolls only the body, keeping the active
-  editor's caret row visible. Its click map (`hitAt`/`handleMouse`) marks `FormHit.submit`, so a click
-  on the submit row submits while a click on a text row only focuses. Keys route to a visible form even
-  while focus is `"input"`: Enter on an answer picks it and moves to the next field, a single `<select>`
-  draws one `▸ label` row whose options `left`/`right` cycle from the current choice and wrap while
-  `enter`/`space` keep the choice and move to the next field, `ctrl+enter` submits anywhere,
+  rows, a `▸` select line, text fields as inset editor lines, an automatic `Other` row inside its group
+  (a radio's cursor landing on it or a click picks it; a checkbox group's non-empty text checks it and
+  blank text unchecks it), a `Submit` row and a hint row. The panel pins its frame and scrolls only the
+  body, keeping the active editor's caret row visible. Its click map (`hitAt`/`handleMouse`) marks
+  `FormHit.submit`, so a click on the submit row submits while a click on a text row only focuses. Keys
+  route to a visible form even while focus is `"input"`: Enter on an answer picks it and moves to the
+  next field, picking an option in a radio group clears its typed `Other` text (`choiceValue` would
+  otherwise prefer the text over the option), a single `<select>` draws one `▸ label` row whose
+  options `left`/`right` cycle from the current choice and wrap while `enter`/`space` keep the choice
+  and move to the next field, `ctrl+enter` submits anywhere,
   `tab`/`shift+tab` walk fields, up/down leave an editor at its first/last line, and the form's fields
   paint their carets only while the Input pane has focus (`setCaret`). An open, closed, or submitted
   form never changes any pane geometry — the configured Conversation/Input split holds exactly. It
@@ -999,8 +1002,11 @@ pane with its page indicator, PgUp/PgDn and the wheel, the wheel scrolls the bod
 the frame pinned and both ends clamped, the cursor stays put and a keystroke re-anchors, PageDown
 persists across a frame, renders correctly on a board mounted with an active form, and a form fills the
 Input pane body whether it is taller than the old cap or shorter than the pane, its top border on the
-first body row and its bottom border on the last body row above the pane's trailing blank) and the
-settled-thread
+first body row and its bottom border on the last body row above the pane's trailing blank), the form's
+`Other` selection (a radio's `Other` row picks itself when the cursor steps onto it or a click lands
+there and its typed text is the submitted value, picking another radio option clears that text, and a
+checkbox group's non-empty `Other` text checks its row and joins the submitted array while blank text
+unchecks it) and the settled-thread
  deadline gate (a director post's backstop dies with its turn: the stamp rule and the host idle oracle
  both withhold it, so idle time, a missed `agent_end`, and unrelated later turns leave a settled thread silent), the four-row cards (a status row per kind — Oversight activity and
  `idle`, IRC worker activity and `idle`, the three plan stages, topic waiting words — clipped but never
