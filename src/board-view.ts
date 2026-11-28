@@ -645,6 +645,8 @@ function streamLines(
 interface PaneOptions {
   body: (width: number, height: number) => readonly string[];
   onMouse?: (event: BoardMouseEvent, line: number, col: number, width: number) => boolean;
+  /** Cells of left gutter: the body draws `pad` narrower and sits that far off the frame. */
+  pad?: number;
 }
 
 /** Exact-height pane: the body, then one blank row above the pane's bottom edge. */
@@ -665,18 +667,21 @@ class Pane {
     if (height <= 0) return [];
     const lines: string[] = [];
     // shortcut: panes under 2 content rows drop the bottom padding, their content row wins.
-    const pad = height >= 2 ? 1 : 0;
-    const bodyHeight = Math.max(0, height - pad);
-    const body = bodyHeight > 0 ? this.options.body(safeWidth, bodyHeight) : [];
-    // Soft-wrap body rows, then clip to the fixed pane height so wrapping never resizes the board.
+    const blank = height >= 2 ? 1 : 0;
+    const inset = Math.max(0, this.options.pad ?? 0);
+    const bodyWidth = Math.max(1, safeWidth - inset);
+    const bodyHeight = Math.max(0, height - blank);
+    const body = bodyHeight > 0 ? this.options.body(bodyWidth, bodyHeight) : [];
+    // Soft-wrap body rows at the inset width, then clip to the fixed pane height so wrapping never resizes the board.
     const wrapped: string[] = [];
-    for (const line of body) wrapped.push(...wrapTextWithAnsi(replaceTabs(line), safeWidth));
+    for (const line of body) wrapped.push(...wrapTextWithAnsi(replaceTabs(line), bodyWidth));
+    const gutter = " ".repeat(inset);
     for (let line = 0; line < bodyHeight; line++) {
       // Host rows end in a full reset; a board row concatenates panes, so each body row closes its own SGR.
-      const row = wrapped[line] ?? "";
+      const row = `${gutter}${wrapped[line] ?? ""}`;
       lines.push(row.includes("\x1b[") ? `${row}\x1b[0m` : row);
     }
-    if (pad > 0) lines.push("");
+    if (blank > 0) lines.push("");
     return lines;
   }
 
@@ -946,10 +951,12 @@ export class BoardView {
         return this.#renderStream(width, height);
       },
       onMouse: (event, line, col, width) => this.#scrollMouse(this.#streamView, event, line, col, width),
+      pad: 1,
     });
     this.#conversationPane = new Pane({
       body: (width, height) => this.#renderConversation(width, height),
       onMouse: (event, line, col, width) => this.#conversationMouse(event, line, col, width),
+      pad: 1,
     });
     this.#inputPane = new Pane({
       body: (width, height) => {
@@ -1002,6 +1009,7 @@ export class BoardView {
         this.#deps.host.requestRender();
         return true;
       },
+      pad: 1,
     });
 
     this.#leftStrip = new StatusStrip(width => this.#streamStrip(width));

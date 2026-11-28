@@ -669,7 +669,7 @@ describe("tool actions", () => {
       ],
     });
     await command.handler("Fresh", fake.ctx);
-    expect(width).toBe(55);
+    expect(width).toBe(54);
   });
 
   test("open/post store forms and invalid forms are rejected", async () => {

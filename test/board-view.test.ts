@@ -569,6 +569,70 @@ describe("board view", () => {
     expect(leftText(short)).toContain("no output yet");
   });
 
+  for (const width of [120, 85]) {
+    test(`Conversation, Input and Stream bodies sit one cell inside the frame at ${width} columns`, () => {
+      const board = createBoard();
+      const id = open(board, "One", "first", 1_000);
+      post(board, id, "second row", 1_001);
+      const blocks = [{ id: 1, kind: "text" as const, text: "stream row" }];
+      const lines = harness({
+        board,
+        stream: () => ({ blocks, active: false, updatedAt: undefined }),
+        initialFocus: "input",
+      }).view.render(width);
+      const divider = dividerColumn(lines);
+      const body = inner(lines).map(line => plain(line));
+      const left = body.map(line => line.slice(1, divider));
+      const right = body.map(line => line.slice(divider + 1, -1));
+      const strips = stripRows(lines);
+      expect(strips).toHaveLength(1);
+      const strip = strips[0]!;
+      // Conversation: every content row keeps its first cell blank, then the body's own indents.
+      for (let row = 0; row < strip - 1; row += 1) expect(right[row]![0]).toBe(" ");
+      expect(right[0]!.indexOf("Director ·")).toBe(1);
+      const secondHeader = right.findIndex((row, at) => at > 0 && at < strip - 1 && row.includes("Director ·"));
+      expect(secondHeader).toBeGreaterThan(0);
+      expect(right[secondHeader]!.indexOf("Director ·")).toBe(1);
+      const messageRow = right.findIndex((row, at) => at > 0 && at < strip - 1 && row.includes("second row"));
+      expect(messageRow).toBeGreaterThan(0);
+      // The markdown body keeps its 2-space indent, one cell further right.
+      expect(right[messageRow]!.indexOf("second row")).toBe(3);
+      // Stream: every content row keeps the blank first cell and its text starts one cell in.
+      for (let row = strip + 1; row < body.length - 1; row += 1) expect(left[row]![0]).toBe(" ");
+      const streamRow = left.findIndex((row, at) => at > strip && row.includes("stream row"));
+      expect(streamRow).toBeGreaterThan(strip);
+      expect(left[streamRow]!.indexOf("stream row")).toBe(1);
+      // Input: the pip sits one cell in, and every row keeps the blank first cell.
+      for (let row = strip + 1; row < body.length - 1; row += 1) expect(right[row]![0]).toBe(" ");
+      const pipRow = right.findIndex((row, at) => at > strip && row.includes("❯"));
+      expect(pipRow).toBeGreaterThan(strip);
+      expect(right[pipRow]!.indexOf("❯")).toBe(1);
+      // Frame rows keep their geometry: the strips still start on the divider rule, not an inset cell.
+      const stripRow = plain(inner(lines)[strip]!);
+      expect(stripRow.startsWith("├─")).toBe(true);
+      expect(stripRow[divider]).toBe("┼");
+      expect(stripRow[divider + 1]).toBe("─");
+      expect(plain(lines[0]!).startsWith("╭")).toBe(true);
+      expect(plain(lines.at(-1)!).startsWith("╰")).toBe(true);
+      for (const line of lines) expect(visibleWidth(line)).toBe(width);
+    });
+  }
+
+  test("Threads rows keep their card gutter and gain no pane inset", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    open(board, "Two", "second", 20);
+    const lines = harness({ board, initialThreadId: id, initialFocus: "threads" }).view.render(120);
+    const divider = dividerColumn(lines);
+    const rows = inner(lines).map(line => plain(line).slice(1, divider));
+    // The selected card's bar owns the pane's first cell, then its own one-space gap.
+    const selected = rows.find(row => row.includes("[t1]"))!;
+    expect(selected.startsWith("▌ [t1] ")).toBe(true);
+    // An unselected card keeps the card's own two-space gutter, not a pane inset.
+    const other = rows.find(row => row.includes("[t2]"))!;
+    expect(other.startsWith("  [t2] ")).toBe(true);
+  });
+
   test("custom pane percentages set the starting layout", () => {
     const board = createBoard();
     open(board, "One", "first", 1_000);
@@ -580,7 +644,7 @@ describe("board view", () => {
     const body = inner(lines);
     const divider = dividerColumn(lines);
     expect(divider).toBe(60);
-    expect(h.view.conversationSize?.width).toBe(55);
+    expect(h.view.conversationSize?.width).toBe(54);
     const [streamRow, inputRow] = stripRows(lines);
     expect(streamRow).toBeGreaterThan(11);
     expect(inputRow).toBeLessThan(25);
@@ -798,15 +862,15 @@ describe("board view", () => {
     const h = harness({ board });
     expect(h.view.conversationSize).toBeUndefined();
     h.view.render(120);
-    expect(h.view.conversationSize).toEqual({ width: 67, height: 25 });
-    expect(h.sizes).toEqual([{ width: 67, height: 25 }]);
+    expect(h.view.conversationSize).toEqual({ width: 66, height: 25 });
+    expect(h.sizes).toEqual([{ width: 66, height: 25 }]);
     h.view.render(120);
     expect(h.sizes).toHaveLength(1);
     h.view.render(60);
-    expect(h.view.conversationSize).toEqual({ width: 30, height: 25 });
+    expect(h.view.conversationSize).toEqual({ width: 29, height: 25 });
     expect(h.sizes).toEqual([
-      { width: 67, height: 25 },
-      { width: 30, height: 25 },
+      { width: 66, height: 25 },
+      { width: 29, height: 25 },
     ]);
   });
 
@@ -1964,9 +2028,9 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(top[junction + 1]).toBe("─");
     expect(top[junction + 2]).toBe(" ");
     expect(top.indexOf("📁")).toBe(junction + 3);
-    // The conversation pane's first row is the label row, not a title row.
+    // The conversation pane's first row is the label row, one cell in from the frame.
     const firstRow = rightText(lines).split("\n")[0]!;
-    expect(firstRow).toMatch(/^(Director|Operator) · /);
+    expect(firstRow).toMatch(/^ (Director|Operator) · /);
     expect(rightText(lines)).not.toContain("t1 · One");
   });
 
@@ -3062,7 +3126,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
       .split("\n")
       .map(line => line.trimEnd())
       .filter(line => line.includes("▸ read src/state.ts"));
-    expect(rows).toEqual(["▸ read src/state.ts"]);
+    expect(rows).toEqual([" ▸ read src/state.ts"]);
 
     const long = new StreamFeed();
     long.tool("bash", "rg --files-with-matches src/board-view.ts", 21);
@@ -3072,7 +3136,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
       .map(line => line.trimEnd())
       .filter(line => line.includes("▸ bash"));
     expect(clipped).toHaveLength(1);
-    expect(clipped[0]!.startsWith("▸ bash rg")).toBe(true);
+    expect(clipped[0]!.startsWith(" ▸ bash rg")).toBe(true);
     expect(clipped[0]).not.toContain("board-view.ts");
     for (const line of narrow) expect(visibleWidth(line)).toBe(60);
   });
@@ -3783,6 +3847,10 @@ test("the input pane leads with context then the large prompt pip; the stream st
       const cells = barCells(top, "right");
       const lastBody = barRows(cells).at(-1)!;
       expect(cells[0]).toBe("█");
+      // The inset leaves the bar column alone: it still owns the pane's last cell, flush to the frame.
+      const firstPaneRow = plain(inner(top)[0]!);
+      expect(firstPaneRow[width - 2]).toBe("█");
+      expect(firstPaneRow[width - 1]).toBe("│");
       // Press the thumb's first row, drag to the last body row, release.
       h.view.handleInput(`\x1b[<0;${bar};2M`);
       h.view.handleInput(`\x1b[<32;${bar};${lastBody + 2}M`);
@@ -4554,8 +4622,8 @@ test("the input pane leads with context then the large prompt pip; the stream st
     };
     const bare = firstInputRow(false);
     const withContext = firstInputRow(true);
-    expect(bare.startsWith("❯ x")).toBe(true);
-    expect(withContext.startsWith("❯ x")).toBe(true);
+    expect(bare.startsWith(" ❯ x")).toBe(true);
+    expect(withContext.startsWith(" ❯ x")).toBe(true);
     expect(withContext).not.toContain("42%");
     expect(bare.match(/x/g)!.length).toBe(withContext.match(/x/g)!.length);
     expect(visibleWidth(bare)).toBe(visibleWidth(withContext));
@@ -4930,7 +4998,8 @@ test("the input pane leads with context then the large prompt pip; the stream st
     const right = rightText(busy).split("\n");
     const row = right.findIndex(line => line.includes("Compacting…"));
     expect(row).toBeGreaterThan(0);
-    expect(right[row]!.indexOf("Compacting…")).toBe(Math.floor((paneWidth - "Compacting…".length) / 2));
+    // The busy line centers inside the inset body: one gutter cell, then the centered label.
+    expect(right[row]!.indexOf("Compacting…")).toBe(1 + Math.floor((paneWidth - 1 - "Compacting…".length) / 2));
     expect(plain(busy.at(-1)!)).toContain("compacting…");
     expect(rightText(busy)).not.toContain("Reply to this thread");
     // Nothing reaches the composer or the hidden form while the submit is in flight.
@@ -6465,9 +6534,12 @@ describe("form panel", () => {
     const divider = dividerColumn(lines);
     const right = lines.map(line => plain(line).slice(divider + 1, -1));
     const top = right.findIndex(row => row.includes("╭─ Form"));
-    const bottom = right.findIndex(row => row.startsWith("╰"));
+    const bottom = right.findIndex(row => row.startsWith(" ╰"));
     expect(top).toBeGreaterThan(0);
     expect(bottom).toBeGreaterThan(top);
+    // The panel starts one cell in from the divider and runs flush to the frame.
+    expect(right[top]!.indexOf("╭")).toBe(1);
+    expect(right[top]!.endsWith("╮")).toBe(true);
     // The panel wraps the whole form: the title edge, a framed block per field, the Submit row.
     expect(right[top]).toContain("answered");
     expect(right.slice(top, bottom).some(row => row.includes("╭─ Which database?"))).toBe(true);
@@ -6490,7 +6562,7 @@ describe("form panel", () => {
     const divider = dividerColumn(lines);
     const right = lines.map(line => plain(line).slice(divider + 1, -1));
     const top = right.findIndex(row => row.includes("Form ·"));
-    const bottom = right.findIndex((row, at) => at > top && row.startsWith("╰"));
+    const bottom = right.findIndex((row, at) => at > top && row.startsWith(" ╰"));
     expect(top).toBeGreaterThan(0);
     expect(bottom).toBeGreaterThan(top);
     const muted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
@@ -6498,11 +6570,11 @@ describe("form panel", () => {
     const cell = (row: number, col: number): string => sgrAt(lines[row]!, divider + 1 + col);
     // The panel edge is one borderMuted chrome, corners and verticals included.
     for (let row = top; row <= bottom; row += 1) {
-      expect(cell(row, 0)).toBe(muted);
+      expect(cell(row, 1)).toBe(muted);
       expect(cell(row, right[row]!.length - 1)).toBe(muted);
     }
     for (const row of [top, bottom]) {
-      for (let col = 1; col < right[row]!.length - 1; col += 1) {
+      for (let col = 2; col < right[row]!.length - 1; col += 1) {
         if (right[row]![col] === "─") expect(cell(row, col)).toBe(muted);
       }
     }
@@ -6545,7 +6617,7 @@ describe("form panel", () => {
     const divider = dividerColumn(lines);
     const right = lines.map(line => plain(line).slice(divider + 1, -1));
     const top = right.findIndex(row => row.includes("Form ·"));
-    const bottom = right.findIndex((row, at) => at > top && row.startsWith("╰"));
+    const bottom = right.findIndex((row, at) => at > top && row.startsWith(" ╰"));
     expect(top).toBeGreaterThan(0);
     expect(bottom).toBeGreaterThan(top);
     const muted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
@@ -6556,7 +6628,7 @@ describe("form panel", () => {
     expect(sgrAt(lines[1]!, 0)).toMatch(ramp);
     expect(sgrAt(lines.at(-1)!, 1)).toMatch(ramp);
     // The form keeps its own tokens under the whole-frame pass.
-    expect(sgrAt(lines[top]!, divider + 1)).toBe(muted);
+    expect(sgrAt(lines[top]!, divider + 2)).toBe(muted);
     expect(sgrAt(lines[top]!, divider + right[top]!.length)).toBe(muted);
     const fieldRow = right.findIndex(row => row.includes("Which database?"));
     expect(fieldRow).toBeGreaterThan(top);
@@ -6674,7 +6746,7 @@ describe("form panel", () => {
     const rows = rightText(h.view.render(120)).split("\n");
     const top = rows.findIndex(row => row.includes("Form ·"));
     expect(top).toBeGreaterThanOrEqual(0);
-    const bottom = rows.findIndex((row, at) => at > top && row.startsWith("╰"));
+    const bottom = rows.findIndex((row, at) => at > top && row.startsWith(" ╰"));
     expect(bottom).toBeGreaterThan(top);
     return { top: rows[top]!, bottom: rows[bottom]!, rows };
   };
