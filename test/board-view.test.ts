@@ -5426,7 +5426,7 @@ describe("card status row", () => {
     expect(cardLines(item, false, 40, identityTheme.fg, 30)).toHaveLength(3);
     const four = cardLines(item, false, 40, identityTheme.fg, 30, "", "", threadStatus(item, undefined));
     expect(four).toHaveLength(4);
-    expect(plain(four[3]!)).toBe(" waiting for you");
+    expect(plain(four[3]!)).toBe("  waiting for you");
   });
 
   test("a live row goes through the caller's paint and a static row stays muted", () => {
@@ -5470,13 +5470,13 @@ describe("card status row", () => {
       const clipped = cardLines(long, false, width, identityTheme.fg, 30, "", "", threadStatus(long, "x".repeat(500)))[3]!;
       expect(visibleWidth(clipped)).toBe(width);
       expect(clipped).toContain("…");
-      // The row carries the template's one-space indent, so it lines up with the summary rows.
-      expect(clipped.startsWith(" ")).toBe(true);
-      expect(clipped.slice(0, 2)).toBe(" x");
+      // The row carries the template's fixed two-space indent, so it lines up with the summary rows.
+      expect(clipped.startsWith("  ")).toBe(true);
+      expect(clipped.slice(0, 3)).toBe("  x");
       const short = thread("plan");
       const rows = cardLines(short, false, width, identityTheme.fg, 30, "", "", threadStatus(short, undefined));
-      expect(rows[1]!.startsWith(" ")).toBe(true);
-      expect(rows[3]!.startsWith(" waiting for you")).toBe(true);
+      expect(rows[1]!.startsWith("  ")).toBe(true);
+      expect(rows[3]!.startsWith("  waiting for you")).toBe(true);
       expect(visibleWidth(rows[3]!)).toBeLessThan(width);
     }
   });
@@ -5540,7 +5540,7 @@ describe("selected card gutter", () => {
     expect(rows[at + 3]!.startsWith("▌ waiting for you")).toBe(true);
     // The card's trailing blank row is the pane-padding contract, never painted.
     expect(rows[at + 4]!.trim()).toBe("");
-    // The unselected card keeps its one-cell indent and no glyph anywhere on its five rows.
+    // The unselected card keeps its two-space indent and no glyph anywhere on its five rows.
     const other = rows.findIndex(row => row.includes("[t2]"));
     for (const row of rows.slice(other, other + 5)) expect(row).not.toContain("▌");
     for (const line of lines) expect(visibleWidth(line)).toBe(120);
@@ -5593,7 +5593,7 @@ describe("selected card gutter", () => {
     expect(plainStill).not.toContain("▌");
   });
 
-  test("the selected status row clips one cell earlier and still fills the card", () => {
+  test("the selected status row keeps its two-cell indent and still fills the card", () => {
     const irc: Thread = { ...topic, kind: "irc", agentId: "0-Explore", agentName: "Explore" };
     const long = threadStatus(irc, "w".repeat(300));
     for (const width of [85, 120]) {
@@ -5604,6 +5604,10 @@ describe("selected card gutter", () => {
       // The bar and its space cost two cells, so the word holds `width - 2`.
       expect(row.slice(2, 5)).toBe("www");
     }
+    // The unselected row keeps the same two-cell indent and clip width.
+    const plain = cardLines(irc, false, 85, identityTheme.fg, 30, "", "", long)[3]!;
+    expect(plain.startsWith("  ")).toBe(true);
+    expect(visibleWidth(plain)).toBe(85);
   });
 
   test("the gutter holds at 85, 120 and 160 columns in both presets", () => {
@@ -5683,7 +5687,7 @@ describe("selected card gutter", () => {
     expect(card).not.toContain("Guard the retry path");
   });
 
-  test("a selected summary wraps two cells narrower and keeps its last cell", () => {
+  test("a summary wraps two cells in from the card edge in both states", () => {
     const long: Thread = { ...topic, messages: [{ author: "director", text: "w".repeat(400), at: 10 }] };
     const source = summaryText(long);
     for (const width of [85, 120]) {
@@ -5698,8 +5702,10 @@ describe("selected card gutter", () => {
       expect(rows[1]!.slice(2)).toBe(source.slice(0, "Director:".length));
       expect(rows[2]!.slice(2)).toBe(`${"w".repeat(width - 3)}…`);
       expect(visibleWidth(rows[2]!)).toBe(width);
-      // Same body behind the unselected card's one-cell indent, each row one cell wider.
-      expect(plain[1]!.slice(1)).toBe(source.slice(0, "Director:".length));
+      // Same body behind the unselected card's two-space indent, same wrap width.
+      expect(plain[1]!.startsWith("  ")).toBe(true);
+      expect(plain[1]!.slice(2)).toBe(source.slice(0, "Director:".length));
+      expect(plain[2]!.slice(2)).toBe(`${"w".repeat(width - 3)}…`);
       expect(visibleWidth(plain[2]!)).toBe(width);
     }
   });
