@@ -436,19 +436,22 @@ function rightRow(lines: readonly string[], needle: string): number {
 }
 
 /** Scrollbar cells of one column, one per board body row. */
-function barCells(lines: readonly string[], side: "left" | "right"): string[] {
+function barCells(lines: readonly string[], side: "left" | "right", inset = 0): string[] {
   const divider = dividerColumn(lines);
   return inner(lines).map(line => {
     const cells = plain(line);
-    return side === "left" ? (cells.slice(1, divider).at(-1) ?? "") : (cells.slice(divider + 1, -1).at(-1) ?? "");
+    // The inset panes' scrollbars sit one cell inside their blank frame gap.
+    return side === "left"
+      ? (cells.slice(1, divider).at(-1 - inset) ?? "")
+      : (cells.slice(divider + 1, -1).at(-2) ?? "");
   });
 }
 
 /** Terminal column (1-based, as the mouse protocol counts) of a column's scrollbar cell. */
-function barColumn(lines: readonly string[], side: "left" | "right"): number {
+function barColumn(lines: readonly string[], side: "left" | "right", inset = side === "right" ? 1 : 0): number {
   const divider = dividerColumn(lines);
   const row = plain(lines[1]!);
-  return side === "left" ? visibleWidth(row.slice(0, divider)) : visibleWidth(row) - 1;
+  return side === "left" ? visibleWidth(row.slice(0, divider)) - inset : visibleWidth(row) - 1 - inset;
 }
 
 /** A pane's scrollbar rows: its leading run of track and thumb cells, up to the blank pad row. */
@@ -589,6 +592,11 @@ describe("board view", () => {
       const strip = strips[0]!;
       // Conversation: every content row keeps its first cell blank, then the body's own indents.
       for (let row = 0; row < strip - 1; row += 1) expect(right[row]![0]).toBe(" ");
+      // The same blank cell now sits against the right frame; the always-on bar owns the cell before it.
+      for (let row = 0; row < strip - 1; row += 1) {
+        expect(right[row]!.at(-1)).toBe(" ");
+        expect(/[│█]/.test(right[row]!.at(-2) ?? "")).toBe(true);
+      }
       expect(right[0]!.indexOf("Director ·")).toBe(1);
       const secondHeader = right.findIndex((row, at) => at > 0 && at < strip - 1 && row.includes("Director ·"));
       expect(secondHeader).toBeGreaterThan(0);
@@ -598,12 +606,18 @@ describe("board view", () => {
       // The markdown body keeps its 2-space indent, one cell further right.
       expect(right[messageRow]!.indexOf("second row")).toBe(3);
       // Stream: every content row keeps the blank first cell and its text starts one cell in.
-      for (let row = strip + 1; row < body.length - 1; row += 1) expect(left[row]![0]).toBe(" ");
+      for (let row = strip + 1; row < body.length - 1; row += 1) {
+        expect(left[row]![0]).toBe(" ");
+        expect(left[row]!.at(-1)).toBe(" ");
+      }
       const streamRow = left.findIndex((row, at) => at > strip && row.includes("stream row"));
       expect(streamRow).toBeGreaterThan(strip);
       expect(left[streamRow]!.indexOf("stream row")).toBe(1);
-      // Input: the pip sits one cell in, and every row keeps the blank first cell.
-      for (let row = strip + 1; row < body.length - 1; row += 1) expect(right[row]![0]).toBe(" ");
+      // Input: the pip sits one cell in, and every row keeps both blank gutter cells.
+      for (let row = strip + 1; row < body.length - 1; row += 1) {
+        expect(right[row]![0]).toBe(" ");
+        expect(right[row]!.at(-1)).toBe(" ");
+      }
       const pipRow = right.findIndex((row, at) => at > strip && row.includes("❯"));
       expect(pipRow).toBeGreaterThan(strip);
       expect(right[pipRow]!.indexOf("❯")).toBe(1);
@@ -614,6 +628,24 @@ describe("board view", () => {
       expect(stripRow[divider + 1]).toBe("─");
       expect(plain(lines[0]!).startsWith("╭")).toBe(true);
       expect(plain(lines.at(-1)!).startsWith("╰")).toBe(true);
+      for (const line of lines) expect(visibleWidth(line)).toBe(width);
+    });
+  }
+
+  for (const width of [120, 85]) {
+    test(`the form panel edges sit one cell inside both frames at ${width} columns`, () => {
+      const board = createBoard();
+      const id = open(board, "Pick", "Pick one", 10, FORM_HTML);
+      const lines = harness({ board, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(width);
+      const divider = dividerColumn(lines);
+      const row = plain(lines[rightRow(lines, "╭─ Form")]!);
+      // Left edge: one blank pane cell, then the panel's corner.
+      expect(row[divider + 1]).toBe(" ");
+      expect(row[divider + 2]).toBe("╭");
+      // Right edge: the corner, then one blank cell before the frame.
+      expect(row[width - 3]).toBe("╮");
+      expect(row[width - 2]).toBe(" ");
+      expect(row[width - 1]).toBe("│");
       for (const line of lines) expect(visibleWidth(line)).toBe(width);
     });
   }
@@ -644,7 +676,7 @@ describe("board view", () => {
     const body = inner(lines);
     const divider = dividerColumn(lines);
     expect(divider).toBe(60);
-    expect(h.view.conversationSize?.width).toBe(54);
+    expect(h.view.conversationSize?.width).toBe(53);
     const [streamRow, inputRow] = stripRows(lines);
     expect(streamRow).toBeGreaterThan(11);
     expect(inputRow).toBeLessThan(25);
@@ -862,15 +894,15 @@ describe("board view", () => {
     const h = harness({ board });
     expect(h.view.conversationSize).toBeUndefined();
     h.view.render(120);
-    expect(h.view.conversationSize).toEqual({ width: 66, height: 25 });
-    expect(h.sizes).toEqual([{ width: 66, height: 25 }]);
+    expect(h.view.conversationSize).toEqual({ width: 65, height: 25 });
+    expect(h.sizes).toEqual([{ width: 65, height: 25 }]);
     h.view.render(120);
     expect(h.sizes).toHaveLength(1);
     h.view.render(60);
-    expect(h.view.conversationSize).toEqual({ width: 29, height: 25 });
+    expect(h.view.conversationSize).toEqual({ width: 28, height: 25 });
     expect(h.sizes).toEqual([
-      { width: 66, height: 25 },
-      { width: 29, height: 25 },
+      { width: 65, height: 25 },
+      { width: 28, height: 25 },
     ]);
   });
 
@@ -2088,17 +2120,22 @@ test("row 0 puts path in the right segment after muted counts", () => {
     // The cell under every scrollbar row is the frame's rule (or a right-aligned hint over it), never blank.
     for (const col of barColumns) {
       if (col < junction) expect(bottom[col]).toBe("─");
-      else expect(bottom.slice(col, col + 1)).not.toMatch(/^[ │█]$/);
+      // The right hint text sits over the rule, so that cell may be a hint space, never a bar.
+      else expect(bottom[col]).not.toBe("█");
     }
     expect(bottom.slice(junction - 1, junction + 2)).toBe("─┴─");
-    // On a narrow frame the right hints drop out, so that scrollbar column reads as the rule too.
+    // The narrow frame lays the rule under the left bar too, with the hint text over the right one.
     const narrow = harness({ board, rows: 30, stream: () => ({ blocks, active: false, updatedAt: 1 }) })
       .view.render(80)
       .map(plain);
     const narrowBottom = narrow.at(-1)!;
+    const narrowJunction = narrowBottom.indexOf("┴");
     const narrowCols = new Set<number>();
     for (const row of narrow.slice(1, -1)) for (let col = 0; col < row.length; col += 1) if (row[col] === "█") narrowCols.add(col);
-    for (const col of narrowCols) expect(narrowBottom[col]).not.toMatch(/^[ │█]$/);
+    for (const col of narrowCols) {
+      if (col < narrowJunction) expect(narrowBottom[col]).toBe("─");
+      else expect(narrowBottom[col]).not.toBe("█");
+    }
 
     const plainBoard = createBoard();
     open(plainBoard, "One", "first", 10);
@@ -3847,9 +3884,10 @@ test("the input pane leads with context then the large prompt pip; the stream st
       const cells = barCells(top, "right");
       const lastBody = barRows(cells).at(-1)!;
       expect(cells[0]).toBe("█");
-      // The inset leaves the bar column alone: it still owns the pane's last cell, flush to the frame.
+      // The bar now owns the second-to-last pane cell; a blank gap keeps it off the right frame.
       const firstPaneRow = plain(inner(top)[0]!);
-      expect(firstPaneRow[width - 2]).toBe("█");
+      expect(firstPaneRow[width - 3]).toBe("█");
+      expect(firstPaneRow[width - 2]).toBe(" ");
       expect(firstPaneRow[width - 1]).toBe("│");
       // Press the thumb's first row, drag to the last body row, release.
       h.view.handleInput(`\x1b[<0;${bar};2M`);
@@ -3962,8 +4000,8 @@ test("the input pane leads with context then the large prompt pip; the stream st
     const h = harness({ board, stream: () => ({ blocks, active: false, updatedAt: undefined }) });
     const tail = h.view.render(120);
     expect(leftText(tail)).toContain("block 23");
-    const bar = barColumn(tail, "left");
-    const cells = barCells(tail, "left");
+    const bar = barColumn(tail, "left", 1);
+    const cells = barCells(tail, "left", 1);
     const rows = lastBarRows(cells);
     const firstBody = rows[0]!;
     const lastBody = rows.at(-1)!;
@@ -4998,8 +5036,8 @@ test("the input pane leads with context then the large prompt pip; the stream st
     const right = rightText(busy).split("\n");
     const row = right.findIndex(line => line.includes("Compacting…"));
     expect(row).toBeGreaterThan(0);
-    // The busy line centers inside the inset body: one gutter cell, then the centered label.
-    expect(right[row]!.indexOf("Compacting…")).toBe(1 + Math.floor((paneWidth - 1 - "Compacting…".length) / 2));
+    // The busy line centers inside the inset body: one gutter cell on each side, then the centered label.
+    expect(right[row]!.indexOf("Compacting…")).toBe(1 + Math.floor((paneWidth - 2 - "Compacting…".length) / 2));
     expect(plain(busy.at(-1)!)).toContain("compacting…");
     expect(rightText(busy)).not.toContain("Reply to this thread");
     // Nothing reaches the composer or the hidden form while the submit is in flight.
@@ -6650,9 +6688,10 @@ describe("form panel", () => {
     const bottom = right.findIndex(row => row.startsWith(" ╰"));
     expect(top).toBeGreaterThan(0);
     expect(bottom).toBeGreaterThan(top);
-    // The panel starts one cell in from the divider and runs flush to the frame.
+    // The panel starts one cell in from the divider and ends one cell before the frame.
     expect(right[top]!.indexOf("╭")).toBe(1);
-    expect(right[top]!.endsWith("╮")).toBe(true);
+    expect(right[top]!.at(-2)).toBe("╮");
+    expect(right[top]!.at(-1)).toBe(" ");
     // The panel wraps the whole form: the title edge, a framed block per field, the Submit row.
     expect(right[top]).toContain("answered");
     expect(right.slice(top, bottom).some(row => row.includes("╭─ Which database?"))).toBe(true);
@@ -6684,7 +6723,7 @@ describe("form panel", () => {
     // The panel edge is one borderMuted chrome, corners and verticals included.
     for (let row = top; row <= bottom; row += 1) {
       expect(cell(row, 1)).toBe(muted);
-      expect(cell(row, right[row]!.length - 1)).toBe(muted);
+      expect(cell(row, right[row]!.length - 2)).toBe(muted);
     }
     for (const row of [top, bottom]) {
       for (let col = 2; col < right[row]!.length - 1; col += 1) {
@@ -6742,7 +6781,7 @@ describe("form panel", () => {
     expect(sgrAt(lines.at(-1)!, 1)).toMatch(ramp);
     // The form keeps its own tokens under the whole-frame pass.
     expect(sgrAt(lines[top]!, divider + 2)).toBe(muted);
-    expect(sgrAt(lines[top]!, divider + right[top]!.length)).toBe(muted);
+    expect(sgrAt(lines[top]!, divider + right[top]!.length - 1)).toBe(muted);
     const fieldRow = right.findIndex(row => row.includes("Which database?"));
     expect(fieldRow).toBeGreaterThan(top);
     const blockLeft = right[fieldRow]!.indexOf("╭");

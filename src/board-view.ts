@@ -645,7 +645,7 @@ function streamLines(
 interface PaneOptions {
   body: (width: number, height: number) => readonly string[];
   onMouse?: (event: BoardMouseEvent, line: number, col: number, width: number) => boolean;
-  /** Cells of left gutter: the body draws `pad` narrower and sits that far off the frame. */
+  /** Cells of gutter on each side: the body draws `pad * 2` narrower and sits that far off both frame edges. */
   pad?: number;
 }
 
@@ -669,7 +669,7 @@ class Pane {
     // shortcut: panes under 2 content rows drop the bottom padding, their content row wins.
     const blank = height >= 2 ? 1 : 0;
     const inset = Math.max(0, this.options.pad ?? 0);
-    const bodyWidth = Math.max(1, safeWidth - inset);
+    const bodyWidth = Math.max(1, safeWidth - inset * 2);
     const bodyHeight = Math.max(0, height - blank);
     const body = bodyHeight > 0 ? this.options.body(bodyWidth, bodyHeight) : [];
     // Soft-wrap body rows at the inset width, then clip to the fixed pane height so wrapping never resizes the board.
@@ -678,7 +678,7 @@ class Pane {
     const gutter = " ".repeat(inset);
     for (let line = 0; line < bodyHeight; line++) {
       // Host rows end in a full reset; a board row concatenates panes, so each body row closes its own SGR.
-      const row = `${gutter}${wrapped[line] ?? ""}`;
+      const row = `${gutter}${wrapped[line] ?? ""}${gutter}`;
       lines.push(row.includes("\x1b[") ? `${row}\x1b[0m` : row);
     }
     if (blank > 0) lines.push("");
@@ -686,7 +686,8 @@ class Pane {
   }
 
   routeMouse(event: BoardMouseEvent, line: number, col: number): void {
-    this.options.onMouse?.(event, line, col, this.#width);
+    const inset = Math.max(0, this.options.pad ?? 0);
+    this.options.onMouse?.(event, line, col - inset, Math.max(1, this.#width - inset * 2));
   }
 }
 
