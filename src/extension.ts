@@ -191,6 +191,18 @@ export const VIBOARD_AWAIT_NOTE_MARKER = "Vibe await note:";
 /** One-shot reminder after a turn that asked the operator in prose without touching the board. */
 export const VIBOARD_AWAIT_NOTE = `<system-reminder>\n${VIBOARD_AWAIT_NOTE_MARKER} your last turn ended by asking the operator something in prose, but the operator answers in the board. Put the question in the thread that owns it with \`viboard\` \`open\` (new topic) or \`post\` (add \`html\` when there is a choice to make); do not wait in prose.\n</system-reminder>`;
 
+/**
+ * Appended to a successful open/post whose text asks a question with no form: the operator answers
+ * forms in the Input pane, so formless prose is easy to miss.
+ */
+export const QUESTION_FORM_NOTE =
+  "Note: this message asks a question without a form; the operator may miss it — post it again with `html` so the question takes over the Input pane.";
+
+/** Suffix for a successful result: one note when a question landed without a form. */
+function formlessQuestionNote(html: string | undefined, text: Validation): string {
+  return html === undefined && text.ok && awaitingInput(text.text) ? ` ${QUESTION_FORM_NOTE}` : "";
+}
+
 export const VIBOARD_IRC_STEER_MARKER = "ViBoard IRC steer:";
 /** A steer note goes to the director only; the worker sees the director's relay. */
 export function ircSteerPrompt(threadId: string, runId: string, text: string): string {
@@ -1827,11 +1839,15 @@ Worker spend lands on the card named by the brief's first words: start every bri
         }
         applyEvent(board, event);
         afterBoardChange(ctx);
-        return textResult(withPlanStage(board.threads.get(event.id), formatOpenResult(event.id, openThreads(board).length, conversationSize())), {
-          action: "open",
-          id: event.id,
-          open: openThreads(board).length,
-        });
+        return textResult(
+          withPlanStage(board.threads.get(event.id), formatOpenResult(event.id, openThreads(board).length, conversationSize())) +
+            formlessQuestionNote(html.html, text),
+          {
+            action: "open",
+            id: event.id,
+            open: openThreads(board).length,
+          },
+        );
       }
 
       if (params.action === "post") {
@@ -1866,7 +1882,8 @@ Worker spend lands on the card named by the brief's first words: start every bri
         // A post carrying a form always appends: the form is the content, and skipping it would drop it.
         if (thread.kind === "oversight" && html.html === undefined && text.ok && mirroredProse.has(text.text)) {
           return textResult(
-            `${formatPostResult(threadId, conversationSize())} Already recorded in Oversight by this turn's prose mirror; not posted again.`,
+            `${formatPostResult(threadId, conversationSize())} Already recorded in Oversight by this turn's prose mirror; not posted again.` +
+              formlessQuestionNote(html.html, text),
             { action: "post", id: threadId, open: openThreads(board).length },
           );
         }
@@ -1883,11 +1900,14 @@ Worker spend lands on the card named by the brief's first words: start every bri
         }
         applyEvent(board, event);
         afterBoardChange(ctx);
-        return textResult(withPlanStage(thread, formatPostResult(threadId, conversationSize())), {
-          action: "post",
-          id: threadId,
-          open: openThreads(board).length,
-        });
+        return textResult(
+          withPlanStage(thread, formatPostResult(threadId, conversationSize())) + formlessQuestionNote(html.html, text),
+          {
+            action: "post",
+            id: threadId,
+            open: openThreads(board).length,
+          },
+        );
       }
 
       if (params.action === "plan") {

@@ -29,6 +29,7 @@ import viboardExtension, {
   VIBOARD_AWAIT_NOTE_MARKER,
   VIBOARD_IRC_STEER_MARKER,
   VIBOARD_PROMPT,
+  QUESTION_FORM_NOTE,
   recentSessionWindow,
   sessionTitlePrompt,
   UPDATE_REQUEST_ROW,
@@ -718,6 +719,49 @@ describe("tool actions", () => {
     );
     expect(posted.details.id).toBe("t1");
     expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "", html: "<form><input name=b></form>" });
+  });
+
+  test("a formless question open and post carry the form note and still land", async () => {
+    const { pi, tool, fake } = setup();
+    const opened = await tool.execute(
+      "1",
+      { action: "open", title: "Choice", text: "Which colour should the header use?" },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(opened.content[0].text.endsWith(QUESTION_FORM_NOTE)).toBe(true);
+    const posted = await tool.execute(
+      "2",
+      { action: "post", thread: "t1", text: "Pick one: dark or light?" },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(posted.content[0].text.endsWith(QUESTION_FORM_NOTE)).toBe(true);
+    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "Pick one: dark or light?" });
+    expect(pi.entries).toHaveLength(2);
+  });
+
+  test("a question with a form and a plain statement carry no form note", async () => {
+    const { tool, fake } = setup();
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    const withForm = await tool.execute(
+      "2",
+      { action: "post", thread: "t1", text: "Which colour?", html: "<form><input name=c></form>" },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(withForm.content[0].text).not.toContain(QUESTION_FORM_NOTE);
+    const statement = await tool.execute(
+      "3",
+      { action: "post", thread: "t1", text: "The header is blue." },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(statement.content[0].text).not.toContain(QUESTION_FORM_NOTE);
   });
 
   test("post without a thread requires a single open thread", async () => {
