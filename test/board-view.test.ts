@@ -5038,6 +5038,26 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(leftText(toggled).indexOf("New")).toBeLessThan(leftText(toggled).indexOf("Old"));
   });
 
+  test("a ctrl-s reorder reveals the selected card instead of losing it", () => {
+    const board = createBoard();
+    for (let index = 1; index <= 7; index++) open(board, `T${index}`, `message ${index}`, 9 + index);
+    const h = harness({ board, rows: 12, initialThreadId: "t1" });
+    // Created order puts t1 first and seven cards overflow the short pane.
+    expect(leftText(h.view.render(120))).toContain("▌ [t1] TOPIC T1");
+    h.view.handleInput("\x13");
+    const lines = h.view.render(120);
+    const left = leftText(lines).split("\n");
+    expect(h.view.selectedThreadId).toBe("t1");
+    // Activity order moves t1 to the last card; the list scrolled to keep the whole card on screen.
+    const at = left.findIndex(row => row.includes("▌ [t1] TOPIC T1"));
+    expect(at).toBeGreaterThan(-1);
+    expect(left.slice(at + 1, at + 4)).toHaveLength(3);
+    for (const row of left.slice(at + 1, at + 4)) expect(row.startsWith("▌ ")).toBe(true);
+    expect(left[at + 3]).toContain("waiting for");
+    // The notice still lands in the conversation.
+    expect(rightText(lines)).toContain("ViBoard: thread order: activity");
+  });
+
   test("without a threadSort dep the board falls back to the knob's activity order", () => {
     const board = createBoard();
     open(board, "Old", "first", 10);

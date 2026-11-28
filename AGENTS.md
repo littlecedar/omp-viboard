@@ -738,7 +738,9 @@ the path's own max-length clamp is the only ellipsis. Left parts drop from the t
 the open count). When the split is missing or the divider leaves no room for the run start
 (`dividerCol < 2`), the left group fills the single run. In split mode the run leaves a rule cell at the
 junction, so `#patchJunctions` paints `┬` there. A click on row 0 inside the surviving `sort` run toggles
-through `#toggleSort` exactly like `ctrl-s`, and a dropped or clipped `sort` has no target. The bottom border
+through `#toggleSort` exactly like `ctrl-s`, and a dropped or clipped `sort` has no target. A reorder drops
+the thread cache and reveals the selected card under the new order, so a thread that moves to the far end
+stays on screen instead of looking closed. The bottom border
 (`#footerLayout`) owns
 `inner` cells: it draws its two leading chrome cells — `──` when the left segment is a pure
 rule run, `─ ` when it starts with text — then `leftRoom = dividerCol - 2` cells; `BoardFrame` adds only
@@ -896,7 +898,7 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  14 files, 829 tests, 7267 `expect()` calls, 0 failures, measured 2026-11-28 after the omp 19.2.1 TUI
+  14 files, 835 tests, 7298 `expect()` calls, 0 failures, measured 2026-11-28 after the omp 19.2.1 TUI
   port (the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
   vendored accent and billing helpers, the dropped mouse knob), the countdown clock (a board deadline or
   a parked mirror ticks once a second and repaints, no countdown arms no timer, the tick never
@@ -1033,7 +1035,8 @@ unchecks it) and the settled-thread
  not implementable, approved implement then close — the one-shot decision acknowledgment naming the
  close, and a plan deadline that names its stage) and
  the removed Stream cost, kind-grouped thread
-order (`activity` default, `ctrl-s` toggle, per-kind TYPE tokens), the titleless Threads, Stream, Conversation and Input
+order (`activity` default, `ctrl-s` toggle, a reorder on a short overflowing list keeping the selection and
+revealing the selected card's whole range while its notice lands in the conversation, per-kind TYPE tokens), the titleless Threads, Stream, Conversation and Input
 panes (first row is content; Input's first line starts one cell in with the accent `❯` pip and no context, Conversation's at its first message), the pane left inset (at 85 and 120 columns every Conversation, Input and Stream content row starts on a blank cell with its text one cell in, Threads rows keep their card gutter and gain none, the form panel's box starts one cell in while the compact busy line centers in the inset body, the Conversation scrollbar still owns the pane's last cell, and the border, strips and junctions are untouched), the context reading flush at the strip's first cell before the session name (gauge from a 15-cell share up to the 40-cell cap: 27/33/38/38 at 85/94/120/160 with that name; embedded labels, preset speculation/compaction ticks, no-boundary and narrow-fallback cases in all three symbol presets), the strip's fill running on as rule straight from the gauge to the queue segment (or the right frame) with no blank cell at 85 and 120, each armed thread card's plain `mm:ss` right after its `[t#]` id (per-thread values differ, unarmed threads and running IRC mirrors draw none, a parked mirror shows its remaining TTL, a narrow card drops it whole, never a partial, 85/120-column widths stay exact), the top border dropping git then path with no countdown, the session name surviving while the reading drops, `off` and no-reading cases, configured extras after the name, the preset prompt pip (unicode `❯`, nerd chevron, ascii `>`), both border rows ending ` ─╮`/` ─╯` after reserving the space and rule against the corner, the two-segment top border whose left group takes one breathing cell before the rule fill (flush at 85, where it exactly fills the column) and whose right segment starts one rule cell right of the `┬` junction and carries path then git (git drops first, then path, no selected-thread title), the frame's
 `sort <mode>` carrier and its click target measured on the drawn run (dropped from the left segment's tail before the counts, no stale target when the segment is dropped or truncated), `┬` painted in split mode, the tiny-frame left-group fallback, the idle bottom border's unbroken left rule run at 120 and 85 columns, the consolidated bottom-border hints indicator
 (focus hints and actions in one right-aligned run, review clickable on the bottom row), the runtime notice rows

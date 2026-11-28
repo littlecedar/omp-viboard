@@ -2695,8 +2695,11 @@ export class BoardView {
 
   #toggleSort(): void {
     this.#sort = this.#sort === "created" ? "activity" : "created";
+    // The reorder moves the selected card, so rebuild the order before revealing it.
+    this.#threadsCache = undefined;
     const order = this.#sort === "created" ? "oldest first" : "most recent first";
     this.#showNotice(`ViBoard: thread order: ${this.#sort} (${order}).`, this.#selected);
+    this.#revealSelection();
     this.#deps.host.requestRender();
   }
 
