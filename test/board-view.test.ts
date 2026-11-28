@@ -6437,6 +6437,101 @@ describe("form panel", () => {
     for (let row = top; row <= bottom; row += 1) expect(lines[row]).toContain("\x1b[48;5;236m");
   });
 
+  test("the form panel and its active block keep their own chrome paints", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
+    const h = harness({
+      board,
+      theme: frameTheme,
+      status: () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME }),
+      initialThreadId: t1,
+      initialFocus: "input",
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const right = lines.map(line => plain(line).slice(divider + 1, -1));
+    const top = right.findIndex(row => row.includes("Form ·"));
+    const bottom = right.findIndex((row, at) => at > top && row.startsWith("╰"));
+    expect(top).toBeGreaterThan(0);
+    expect(bottom).toBeGreaterThan(top);
+    const muted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
+    const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
+    const cell = (row: number, col: number): string => sgrAt(lines[row]!, divider + 1 + col);
+    // The panel edge is one borderMuted chrome, corners and verticals included.
+    for (let row = top; row <= bottom; row += 1) {
+      expect(cell(row, 0)).toBe(muted);
+      expect(cell(row, right[row]!.length - 1)).toBe(muted);
+    }
+    for (const row of [top, bottom]) {
+      for (let col = 1; col < right[row]!.length - 1; col += 1) {
+        if (right[row]![col] === "─") expect(cell(row, col)).toBe(muted);
+      }
+    }
+    // The cursor's field block wears accent on its corners, rules and verticals.
+    const fieldRow = right.findIndex(row => row.includes("Which database?"));
+    expect(fieldRow).toBeGreaterThan(top);
+    const blockLeft = right[fieldRow]!.indexOf("╭");
+    const blockRight = right[fieldRow]!.lastIndexOf("╮");
+    expect(blockLeft).toBeGreaterThan(0);
+    expect(blockRight).toBeGreaterThan(blockLeft);
+    expect(cell(fieldRow, blockLeft)).toBe(accent);
+    expect(cell(fieldRow, blockRight)).toBe(accent);
+    for (let col = blockLeft + 1; col < blockRight; col += 1) {
+      if (right[fieldRow]![col] === "─") expect(cell(fieldRow, col)).toBe(accent);
+    }
+    expect(right[fieldRow + 1]![blockLeft]).toBe("│");
+    expect(right[fieldRow + 1]![blockRight]).toBe("│");
+    expect(cell(fieldRow + 1, blockLeft)).toBe(accent);
+    expect(cell(fieldRow + 1, blockRight)).toBe(accent);
+    // No cell inside the panel falls back to the terminal's default foreground.
+    for (let row = top; row <= bottom; row += 1) {
+      for (let col = 0; col < right[row]!.length; col += 1) {
+        if (right[row]![col] !== " ") expect(cell(row, col)).not.toBe("");
+      }
+    }
+  });
+
+  test("frame.focus off keeps the form's paints while the outer border ramps", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
+    const h = harness({
+      board,
+      theme: frameTheme,
+      status: () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME }),
+      initialThreadId: t1,
+      initialFocus: "input",
+      style: { ...DEFAULT_STYLE_SETTINGS, frame: { focus: "off" } },
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const right = lines.map(line => plain(line).slice(divider + 1, -1));
+    const top = right.findIndex(row => row.includes("Form ·"));
+    const bottom = right.findIndex((row, at) => at > top && row.startsWith("╰"));
+    expect(top).toBeGreaterThan(0);
+    expect(bottom).toBeGreaterThan(top);
+    const muted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
+    const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
+    // The unmasked frame pass still ramps along its own rules and verticals.
+    const ramp = /^\x1b\[38;2;[\d;]+m$/;
+    expect(sgrAt(lines[0]!, 1)).toMatch(ramp);
+    expect(sgrAt(lines[1]!, 0)).toMatch(ramp);
+    expect(sgrAt(lines.at(-1)!, 1)).toMatch(ramp);
+    // The form keeps its own tokens under the whole-frame pass.
+    expect(sgrAt(lines[top]!, divider + 1)).toBe(muted);
+    expect(sgrAt(lines[top]!, divider + right[top]!.length)).toBe(muted);
+    const fieldRow = right.findIndex(row => row.includes("Which database?"));
+    expect(fieldRow).toBeGreaterThan(top);
+    const blockLeft = right[fieldRow]!.indexOf("╭");
+    const blockRight = right[fieldRow]!.lastIndexOf("╮");
+    expect(sgrAt(lines[fieldRow]!, divider + 1 + blockLeft)).toBe(accent);
+    expect(sgrAt(lines[fieldRow]!, divider + 1 + blockRight)).toBe(accent);
+    for (let row = top; row <= bottom; row += 1) {
+      for (let col = 0; col < right[row]!.length; col += 1) {
+        if (right[row]![col] !== " ") expect(sgrAt(lines[row]!, divider + 1 + col)).not.toBe("");
+      }
+    }
+  });
+
   const SELECT_FORM = [
     "<form>",
     '<label>Pick <select name="role"><option value="alpha">alpha</option><option value="beta" selected>beta</option><option value="gamma">gamma</option></select></label>',

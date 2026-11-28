@@ -31,7 +31,7 @@ const FORM_BG = "toolPendingBg";
 function boxRows(theme: BoardTheme, title: string, content: readonly string[], width: number): string[] {
   const box = theme.symbols.box;
   const inner = Math.max(0, width - 4);
-  const edge = (text: string) => theme.fg("border", text);
+  const edge = (text: string) => theme.fg("borderMuted", text);
   const label = title === "" ? "" : truncateToWidth(` ${title} `, inner, theme.symbols.ellipsis);
   const fill = Math.max(0, width - 3 - visibleWidth(label));
   const rows = [

@@ -364,7 +364,10 @@ construction. `BoardView.render` derives this render's session accent stops once
 positional eight-band ramp: horizontal cells and corners run bright accent at the left edge to the
 quiet stop at the right, vertical cells run bright top to quiet bottom; only cells whose active SGR
 is the `borderMuted` chrome are touched, corners included despite nested style resets, so the
-gauge's used run and remainder keep their own paints), patches `┬ ┴ ├ ┤` over the divider (tees in
+gauge's used run and remainder keep their own paints), and never repaints a cell inside a pane body:
+the four `#paneRect` bodies gate both the corner and the muted arm, so a form's panel and field blocks
+keep their own chrome while only the outer border, divider column and strip rows take the ramp. It
+patches `┬ ┴ ├ ┤` over the divider (tees in
 the bright accent ANSI when stops exist, else `borderAccent`), then fades border cells outward from
 each junction from the bright accent to the quiet stop over
 `style.glow.cells` cells (six by default; zero or `glow.enabled: false` skips the fade and leaves the
@@ -424,21 +427,22 @@ input behind the fullscreen overlay.
   history). `conversationLines` slices there and the `#conversationContent` cache key carries that index.
   `#syncForm` builds a `BoardForm` (`src/tui/form.ts`) from the thread's active form message and renders
   it as a framed panel on the host's tool surface (`theme.bg("toolPendingBg", …)`) from the Input pane's
-  first body row: the host's `parseHtmlForm` AST drawn by hand, each field its own `╭─ question ──╮`
-  block with an accent border on the active field, `◉`/`☑` option rows, a `▸` select line, text fields
-  as inset editor lines, an automatic `Other` row inside its group, a `Submit` row and a hint row. The
-  panel pins its frame and scrolls only the body, keeping the active editor's caret row visible. Its
-  click map (`hitAt`/`handleMouse`) marks `FormHit.submit`, so a click on the submit row submits while a
-  click on a text row only focuses. Keys route to a visible form even while focus is `"input"`: Enter on
-  an answer picks it and moves to the next field, a single `<select>` draws one `▸ label` row whose
-  options `left`/`right` cycle from the current choice and wrap while `enter`/`space` keep the choice
-  and move to the next field, `ctrl+enter` submits anywhere, `tab`/`shift+tab` walk
-  fields, up/down leave an editor at its first/last line, and the form's fields paint their carets only
-  while the Input pane has focus (`setCaret`). An open, closed, or submitted form never changes any pane
-  geometry — the configured Conversation/Input split holds exactly. It focuses a newly created form when
-  focus sat outside input/form or when the operator just submitted on that thread (`#autoFocusForm`,
-  cleared on thread select and title-prompt open), so a second proposal after a refine answer is
-  keyboard-ready. The Stream pane keeps rendering its own stream behind the form.
+  first body row: the panel edge is `borderMuted` chrome — the same dark grey as the board frame and an
+  inactive field block — with the title label in `accent`; the host's `parseHtmlForm` AST drawn by hand,
+  each field its own `╭─ question ──╮` block with an accent border on the active field, `◉`/`☑` option
+  rows, a `▸` select line, text fields as inset editor lines, an automatic `Other` row inside its group,
+  a `Submit` row and a hint row. The panel pins its frame and scrolls only the body, keeping the active
+  editor's caret row visible. Its click map (`hitAt`/`handleMouse`) marks `FormHit.submit`, so a click
+  on the submit row submits while a click on a text row only focuses. Keys route to a visible form even
+  while focus is `"input"`: Enter on an answer picks it and moves to the next field, a single `<select>`
+  draws one `▸ label` row whose options `left`/`right` cycle from the current choice and wrap while
+  `enter`/`space` keep the choice and move to the next field, `ctrl+enter` submits anywhere,
+  `tab`/`shift+tab` walk fields, up/down leave an editor at its first/last line, and the form's fields
+  paint their carets only while the Input pane has focus (`setCaret`). An open, closed, or submitted
+  form never changes any pane geometry — the configured Conversation/Input split holds exactly. It
+  focuses a newly created form when focus sat outside input/form or when the operator just submitted on
+  that thread (`#autoFocusForm`, cleared on thread select and title-prompt open), so a second proposal
+  after a refine answer is keyboard-ready. The Stream pane keeps rendering its own stream behind the form.
 - IRC mirrors come from `pi.events.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, …)` subscribed once at factory load:
   only `status === "started"` acts — it opens a thread (or, on a later turn, re-subscribes the new session from
   the `ircSession` seam while keeping the history). `completed`/`failed`/`aborted` are per-turn settle frames,

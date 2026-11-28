@@ -1105,6 +1105,19 @@ export class BoardView {
     const sentinel = "\u0000";
     const styledMuted = this.#style("borderMuted", sentinel);
     const muted = styledMuted.slice(0, Math.max(0, styledMuted.indexOf(sentinel)));
+    // Pane bodies (the form included) own their chrome: the frame pass never repaints inside them.
+    const panes = [
+      this.#paneRect(this.#left, 0, true, width),
+      this.#paneRect(this.#left, 2, true, width),
+      this.#paneRect(this.#right, 0, false, width),
+      this.#paneRect(this.#right, 2, false, width),
+    ].filter((rect): rect is PaneRect => rect !== undefined);
+    const inPane = (row: number, col: number): boolean => {
+      for (const rect of panes) {
+        if (row >= rect.top && row <= rect.bottom && col >= rect.left && col <= rect.right) return true;
+      }
+      return false;
+    };
     const height = lines.length;
     for (let row = 0; row < height; row += 1) {
       const line = lines[row]!;
@@ -1146,7 +1159,7 @@ export class BoardView {
           glyph === glyphs.topRight ||
           glyph === glyphs.bottomLeft ||
           glyph === glyphs.bottomRight;
-        const repaint = rules[glyph] === true && (corner || sgr === muted);
+        const repaint = rules[glyph] === true && (corner || sgr === muted) && !inPane(row, col);
         if (repaint) {
           const at = row * width + col;
           // A masked, unlit cell restates the frame's own chrome, so a lit run's reset cannot
