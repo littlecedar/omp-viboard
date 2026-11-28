@@ -2283,16 +2283,19 @@ export class BoardView {
     }
     const patch = (row: number, at: number, glyph: string): void => {
       if (row < 0 || row >= lines.length) return;
-      // A masked cell outside the lit segments keeps the frame's borderMuted bytes: no tee.
-      if (mask !== undefined && mask.lit[row * width + at] !== 1) return;
       // Frame rows may carry status/hint text across the divider; only paint a rule cell. Both
       // borders hold the horizontal rule at the junction column, so an unlit tee leaves a muted rule.
       if (row === 0 || row === lines.length - 1) {
         const cell = lines[row]!.replace(/\x1b\[[0-9;]*m/g, "")[at];
         if (cell !== glyphs.horizontal) return;
       }
-      const paint =
-        hot === undefined ? this.#style("borderAccent", glyph) : `${hot}${glyph}\x1b[39m`;
+      // A junction always exists in split mode: the mask picks its color, never whether it is drawn.
+      const lit = mask === undefined || mask.lit[row * width + at] === 1;
+      const paint = !lit
+        ? this.#style("borderMuted", glyph)
+        : hot === undefined
+          ? this.#style("borderAccent", glyph)
+          : `${hot}${glyph}\x1b[39m`;
       lines[row] = replaceCell(lines[row]!, at, paint);
     };
     patch(0, col, glyphs.teeDown);

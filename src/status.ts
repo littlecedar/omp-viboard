@@ -705,6 +705,8 @@ export function statusStripLine(
     return `${body}${style("borderMuted", horizontal.repeat(fill))}`;
   }
   const body = truncateToWidth(text, safeWidth - 3, Ellipsis.Omit);
-  const fill = Math.max(0, safeWidth - 3 - visibleWidth(body));
-  return `${style("borderMuted", `${horizontal} `)}${body} ${style("borderMuted", horizontal.repeat(fill))}`;
+  // An absent body leaves no separator and no trailing space: the fill runs on from the leading rule.
+  const gap = body === "" ? "" : " ";
+  const fill = Math.max(0, safeWidth - 2 - visibleWidth(body) - gap.length);
+  return `${style("borderMuted", `${horizontal} `)}${body}${gap}${style("borderMuted", horizontal.repeat(fill))}`;
 }

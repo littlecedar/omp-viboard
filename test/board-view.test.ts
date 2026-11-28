@@ -621,6 +621,85 @@ describe("board view", () => {
     expect(plain(body[streamRow]!).at(-1)).toBe("┤");
   });
 
+  test("every focus state keeps every frame junction drawn", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const muted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
+    for (const initialFocus of ["threads", "conversation", "input"] as const) {
+      const lines = harness({
+        board,
+        theme: frameTheme,
+        status: () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME }),
+        initialFocus,
+      }).view.render(120);
+      const divider = dividerColumn(lines);
+      const strip = stripRows(lines)[0]!;
+      const body = plain(inner(lines)[strip]!);
+      expect(cellAt(lines[0]!, divider)).toBe("┬");
+      expect(cellAt(lines[1]!, divider)).toBe("│");
+      expect(cellAt(lines.at(-1)!, divider)).toBe("┴");
+      expect(body[0]).toBe("├");
+      expect(body[divider]).toBe("┼");
+      expect(body.at(-1)).toBe("┤");
+      // Input focus leaves the top junction unlit: the glyph stays, painted with the frame's chrome.
+      if (initialFocus === "input") expect(sgrAt(lines[0]!, divider)).toBe(muted);
+      else expect(sgrAt(lines[0]!, divider)).not.toBe(muted);
+    }
+  });
+
+  test("a Stream strip with no model leaves no gap in its rule run", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    for (const width of [120, 85]) {
+      const lines = harness({
+        board,
+        theme: frameTheme,
+        status: () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME }),
+        initialFocus: "input",
+      }).view.render(width);
+      const divider = dividerColumn(lines);
+      const strip = stripRows(lines)[0]!;
+      const body = plain(inner(lines)[strip]!);
+      // No model, no form, no rate: the body is absent, so the fill runs on from the leading rule.
+      expect(body.slice(0, divider)).toBe(`├─ ${"─".repeat(divider - 3)}`);
+      expect(body[divider - 1]).toBe("─");
+      expect(body[divider]).toBe("┼");
+    }
+  });
+
+  test("a no-model Stream strip keeps its rule beside a form marker or a live rate", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
+    const stripLeft = (lines: readonly string[]): string => {
+      const divider = dividerColumn(lines);
+      return plain(inner(lines)[stripRows(lines)[0]!]!).slice(0, divider);
+    };
+    for (const width of [120, 85]) {
+      const form = harness({
+        board,
+        theme: frameTheme,
+        status: () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME }),
+        initialThreadId: t1,
+        initialFocus: "input",
+      }).view.render(width);
+      // The marker is content, so it keeps its one breathing cell before the fill, and no more.
+      expect(stripLeft(form)).toMatch(/^├─ ● ask form ─+$/);
+      expect(stripLeft(form)).not.toContain("  ");
+    }
+    const plainBoard = createBoard();
+    open(plainBoard, "One", "first", 1_000);
+    const rate = harness({
+      board: plainBoard,
+      theme: frameTheme,
+      status: () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME }),
+      initialFocus: "input",
+      stream: () => ({ blocks: [], active: true, updatedAt: 1, rate: 12.3 }),
+    }).view.render(120);
+    // The absent model leaves no separator before the rate segment.
+    expect(stripLeft(rate)).toMatch(/^├─ ─+┤ 12\.3 t\/s ├─$/);
+    expect(stripLeft(rate)).not.toContain("  ");
+  });
+
   test("an overlong strip never puts an ellipsis next to a junction", () => {
     const board = createBoard();
     open(board, "One", "first", 1_000);
@@ -2311,8 +2390,9 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(sgrAt(atRest[strip + 1]!, 0)).toBe(muted);
     expect(sgrAt(atRest.at(-1)!, 0)).toBe(muted);
     expect(sgrAt(atRest[0]!, 119)).toBe(muted);
-    // An unlit bottom junction keeps the rule, never a gap under the divider.
-    expect(cellAt(atRest.at(-1)!, divider)).toBe("─");
+    // An unlit junction is drawn in the frame's muted chrome, never left as a gap under the divider.
+    expect(cellAt(atRest.at(-1)!, divider)).toBe("┴");
+    expect(sgrAt(atRest.at(-1)!, divider)).toBe(muted);
     // Moving the focus moves the lit run.
     h.view.handleInput("\t");
     expect(h.view.focus).toBe("conversation");
@@ -2321,13 +2401,15 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(sgrAt(moved[0]!, 119)).toMatch(ramp);
     expect(sgrAt(moved[1]!, 119)).toMatch(ramp);
     expect(sgrAt(moved.at(-1)!, 119)).toBe(muted);
-    expect(cellAt(moved.at(-1)!, divider)).toBe("─");
-    // Input focus lights the bottom edge only: the top junction is a rule, the bottom one a tee.
+    expect(cellAt(moved.at(-1)!, divider)).toBe("┴");
+    // Input focus lights the bottom edge only: the top junction stays a muted tee, the bottom one accent.
     h.view.handleInput("\t");
     expect(h.view.focus).toBe("input");
     const typing = h.view.render(120);
-    expect(cellAt(typing[0]!, divider)).toBe("─");
+    expect(cellAt(typing[0]!, divider)).toBe("┬");
+    expect(sgrAt(typing[0]!, divider)).toBe(muted);
     expect(cellAt(typing.at(-1)!, divider)).toBe("┴");
+    expect(sgrAt(typing.at(-1)!, divider)).toMatch(ramp);
   });
 
   test("frame.focus always lights the focused pane and Stream, muting the rest", () => {
@@ -2450,11 +2532,12 @@ test("row 0 puts path in the right segment after muted counts", () => {
     const idleStrip = stripRows(directorLive)[0]! + 1;
     expect(sgrAt(directorLive.at(-1)!, 0)).toBe(muted);
     expect(sgrAt(directorLive[idleStrip + 1]!, 0)).toBe(muted);
-    // An unlit bottom junction keeps the frame's rule, so the border has no gap.
-    expect(cellAt(directorLive.at(-1)!, dividerColumn(directorLive))).toBe("─");
+    // An unlit bottom junction stays drawn in the muted chrome, so the border has no gap.
+    expect(cellAt(directorLive.at(-1)!, dividerColumn(directorLive))).toBe("┴");
+    expect(sgrAt(directorLive.at(-1)!, dividerColumn(directorLive))).toBe(muted);
   });
 
-  test("frame.focus masks junction glyphs and their glow to the lit segments", () => {
+  test("frame.focus masks junction color and glow to the lit segments", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     applyEvent(board, buildReplyEvent(t1, "ok", 11));
@@ -2479,9 +2562,10 @@ test("row 0 puts path in the right segment after muted counts", () => {
     // Off mode glows into the right segment; the mask stops the walk at the divider.
     expect(sgrAt(off[0]!, divider + 1)).toMatch(blended);
     expect(sgrAt(masked[0]!, divider + 1)).toBe(muted);
-    // Lit junctions keep their tee, muted ones keep the plain border cell.
+    // Lit junctions keep the accent tee; unlit ones keep the tee in the frame's muted chrome.
     expect(cellAt(masked[strip]!, 0)).toBe("├");
-    expect(cellAt(masked[strip]!, 119)).toBe("│");
+    expect(cellAt(masked[strip]!, 119)).toBe("┤");
+    expect(sgrAt(masked[strip]!, 119)).toBe(muted);
     expect(cellAt(off[strip]!, 119)).toBe("┤");
     // The left column still fades up and down from its junction; the right column does not.
     expect(sgrAt(masked[strip - 1]!, 0)).toMatch(blended);

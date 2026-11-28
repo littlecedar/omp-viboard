@@ -305,7 +305,9 @@ Stream strip's right edge carries a rule-inset `─┤ 12.3 t/s ├─` segment 
 `borderMuted`, the sentence in `dim` — and the body budget it leaves (`stripBodyRoom`) drops
 custom-preset extras from the tail first, then the `form` marker, then truncates the model to the
 remaining room when at least `MODEL_MIN_CELLS` (12) remain, else drops the model entirely, because the
-rate wins. Cost is never drawn. The Input strip is the
+rate wins. An absent body leaves no separator and no trailing blank: the strip is the leading `─ `
+followed by rule all the way to the divider (or the right segment), so a missing model never opens a
+gap. Cost is never drawn. The Input strip is the
 context reading alone, with the held-input indicator on its right edge: `─┤ 1 oversight  3 queued ├─`
 (disjoint counts, each hidden at zero, the whole segment hidden when the queue is empty; the trailing
 rule cell keeps the count off the frame). Both
@@ -379,10 +381,11 @@ pane's boundary is the one-cell ring around its rect (`#paneRect`, from `#split.
 divider column beside it, and the strip row toward its neighbour, so the divider column is shared by both
 columns and a strip row lights when either neighbour does; `form` focus lights the Input pane. Lit cells
 ramp inside their own lit run (`#frameMask` stores each cell's `across`/`down` position, bright at the
-run's start), and the junction patch and its glow apply only where the mask is lit; a muted cell keeps
-the frame's `borderMuted` bytes, with no tee and no glow. Without stops every path is today's
-`borderAccent`/`borderMuted` output byte for byte, and with `frame.focus: off` no mask exists, so the
-same bytes come out. The
+run's start). Every junction glyph is always drawn in split mode — `┬`/`┴` on the frame rows, `├`/`┤` at
+the strip rows' outer edges, `┼` where both strips share a row — and the mask picks only its color: the
+accent ramp where lit, the frame's `borderMuted` bytes where not; only lit junctions glow. Without stops
+every path is today's `borderAccent`/`borderMuted` output byte for byte, and with `frame.focus: off` no
+mask exists, so the same bytes come out. The
 glow blends each cell by its distance from the junction, so the cell beside it is the brightest halo,
 while `#paintFrame` resolves its eight banded SGR strings once per render
 (`#bandTable`, keyed by `accent|quiet|depth`) and looks one up per cell, so no frame does per-cell color
