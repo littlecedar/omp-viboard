@@ -53,7 +53,10 @@ flowchart LR
   even while a form holds it, leaving older items queued; the placeholder `press enter again to send your last as a nudge/steer`
   is the contract, shown while the `queueCounts` totals are above zero. The queue is runtime only:
   `reload` clears it, a mid-turn compaction keeps it, and a failed delivery is reported through
-  `ctx.ui.notify` after the local row already exists.
+  `ctx.ui.notify` after the local row already exists. A plan review's `compact` decision records its
+  answer — append, apply, plan ack, refresh — before awaiting `compactFor`, so an interrupted or
+  stalled compaction can never swallow the operator's decision; the role apply and the directive wait
+  for the compaction to settle, and a failed compaction still notifies as a warning.
 - Thread spend is the one accounting that is not user input, and no host payload carries it: a
   `SubagentLifecyclePayload` has no usage at any status, and a `vibe_spawn` leaves no `task` tool result
   behind, so the main session's `getUsageStatistics().cost` misses vibe work entirely (it counts only
@@ -733,7 +736,10 @@ the corners and any shortfall pad. The left segment begins at frame column 3; th
 idle, so an idle left segment's rule stays unbroken. That left segment under Stream carries no hints and
 no messages: the live progress marker (`sending…`, or `compacting…` for a compact decision, `muted` and
 truncated to `leftRoom - 1`) renders there alone (right segment empty) while one is in flight, and
-otherwise it is a pure rule run, so an idle and a working board draw the same unbroken border. A notice
+otherwise it is a pure rule run, so an idle and a working board draw the same unbroken border. A compact
+decision also replaces the Input pane with the form's surface and one centered `dim` `Compacting…` line
+until the submit settles; keys, paste and Input clicks wait for it (escape still leaves the board), and
+the pane restores on success or failure. A notice
 never draws here, so it hides neither the hints nor the review target. Thread activity lives only
 on each card's status row; the shimmer gate (`shimmerWorking` in `src/extension.ts`) arms on `feed.active`
 **or** any displayed IRC mirror whose registry run still works — selected or not, because every mirror
@@ -880,20 +886,35 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  13 files, 798 tests, 6224 `expect()` calls, 0 failures, measured 2026-11-28 after the omp 19.2.1 TUI
+  14 files, 824 tests, 7058 `expect()` calls, 0 failures, measured 2026-11-28 after the omp 19.2.1 TUI
   port (the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
   vendored accent and billing helpers, the dropped mouse knob), the countdown clock (a board deadline or
   a parked mirror ticks once a second and repaints, no countdown arms no timer, the tick never
-  postpones the deadline nudge), the `frame.focus` mask, the board's own mouse-capture borrow,
+  postpones the deadline nudge), the `frame.focus` mask, the form's own chrome under both frame
+  passes (the panel's corners, rules and verticals in `borderMuted`, the active block in `accent`, no
+  default-foreground cell inside the panel, and `frame.focus: off` leaving those paints while the outer
+  border still ramps), the compact decision's recorded-first ordering (a stalled compaction leaves the
+  reply row already logged before the stall resolves, a throwing one still leaves the reply and warns,
+  and the normal path puts the Compaction row behind the answer), the Input pane's compact busy panel
+  (one centered `Compacting…` line, keys and paste ignored, the pane restored on settle), the board's
+  own mouse-capture borrow,
   the restored composer popup, after the runtime notices,
   after the notice rows and the markup strip, after the await nudge
   and the frame's `K await` count, after the plan close loop,
+  after the open-form propose refusal (a plan thread with an unanswered question form refuses
+  `propose` with `error: "form open"` before writing the plan file or appending anything, the
+  answer lets the propose land, an open form arms no deadline and the answer re-arms it, and the
+  plan prompt and gate carry the open-form duty),
   after the plan gate record (a marked run's first `edit`/`write` against an unapproved plan lands one
   notice row, read-only tools and approved plans record none, and a reload drops the watcher),
   detecting the host panel chrome and drawing its key-hint row, after operator input moving
   to plain user messages (deadline nudges and `ctrl-u` requests still asides), after queued operator
   input and the strip re-layout (the wait and turn-end flush with oversight first, the second Enter
-  shipping the newest item even behind an oversight one, the Stream strip's `t/s` segment with its
+  shipping the newest item even behind an oversight one, a reply on a thread with an open form held
+  past the wait and the turn end and shipping behind its form answer, another thread's reply still
+  flushing, a form answer during a wait going at once, a form answer joining the front ahead of an
+  oversight item, the second Enter still shipping a held item, and a closed thread releasing the hold,
+  the Stream strip's `t/s` segment with its
   extras → form → model ladder, and the Input strip's held-input indicator at 85/120/160), the
   selected-card gutter (the `▌` bar on four content rows and never the trailing blank, the bar and one
   space on the status row so its word clips one cell earlier while the row still fills the card, the
@@ -1036,6 +1057,9 @@ the session's own model written through `pi.setSessionName`, checked at every `t
 `agent_end` so a continuously working session still refreshes, interval restarted only by a landed
 rename, empty or failing side turn retried next turn with one warn, board repaint after the write), IRC mirror expiry (`ircMirrorIdleSeconds`
 clock started by the yield, the 1s countdown tick that repaints a card's `mm:ss` at rest, a running run kept by the `keep` callback, fresh card after expiry), the two reply deadlines (nudge timer vs turn block),
+the deadline timer bound to its arming context behind a generation guard (reloads and a second
+event context between arm and fire still send exactly one aside, the hard backstop fires once,
+a superseded callback is inert, and a normal 30s nudge still fires),
 the deadline gate on opened threads (no deadline until the first operator reply), the undecided-plan close
 refusal (`error: "undecided"`, also ignored on replay), plan-from-text propose,
 the plan revision window, delegation note, form-click native events, plan-current-turn, IRC

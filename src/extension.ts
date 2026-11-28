@@ -1685,24 +1685,6 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         : formatFormAnswer(data),
     );
     if (!normalized.ok) return { ok: false, error: normalized.error };
-    if (decision === "compact") {
-      try {
-        await compactFor(ctx);
-      } catch (error) {
-        ctx.ui.notify(`ViBoard: compaction failed (${messageOf(error)}); the plan runs with the current context.`, "warning");
-      }
-    }
-    if ((decision === "execute" || decision === "compact") && role !== "") {
-      let applied = false;
-      try {
-        applied = await applyRoleFor(ctx, role);
-      } catch (error) {
-        pi.logger.warn(`ViBoard: could not apply role ${role}: ${messageOf(error)}`);
-      }
-      if (!applied) {
-        ctx.ui.notify(`ViBoard: role "${role}" is no longer available; the plan runs on the current model.`, "warning");
-      }
-    }
     const latest = board.threads.get(threadId);
     if (!latest || latest.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed.` };
     const message = formatReplyMessage(latest, normalized.text);
@@ -1729,6 +1711,26 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     refreshWidget(ctx);
     bump();
+    // The answer is recorded before any compaction: a stalled or interrupted compaction must never
+    // swallow the operator's decision. Delivery and the role wait for the compaction to settle.
+    if (decision === "compact") {
+      try {
+        await compactFor(ctx);
+      } catch (error) {
+        ctx.ui.notify(`ViBoard: compaction failed (${messageOf(error)}); the plan runs with the current context.`, "warning");
+      }
+    }
+    if ((decision === "execute" || decision === "compact") && role !== "") {
+      let applied = false;
+      try {
+        applied = await applyRoleFor(ctx, role);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not apply role ${role}: ${messageOf(error)}`);
+      }
+      if (!applied) {
+        ctx.ui.notify(`ViBoard: role "${role}" is no longer available; the plan runs on the current model.`, "warning");
+      }
+    }
     enqueueInput(
       ctx,
       { message, oversight: latest.kind === "oversight", threadId, front: true },

@@ -839,6 +839,8 @@ export class BoardView {
   #focus: PaneFocus;
   #notice: { text: string; threadId: string | undefined } | undefined;
   #progress: string | undefined;
+  /** A compact-decision submit owns the Input pane until it settles: one dim busy line on the form surface. */
+  #compacting = false;
   get #busy(): boolean {
     return this.#progress !== undefined;
   }
@@ -951,6 +953,7 @@ export class BoardView {
     });
     this.#inputPane = new Pane({
       body: (width, height) => {
+        if (this.#compacting) return this.#renderCompacting(width, height);
         if (this.#formVisible && this.#form) return this.#form.render(width, height, this.#paint);
         const popup =
           this.focused && this.#focus === "input" && this.#titlePrompt === false
@@ -970,6 +973,7 @@ export class BoardView {
         return popupRows === 0 ? composer : [...this.#renderSuggestions(popup, width, popupRows), ...composer];
       },
       onMouse: (event, line) => {
+        if (this.#compacting) return true;
         if (event.wheel !== null && this.#formVisible && this.#form) {
           this.#form.wheel(event.wheel);
           this.#deps.host.requestRender();
@@ -1385,6 +1389,8 @@ export class BoardView {
 
   /** One key; true keeps it from the host (the board is a fullscreen modal). */
   #handleKey(key: KeyEvent): boolean {
+    // A compact submit owns the Input pane: typing and the form wait for it; escape still leaves.
+    if (this.#compacting && key.id !== "escape") return true;
     if (this.#titlePrompt) {
       if (key.id === "escape") {
         this.#closeTitlePrompt();
@@ -1527,6 +1533,7 @@ export class BoardView {
 
   /** A paste goes where the cursor is: the title prompt, the form's field, or the composer. */
   #handlePaste(paste: PasteEvent): boolean {
+    if (this.#compacting) return true;
     if (this.#titlePrompt) return this.#titleEditor.handlePaste(paste);
     const form = this.#formVisible ? this.#form : undefined;
     if (form && (this.#focus === "form" || this.#focus === "input")) return form.handlePaste(paste);
@@ -1900,25 +1907,46 @@ export class BoardView {
     const threadId = this.#formThreadId;
     if (threadId === undefined || this.#busy) return;
     const refocusForm = this.#focus === "form";
-    this.#progress = data.decision === "compact" ? COMPACTING_NOTICE : "sending…";
+    // A plan review's compact decision waits on the host's compaction: the pane shows that wait.
+    this.#compacting = this.#formMessage?.choice === "plan" && data.decision === "compact";
+    this.#progress = this.#compacting ? COMPACTING_NOTICE : "sending…";
     // The decision is submitted: take the form off screen now, not after the host's compaction delay.
     this.#formVisible = false;
     if (refocusForm) this.#focus = "input";
     this.#deps.host.requestRender();
-    const result = await this.#deps.sendForm(threadId, data);
-    this.#progress = undefined;
-    if (result.ok) {
-      this.#leaveForm();
-      // This thread's next form is this turn's answer; focus it when it lands.
-      this.#autoFocusForm = true;
-      this.#notice = undefined;
-    } else {
-      // Keep the form usable: the same answers come back with the error.
-      this.#formVisible = this.#form !== undefined;
-      if (refocusForm && this.#form !== undefined) this.#focus = "form";
-      this.#showNotice(result.error, threadId);
+    try {
+      const result = await this.#deps.sendForm(threadId, data);
+      if (result.ok) {
+        this.#leaveForm();
+        // This thread's next form is this turn's answer; focus it when it lands.
+        this.#autoFocusForm = true;
+        this.#notice = undefined;
+      } else {
+        // Keep the form usable: the same answers come back with the error.
+        this.#formVisible = this.#form !== undefined;
+        if (refocusForm && this.#form !== undefined) this.#focus = "form";
+        this.#showNotice(result.error, threadId);
+      }
+    } finally {
+      this.#compacting = false;
+      this.#progress = undefined;
+      this.#deps.host.requestRender();
     }
-    this.#deps.host.requestRender();
+  }
+
+  /** The compact submit's busy panel: the form's surface, dimmed, with one centered line. */
+  #renderCompacting(width: number, height: number): readonly string[] {
+    const safeWidth = Math.max(1, width);
+    const label = truncateToWidth("Compacting…", safeWidth, Ellipsis.Omit);
+    const labelWidth = visibleWidth(label);
+    const left = Math.max(0, Math.floor((safeWidth - labelWidth) / 2));
+    const padded = `${" ".repeat(left)}${this.#style("dim", label)}${" ".repeat(Math.max(0, safeWidth - left - labelWidth))}`;
+    const middle = Math.floor(height / 2);
+    const rows: string[] = [];
+    for (let at = 0; at < height; at += 1) {
+      rows.push(this.#deps.theme.bg("toolPendingBg", at === middle ? padded : " ".repeat(safeWidth)));
+    }
+    return rows;
   }
 
   #move(delta: number): void {

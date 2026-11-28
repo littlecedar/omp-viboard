@@ -5890,6 +5890,78 @@ describe("planning threads", () => {
     expect(pi.sent[0]!.text).toContain("chose to compact first");
   });
 
+  test("a compact decision records the reply before the compaction row", async () => {
+    const compactEvent = {
+      type: "session_compact",
+      compactionEntry: { type: "compaction", summary: "s", firstKeptEntryId: "x", tokensBefore: 100_000, tokensAfter: 20_000 },
+      fromExtension: false,
+    };
+    const { pi, tool, fake, command } = setup({
+      roles: ROLES,
+      compact: async () => {
+        pi.handlers.get("session_compact")!(compactEvent, fake.ctx);
+      },
+    });
+    await seed(
+      pi,
+      fake,
+      planEvents(
+        '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label><label><select name="role"><option value="slow">slow</option></select></label></form>',
+      ),
+    );
+    fake.actions.push(async ({ view }) => {
+      await focusPlanForm(view, "Compact");
+      view.handleInput("\t");
+      view.handleInput("\t");
+      view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      return undefined;
+    });
+    await command.handler("", fake.ctx);
+    // The operator's answer lands first, then the compaction's own notice row behind it.
+    expect(stored(pi, 2)).toMatchObject({ kind: "reply", id: "t1", data: { decision: "compact" } });
+    expect(stored(pi, 3)).toMatchObject({
+      kind: "post",
+      id: "t1",
+      label: "Compaction",
+      text: "compacted · 100k → 20k tokens",
+    });
+    expect(pi.sent).toHaveLength(1);
+    expect(pi.sent[0]!.text).toContain("chose to compact first");
+    const read = await tool.execute("9", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain("· approved");
+  });
+
+  test("a stalled compaction leaves the decision reply already recorded", async () => {
+    const stall = Promise.withResolvers<void>();
+    const parked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const { pi, fake, command } = setup({ compact: () => stall.promise });
+    await seed(
+      pi,
+      fake,
+      planEvents('<form><label><input type="radio" name="decision" value="compact" checked> Compact</label></form>'),
+    );
+    fake.actions.push(async ({ view }) => {
+      await focusPlanForm(view, "Compact");
+      view.handleInput("\t");
+      view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      parked.resolve();
+      await release.promise;
+      return undefined;
+    });
+    const opening = command.handler("", fake.ctx);
+    await parked.promise;
+    // The submit is parked inside compactFor: the answer is already in the log, undelivered.
+    expect(pi.entries.map(entry => (entry.data as StoredEvent).kind)).toEqual(["open", "propose", "reply"]);
+    expect(pi.sent).toHaveLength(0);
+    stall.resolve();
+    release.resolve();
+    await opening;
+    expect(pi.sent).toHaveLength(1);
+  });
+
   test("a failed compaction still delivers the directive", async () => {
     const { pi, fake, command } = setup({
       compact: async () => {
@@ -5915,6 +5987,8 @@ describe("planning threads", () => {
       message: "ViBoard: compaction failed (boom); the plan runs with the current context.",
       type: "warning",
     });
+    // The answer was recorded before the throw, and the directive still went out.
+    expect(stored(pi, 2)).toMatchObject({ kind: "reply", id: "t1", data: { decision: "compact" } });
     expect(pi.sent).toHaveLength(1);
   });
 

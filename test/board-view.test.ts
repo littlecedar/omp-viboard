@@ -4910,6 +4910,45 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(plain(restored.at(-1)!)).not.toContain("compaction exploded");
   });
 
+  test("a pending compact decision paints a centered busy panel and ignores input", async () => {
+    const board = createBoard();
+    const opened = buildOpenEvent(board, "Plan", "plan it", undefined, 10, { path: "local://auth-plan.md" });
+    applyEvent(board, opened);
+    const t1 = opened.id;
+    const html =
+      '<form><label><input type="radio" name="decision" value="compact"> Compact context, then execute</label></form>';
+    applyEvent(board, buildProposeEvent(t1, "local://auth-plan.md", "body", html, 20));
+    const deferred = Promise.withResolvers<{ ok: true } | { ok: false; error: string }>();
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input", sendForm: () => deferred.promise });
+    h.view.render(120);
+    tabToForm(h.view);
+    clickText(h.view, "Compact context, then execute");
+    clickText(h.view, "Submit");
+    const busy = h.view.render(120);
+    const divider = dividerColumn(busy);
+    const paneWidth = 120 - divider - 2;
+    const right = rightText(busy).split("\n");
+    const row = right.findIndex(line => line.includes("Compacting…"));
+    expect(row).toBeGreaterThan(0);
+    expect(right[row]!.indexOf("Compacting…")).toBe(Math.floor((paneWidth - "Compacting…".length) / 2));
+    expect(plain(busy.at(-1)!)).toContain("compacting…");
+    expect(rightText(busy)).not.toContain("Reply to this thread");
+    // Nothing reaches the composer or the hidden form while the submit is in flight.
+    h.view.handleInput("abc");
+    h.view.handleInput("\x1b[B");
+    h.view.handleInput("\r");
+    expect(h.sent).toEqual([]);
+    expect(rightText(h.view.render(120))).toBe(rightText(busy));
+    deferred.resolve({ ok: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    const restored = h.view.render(120);
+    expect(rightText(restored)).not.toContain("Compacting…");
+    expect(plain(restored.at(-1)!)).not.toContain("compacting…");
+    // The answered review leaves the composer back in the pane.
+    expect(rightText(restored)).toContain("Reply to this thread");
+  });
+
   test("ctrl-s flips the thread order and the frame tracks it", () => {
     const board = createBoard();
     open(board, "Old", "first", 10);
