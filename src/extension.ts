@@ -65,6 +65,7 @@ import {
   activeFormMessage,
   advisorNotesOf,
   applyEvent,
+  asksQuestion,
   awaitingInput,
   buildAdvisorEvent,
   buildCloseEvent,
@@ -1822,7 +1823,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         if (!text.ok && !formOnly) {
           return textResult(text.error, { action: "open", error: text.error, open: openThreads(board).length });
         }
-        if (html.html === undefined && text.ok && awaitingInput(text.text)) {
+        if (html.html === undefined && text.ok && asksQuestion(text.text)) {
           return textResult(QUESTION_FORM_ERROR, {
             action: "open",
             error: "form required",
@@ -1879,7 +1880,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         if (!text.ok && !formOnly) {
           return textResult(text.error, { action: "post", id: threadId, error: text.error, open: openThreads(board).length });
         }
-        if (html.html === undefined && text.ok && awaitingInput(text.text)) {
+        if (html.html === undefined && text.ok && asksQuestion(text.text)) {
           return textResult(QUESTION_FORM_ERROR, {
             action: "post",
             id: threadId,

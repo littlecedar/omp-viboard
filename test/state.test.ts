@@ -13,6 +13,7 @@ import {
   activeFormMessage,
   advisorNotesOf,
   applyEvent,
+  asksQuestion,
   authorLabel,
   awaitingInput,
   awaitsOperator,
@@ -1170,6 +1171,20 @@ describe("await heuristics", () => {
       ["", false],
     ];
     for (const [text, expected] of cases) expect(awaitingInput(text)).toBe(expected);
+  });
+
+  test("asksQuestion finds a question on any prose line", () => {
+    const cases: Array<[string, boolean]> = [
+      ["Do you want a new session? Or should I resize the images.", true],
+      ["Done. Which one?", true],
+      ["Your call on the storage layout.\nNothing else to do.", true],
+      ["Fixed the parser.", false],
+      ["Let me know if you want changes.", false],
+      ["Run `why?` to see.", false],
+      ["Done.\n```\nWhich?\n```", false],
+      ["", false],
+    ];
+    for (const [text, expected] of cases) expect(asksQuestion(text)).toBe(expected);
   });
 
   test("awaitsOperator names the operator's move per kind", () => {

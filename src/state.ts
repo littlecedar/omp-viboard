@@ -702,6 +702,22 @@ export function awaitingInput(text: string): boolean {
   return line.endsWith("?") || ASK_PHRASES.some(phrase => lower.includes(phrase));
 }
 
+/** Whether any prose line asks the operator something, wherever it sits in the message. */
+export function asksQuestion(text: string): boolean {
+  return proseOnly(text)
+    .split("\n")
+    .map(part => part.trim())
+    .filter(part => part !== "")
+    .some(line => {
+      const lower = line.toLowerCase();
+      return (
+        line.endsWith("?") ||
+        /\?\s+[A-Z0-9]/.test(line) ||
+        ASK_PHRASES.some(phrase => lower.includes(phrase))
+      );
+    });
+}
+
 /**
  * Whether the operator's move comes next: never on Oversight or an IRC mirror, a plan in review,
  * and on a topic an open form or a director message with no reply after it.

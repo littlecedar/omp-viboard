@@ -746,6 +746,39 @@ describe("tool actions", () => {
     expect(pi.entries).toHaveLength(1);
   });
 
+  test("a mid-message question with a statement last line is refused", async () => {
+    const { pi, tool, fake } = setup();
+    const refusedOpen = await tool.execute(
+      "1",
+      {
+        action: "open",
+        title: "Session",
+        text: "Do you want a fresh session? Or should I resize the images.",
+      },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(refusedOpen.content[0].text).toBe(QUESTION_FORM_ERROR);
+    expect(refusedOpen.details).toMatchObject({ action: "open", error: "form required", open: 0 });
+    expect(pi.entries).toHaveLength(0);
+    await tool.execute("2", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    const refusedPost = await tool.execute(
+      "3",
+      {
+        action: "post",
+        thread: "t1",
+        text: "Should I keep the cache? I left the setting alone.",
+      },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(refusedPost.content[0].text).toBe(QUESTION_FORM_ERROR);
+    expect(refusedPost.details).toMatchObject({ action: "post", id: "t1", error: "form required", open: 1 });
+    expect(pi.entries).toHaveLength(1);
+  });
+
   test("a question with a form and a plain statement still land", async () => {
     const { pi, tool, fake } = setup();
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
