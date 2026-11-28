@@ -398,6 +398,12 @@ function leftText(lines: readonly string[]): string {
     .join("\n");
 }
 
+/** The composer's row, after the prompt pip and caret; an empty field shows its placeholder. */
+function composerText(lines: readonly string[]): string {
+  const row = rightText(lines).split("\n").filter(line => line.includes("❯")).at(-1);
+  return row?.slice(row.indexOf("❯") + 1).replace(/[▏█]/gu, "").trim() ?? "";
+}
+
 /** Card ids drawn in the Threads list, top to bottom. */
 function cardIds(lines: readonly string[]): string[] {
   return [...leftText(lines).matchAll(/\[(t\d+)\]/g)].map(match => match[1]!);
@@ -1722,7 +1728,7 @@ describe("board view", () => {
     expect(o.sent).toEqual([]);
   });
 
-  test("submitted replies enter the editor history", async () => {
+  test("an empty composer recalls history and down restores it", async () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     const h = harness({ board, initialThreadId: t1, initialFocus: "input", saveDelayMs: 0 });
@@ -1731,7 +1737,36 @@ describe("board view", () => {
     h.view.handleInput("\r");
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
     h.view.handleInput("\x1b[A");
-    expect(rightText(h.view.render(120))).toContain("hello");
+    expect(composerText(h.view.render(120))).toBe("hello");
+    h.view.handleInput("\x1b[B");
+    expect(composerText(h.view.render(120))).toBe("Reply to this thread");
+  });
+
+  test("a typed draft keeps up/down for the caret", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", saveDelayMs: 0 });
+    h.view.render(120);
+    h.view.handleInput("hello");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    h.view.handleInput("draft");
+    h.view.handleInput("\x1b[A");
+    expect(composerText(h.view.render(120))).toBe("draft");
+  });
+
+  test("editing a recalled entry then up keeps the edit", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", saveDelayMs: 0 });
+    h.view.render(120);
+    h.view.handleInput("hello");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    h.view.handleInput("\x1b[A");
+    h.view.handleInput("!");
+    h.view.handleInput("\x1b[A");
+    expect(composerText(h.view.render(120))).toBe("hello!");
   });
 
   test("clicking the bottom review hint requests review", async () => {

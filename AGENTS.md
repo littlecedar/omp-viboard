@@ -619,7 +619,8 @@ no per-thread scroll offset is remembered; a streaming turn only replaces the vi
 scrolled up stays where it was. The composer is the board's `EditorModel` (`src/tui/editor.ts`): a host
 `<editor>` node painted by the host's own painter and edited by the host's own field widget (motions,
 kills, yank, undo, selection, word deletes), with the model owning text, caret, undo and the up/down
-history. The host's `editor.newLine` covers `shift+enter`, `ctrl+j` and `alt+enter`; the board submits
+history (recall starts only from an empty composer; a draft leaves up/down to the caret). The host's
+`editor.newLine` covers `shift+enter`, `ctrl+j` and `alt+enter`; the board submits
 only on an Enter whose raw is not a bare LF, so under tmux without `extended-keys on` — where
 shift+Enter arrives as plain Enter — the fallback is `alt+enter` or `ctrl+j`. Pointer reports arrive
 through the board's `viboard`-role `canvas` node (`src/tui/board-node.ts`): its painter emits one

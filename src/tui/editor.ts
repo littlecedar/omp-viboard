@@ -70,10 +70,9 @@ export class EditorModel {
   readonly #caretVisible = signal(true);
   readonly #state = new Map<string, Signal<unknown>>();
   #undo: { text: string; cursor: number }[] = [];
-  /** Submitted texts, newest first; `#historyIndex` -1 is the live draft. */
+  /** Submitted texts, newest first; `#historyIndex` -1 is the live composer. */
   #history: string[] = [];
   #historyIndex = -1;
-  #liveDraft = "";
   #pageRows = 10;
   readonly #suggestions = signal<readonly AutocompleteItem[]>([]);
   readonly #selectedSuggestion = signal(0);
@@ -210,18 +209,19 @@ export class EditorModel {
       this.#dismissSuggestions();
       return true;
     }
-    // Up/down recall submitted text from the draft's first/last line; elsewhere they move the caret.
-    const caret = this.#caret();
-    const lines = this.#text().split("\n");
-    if (key.id === "up" && caret.line === 0 && this.#historyIndex + 1 < this.#history.length) {
-      if (this.#historyIndex < 0) this.#liveDraft = this.#text();
+    // History recall starts only from an empty composer; once walking, up/down keep walking.
+    if (
+      key.id === "up" &&
+      this.#historyIndex + 1 < this.#history.length &&
+      (this.#historyIndex >= 0 || this.#text() === "")
+    ) {
       this.#historyIndex += 1;
       this.#recall(this.#history[this.#historyIndex]!);
       return true;
     }
-    if (key.id === "down" && caret.line === lines.length - 1 && this.#historyIndex >= 0) {
+    if (key.id === "down" && this.#historyIndex >= 0) {
       this.#historyIndex -= 1;
-      this.#recall(this.#historyIndex < 0 ? this.#liveDraft : this.#history[this.#historyIndex]!);
+      this.#recall(this.#historyIndex < 0 ? "" : this.#history[this.#historyIndex]!);
       return true;
     }
     const handled = widgetFor(this.node)?.key?.(this.node, key, this.#context()) ?? false;
