@@ -3663,8 +3663,8 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(rows).toBeDefined();
     // Title and status rows both on screen, the card's trailing blank row included.
     expect(rows![0]).toContain("[t14]");
-    // The selected card's status row starts with its gutter bar and a space.
-    expect(rows![3]!.trim()).toBe("▌ waiting for you");
+    // The selected card's status row starts with its gutter bar and a three-space run.
+    expect(rows![3]!.trim()).toBe("▌   waiting for you");
     expect(rows![4]!.trim()).toBe("");
     // One-shot: nothing re-pins on the next render, so the window it revealed stays.
     expect(visibleCardRows(h.view.render(120), "t14")).toEqual(rows);
@@ -5484,7 +5484,7 @@ describe("card status row", () => {
     expect(cardLines(item, false, 40, identityTheme.fg, 30)).toHaveLength(3);
     const four = cardLines(item, false, 40, identityTheme.fg, 30, "", "", threadStatus(item, undefined));
     expect(four).toHaveLength(4);
-    expect(plain(four[3]!)).toBe("  waiting for you");
+    expect(plain(four[3]!)).toBe("    waiting for you");
   });
 
   test("a live row goes through the caller's paint and a static row stays muted", () => {
@@ -5528,13 +5528,13 @@ describe("card status row", () => {
       const clipped = cardLines(long, false, width, identityTheme.fg, 30, "", "", threadStatus(long, "x".repeat(500)))[3]!;
       expect(visibleWidth(clipped)).toBe(width);
       expect(clipped).toContain("…");
-      // The row carries the template's fixed two-space indent, so it lines up with the summary rows.
-      expect(clipped.startsWith("  ")).toBe(true);
-      expect(clipped.slice(0, 3)).toBe("  x");
+      // The row carries the body's fixed four-space indent, so it lines up with the summary rows.
+      expect(clipped.startsWith("    ")).toBe(true);
+      expect(clipped.slice(0, 5)).toBe("    x");
       const short = thread("plan");
       const rows = cardLines(short, false, width, identityTheme.fg, 30, "", "", threadStatus(short, undefined));
-      expect(rows[1]!.startsWith("  ")).toBe(true);
-      expect(rows[3]!.startsWith("  waiting for you")).toBe(true);
+      expect(rows[1]!.startsWith("    ")).toBe(true);
+      expect(rows[3]!.startsWith("    waiting for you")).toBe(true);
       expect(visibleWidth(rows[3]!)).toBeLessThan(width);
     }
   });
@@ -5593,12 +5593,12 @@ describe("selected card gutter", () => {
     const rows = leftText(lines).split("\n");
     const at = rows.findIndex(row => row.includes("[t1]"));
     expect(at).toBeGreaterThan(-1);
-    // Title and both summary rows keep the gutter's trailing space; the status row starts at the bar.
+    // Title keeps the gutter's trailing space; the status row carries the bar plus a three-space run.
     for (const row of rows.slice(at, at + 3)) expect(row.startsWith("▌ ")).toBe(true);
-    expect(rows[at + 3]!.startsWith("▌ waiting for you")).toBe(true);
+    expect(rows[at + 3]!.startsWith("▌   waiting for you")).toBe(true);
     // The card's trailing blank row is the pane-padding contract, never painted.
     expect(rows[at + 4]!.trim()).toBe("");
-    // The unselected card keeps its two-space indent and no glyph anywhere on its five rows.
+    // The unselected card keeps its four-space body indent and no glyph anywhere on its five rows.
     const other = rows.findIndex(row => row.includes("[t2]"));
     for (const row of rows.slice(other, other + 5)) expect(row).not.toContain("▌");
     for (const line of lines) expect(visibleWidth(line)).toBe(120);
@@ -5651,20 +5651,20 @@ describe("selected card gutter", () => {
     expect(plainStill).not.toContain("▌");
   });
 
-  test("the selected status row keeps its two-cell indent and still fills the card", () => {
+  test("the selected status row keeps its four-cell hanging indent and still fills the card", () => {
     const irc: Thread = { ...topic, kind: "irc", agentId: "0-Explore", agentName: "Explore" };
     const long = threadStatus(irc, "w".repeat(300));
     for (const width of [85, 120]) {
       const row = cardLines(irc, true, width, identityTheme.fg, 30, "", "", long)[3]!;
-      expect(row.startsWith("▌ ")).toBe(true);
+      expect(row.startsWith("▌   ")).toBe(true);
       expect(visibleWidth(row)).toBe(width);
       expect(row).toContain("…");
-      // The bar and its space cost two cells, so the word holds `width - 2`.
-      expect(row.slice(2, 5)).toBe("www");
+      // The bar and its three spaces cost four cells, so the word holds `width - 4`.
+      expect(row.slice(4, 7)).toBe("www");
     }
-    // The unselected row keeps the same two-cell indent and clip width.
+    // The unselected row keeps the same four-cell indent and clip width.
     const plain = cardLines(irc, false, 85, identityTheme.fg, 30, "", "", long)[3]!;
-    expect(plain.startsWith("  ")).toBe(true);
+    expect(plain.startsWith("    ")).toBe(true);
     expect(visibleWidth(plain)).toBe(85);
   });
 
@@ -5745,7 +5745,7 @@ describe("selected card gutter", () => {
     expect(card).not.toContain("Guard the retry path");
   });
 
-  test("a summary wraps two cells in from the card edge in both states", () => {
+  test("a summary hangs four cells in from the card edge in both states", () => {
     const long: Thread = { ...topic, messages: [{ author: "director", text: "w".repeat(400), at: 10 }] };
     const source = summaryText(long);
     for (const width of [85, 120]) {
@@ -5753,17 +5753,18 @@ describe("selected card gutter", () => {
       const rows = cardLines(long, true, width, identityTheme.fg, 30, "", "", status);
       const plain = cardLines(long, false, width, identityTheme.fg, 30, "", "", status);
       expect(rows).toHaveLength(4);
-      // The bar and its space cost two cells; no row ever spills past the card.
+      // The bar and its three spaces cost four cells; no row ever spills past the card.
       for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
       for (const row of rows) expect(row.startsWith("▌ ")).toBe(true);
-      // Text starts at column 2, exactly where the title's text starts.
-      expect(rows[1]!.slice(2)).toBe(source.slice(0, "Director:".length));
-      expect(rows[2]!.slice(2)).toBe(`${"w".repeat(width - 3)}…`);
+      // The title's text starts at column 2; the summary rows hang at column 4.
+      expect(rows[0]!.slice(2, 4)).toBe("[t");
+      expect(rows[1]!.slice(4)).toBe(source.slice(0, "Director:".length));
+      expect(rows[2]!.slice(4)).toBe(`${"w".repeat(width - 5)}…`);
       expect(visibleWidth(rows[2]!)).toBe(width);
-      // Same body behind the unselected card's two-space indent, same wrap width.
-      expect(plain[1]!.startsWith("  ")).toBe(true);
-      expect(plain[1]!.slice(2)).toBe(source.slice(0, "Director:".length));
-      expect(plain[2]!.slice(2)).toBe(`${"w".repeat(width - 3)}…`);
+      // Same body behind the unselected card's four-space indent, same wrap width.
+      expect(plain[1]!.startsWith("    ")).toBe(true);
+      expect(plain[1]!.slice(4)).toBe(source.slice(0, "Director:".length));
+      expect(plain[2]!.slice(4)).toBe(`${"w".repeat(width - 5)}…`);
       expect(visibleWidth(plain[2]!)).toBe(width);
     }
   });

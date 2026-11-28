@@ -389,7 +389,7 @@ export function threadStatus(thread: Thread, activity: string | undefined): Thre
   return { text: waiting, live: false };
 }
 
-/** One status row: the template's fixed two-cell indent, clipped to the card, never wrapped. */
+/** One status row: the card's fixed four-cell hanging indent, clipped to the card, never wrapped. */
 function statusRowLine(
   status: ThreadStatus,
   width: number,
@@ -398,9 +398,9 @@ function statusRowLine(
   gutter?: string,
   staticPaint: ThemeColor = "muted",
 ): string {
-  const text = truncateToWidth(collapse(status.text), Math.max(1, width - 2));
+  const text = truncateToWidth(collapse(status.text), Math.max(1, width - 4));
   const painted = status.live && paintLive !== undefined ? paintLive(text) : style(staticPaint, text);
-  return truncateToWidth(`${gutter ?? " "} ${painted}`, Math.max(1, width));
+  return truncateToWidth(`${gutter ?? " "}   ${painted}`, Math.max(1, width));
 }
 
 /**
@@ -482,8 +482,8 @@ export function cardLines(
     gap >= 1
       ? `${styled.slice(0, 1).join("")}${styled.slice(1).join(" ")}${style("muted", `${" ".repeat(gap)}${time}`)}`
       : truncateToWidth(`${head} ${time}`, safeWidth);
-  // Both states keep a two-cell body indent: the bar plus a space, or two spaces.
-  const bodyWidth = Math.max(1, safeWidth - 2);
+  // The title's text sits at column 2; the body rows hang two cells deeper in both states.
+  const bodyWidth = Math.max(1, safeWidth - 4);
   const wrapped = wrapTextWithAnsi(summaryText(thread), bodyWidth);
   const body = wrapped.slice(0, 2);
   if (wrapped.length > 2 && body.length === 2) {
@@ -491,8 +491,8 @@ export function cardLines(
   }
   const rows = [
     first,
-    selected ? `${gutter}${style("text", ` ${body[0] ?? ""}`)}` : style("muted", `  ${body[0] ?? ""}`),
-    selected ? `${gutter}${style("text", ` ${body[1] ?? ""}`)}` : style("muted", `  ${body[1] ?? ""}`),
+    selected ? `${gutter}${style("text", `   ${body[0] ?? ""}`)}` : style("muted", `    ${body[0] ?? ""}`),
+    selected ? `${gutter}${style("text", `   ${body[1] ?? ""}`)}` : style("muted", `    ${body[1] ?? ""}`),
   ];
   if (status !== undefined)
     rows.push(statusRowLine(status, safeWidth, style, paintLive, gutter, selected ? "text" : "muted"));

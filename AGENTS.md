@@ -676,9 +676,9 @@ line-start heading, quote and list markers plus inline emphasis, code and link m
 message and falls back to the raw text when stripping empties it, while the Conversation pane keeps
 rendering the full markdown. A selected card paints an `accent` `▌` gutter in column 0 of
 its four content rows (never the trailing blank row, which stays the pane-padding contract) and lifts its
-subject to `text`; every card keeps a fixed two-cell body indent on its summary and status rows — the
-bar plus one space when selected, two spaces when not — so those rows and the title's text start at
-column 2 in both states and the indent never moves with selection. Unselected cards keep muted subjects;
+subject to `text`; every card keeps a fixed two-character hanging indent on its summary and status rows —
+the bar plus three spaces when selected, four spaces when not — so the title's text starts at column 2
+while those rows start at column 4 in both states and the indent never moves with selection. Unselected cards keep muted subjects;
 the bar and
 the subject soften to `muted` whenever the board or the Threads pane is not focused, so the highlighted
 card never stays bright. `cardLines` takes a trailing `focused = true` argument for that echo, and
@@ -698,8 +698,8 @@ while an active form is open or `lastReplyMessage(thread)` is the director's (a 
 top is skipped), else `waiting for agent`. A live row
 is shimmered through `#workingText` (the host `shimmerText` in the operator's `display.shimmer` style
 over `shimmerTiers`, or static muted text when the host's shimmer is off), a static
-word wears `muted` (the word lifts to `text` on the selected card; the two-cell indent is the same in both states),
-and the row is truncated to the card width with the template's fixed two-cell indent (the
+word wears `muted` (the word lifts to `text` on the selected card; the four-cell indent is the same in both states),
+and the row is truncated to the card width with the template's fixed four-cell indent (the
 summary rows' indent) and never wraps. The top border carries no
 key hints and splits into two segments sharing the row, like the strips. The left segment starts at
 frame column 3 and spans the left column: `ViBoard` (brand gradient), `N open` (+ `K await` only while
@@ -929,12 +929,13 @@ Facts an operator or support reader relied on before the README was split; they 
   oversight item, the second Enter still shipping a held item, and a closed thread releasing the hold,
   the Stream strip's `t/s` segment with its
   extras → form → model ladder, and the Input strip's held-input indicator at 85/120/160), the
-  selected-card gutter (the `▌` bar on four content rows and never the trailing blank, the summary and
-  status rows at a fixed two-cell indent in both states — two spaces when unselected, the bar plus one
-  space when selected — so the word clips at the same width while the row still fills the card, the
+  selected-card gutter (the `▌` bar on four content rows and never the trailing blank, the title's text
+  at column 2 in both states, the summary and status rows at a fixed four-cell hanging indent in both
+  states — four spaces when unselected, the bar plus three spaces when selected — so the word clips at
+  the same width while the row still fills the card, the
   muted soft echo once the board or the Threads pane loses focus, the muted unselected subject, the
-  lifted static status word beside an unchanged live shimmer, the summary rows wrapping two cells
-  narrower so the bar and its space never overflow the card, and full-width frames at 85/120/160
+  lifted static status word beside an unchanged live shimmer, the summary rows wrapping four cells
+  narrower so the bar and its spaces never overflow the card, and full-width frames at 85/120/160
   columns in the unicode and ascii presets),
   the per-message prose flush (a mid-turn `message_end` mirrors into Oversight before `agent_end`, the open
   board holds the row, the `agent_end` backstop adds no second row, a missed `agent_end` keeps its
