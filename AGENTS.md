@@ -39,14 +39,18 @@ flowchart LR
   `sendFormToThread` append their row and arm the acknowledgment first, then hand the formatted
   message to `enqueueInput`: while the main agent has a turn open (`turnStartedAt` set and the host's
   idle oracle false) and no wait is in flight, the item is held in the extension's runtime `queued`
-  array — an oversight thread's message joins the front, behind earlier oversight items — and the
-  extension remembers the exact item it enqueued last. A held queue flushes in order through plain
+  array — an oversight thread's message joins the front, behind earlier oversight items, a form answer
+  joins the very front ahead of everything, and each item carries its thread id — and the extension
+  remembers the exact item it enqueued last. A held queue flushes in order through plain
   `sendUserMessage` (no options: a steer while streaming, a new turn when idle) at a
   `vibe_wait`/`wait` `tool_execution_start`, and at `agent_start`/`agent_end` as turn-boundary
-  backstops; the matching `tool_execution_end` clears the in-flight flag. Input sent while a wait is
+  backstops, skipping every item whose thread is open and still shows an active form
+  (`activeFormMessage`), so a reply on that thread waits for the answer it belongs with; the hold ends
+  when the form is answered or the thread closes, and an item with no thread id is never held. The
+  matching `tool_execution_end` clears the in-flight flag. Input sent while a wait is
   already running goes at once, so a reply still interrupts a pure wait. A second Enter over an empty
   composer (`onSubmit("")`, which the host calls on a plain Enter) ships only the item enqueued last,
-  leaving older items queued; the placeholder `press enter again to send your last as a nudge/steer`
+  even while a form holds it, leaving older items queued; the placeholder `press enter again to send your last as a nudge/steer`
   is the contract, shown while the `queueCounts` totals are above zero. The queue is runtime only:
   `reload` clears it, a mid-turn compaction keeps it, and a failed delivery is reported through
   `ctx.ui.notify` after the local row already exists.

@@ -997,10 +997,18 @@ export function sanitizeFormData(data: Record<string, unknown>): Record<string, 
 export interface QueuedInput {
   message: string;
   oversight: boolean;
+  /** The thread the input belongs to; its open form holds the item until the answer. */
+  threadId?: string;
+  /** A form answer: it goes ahead of every queued item, oversight ones included. */
+  front?: boolean;
 }
 
-/** FIFO; an oversight thread's message joins the front, behind earlier oversight ones. */
+/** FIFO; a form answer joins the very front, an oversight message the front behind earlier oversight ones. */
 export function enqueueQueued(queue: QueuedInput[], item: QueuedInput): void {
+  if (item.front) {
+    queue.unshift(item);
+    return;
+  }
   if (!item.oversight) {
     queue.push(item);
     return;

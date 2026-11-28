@@ -1260,6 +1260,15 @@ describe("queued input", () => {
     expect(queue.map(entry => entry.message)).toEqual(["o1", "o2", "a", "b"]);
   });
 
+  test("a form answer joins the very front, ahead of oversight items", () => {
+    const queue: QueuedInput[] = [];
+    enqueueQueued(queue, item("a"));
+    enqueueQueued(queue, item("o1", true));
+    enqueueQueued(queue, { message: "answer", oversight: false, front: true });
+    enqueueQueued(queue, { message: "answer2", oversight: true, front: true });
+    expect(queue.map(entry => entry.message)).toEqual(["answer2", "answer", "o1", "a"]);
+  });
+
   test("takeQueued removes one exact item and reports whether it was there", () => {
     const queue = [item("a"), item("b")];
     expect(takeQueued(queue, queue[0]!)).toBe(true);

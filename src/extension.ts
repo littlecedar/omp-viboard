@@ -1546,17 +1546,22 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     ctx.agent.kind === "main" && turnStartedAt !== undefined && !idleHost(ctx);
 
   /** Deliver now when idle or already at a yield point; otherwise hold until the next one. */
-  const enqueueInput = (ctx: ExtensionContext, message: string, oversight: boolean, failure: string): void => {
+  const enqueueInput = (ctx: ExtensionContext, item: QueuedInput, failure: string): void => {
     if (!inFlight(ctx) || waitInFlight) {
-      void pi.sendUserMessage(message).catch((error: unknown) => {
+      void pi.sendUserMessage(item.message).catch((error: unknown) => {
         ctx.ui.notify(`${failure} (${messageOf(error)}).`, "error");
       });
       return;
     }
-    const item: QueuedInput = { message, oversight };
     enqueueQueued(queued, item);
     lastQueued = item;
     bump();
+  };
+
+  /** An open form on the item's own thread holds it until the operator answers or the thread closes. */
+  const formHolds = (item: QueuedInput): boolean => {
+    const thread = item.threadId === undefined ? undefined : board.threads.get(item.threadId);
+    return thread !== undefined && thread.status === "open" && activeFormMessage(thread) !== undefined;
   };
 
   /** Send held input in order; `last` ships only the item the operator just enqueued. */
@@ -1569,8 +1574,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       if (item === undefined || !takeQueued(queued, item)) return;
       items = [item];
     } else {
-      items = queued.splice(0, queued.length);
-      lastQueued = undefined;
+      // Held items stay queued in place; the rest keep their order.
+      const held: QueuedInput[] = [];
+      items = [];
+      for (const item of queued) (formHolds(item) ? held : items).push(item);
+      if (items.length === 0) return;
+      queued.splice(0, queued.length, ...held);
+      // A held item is still the one a second Enter ships.
+      if (lastQueued !== undefined && !held.includes(lastQueued)) lastQueued = undefined;
     }
     bump();
     for (const item of items) {
@@ -1602,7 +1613,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     pendingAckThreadId = threadId;
     refreshWidget(ctx);
     bump();
-    enqueueInput(ctx, message, thread.kind === "oversight", "ViBoard: reply saved locally but could not be delivered");
+    enqueueInput(
+      ctx,
+      { message, oversight: thread.kind === "oversight", threadId },
+      "ViBoard: reply saved locally but could not be delivered",
+    );
     return { ok: true };
   };
 
@@ -1622,8 +1637,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const workerId = irc.runId(threadId) ?? threadId;
     enqueueInput(
       ctx,
-      ircSteerPrompt(threadId, workerId, normalized.text),
-      false,
+      { message: ircSteerPrompt(threadId, workerId, normalized.text), oversight: false, threadId },
       "ViBoard: steer note shown locally but could not be delivered",
     );
     return { ok: true };
@@ -1702,8 +1716,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     bump();
     enqueueInput(
       ctx,
-      message,
-      latest.kind === "oversight",
+      { message, oversight: latest.kind === "oversight", threadId, front: true },
       "ViBoard: form answer saved locally but could not be delivered",
     );
     return { ok: true };

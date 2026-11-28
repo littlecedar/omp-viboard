@@ -1121,6 +1121,24 @@ describe("command", () => {
     const startWait = (pi: FakePi, fake: FakeCtx): void => {
       pi.handlers.get("tool_execution_start")!({ toolCallId: "w", toolName: "vibe_wait", args: {} }, fake.ctx);
     };
+    const endWait = (pi: FakePi, fake: FakeCtx): void => {
+      pi.handlers.get("tool_execution_end")!({ toolCallId: "w", toolName: "vibe_wait", isError: false }, fake.ctx);
+    };
+    /** Open a second thread, t2 on top of `seedTopic`, with a form the operator has not answered. */
+    const openFormThread = async (pi: FakePi, fake: FakeCtx): Promise<void> => {
+      await pi.tools[0]!.execute(
+        "f",
+        {
+          action: "open",
+          title: "Migration",
+          text: "Which store?",
+          html: '<form><p>Which store?</p><input name="store" value="redis"></form>',
+        },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+    };
 
     test("a reply during a turn is held, then sent at a wait with no options", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
@@ -1185,6 +1203,113 @@ describe("command", () => {
       expect(pi.sent).toHaveLength(1);
       expect(pi.sent[0]!.text).toContain("User answers:");
       expect(pi.sent[0]!.options).toBeUndefined();
+      await close();
+    });
+
+    test("a reply on a thread with an open form waits past the wait and the turn end", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await openFormThread(pi, fake);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t2", "note");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent).toHaveLength(0);
+      endWait(pi, fake);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      expect(pi.sent).toHaveLength(0);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      // The next turn still holds it; the answer queues in front, and the next wait ships both.
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await drain();
+      expect(pi.sent).toHaveLength(0);
+      expect(await deps.sendForm("t2", { store: "redis" })).toEqual({ ok: true });
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 2 });
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent).toHaveLength(2);
+      expect(pi.sent[0]!.text).toContain("User answers:");
+      expect(pi.sent[1]!.text).toBe("[ViBoard thread t2] Migration\n\nnote");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      await close();
+    });
+
+    test("a form answer during a wait goes at once", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await openFormThread(pi, fake);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      startWait(pi, fake);
+      expect(await deps.sendForm("t2", { store: "redis" })).toEqual({ ok: true });
+      expect(pi.sent).toHaveLength(1);
+      expect(pi.sent[0]!.text).toContain("User answers:");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      await close();
+    });
+
+    test("another thread's reply still flushes while a form is open", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await openFormThread(pi, fake);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t2", "held");
+      await deps.sendReply("t1", "free");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 2 });
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nfree"]);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      await close();
+    });
+
+    test("a form answer joins the front, ahead of an oversight item", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedMixed });
+      await openFormThread(pi, fake);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t2", "topic");
+      await deps.sendReply("t1", "over");
+      expect(deps.queueCounts!()).toEqual({ oversight: 1, queued: 1 });
+      expect(await deps.sendForm("t3", { store: "redis" })).toEqual({ ok: true });
+      expect(deps.queueCounts!()).toEqual({ oversight: 1, queued: 2 });
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent).toHaveLength(3);
+      expect(pi.sent[0]!.text).toContain("User answers:");
+      expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] General\n\nover");
+      expect(pi.sent[2]!.text).toBe("[ViBoard thread t2] Topic\n\ntopic");
+      await close();
+    });
+
+    test("the second Enter ships the newest reply even while a form holds it", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await openFormThread(pi, fake);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t2", "held");
+      // A full flush leaves it queued, so the second Enter still owns the newest item.
+      startWait(pi, fake);
+      await drain();
+      endWait(pi, fake);
+      expect(pi.sent).toHaveLength(0);
+      deps.flushQueue!();
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t2] Migration\n\nheld"]);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      await close();
+    });
+
+    test("a superseded form releases the hold", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await openFormThread(pi, fake);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t2", "late");
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent).toHaveLength(0);
+      endWait(pi, fake);
+      // Closing the thread supersedes its form, so nothing holds the reply any more.
+      await pi.tools[0]!.execute("c", { action: "close", thread: "t2" }, undefined, undefined, fake.ctx);
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t2] Migration\n\nlate"]);
       await close();
     });
 
