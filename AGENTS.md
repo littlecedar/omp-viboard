@@ -230,7 +230,9 @@ flowchart LR
   `hardUpdateDeadlineSeconds` (600) is the ceiling on silence: each state also carries `hardAt`
   (anchor + hard), `fireDeadlines` is due when `(mode === "nudge" && nextAt <= now) || hardAt <= now`,
   and `armDeadlines` schedules `min(nudge nextAt, hardAt)` so a `turn`-mode thread still gets one
-  nudge when no boundary ever comes. A delivery resets both clocks (`restartDeadlines`: `nextAt =
+  nudge when no boundary ever comes. The timer is stored beside the context that armed it and cleared
+  through that exact context, because a later event's context cannot clear it; a generation counter
+  retires a superseded callback, so one that still fires sends nothing and re-arms nothing. A delivery resets both clocks (`restartDeadlines`: `nextAt =
   now + successive`, `hardAt = now + hard`): a nudge, a `turn` block at a boundary, or a `ctrl-u`
   `requestUpdate` all postpone the backstop, so it never doubles a normal reminder and one aside
   names every thread due at that fire. `0` disables the backstop. IRC mirrors and open-form threads

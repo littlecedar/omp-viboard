@@ -3278,6 +3278,108 @@ describe("deadline", () => {
     return result.systemPrompt.filter(block => block.includes(VIBE_DEADLINE_MARKER));
   }
 
+  /** A context with its own timer registry: clearing another context's handle is a no-op, as in a
+   * host that hands each event a fresh context. `live` proves how many timers it still holds. */
+  function timerCtx(base: ExtensionContext): { ctx: ExtensionContext; live: Set<unknown> } {
+    const live = new Set<unknown>();
+    return {
+      live,
+      ctx: {
+        ...base,
+        setTimeout: (callback: () => void, ms?: number) => {
+          const handle = setTimeout(callback, ms);
+          live.add(handle);
+          return handle;
+        },
+        clearTimer: (handle: unknown) => {
+          if (!live.has(handle)) return;
+          clearTimeout(handle as never);
+          live.delete(handle);
+        },
+      } as unknown as ExtensionContext,
+    };
+  }
+
+  /** A context that captures callbacks and, like a host that already dropped the handle, never clears. */
+  function capturedCtx(base: ExtensionContext): { ctx: ExtensionContext; callbacks: Array<() => void> } {
+    const callbacks: Array<() => void> = [];
+    return {
+      callbacks,
+      ctx: {
+        ...base,
+        setTimeout: (callback: () => void) => {
+          callbacks.push(callback);
+          return callbacks.length as unknown;
+        },
+        clearTimer: () => {},
+      } as unknown as ExtensionContext,
+    };
+  }
+
+  test("reloads between arm and fire send exactly one deadline aside", async () => {
+    const { pi, tool, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
+    await operatorThread(pi, fake);
+    // Every reload path a live session hits before the 30s deadline: turn bounds, an operator
+    // message, a board change, and a resume.
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!({ message: { role: "user" } }, fake.ctx);
+    await tool.execute("1", { action: "open", title: "Coffee", text: "tea?" }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tick(0);
+    await tick(30_000);
+    expect(nudges(pi)).toHaveLength(1);
+  });
+
+  test("an event arriving with another context leaves one deadline timer, not two", async () => {
+    const { pi, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
+    const first = timerCtx(fake.ctx);
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "Storage choice", at: Date.now() } });
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "Which one?", at: Date.now() } });
+    await pi.handlers.get("session_start")!({}, first.ctx);
+    expect(first.live.size).toBe(1);
+    // The next event carries its own context, so the old timer cannot be cleared through it.
+    const second = timerCtx(fake.ctx);
+    await pi.handlers.get("agent_start")!({}, second.ctx);
+    await tick(0);
+    expect(first.live.size).toBe(0);
+    expect(second.live.size).toBe(1);
+    await tick(30_000);
+    expect(nudges(pi)).toHaveLength(1);
+  });
+
+  test("the hard backstop fires once through reloads", async () => {
+    // Turn-mode deadlines arm only the hard backstop; reloads must not add a second one.
+    const { pi, tool, fake } = setup();
+    await operatorThread(pi, fake);
+    await pi.handlers.get("agent_start")!({}, timerCtx(fake.ctx).ctx);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await tool.execute("1", { action: "open", title: "Coffee", text: "tea?" }, undefined, undefined, fake.ctx);
+    await tick(0);
+    await tick(10 * 60_000);
+    expect(nudges(pi)).toHaveLength(1);
+  });
+
+  test("a superseded deadline callback is inert", async () => {
+    const { pi, tool, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });
+    const captured = capturedCtx(fake.ctx);
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "Storage choice", at: Date.now() } });
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "Which one?", at: Date.now() } });
+    await pi.handlers.get("session_start")!({}, captured.ctx);
+    // A board change re-arms while the first handle survives, as a host that already forgot it would.
+    await tool.execute("1", { action: "open", title: "Coffee", text: "tea?" }, undefined, undefined, captured.ctx);
+    await tick(0);
+    expect(captured.callbacks).toHaveLength(2);
+    await tick(30_000);
+    // The superseded callback must not send the aside nor re-arm over the live schedule.
+    captured.callbacks[0]!();
+    await tick(0);
+    expect(nudges(pi)).toHaveLength(0);
+    captured.callbacks[1]!();
+    await tick(0);
+    expect(nudges(pi)).toHaveLength(1);
+  });
+
   test("an operator message nudges at 30s and again after 5m", async () => {
     // Mid-turn successive reminders need the nudge mode; the default delivers them at a boundary.
     const { pi, fake } = setup({ settings: async () => ({ successiveReplyDeadlineMode: "nudge" }) });

@@ -738,9 +738,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     // A mirror's own frames also decide a card's activity row, so re-evaluate the shimmer.
     if (shimmerCtx !== undefined) armShimmer(shimmerCtx);
   };
-  // Reply deadlines: one host timer for the earliest nudge, one anchor per thread.
-  let deadlineTimer: Timer | undefined;
+  // Reply deadlines: one host timer for the earliest nudge, one anchor per thread. The timer is
+  // bound to the context that armed it, because a later event's context cannot clear it.
+  let deadlineTimer: { timer: Timer; ctx: ExtensionContext } | undefined;
   let deadlineCtx: ExtensionContext | undefined;
+  /** Bumped on every arm, so a timer that still fires after being superseded is inert. */
+  let deadlineGeneration = 0;
   /** The host's last streamed tool intent, i.e. the sentence its own working row shows. */
   let workingIntent: string | undefined;
   let deadlineConfig = deadlineConfigFor(DEFAULT_KNOBS);
@@ -813,7 +816,15 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     waitingMs,
     planStage: thread.kind === "plan" ? (thread.planStage ?? "drafting") : undefined,
   });
-  const fireDeadlines = (): void => {
+  /** Clear the armed timer through the exact context that armed it, and retire its generation. */
+  const dropDeadlineTimer = (): void => {
+    if (deadlineTimer !== undefined) deadlineTimer.ctx.clearTimer(deadlineTimer.timer);
+    deadlineTimer = undefined;
+    deadlineGeneration += 1;
+  };
+  const fireDeadlines = (generation: number): void => {
+    // A superseded timer must not send a second aside or re-arm over the live schedule.
+    if (generation !== deadlineGeneration) return;
     deadlineTimer = undefined;
     const now = Date.now();
     // One list for both kinds: a thread due on its own nudge and on the hard backstop gets one reminder.
@@ -835,11 +846,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    * need no timer of their own, but the hard backstop still does). */
   const armDeadlines = (config?: DeadlineConfig): void => {
     if (config) deadlineConfig = config;
-    if (deadlineTimer !== undefined && deadlineCtx !== undefined) deadlineCtx.clearTimer(deadlineTimer);
-    deadlineTimer = undefined;
+    dropDeadlineTimer();
+    const generation = deadlineGeneration;
     // The countdown tick rides the same deadline state, so this one hook covers every caller's change.
     armClock();
-    if (deadlineCtx === undefined) return;
+    const ctx = deadlineCtx;
+    if (ctx === undefined) return;
     const now = Date.now();
     let next: number | undefined;
     for (const wait of deadlineWaits(deadlineConfig)) {
@@ -849,7 +861,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       if (next === undefined || at < next) next = at;
     }
     if (next === undefined) return;
-    deadlineTimer = deadlineCtx.setTimeout(fireDeadlines, Math.max(0, next - now));
+    deadlineTimer = {
+      timer: ctx.setTimeout(() => fireDeadlines(generation), Math.max(0, next - now)),
+      ctx,
+    };
   };
   /** Read the knobs, then recompute; every board or turn change goes through here. */
   const reloadDeadlines = async (ctx: ExtensionContext): Promise<void> => {
@@ -2448,8 +2463,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     gateFlagged.clear();
     if (ircTimer !== undefined && ircCtx !== undefined) ircCtx.clearTimer(ircTimer);
     ircTimer = undefined;
-    if (deadlineTimer !== undefined && deadlineCtx !== undefined) deadlineCtx.clearTimer(deadlineTimer);
-    deadlineTimer = undefined;
+    dropDeadlineTimer();
     deadlineState.clear();
     // Held input belongs to the old session: it is never replayed into a branch.
     queued.length = 0;
