@@ -458,7 +458,9 @@ input behind the fullscreen overlay.
   first body row: the panel edge is `borderMuted` chrome — the same dark grey as the board frame and an
   inactive field block — with the title label in `accent`; the host's `parseHtmlForm` AST drawn by hand,
   each field its own `╭─ question ──╮` block with an accent border on the active field, `◉`/`☑` option
-  rows, a `▸` select line, text fields as inset editor lines, an automatic `Other` row inside its group
+  rows, a `▸` select line, text fields as inset editor lines, option and select text wrapped at the
+  block width with continuation rows hanging under their label, a question too long for the top edge
+  drawn as wrapped rows inside a plain-edged block, an automatic `Other` row inside its group
   (the cursor lands in its editor on a step or a click but only its typed text checks it: a radio
   group's checked set is exactly that row while the text is non-empty and empty again once cleared, and
   a checkbox group's non-empty text checks it while blank text unchecks it), a `Submit` row and a hint
@@ -925,14 +927,17 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  14 files, 855 tests, 7709 `expect()` calls, 0 failures, measured 2026-11-29 after the split-plan propose
+  14 files, 856 tests, 7854 `expect()` calls, 0 failures, measured 2026-11-29 after the form wrapping
   (the omp 19.2.1 TUI port: the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
   vendored accent and billing helpers, the dropped mouse knob), the countdown clock (a board deadline or
   a parked mirror ticks once a second and repaints, no countdown arms no timer, the tick never
   postpones the deadline nudge), the `frame.focus` mask, the form's own chrome under both frame
   passes (the panel's corners, rules and verticals in `borderMuted`, the active block in `accent`, no
   default-foreground cell inside the panel, and `frame.focus: off` leaving those paints while the outer
-  border still ramps), the compact decision's recorded-first ordering (a stalled compaction leaves the
+  border still ramps), the form's text wrapping (a long question drawn inside a plain-edged block with
+  every word at 85 and 120, an option and a select continuation hanging under their label, every panel
+  row filling the pane with its right border in one column, and a short question staying on the edge),
+  the compact decision's recorded-first ordering (a stalled compaction leaves the
   reply row already logged before the stall resolves, a throwing one still leaves the reply and warns,
   and the normal path puts the Compaction row behind the answer), the Input pane's compact busy panel
   (one centered `Compacting…` line, keys and paste ignored, the pane restored on settle), the board's

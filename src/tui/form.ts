@@ -5,7 +5,7 @@
  */
 import type { KeyEvent, PasteEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { PaintEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { padTo } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, wrapBeside } from "@oh-my-pi/pi-tui/text/width";
 import {
   choiceValue,
   defaultFormData,
@@ -423,10 +423,15 @@ export class BoardForm {
     const question = this.#questions.get(field) ?? field.name;
     // A group whose question is just its lone option's label draws the label once, as the option.
     const repeatsOption = field.kind === "choice" && field.options.some(option => spansText(option.label) === question);
-    rows.push({ text: this.#edge(repeatsOption ? "" : question, tone, width, true), field: index });
+    // A question the edge would cut moves inside the block, so every word stays readable.
+    const onEdge = repeatsOption || visibleWidth(question) <= width - 6;
+    rows.push({ text: this.#edge(onEdge && !repeatsOption ? question : "", tone, width, true), field: index });
     const line = (text: string, extra: Partial<Row> = {}): void => {
       rows.push({ ...extra, text: this.#line(text, tone, width) });
     };
+    if (!onEdge) {
+      for (const row of wrapTextWithAnsi(question, contentWidth)) line(this.#paint(tone, row), { field: index });
+    }
     const editorRows = (editor: EditorModel, option: number, indent: string): void => {
       const room = Math.max(1, contentWidth - indent.length);
       const caret = active && this.#row === option ? editor.caretRow(room) : -1;
@@ -438,21 +443,24 @@ export class BoardForm {
     } else if (field.select && !field.multi) {
       const chosen = field.options.findIndex((_option, at) => state.checked.has(at));
       const label = chosen < 0 ? "Select…" : spansText(field.options[chosen]!.label);
-      const text = `${this.#options.theme.symbols.symbol("nav.expand")} ${label}`;
-      line(this.#paint(active ? "accent" : "text", text), { field: index, option: 0 });
+      const prefix = `${this.#options.theme.symbols.symbol("nav.expand")} `;
+      for (const text of wrapBeside(prefix, label, contentWidth)) {
+        line(this.#paint(active ? "accent" : "text", text), { field: index, option: 0 });
+      }
     } else {
       field.options.forEach((option, at) => {
-        const text = `${this.#marker(field, state.checked.has(at))} ${spansText(option.label)}`;
+        const marker = `${this.#marker(field, state.checked.has(at))} `;
         const rowTone = option.disabled ? "dim" : active && this.#row === at ? "accent" : "text";
-        line(this.#paint(rowTone, text), { field: index, option: at });
+        for (const text of wrapBeside(marker, spansText(option.label), contentWidth)) {
+          line(this.#paint(rowTone, text), { field: index, option: at });
+        }
       });
       if (field.other) {
         const at = field.options.length;
-        const marker = this.#marker(field, state.checked.has(at));
-        line(this.#paint(active && this.#row === at ? "accent" : "muted", `${marker} Other`), {
-          field: index,
-          option: at,
-        });
+        const marker = `${this.#marker(field, state.checked.has(at))} `;
+        for (const text of wrapBeside(marker, "Other", contentWidth)) {
+          line(this.#paint(active && this.#row === at ? "accent" : "muted", text), { field: index, option: at });
+        }
         editorRows(state.other, at, "    ");
       }
     }

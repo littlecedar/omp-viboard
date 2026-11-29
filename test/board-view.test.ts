@@ -1186,6 +1186,64 @@ describe("board view", () => {
     }
   });
 
+  test("a long form question, option and select wrap inside their blocks at 85 and 120", () => {
+    const question =
+      "Which deployment strategy should the release candidate follow when the primary cluster is drained for a maintenance window and every shard needs a deliberate restart order?";
+    const option =
+      "Roll the whole fleet at once behind the maintenance notice so every shard restarts in one coordinated pass after the final drain completes";
+    const select =
+      "Gradual canary across the eastern region only while the western pool stays untouched and the standby cluster keeps draining";
+    const html = [
+      "<form><fieldset>",
+      `<legend>${question}</legend>`,
+      `<label><input type="radio" name="strategy" value="all"> ${option}</label>`,
+      `<label><select name="zone"><option>${select}</option></select></label>`,
+      "</fieldset></form>",
+    ].join("");
+    for (const width of [120, 85]) {
+      const board = createBoard();
+      const id = open(board, "Long", "Pick one", 10, html);
+      const lines = harness({ board, rows: 140, initialThreadId: id, initialFocus: "input" }).view.render(width);
+      const divider = dividerColumn(lines);
+      const rows = inner(lines).map(line => plain(line).slice(divider + 1, -1));
+      const top = rows.findIndex(row => row.includes("╭─ Form"));
+      const border = rows[top]!.lastIndexOf("╮");
+      const bottom = rows.findIndex((row, at) => at > top && row[border] === "╯");
+      expect(top).toBeGreaterThan(0);
+      expect(bottom).toBeGreaterThan(top);
+      const form = rows.slice(top, bottom + 1);
+      // Every form row fills the pane and its right border stays in one column.
+      for (const row of form) {
+        expect(visibleWidth(row), `width=${width} |${row}|`).toBe(rows[0]!.length);
+        expect(row[border], `width=${width} |${row}|`).toMatch(/^[╮│╯]$/);
+      }
+      const body = form
+        .map(row => row.replace(/[│╭╮╰╯─]/g, " "))
+        .join(" ")
+        .replace(/\s+/g, " ");
+      // The question outgrows the edge, so it moves inside a plain-edged block with every word.
+      expect(body).toContain(question);
+      expect(form.some(row => /╭─+╮/.test(row))).toBe(true);
+      // An option's continuation sits under its label, after the marker.
+      const optionRow = form.findIndex(row => row.includes("Roll the whole fleet"));
+      const optionLabel = form[optionRow]!.indexOf("Roll the whole fleet");
+      expect(form[optionRow]![optionLabel - 2]).toBe("○");
+      expect(form[optionRow + 1]![optionLabel]).not.toBe(" ");
+      expect(form[optionRow + 1]!.slice(0, optionLabel).trim()).toBe("│ │");
+      // A select's continuation lines up under its label, not under the arrow.
+      const selectRow = form.findIndex(row => row.includes("▸ Gradual canary"));
+      const selectLabel = form[selectRow]!.indexOf("Gradual canary");
+      expect(form[selectRow]![selectLabel - 2]).toBe("▸");
+      expect(form[selectRow + 1]![selectLabel]).not.toBe(" ");
+      expect(form[selectRow + 1]!.slice(0, selectLabel).trim()).toBe("│ │");
+    }
+    // A question that fits stays on the block's top edge.
+    const board = createBoard();
+    const id = open(board, "Short", "Which?", 10, FORM_HTML);
+    const lines = harness({ board, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(120);
+    expect(rightText(lines)).toContain("╭─ Which database? ─");
+  });
+
   test("a board mounted with an active form draws it inside the Input pane on the first frame", () => {
     const board = createBoard();
     const idle = open(board, "Plain", "no form here", 10);
