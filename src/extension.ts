@@ -19,16 +19,20 @@ import { readPlanFile } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { invalidate, readFile } from "@oh-my-pi/pi-coding-agent/capability/fs";
 import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import { applyPlanRole, askAwaitJudge, borrowMouseCaptureFor, readAgentNames, readPlanRoles } from "./host";
+import { applyPlanRole, askAwaitJudge, askPlanSplit, borrowMouseCaptureFor, readAgentNames, readPlanRoles } from "./host";
 import {
   PLAN_PROMPT_MARKER,
   formatDecisionReply,
   formatPlanPrompt,
+  formatSplitResult,
   matchPlanMarker,
+  parsePlanParts,
   planChoiceHtml,
   planGate,
+  planSplitPrompt,
   planStageNote,
   planSubagentPrompt,
+  type PlanPart,
 } from "./plan";
 
 /** Plan stage rides every thread result, so a stale drafting or review assumption is visible. */
@@ -76,6 +80,7 @@ import {
   buildPostEvent,
   buildProposeEvent,
   buildReplyEvent,
+  buildSplitEvent,
   createBoard,
   allocateThreadId,
   enqueueQueued,
@@ -110,6 +115,7 @@ import {
   type PlanMeta,
   type PlanStage,
   type QueuedInput,
+  type SplitPart,
   type Thread,
   type ThreadKind,
   type Validation,
@@ -185,7 +191,7 @@ ${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool, so every read tempt
 export const VIBE_PEER_NOTE_MARKER = "Vibe peer questions:";
 
 /** A worker's peer answer only counts if it reaches the director through the asker's turn result, not between workers. */
-export const VIBE_PEER_NOTE = `<system-reminder>\n${VIBE_PEER_NOTE_MARKER} a brief may let its worker message another worker over omp's IRC bus (\`write\` to \`agent://<id>\`) to ask a question or exchange a fact, never to coordinate work. Include this line only when the brief has a live peer, filling in that peer's id from its spawn result or \`vibe_list\`: "Peer questions: you may message the peer at \`agent://<its id>\` to ask a question or exchange a fact; report the answer and any agreement in your turn result, never block on a peer, and never take scope or implementation approval from one." The asker's turn result is how the answer reaches you.\n</system-reminder>`;
+export const VIBE_PEER_NOTE = `<system-reminder>\n${VIBE_PEER_NOTE_MARKER} a brief may let its worker message another worker over omp's IRC bus (\`write\` to \`agent://<id>\`) to ask a question or exchange a fact, never to coordinate work. Exception: a split plan's sibling drafting workers, when the split result says so, may exchange design notes over the IRC bus about the shared design; the director still decides. Include this line only when the brief has a live peer, filling in that peer's id from its spawn result or \`vibe_list\`: "Peer questions: you may message the peer at \`agent://<its id>\` to ask a question or exchange a fact; report the answer and any agreement in your turn result, never block on a peer, and never take scope or implementation approval from one." The asker's turn result is how the answer reaches you.\n</system-reminder>`;
 
 export const VIBOARD_AWAIT_NOTE_MARKER = "Vibe await note:";
 
@@ -478,6 +484,8 @@ export interface ViboardExtensionOptions {
   agents?: (ctx: ExtensionContext) => Promise<string[]>;
   /** JUDGE-role hunger vote for a turn's prose; default resolves the judge role. */
   awaitJudge?: (ctx: ExtensionContext, prose: string) => Promise<number | undefined>;
+  /** JUDGE-role vote on whether a proposed plan is decomposed; default calls `askPlanSplit`. */
+  planJudge?: (plan: string, title: string) => Promise<boolean | undefined>;
   /** Live subagent session for an IRC thread; default resolves the registry handle. */
   ircSession?: (id: string) => IrcSession | null;
   /** Observes the dependency object handed to the board view (a test seam, like `settings`). */
@@ -1270,6 +1278,24 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     return { ok: true };
   };
 
+  /** One side turn decomposes the plan; undefined on an absent seam, a throw, a timeout, or bad JSON. */
+  const splitParts = async (ctx: ExtensionContext, title: string, plan: string): Promise<PlanPart[] | undefined> => {
+    const sideTurn = ctx.runEphemeralTurn;
+    if (!sideTurn) return undefined;
+    try {
+      const { replyText } = await sideTurn({
+        promptText: planSplitPrompt(title, plan),
+        tools: false,
+        purpose: "viboard-plan-split",
+        signal: AbortSignal.timeout(20_000),
+      });
+      return parsePlanParts(replyText);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not split the plan into parts: ${messageOf(error)}`);
+      return undefined;
+    }
+  };
+
   const rolesFor = options.roles ?? ((ctx: ExtensionContext) => readPlanRoles(ctx.cwd, ctx.agent.id));
   const applyRoleFor =
     options.applyRole ?? ((ctx: ExtensionContext, role: string) => applyPlanRole(ctx.cwd, ctx.agent.id, role));
@@ -1780,7 +1806,7 @@ Actions:
 - read: thread; full transcript, with [form] markers.
 - close: thread; removes it from the operator's board.
 - plan: title + text (+ optional slug); starts a planning thread whose plan file is local://<slug>-plan.md.
-- propose: thread + the full plan markdown in text; ViBoard writes local://<slug>-plan.md and posts it with the execute/compact/refine/save choice form. Without text it posts the file as it stands.
+- propose: thread + the full plan markdown in text; ViBoard writes local://<slug>-plan.md and posts it with the execute/compact/refine/save choice form. Without text it posts the file as it stands. A complex plan may come back split into child plan threads instead of a single review.
 
 Planning threads: the worker drafting the plan is read-only and answers only about the plan; other threads, workers, and changes continue normally, that worker is never steered into unrelated work, and nothing is implemented before the operator approves. Brief vibe workers for exploration and for drafting the plan itself — once the scope and the operator's preferences are known, a \`good\` vibe worker drafts it (research, exact files and symbols, ordered steps, Verification, Assumptions, no repo edits) while you keep working; verify its critical claims, then call propose with its markdown in text. On refine, update the brief and re-propose the revised markdown. The operator's decision arrives as a reply, and a plan thread cannot close before it: propose it and let the operator choose Save to close it unexecuted, or ask the operator to abandon the plan.
 
@@ -2043,6 +2069,53 @@ Worker spend lands on the card named by the brief's first words: start every bri
             error: "empty plan file",
             open: open.length,
           });
+        }
+        // A complex plan may be decomposed into child plan threads; any failure below falls back whole.
+        let wantsSplit = false;
+        try {
+          const judge = options.planJudge;
+          wantsSplit = (await (judge ? judge(body, thread.title) : askPlanSplit(ctx, body, thread.title))) === true;
+        } catch (error) {
+          pi.logger.warn(`ViBoard: could not judge whether thread ${thread.id} should split: ${messageOf(error)}`);
+        }
+        if (wantsSplit) {
+          const asked = await splitParts(ctx, thread.title, body);
+          if (asked !== undefined) {
+            const seqBefore = board.seq;
+            const used = new Set<string>();
+            for (const item of board.threads.values()) if (item.planPath !== undefined) used.add(item.planPath);
+            const children: SplitPart[] = [];
+            for (const part of asked) {
+              const slug = planSlugFor(part.title);
+              const childPath = slug.ok ? planFileUrlForSlug(slug.text) : undefined;
+              if (childPath === undefined || used.has(childPath)) break;
+              used.add(childPath);
+              children.push({ id: allocateThreadId(board), title: part.title, path: childPath, scope: part.scope });
+            }
+            if (children.length === asked.length) {
+              const event = buildSplitEvent(thread.id, children, Date.now());
+              try {
+                pi.appendEntry(EVENT_TYPE, event);
+              } catch (error) {
+                board.seq = seqBefore;
+                return textResult(`ViBoard: could not save the plan split (${messageOf(error)}); not proposed.`, {
+                  action: "propose",
+                  id: thread.id,
+                  error: "append failed",
+                  open: open.length,
+                });
+              }
+              applyEvent(board, event);
+              afterBoardChange(ctx);
+              return textResult(formatSplitResult(thread.id, children, conversationSize()), {
+                action: "propose",
+                id: thread.id,
+                open: openThreads(board).length,
+              });
+            }
+            // An unusable slug or a path collision abandons this attempt's ids; the plan posts whole.
+            board.seq = seqBefore;
+          }
         }
         const header = `Plan: ${path}\n\n`;
         const tail = `\n\n… plan truncated; read ${path} for the rest.`;

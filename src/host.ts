@@ -82,6 +82,44 @@ export async function askAwaitJudge(ctx: ExtensionContext, prose: string): Promi
   return hungerScore(answers.hunger.score, AWAIT_HUNGER_LEVELS.length);
 }
 
+const PLAN_SPLIT_TIMEOUT_MS = 8_000;
+
+/** The conservative rubric: a split needs workstreams that can be implemented and verified apart. */
+const PLAN_SPLIT_CRITERIA = {
+  single: "One workstream, or several that must land together; when in doubt, single.",
+  split: "Two or more independently implementable workstreams with separable files and verification.",
+} as const;
+
+/** Whether a plan is complex enough to decompose; undefined without a judge or on any failure. */
+export async function askPlanSplit(ctx: ExtensionContext, plan: string, title: string): Promise<boolean | undefined> {
+  try {
+    const settings = findScopedSettings(ctx.cwd) ?? (await Settings.loadReadOnly({ cwd: ctx.cwd }));
+    if (!judgeConfigured(settings)) return undefined;
+    const judge = resolveJudge({
+      settings,
+      registry: ctx.modelRegistry,
+      sessionModel: ctx.model,
+      sessionId: ctx.sessionManager.getSessionId(),
+      purpose: "viboard-plan-split",
+    });
+    const questions = {
+      verdict: {
+        type: "choice",
+        instructions:
+          "Should this plan be split into child plans that are each reviewed and implemented separately, or proposed as one plan?",
+        criteria: PLAN_SPLIT_CRITERIA,
+      },
+    } as const;
+    const { answers } = await judge.judge(
+      { state: { title, plan: plan.slice(0, 16_000) }, questions },
+      { signal: AbortSignal.timeout(PLAN_SPLIT_TIMEOUT_MS) },
+    );
+    return answers.verdict.choice === "split" && answers.verdict.confidence >= 0.6;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The `tui.mouse` handle's surface; production always passes the host's own `cfgTuiMouse`. */
 export interface MouseCaptureSetting {
   get(settings: Settings): boolean;

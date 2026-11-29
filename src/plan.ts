@@ -1,5 +1,17 @@
 import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import { MAX_SLUG, sanitizeText, type PlanDecision, type PlanStage, type Thread } from "./state";
+import {
+  MAX_MESSAGE,
+  MAX_PLAN_PARTS,
+  MAX_SLUG,
+  MAX_TITLE,
+  conversationHint,
+  sanitizeText,
+  type ConversationSize,
+  type PlanDecision,
+  type PlanStage,
+  type SplitPart,
+  type Thread,
+} from "./state";
 
 export const PLAN_PROMPT_MARKER = "ViBoard plan thread";
 
@@ -96,6 +108,63 @@ Explore the codebase for your assignment and report findings in your response, e
 </system-reminder>`;
 }
 
+/** One child plan the side turn proposes; ids and paths are assigned after validation. */
+export interface PlanPart {
+  title: string;
+  scope: string;
+}
+
+/** The prompt reads at most this much plan; the judge's own input is bounded the same way. */
+const SPLIT_INPUT_MAX = 16_000;
+
+/** One side turn asks for the decomposition; the reply is parsed, never trusted as prose. */
+export function planSplitPrompt(title: string, plan: string): string {
+  return `<system-reminder>
+Split the plan "${sanitizeText(title)}" into 2-${MAX_PLAN_PARTS} child plans, each an independently implementable workstream with separable files and verification. The parts together must cover the whole plan: do not drop work and do not add work the plan does not contain.
+Reply with ONLY JSON: {"parts":[{"title":"...","scope":"..."}]}. Each title is at most ${MAX_TITLE} characters. Each scope is one sentence naming the workstream and its boundary. No prose, no code fences.
+Plan:
+${plan.slice(0, SPLIT_INPUT_MAX)}
+</system-reminder>`;
+}
+
+/** The side turn's JSON, fenced or surrounded by prose; undefined on anything that is not 2..6 valid parts. */
+export function parsePlanParts(reply: string): PlanPart[] | undefined {
+  const text = reply.replace(/```[A-Za-z]*\n?/g, "").replace(/```/g, "");
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return undefined;
+  let value: unknown;
+  try {
+    value = JSON.parse(text.slice(start, end + 1));
+  } catch {
+    return undefined;
+  }
+  if (typeof value !== "object" || value === null || !("parts" in value) || !Array.isArray(value.parts)) {
+    return undefined;
+  }
+  const raw = value.parts;
+  if (raw.length < 2 || raw.length > MAX_PLAN_PARTS) return undefined;
+  const parts: PlanPart[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "object" || entry === null) return undefined;
+    if (!("title" in entry) || !("scope" in entry)) return undefined;
+    const { title, scope } = entry;
+    if (typeof title !== "string" || typeof scope !== "string") return undefined;
+    const cleanTitle = sanitizeText(title).replace(/\s+/g, " ").trim();
+    const cleanScope = sanitizeText(scope).replace(/\s+/g, " ").trim();
+    if (cleanTitle === "" || cleanTitle.length > MAX_TITLE) return undefined;
+    if (cleanScope === "" || cleanScope.length > MAX_MESSAGE) return undefined;
+    parts.push({ title: cleanTitle, scope: cleanScope });
+  }
+  return parts;
+}
+
+/** The split tool result: what closed, what opened, and how the child workers coordinate. */
+export function formatSplitResult(parentId: string, parts: readonly SplitPart[], size?: ConversationSize): string {
+  const list = parts.map(part => `${part.id} "${part.title}" (${part.path})`).join("; ");
+  return `Plan ${parentId} was decomposed into ${parts.length} child plan threads: ${list}. ${parentId} is closed as decomposed; do not post or implement it. Brief one \`good\` worker per child with the holistic goal, that child's scope, its plan file and the sibling ids. The sibling drafting workers may coordinate over omp's IRC bus (\`write\` to \`agent://<id>\`) about the shared design; decide any disagreement yourself. Propose and review each child separately; never implement a child before its own approval.${conversationHint(size)}`;
+}
+
 /**
  * The plan-thread contract. Vibe's toolset has no `task`, so exploration goes to `vibe_spawn`
  * workers; the marker plumbing stays for a host that exposes `task` again.
@@ -109,6 +178,7 @@ export function formatPlanPrompt(threads: readonly Thread[]): string {
     `- ${PLAN_FORM_SENTENCE}`,
     "- Once the scope and the operator's preferences are known, brief a `good` vibe worker to draft the plan: research, exact files and symbols, ordered steps, a Verification section, and any Assumptions, with no repo edits. Keep working while it drafts, then verify its critical claims yourself with read.",
     "- Call viboard action propose with the returned plan markdown in `text`: ViBoard writes local://<slug>-plan.md and posts it for review. The operator picks the next step on the board; never ask for approval in a message or form, and keep the thread open until the operator decides.",
+    "- A propose may come back split into child plan threads: draft and propose each child separately. Sibling workers drafting a split plan's children may exchange design notes over omp's IRC bus (`write` to `agent://<id>`); the director decides any disagreement. Never implement a child before its own approval.",
     "- A plan thread in review is waiting on the operator: never implement it before the decision arrives; a pending review is never approval.",
     "- Open that brief with `[ViBoard plan <id> <slug>]` for the thread it serves (or `[ViBoard thread <id>]`): the marker is what attaches the worker's spend to the card, and an unmarked brief is counted only in the Oversight total.",
     "- If the operator asks to refine, update the worker's brief and propose the revised markdown in `text` again; if the operator approves, implement the plan.",

@@ -4,6 +4,7 @@ import {
   EVENT_TYPE,
   MAX_HTML,
   MAX_MESSAGE,
+  MAX_PLAN_PARTS,
   MAX_RUN_ID,
   MAX_SLUG,
   MAX_TITLE,
@@ -26,6 +27,7 @@ import {
   buildPostEvent,
   buildProposeEvent,
   buildReplyEvent,
+  buildSplitEvent,
   createBoard,
   enqueueQueued,
   formatAdvisorNotes,
@@ -1070,6 +1072,82 @@ describe("plan threads", () => {
     open(state, "One", "first", 10);
     expect(applyEvent(state, buildProposeEvent("t1", planPath, "Plan", `<form><input name="a"></form>`, 20))).toBe(false);
     expect(state.threads.get("t1")!.planStage).toBeUndefined();
+  });
+
+  test("a split closes the parent and opens one drafting plan child per part", () => {
+    const state = createBoard();
+    const parent = buildOpenEvent(state, "Auth refresh", "plan it", undefined, 10, { path: planPath });
+    applyEvent(state, parent);
+    const parts = [
+      { id: "t2", title: "Token store", path: "local://token-store-plan.md", scope: "Move tokens to the vault." },
+      { id: "t3", title: "Refresh API", path: "local://refresh-api-plan.md", scope: "Add the refresh endpoint." },
+    ];
+    const split = buildSplitEvent("t1", parts, 20);
+    expect(split).toEqual({ v: 1, kind: "split", id: "t1", parts, at: 20 });
+    expect(parseEvent(split)).toEqual(split);
+    expect(applyEvent(state, split)).toBe(true);
+    expect(state.threads.get("t1")).toMatchObject({ status: "closed", planStage: "drafting" });
+    expect(state.threads.get("t2")).toEqual({
+      id: "t2",
+      title: "Token store",
+      status: "open",
+      createdAt: 20,
+      messages: [{ author: "director", text: "Move tokens to the vault.", at: 20 }],
+      kind: "plan",
+      planPath: "local://token-store-plan.md",
+      planStage: "drafting",
+    });
+    expect(state.seq).toBe(3);
+    // A replay is a no-op: the parent is already closed and the children exist.
+    expect(applyEvent(state, split)).toBe(false);
+    const replayed = rebuildBoard([entry(parent), entry(split), entry(split)]);
+    expect(replayed.seq).toBe(3);
+    expect(replayed.threads.get("t1")!.status).toBe("closed");
+    expect(replayed.threads.get("t3")!.planStage).toBe("drafting");
+  });
+
+  test("parseEvent rejects a whole split when any part is bad", () => {
+    const parts = [
+      { id: "t2", title: "Token store", path: "local://token-store-plan.md", scope: "Move tokens." },
+      { id: "t3", title: "Refresh API", path: "local://refresh-api-plan.md", scope: "Add refresh." },
+    ];
+    const base = { v: 1 as const, kind: "split" as const, id: "t1", at: 5, parts };
+    expect(parseEvent(base)).toEqual(base);
+    const seven = Array.from({ length: MAX_PLAN_PARTS + 1 }, (_, index) => ({
+      ...parts[0]!,
+      id: `t${index + 2}`,
+      path: `local://part-${index}-plan.md`,
+    }));
+    const bad = [
+      { ...base, parts: parts.slice(0, 1) },
+      { ...base, parts: seven },
+      { ...base, parts: [{ ...parts[0]!, title: "  " }, parts[1]!] },
+      { ...base, parts: [{ ...parts[0]!, title: "x".repeat(MAX_TITLE + 1) }, parts[1]!] },
+      { ...base, parts: [{ ...parts[0]!, path: "local://token-store.md" }, parts[1]!] },
+      { ...base, parts: [{ ...parts[0]!, scope: "" }, parts[1]!] },
+      { ...base, parts: [parts[0]!, { ...parts[1]!, id: parts[0]!.id }] },
+      { ...base, parts: [{ ...parts[0]!, id: "t1" }, parts[1]!] },
+      { ...base, parts: "nope" },
+    ];
+    for (const value of bad) expect(parseEvent(value)).toBeUndefined();
+  });
+
+  test("a split on a topic thread or onto an existing thread is ignored", () => {
+    const parts = [
+      { id: "t2", title: "Token store", path: "local://token-store-plan.md", scope: "Move tokens." },
+      { id: "t3", title: "Refresh API", path: "local://refresh-api-plan.md", scope: "Add refresh." },
+    ];
+    const topic = createBoard();
+    open(topic, "One", "first", 10);
+    expect(applyEvent(topic, buildSplitEvent("t1", parts, 20))).toBe(false);
+    expect(topic.threads.get("t1")!.status).toBe("open");
+    const state = createBoard();
+    applyEvent(state, buildOpenEvent(state, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
+    open(state, "Existing", "first", 11);
+    expect(applyEvent(state, buildSplitEvent("t1", parts, 20))).toBe(false);
+    expect(state.threads.get("t2")!.kind).toBe("topic");
+    expect(state.threads.get("t1")!.status).toBe("open");
+    expect(state.threads.has("t3")).toBe(false);
   });
 
   test("parseEvent accepts a valid propose and rejects malformed ones", () => {

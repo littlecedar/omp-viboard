@@ -256,7 +256,12 @@ interface FakeCtxOptions {
   usage?: BoardUsage;
   sessionName?: string;
   /** Side-turn seam; absent stands for a host without `runEphemeralTurn`. */
-  ephemeral?: (request: { promptText: string }) => Promise<{ replyText: string }>;
+  ephemeral?: (request: {
+    promptText: string;
+    tools?: false;
+    purpose?: string;
+    signal?: AbortSignal;
+  }) => Promise<{ replyText: string }>;
   /** The board view `boardView` filled in, for the fake custom UI (set by `setup`). */
   viewRef?: { view?: BoardView };
   /** The host shimmer style the extension reads for this board open. */
@@ -271,6 +276,7 @@ interface FakeCtxOptions {
   roles?: ResolvedRoleModel[];
   agents?: string[];
   awaitJudge?: (ctx: ExtensionContext, prose: string) => Promise<number | undefined>;
+  planJudge?: (plan: string, title: string) => Promise<boolean | undefined>;
   ircSession?: (id: string) => IrcSession | null;
   boardDeps?: (deps: BoardViewDeps) => void;
   applyRole?: (role: string) => boolean | Promise<boolean>;
@@ -436,7 +442,7 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
       if (options.compact) await options.compact();
     },
     runEphemeralTurn: options.ephemeral
-      ? async (request: { promptText: string }) => ({
+      ? async (request: Parameters<NonNullable<FakeCtxOptions["ephemeral"]>>[0]) => ({
           assistantMessage: {} as never,
           ...(await options.ephemeral!(request)),
         })
@@ -491,6 +497,7 @@ function setup(options: FakeCtxOptions = {}) {
     roles: async () => options.roles,
     agents: async () => options.agents ?? [],
     awaitJudge: options.awaitJudge,
+    planJudge: options.planJudge,
     ircSession: options.ircSession,
     boardDeps: options.boardDeps,
     boardView: view => {
@@ -2536,6 +2543,10 @@ describe("prompt", () => {
     expect(VIBE_PEER_NOTE).toContain("Peer questions: you may message the peer at `agent://<its id>`");
     expect(VIBE_PEER_NOTE).toContain("only when the brief has a live peer");
     expect(VIBE_PEER_NOTE).toContain("The asker's turn result is how the answer reaches you");
+    // The split-plan exception names IRC design notes while the director keeps the decision.
+    expect(VIBE_PEER_NOTE).toContain("a split plan's sibling drafting workers");
+    expect(VIBE_PEER_NOTE).toContain("may exchange design notes over the IRC bus");
+    expect(VIBE_PEER_NOTE).toContain("the director still decides");
     // Independent of the nudge cadence: the quiet turn still carries it.
     const quiet = await run([]);
     expect(quiet.systemPrompt).toContain(VIBE_PEER_NOTE);
@@ -5716,6 +5727,148 @@ describe("planning threads", () => {
       expect(proposed.content[0]!.text).toContain("is in review");
       expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).text()).toBe("# Plan\n\n1. Add refresh.");
       expect(stored(pi, pi.entries.length - 1)).toMatchObject({ kind: "propose", id: "t1", path: PLAN_PATH });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  const SPLIT_PARTS = JSON.stringify({
+    parts: [
+      { title: "Token store", scope: "Move token storage behind the vault boundary." },
+      { title: "Refresh API", scope: "Add the refresh endpoint on top of the store." },
+    ],
+  });
+
+  /** The normal single review: the plan file is posted and no split is recorded. */
+  async function expectSinglePropose(options: FakeCtxOptions): Promise<void> {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { pi, tool, fake } = setup({ artifactsDir: dir, roles: ROLES, ...options });
+      planWriter(pi);
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const result = await tool.execute(
+        "2",
+        { action: "propose", thread: "t1", text: "# Plan\n\n1. Add refresh." },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(result.content[0]!.text).toContain("is in review");
+      expect(stored(pi, 1)).toMatchObject({ kind: "propose", id: "t1", path: PLAN_PATH });
+      expect(pi.entries).toHaveLength(2);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("propose splits a judged plan into child threads and posts no review", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { pi, tool, fake } = setup({
+        artifactsDir: dir,
+        roles: ROLES,
+        planJudge: async () => true,
+        ephemeral: async request => {
+          expect(request.tools).toBe(false);
+          expect(request.purpose).toBe("viboard-plan-split");
+          return { replyText: SPLIT_PARTS };
+        },
+      });
+      planWriter(pi);
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const result = await tool.execute(
+        "2",
+        { action: "propose", thread: "t1", text: "# Plan\n\n1. Add refresh." },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(result.content[0]!.text).toContain("Plan t1 was decomposed into 2 child plan threads");
+      expect(result.content[0]!.text).toContain('t2 "Token store" (local://Token-store-plan.md)');
+      expect(result.content[0]!.text).toContain('t3 "Refresh API" (local://Refresh-API-plan.md)');
+      expect(result.details).toMatchObject({ action: "propose", id: "t1" });
+      expect(stored(pi, 1)).toMatchObject({ kind: "split", id: "t1" });
+      expect(pi.entries).toHaveLength(2);
+      const list = await tool.execute("3", { action: "list" }, undefined, undefined, fake.ctx);
+      expect(list.content[0]!.text).toContain('t2 [plan drafting] "Token store"');
+      expect(list.content[0]!.text).toContain('t3 [plan drafting] "Refresh API"');
+      expect(list.content[0]!.text).not.toContain("t1");
+      // No review form was posted, so no review notification fired either.
+      expect(fake.notes.some(note => note.message.includes("plan review waiting"))).toBe(false);
+      // The parent's plan file stays; the children have none until each is drafted and proposed.
+      expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).text()).toBe("# Plan\n\n1. Add refresh.");
+      expect(await Bun.file(join(dir, "local", "Token-store-plan.md")).exists()).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a disagreeing, failing, absent, throwing, or invalid split falls back to one review", async () => {
+    await expectSinglePropose({ planJudge: async () => false });
+    await expectSinglePropose({
+      planJudge: async () => {
+        throw new Error("judge down");
+      },
+    });
+    await expectSinglePropose({ planJudge: async () => true });
+    await expectSinglePropose({
+      planJudge: async () => true,
+      ephemeral: async () => {
+        throw new Error("side turn down");
+      },
+    });
+    await expectSinglePropose({ planJudge: async () => true, ephemeral: async () => ({ replyText: "not json" }) });
+  });
+
+  test("a child slug colliding with an existing plan path falls back to one review", async () => {
+    await expectSinglePropose({
+      planJudge: async () => true,
+      ephemeral: async () => ({
+        replyText: JSON.stringify({
+          parts: [
+            { title: "Auth refresh", scope: "The parent's own slug." },
+            { title: "Refresh API", scope: "Add the refresh endpoint." },
+          ],
+        }),
+      }),
+    });
+  });
+
+  test("a split append failure returns an error and leaves the board untouched", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { pi, tool, fake } = setup({
+        artifactsDir: dir,
+        roles: ROLES,
+        planJudge: async () => true,
+        ephemeral: async () => ({ replyText: SPLIT_PARTS }),
+      });
+      planWriter(pi);
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      pi.appendError = new Error("disk full");
+      const failed = await tool.execute(
+        "2",
+        { action: "propose", thread: "t1", text: "# Plan\n\n1. Add refresh." },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(failed.content[0]!.text).toBe("ViBoard: could not save the plan split (disk full); not proposed.");
+      expect(failed.details).toMatchObject({ action: "propose", id: "t1", error: "append failed" });
+      expect(pi.entries).toHaveLength(1);
+      const list = await tool.execute("3", { action: "list" }, undefined, undefined, fake.ctx);
+      expect(list.content[0]!.text).toContain("t1 [plan drafting]");
+      expect(list.content[0]!.text).not.toContain("t2");
+      // The abandoned attempt's ids were released: a retry still starts at t2.
+      pi.appendError = undefined;
+      const retry = await tool.execute(
+        "4",
+        { action: "propose", thread: "t1", text: "# Plan\n\n1. Add refresh." },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(retry.content[0]!.text).toContain('t2 "Token store"');
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

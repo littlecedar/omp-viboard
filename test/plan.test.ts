@@ -9,14 +9,17 @@ import {
   PLAN_PROMPT_MARKER,
   formatDecisionReply,
   formatPlanPrompt,
+  formatSplitResult,
   matchPlanMarker,
+  parsePlanParts,
   planChoiceHtml,
   planGate,
   planSlug,
+  planSplitPrompt,
   planStageNote,
   planSubagentPrompt,
 } from "../src/plan";
-import { MAX_HTML, normalizeHtml, PLAN_DECISIONS, type Thread } from "../src/state";
+import { MAX_HTML, MAX_PLAN_PARTS, MAX_TITLE, normalizeHtml, PLAN_DECISIONS, type SplitPart, type Thread } from "../src/state";
 
 function role(name: string, modelName: string): ResolvedRoleModel {
   return { role: name, model: { name: modelName, id: `x/${name}` }, explicitThinkingLevel: false } as unknown as ResolvedRoleModel;
@@ -144,6 +147,9 @@ describe("markers and prompts", () => {
     expect(prompt).toContain("a pending review is never approval");
     expect(prompt).toContain("brief a `good` vibe worker to draft the plan");
     expect(prompt).toContain("propose with the returned plan markdown in `text`");
+    expect(prompt).toContain("A propose may come back split into child plan threads");
+    expect(prompt).toContain("may exchange design notes over omp's IRC bus");
+    expect(prompt).toContain("Never implement a child before its own approval");
     expect(prompt).toContain(`- ${PLAN_FORM_SENTENCE}`);
     expect(prompt).toContain("update the worker's brief and propose the revised markdown");
     // The spend marker is how a worker's cost reaches its card.
@@ -210,5 +216,65 @@ describe("markers and prompts", () => {
     expect(planStageNote(legacy as Thread)).toContain("Plan stage: drafting");
     expect(planStageNote({ ...planThread("t1", "drafting"), kind: "topic" })).toBeUndefined();
     expect(planStageNote(undefined)).toBeUndefined();
+  });
+});
+
+describe("plan split", () => {
+  const parts = [
+    { title: "Token store", scope: "Move token storage behind the vault boundary." },
+    { title: "Refresh API", scope: "Add the refresh endpoint on top of the store." },
+  ];
+  const json = JSON.stringify({ parts });
+
+  test("parsePlanParts reads bare JSON, fenced JSON, and JSON around prose", () => {
+    expect(parsePlanParts(json)).toEqual(parts);
+    expect(parsePlanParts("```json\n" + json + "\n```")).toEqual(parts);
+    expect(parsePlanParts(`Here are the parts:\n${json}\nDone.`)).toEqual(parts);
+    // Sanitized and whitespace-collapsed before the parts leave the parser.
+    expect(
+      parsePlanParts(JSON.stringify({ parts: [{ title: "  Token\n store ", scope: " x " }, parts[1]] })),
+    ).toEqual([{ title: "Token store", scope: "x" }, parts[1]!]);
+  });
+
+  test("parsePlanParts rejects counts, bad fields, and non-JSON", () => {
+    const part = parts[0]!;
+    const seven = Array.from({ length: MAX_PLAN_PARTS + 1 }, (_, index) => ({ ...part, title: `Part ${index}` }));
+    const bad = [
+      JSON.stringify({ parts: [part] }),
+      JSON.stringify({ parts: seven }),
+      JSON.stringify({ parts: [{ ...part, title: "" }, parts[1]] }),
+      JSON.stringify({ parts: [{ ...part, title: "x".repeat(MAX_TITLE + 1) }, parts[1]] }),
+      JSON.stringify({ parts: [{ ...part, scope: "" }, parts[1]] }),
+      JSON.stringify({ parts: [{ title: 3, scope: "x" }, parts[1]] }),
+      JSON.stringify([part, parts[1]]),
+      "not json",
+      "[]",
+    ];
+    for (const reply of bad) expect(parsePlanParts(reply)).toBeUndefined();
+  });
+
+  test("planSplitPrompt asks for only JSON and bounds the plan it reads", () => {
+    const prompt = planSplitPrompt("Auth refresh", "PLAN BODY");
+    expect(prompt.startsWith("<system-reminder>")).toBe(true);
+    expect(prompt).toContain("Auth refresh");
+    expect(prompt).toContain('Reply with ONLY JSON: {"parts":[{"title":"...","scope":"..."}]}');
+    expect(prompt).toContain(`into 2-${MAX_PLAN_PARTS} child plans`);
+    expect(prompt).toContain(`at most ${MAX_TITLE} characters`);
+    expect(prompt).toContain("PLAN BODY");
+    expect(prompt.endsWith("</system-reminder>")).toBe(true);
+    expect(planSplitPrompt("x", "y".repeat(30_000))).not.toContain("y".repeat(17_000));
+  });
+
+  test("formatSplitResult names every child and the coordination duty", () => {
+    const children: SplitPart[] = [
+      { id: "t2", title: "Token store", path: "local://token-store-plan.md", scope: "store" },
+      { id: "t3", title: "Refresh API", path: "local://refresh-api-plan.md", scope: "api" },
+    ];
+    expect(formatSplitResult("t1", children)).toBe(
+      `Plan t1 was decomposed into 2 child plan threads: t2 "Token store" (local://token-store-plan.md); t3 "Refresh API" (local://refresh-api-plan.md). t1 is closed as decomposed; do not post or implement it. Brief one \`good\` worker per child with the holistic goal, that child's scope, its plan file and the sibling ids. The sibling drafting workers may coordinate over omp's IRC bus (\`write\` to \`agent://<id>\`) about the shared design; decide any disagreement yourself. Propose and review each child separately; never implement a child before its own approval.`,
+    );
+    expect(formatSplitResult("t1", children, { width: 90, height: 20 })).toContain(
+      "Conversation size: 90 character columns × 20 visible rows",
+    );
   });
 });

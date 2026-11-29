@@ -4,6 +4,8 @@ export const MAX_TITLE = 120;
 export const MAX_MESSAGE = 20_000;
 export const MAX_HTML = 20_000;
 export const MAX_SLUG = 64;
+/** Child plans one split may create; the side turn is asked for 2..this many. */
+export const MAX_PLAN_PARTS = 6;
 /** Cap on a run id a cost event may name; registry ids are short, so anything long is corrupt. */
 export const MAX_RUN_ID = 200;
 /** Speaker label of the compaction notice rows; they mark the session and never speak for a side. */
@@ -124,6 +126,22 @@ export interface ProposeEvent {
   at: number;
 }
 
+/** One child plan a split creates: its id, title, plan file, and the scope row it opens on. */
+export interface SplitPart {
+  id: string;
+  title: string;
+  path: string;
+  scope: string;
+}
+
+export interface SplitEvent {
+  v: 1;
+  kind: "split";
+  id: string;
+  parts: SplitPart[];
+  at: number;
+}
+
 export interface CreateEvent {
   v: 1;
   kind: "create";
@@ -156,6 +174,7 @@ export type BoardEvent =
   | AdvisorEvent
   | CloseEvent
   | ProposeEvent
+  | SplitEvent
   | CostEvent;
 
 export type Validation = { ok: true; text: string } | { ok: false; error: string };
@@ -194,6 +213,30 @@ function optionalPlan(value: unknown): PlanMeta | undefined | false {
   if (value === undefined) return undefined;
   if (!isPlainObject(value) || typeof value.path !== "string" || !PLAN_URL.test(value.path)) return false;
   return { path: value.path };
+}
+
+/** One validated child part; any bad field rejects the whole split, so a half-applied split cannot replay. */
+function splitPart(value: unknown, parentId: string): SplitPart | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const { id, title, path, scope } = value;
+  if (!isThreadId(id) || id === parentId) return undefined;
+  if (typeof title !== "string" || title.trim() === "" || title.length > MAX_TITLE) return undefined;
+  if (typeof path !== "string" || !PLAN_URL.test(path)) return undefined;
+  if (typeof scope !== "string" || scope.trim() === "" || scope.length > MAX_MESSAGE) return undefined;
+  return { id, title, path, scope };
+}
+
+function splitParts(value: unknown, parentId: string): SplitPart[] | undefined {
+  if (!Array.isArray(value) || value.length < 2 || value.length > MAX_PLAN_PARTS) return undefined;
+  const parts: SplitPart[] = [];
+  const ids = new Set<string>();
+  for (const entry of value) {
+    const part = splitPart(entry, parentId);
+    if (!part || ids.has(part.id)) return undefined;
+    ids.add(part.id);
+    parts.push(part);
+  }
+  return parts;
 }
 
 export function createBoard(): BoardState {
@@ -297,6 +340,11 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       if (!value.html.includes("<form")) return undefined;
       return { v: EVENT_VERSION, kind: "propose", id, path: value.path, text: value.text, html: value.html, at };
     }
+    case "split": {
+      const parts = splitParts(value.parts, id);
+      if (parts === undefined) return undefined;
+      return { v: EVENT_VERSION, kind: "split", id, parts, at };
+    }
     case "cost": {
       if (typeof value.runId !== "string" || value.runId.length < 1 || value.runId.length > MAX_RUN_ID) return undefined;
       if (typeof value.cost !== "number" || !Number.isFinite(value.cost) || value.cost < 0) return undefined;
@@ -339,6 +387,27 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
 
   const thread = state.threads.get(event.id);
   if (!thread || thread.status !== "open") return false;
+  // A split closes its unapproved parent and opens one drafting plan per child.
+  if (event.kind === "split") {
+    if (thread.kind !== "plan") return false;
+    // Children must be new: a replayed or forged split cannot overwrite an existing thread.
+    for (const part of event.parts) if (state.threads.has(part.id)) return false;
+    thread.status = "closed";
+    for (const part of event.parts) {
+      state.threads.set(part.id, {
+        id: part.id,
+        title: part.title,
+        status: "open",
+        createdAt: event.at,
+        messages: [{ author: "director", text: part.scope, at: event.at }],
+        kind: "plan",
+        planPath: part.path,
+        planStage: "drafting",
+      });
+    }
+    state.seq = Math.max(state.seq, ...event.parts.map(part => Number(part.id.slice(1))));
+    return true;
+  }
   // The Oversight thread is permanent: a forged or replayed close cannot remove it.
   if (event.kind === "close" && thread.kind === "oversight") return false;
   // A plan thread closes only after the operator's decision, so a replayed close cannot drop an unapproved plan.
@@ -462,6 +531,10 @@ export function buildOpenEvent(
 
 export function buildProposeEvent(id: string, path: string, text: string, html: string, now: number): ProposeEvent {
   return { v: EVENT_VERSION, kind: "propose", id, path, text, html, at: now };
+}
+
+export function buildSplitEvent(parentId: string, parts: readonly SplitPart[], now: number): SplitEvent {
+  return { v: EVENT_VERSION, kind: "split", id: parentId, parts: [...parts], at: now };
 }
 
 export function buildPostEvent(
@@ -938,7 +1011,7 @@ export interface ConversationSize {
   height: number;
 }
 
-function conversationHint(size: ConversationSize | undefined): string {
+export function conversationHint(size: ConversationSize | undefined): string {
   if (!size) return "";
   return ` Conversation size: ${size.width} character columns × ${size.height} visible rows (terminal cells). Avoid tables wider than ${size.width} columns; prefer lists.`;
 }
