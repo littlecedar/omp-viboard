@@ -6582,10 +6582,10 @@ describe("form panel", () => {
     h.view.handleInput("\x1b[B");
   };
 
-  test("a radio group's Other row selects itself and its typed text submits", async () => {
+  test("a radio group's Other row checks itself only once its text is typed", async () => {
     const h = formHarness(FORM_HTML);
     toOther(h);
-    expect(rightText(h.view.render(120))).toContain("◉ Other");
+    expect(rightText(h.view.render(120))).toContain("○ Other");
     for (const char of "manual") h.view.handleInput(char);
     const shown = rightText(h.view.render(120));
     expect(shown).toContain("◉ Other");
@@ -6594,6 +6594,29 @@ describe("form panel", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(h.sentForms).toEqual([["t1", { db: "manual" }]]);
+  });
+
+  test("landing on an empty Other row submits no Other value", async () => {
+    const h = formHarness(FORM_HTML);
+    toOther(h);
+    expect(rightText(h.view.render(120))).toContain("○ Other");
+    h.view.handleInput("\r");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([["t1", {}]]);
+  });
+
+  test("clearing a radio group's Other text unchecks its row and sends no answer", async () => {
+    const h = formHarness(FORM_HTML);
+    toOther(h);
+    for (const char of "manual") h.view.handleInput(char);
+    expect(rightText(h.view.render(120))).toContain("◉ Other");
+    for (let step = 0; step < 6; step += 1) h.view.handleInput("\x7f");
+    expect(rightText(h.view.render(120))).toContain("○ Other");
+    h.view.handleInput("\r");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([["t1", {}]]);
   });
 
   test("picking a radio option after typing Other clears the typed answer", async () => {
@@ -6639,12 +6662,13 @@ describe("form panel", () => {
     expect(h.sentForms).toEqual([["t1", { extras: [] }]]);
   });
 
-  test("a click on a radio group's Other row picks it", () => {
+  test("a click on a radio group's Other row moves into its field without picking it", () => {
     const h = formHarness(FORM_HTML);
     clickRow(h.view, "Other");
-    const shown = rightText(h.view.render(120));
-    expect(shown).toContain("◉ Other");
-    expect(shown).not.toContain("○ Other");
+    expect(rightText(h.view.render(120))).toContain("○ Other");
+    // The cursor is in the Other editor: the first keystroke lands there and checks the row.
+    h.view.handleInput("m");
+    expect(rightText(h.view.render(120))).toContain("◉ Other");
   });
 
   test("a click on a text row focuses it without submitting, and Submit still submits", async () => {

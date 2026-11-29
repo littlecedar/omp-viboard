@@ -459,8 +459,10 @@ input behind the fullscreen overlay.
   inactive field block — with the title label in `accent`; the host's `parseHtmlForm` AST drawn by hand,
   each field its own `╭─ question ──╮` block with an accent border on the active field, `◉`/`☑` option
   rows, a `▸` select line, text fields as inset editor lines, an automatic `Other` row inside its group
-  (a radio's cursor landing on it or a click picks it; a checkbox group's non-empty text checks it and
-  blank text unchecks it), a `Submit` row and a hint row. The panel pins its frame and scrolls only the
+  (the cursor lands in its editor on a step or a click but only its typed text checks it: a radio
+  group's checked set is exactly that row while the text is non-empty and empty again once cleared, and
+  a checkbox group's non-empty text checks it while blank text unchecks it), a `Submit` row and a hint
+  row. The panel pins its frame and scrolls only the
   body, keeping the active editor's caret row visible. Its click map (`hitAt`/`handleMouse`) marks
   `FormHit.submit`, so a click on the submit row submits while a click on a text row only focuses. Keys
   route to a visible form even while focus is `"input"`: Enter on an answer picks it and moves to the
@@ -923,7 +925,7 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  14 files, 852 tests, 7699 `expect()` calls, 0 failures, measured 2026-11-29 after the split-plan propose
+  14 files, 855 tests, 7709 `expect()` calls, 0 failures, measured 2026-11-29 after the split-plan propose
   (the omp 19.2.1 TUI port: the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
   vendored accent and billing helpers, the dropped mouse knob), the countdown clock (a board deadline or
   a parked mirror ticks once a second and repaints, no countdown arms no timer, the tick never
@@ -1035,10 +1037,11 @@ the frame pinned and both ends clamped, the cursor stays put and a keystroke re-
 persists across a frame, renders correctly on a board mounted with an active form, and a form fills the
 Input pane body whether it is taller than the old cap or shorter than the pane, its top border on the
 first body row and its bottom border on the last body row above the pane's trailing blank), the form's
-`Other` selection (a radio's `Other` row picks itself when the cursor steps onto it or a click lands
-there and its typed text is the submitted value, picking another radio option clears that text, and a
-checkbox group's non-empty `Other` text checks its row and joins the submitted array while blank text
-unchecks it) and the settled-thread
+`Other` selection (the cursor stepping onto a radio's `Other` row or a click landing there only moves
+into its editor, the row checks itself only while its typed text is non-empty and its typed text is the
+submitted value, clearing the text unchecks it so an empty group submits nothing, picking another radio
+option clears that text, and a checkbox group's non-empty `Other` text checks its row and joins the
+submitted array while blank text unchecks it) and the settled-thread
  deadline gate (a director post's backstop dies with its turn: the stamp rule and the host idle oracle
  both withhold it, so idle time, a missed `agent_end`, and unrelated later turns leave a settled thread silent), the four-row cards (a status row per kind — Oversight activity and
  `idle`, IRC worker activity and `idle`, the three plan stages, topic waiting words — clipped but never

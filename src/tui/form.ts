@@ -211,8 +211,8 @@ export class BoardForm {
       return;
     }
     const field = this.#form.fields[this.#field];
-    // A click on an answer picks it (the Other row included); a click on an editor or legend row only
-    // moves the cursor there.
+    // A click on an answer picks it; a click on the Other row moves into its editor (its text is the
+    // answer), and a click on any other editor or legend row only moves the cursor there.
     if (field?.kind === "choice" && !(field.select && !field.multi) && hit.option !== undefined) {
       this.#activate(false);
     }
@@ -341,9 +341,9 @@ export class BoardForm {
   }
 
   /**
-   * A group's Other answer is chosen by its text: a checkbox group's non-empty text
-   * checks its row and blank text unchecks it, while a radio group's text keeps it
-   * picked because `choiceValue` prefers the text over any option.
+   * A group's Other answer is chosen by its text: non-empty text checks its row and
+   * blank text unchecks it. A radio group's checked set becomes exactly that row, so
+   * an emptied field leaves the group unanswered rather than reviving a prior option.
    */
   #syncOther(index: number): void {
     const field = this.#form.fields[index];
@@ -351,19 +351,12 @@ export class BoardForm {
     const state = this.#state[index]!;
     const at = field.options.length;
     const typed = state.other.text().trim() !== "";
-    if (field.multi) {
-      if (typed) state.checked.add(at);
-      else state.checked.delete(at);
-      return;
+    if (typed) {
+      if (field.multi) state.checked.add(at);
+      else state.checked = new Set([at]);
+    } else {
+      state.checked.delete(at);
     }
-    if (typed) state.checked = new Set([at]);
-  }
-
-  /** Landing the cursor on a radio group's Other row picks it; its text is the answer. */
-  #selectOther(): void {
-    const field = this.#form.fields[this.#field];
-    if (field?.kind !== "choice" || field.multi || !field.other) return;
-    if (this.#row === field.options.length) this.#state[this.#field]!.checked = new Set([this.#row]);
   }
 
   /** The row holding the field's editor, or -1 when the field has none. */
@@ -556,12 +549,9 @@ export class BoardForm {
       return;
     }
     const state = this.#state[this.#field]!;
-    if (this.#row >= field.options.length) {
-      // The Other row: its text is the answer, so choosing it only moves the cursor into its editor.
-      // A radio has no marker of its own beyond this row, so picking it is the selection.
-      if (!field.multi) state.checked = new Set([field.options.length]);
-      return;
-    }
+    // The Other row: its text is the answer, so choosing it only moves into its editor.
+    // Its marker follows the typed text (`#syncOther`), never the cursor.
+    if (this.#row >= field.options.length) return;
     if (field.multi) {
       if (state.checked.has(this.#row)) state.checked.delete(this.#row);
       else state.checked.add(this.#row);
@@ -589,7 +579,6 @@ export class BoardForm {
       if (this.#field === 0) return;
       this.#field -= 1;
       this.#row = Math.max(0, this.#optionRows(this.#form.fields[this.#field]!) - 1);
-      this.#selectOther();
       return;
     }
     if (next > this.#optionRows(field)) {
@@ -602,7 +591,6 @@ export class BoardForm {
       return;
     }
     this.#row = next;
-    this.#selectOther();
   }
 
   #stepField(delta: number): boolean {
