@@ -4047,6 +4047,29 @@ test("the input pane leads with context then the large prompt pip; the stream st
     for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(60);
   });
 
+  for (const width of [85, 120]) {
+    test(`answered form rows stop before the scrollbar at ${width} columns`, () => {
+      const board = createBoard();
+      const id = open(board, "One", "first", 10);
+      applyEvent(board, buildReplyEvent(id, "answered", 20, { detail: "v".repeat(200) }));
+      const rendered = harness({ board }).view.render(width);
+      const divider = dividerColumn(rendered);
+      const body = inner(rendered).map(plain);
+      const start = body.findIndex(row => row.slice(divider + 1, -1).includes("answers:"));
+      expect(start).toBeGreaterThan(-1);
+      const dataRows = body
+        .slice(start + 1)
+        .map(row => row.slice(divider + 1, -1))
+        .filter(row => row.includes("v"));
+      expect(dataRows.length).toBeGreaterThan(2);
+      // Every wrapped answer row keeps the blank cell before the bar in the pane's last column.
+      for (const cells of dataRows) {
+        expect(/[│█]/.test(cells.at(-1) ?? "")).toBe(true);
+        expect(cells.at(-2)).toBe(" ");
+      }
+    });
+  }
+
   test("dispose flushes a pending draft exactly once", () => {
     const board = createBoard();
     const id = open(board, "One", "first", 10);

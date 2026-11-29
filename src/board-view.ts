@@ -600,7 +600,8 @@ export function conversationLines(
       lines.push(style("muted", "  answers:"));
       for (const [key, value] of Object.entries(message.data!)) {
         const text = replaceTabs(`${collapse(sanitizeText(key))}: ${formatValue(value)}`);
-        for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 4))) lines.push(`    ${wrapped}`);
+        // One cell short of the indent plus the bar's blank gap, like the markdown body above.
+        for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 5))) lines.push(`    ${wrapped}`);
       }
     } else if (body) {
       for (const line of render(sanitizeText(body))) lines.push(`  ${line}`);
