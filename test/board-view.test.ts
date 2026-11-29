@@ -436,22 +436,22 @@ function rightRow(lines: readonly string[], needle: string): number {
 }
 
 /** Scrollbar cells of one column, one per board body row. */
-function barCells(lines: readonly string[], side: "left" | "right", inset = 0): string[] {
+function barCells(lines: readonly string[], side: "left" | "right"): string[] {
   const divider = dividerColumn(lines);
   return inner(lines).map(line => {
     const cells = plain(line);
-    // The inset panes' scrollbars sit one cell inside their blank frame gap.
+    // Every pane's scrollbar owns its last column, against the frame.
     return side === "left"
-      ? (cells.slice(1, divider).at(-1 - inset) ?? "")
-      : (cells.slice(divider + 1, -1).at(-2) ?? "");
+      ? (cells.slice(1, divider).at(-1) ?? "")
+      : (cells.slice(divider + 1, -1).at(-1) ?? "");
   });
 }
 
 /** Terminal column (1-based, as the mouse protocol counts) of a column's scrollbar cell. */
-function barColumn(lines: readonly string[], side: "left" | "right", inset = side === "right" ? 1 : 0): number {
+function barColumn(lines: readonly string[], side: "left" | "right"): number {
   const divider = dividerColumn(lines);
   const row = plain(lines[1]!);
-  return side === "left" ? visibleWidth(row.slice(0, divider)) - inset : visibleWidth(row) - 1 - inset;
+  return side === "left" ? visibleWidth(row.slice(0, divider)) : visibleWidth(row) - 1;
 }
 
 /** A pane's scrollbar rows: its leading run of track and thumb cells, up to the blank pad row. */
@@ -573,7 +573,7 @@ describe("board view", () => {
   });
 
   for (const width of [120, 85]) {
-    test(`Conversation, Input and Stream bodies sit one cell inside the frame at ${width} columns`, () => {
+    test(`Conversation, Input and Stream keep their insets and bar columns at ${width} columns`, () => {
       const board = createBoard();
       const id = open(board, "One", "first", 1_000);
       post(board, id, "second row", 1_001);
@@ -592,10 +592,11 @@ describe("board view", () => {
       const strip = strips[0]!;
       // Conversation: every content row keeps its first cell blank, then the body's own indents.
       for (let row = 0; row < strip - 1; row += 1) expect(right[row]![0]).toBe(" ");
-      // The same blank cell now sits against the right frame; the always-on bar owns the cell before it.
+      // The same blank cell now sits against the right frame: one blank between the text and the bar, and
+      // the always-on bar owns the pane's last column, directly against the frame.
       for (let row = 0; row < strip - 1; row += 1) {
-        expect(right[row]!.at(-1)).toBe(" ");
-        expect(/[│█]/.test(right[row]!.at(-2) ?? "")).toBe(true);
+        expect(right[row]!.at(-2)).toBe(" ");
+        expect(/[│█]/.test(right[row]!.at(-1) ?? "")).toBe(true);
       }
       expect(right[0]!.indexOf("Director ·")).toBe(1);
       const secondHeader = right.findIndex((row, at) => at > 0 && at < strip - 1 && row.includes("Director ·"));
@@ -3884,10 +3885,9 @@ test("the input pane leads with context then the large prompt pip; the stream st
       const cells = barCells(top, "right");
       const lastBody = barRows(cells).at(-1)!;
       expect(cells[0]).toBe("█");
-      // The bar now owns the second-to-last pane cell; a blank gap keeps it off the right frame.
+      // The bar owns the pane's last cell, directly against the right frame.
       const firstPaneRow = plain(inner(top)[0]!);
-      expect(firstPaneRow[width - 3]).toBe("█");
-      expect(firstPaneRow[width - 2]).toBe(" ");
+      expect(firstPaneRow[width - 2]).toBe("█");
       expect(firstPaneRow[width - 1]).toBe("│");
       // Press the thumb's first row, drag to the last body row, release.
       h.view.handleInput(`\x1b[<0;${bar};2M`);
@@ -4000,8 +4000,13 @@ test("the input pane leads with context then the large prompt pip; the stream st
     const h = harness({ board, stream: () => ({ blocks, active: false, updatedAt: undefined }) });
     const tail = h.view.render(120);
     expect(leftText(tail)).toContain("block 23");
-    const bar = barColumn(tail, "left", 1);
-    const cells = barCells(tail, "left", 1);
+    const bar = barColumn(tail, "left");
+    const cells = barCells(tail, "left");
+    // Stream text stops one cell short: a blank cell separates it from the bar in the pane's last column.
+    const divider = dividerColumn(tail);
+    const streamRow = plain(inner(tail)[cells.length - 2]!);
+    expect(/[│█]/.test(streamRow[divider - 1] ?? "")).toBe(true);
+    expect(streamRow[divider - 2]).toBe(" ");
     const rows = lastBarRows(cells);
     const firstBody = rows[0]!;
     const lastBody = rows.at(-1)!;

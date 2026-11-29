@@ -647,6 +647,8 @@ interface PaneOptions {
   onMouse?: (event: BoardMouseEvent, line: number, col: number, width: number) => boolean;
   /** Cells of gutter on each side: the body draws `pad * 2` narrower and sits that far off both frame edges. */
   pad?: number;
+  /** Cells of right gutter alone; defaults to `pad`. `0` lets a body's last column sit against the frame. */
+  padRight?: number;
 }
 
 /** Exact-height pane: the body, then one blank row above the pane's bottom edge. */
@@ -669,16 +671,18 @@ class Pane {
     // shortcut: panes under 2 content rows drop the bottom padding, their content row wins.
     const blank = height >= 2 ? 1 : 0;
     const inset = Math.max(0, this.options.pad ?? 0);
-    const bodyWidth = Math.max(1, safeWidth - inset * 2);
+    const right = Math.max(0, this.options.padRight ?? inset);
+    const bodyWidth = Math.max(1, safeWidth - inset - right);
     const bodyHeight = Math.max(0, height - blank);
     const body = bodyHeight > 0 ? this.options.body(bodyWidth, bodyHeight) : [];
     // Soft-wrap body rows at the inset width, then clip to the fixed pane height so wrapping never resizes the board.
     const wrapped: string[] = [];
     for (const line of body) wrapped.push(...wrapTextWithAnsi(replaceTabs(line), bodyWidth));
     const gutter = " ".repeat(inset);
+    const suffix = " ".repeat(right);
     for (let line = 0; line < bodyHeight; line++) {
       // Host rows end in a full reset; a board row concatenates panes, so each body row closes its own SGR.
-      const row = `${gutter}${wrapped[line] ?? ""}${gutter}`;
+      const row = `${gutter}${wrapped[line] ?? ""}${suffix}`;
       lines.push(row.includes("\x1b[") ? `${row}\x1b[0m` : row);
     }
     if (blank > 0) lines.push("");
@@ -687,7 +691,8 @@ class Pane {
 
   routeMouse(event: BoardMouseEvent, line: number, col: number): void {
     const inset = Math.max(0, this.options.pad ?? 0);
-    this.options.onMouse?.(event, line, col - inset, Math.max(1, this.#width - inset * 2));
+    const right = Math.max(0, this.options.padRight ?? inset);
+    this.options.onMouse?.(event, line, col - inset, Math.max(1, this.#width - inset - right));
   }
 }
 
@@ -953,11 +958,13 @@ export class BoardView {
       },
       onMouse: (event, line, col, width) => this.#scrollMouse(this.#streamView, event, line, col, width),
       pad: 1,
+      padRight: 0,
     });
     this.#conversationPane = new Pane({
       body: (width, height) => this.#renderConversation(width, height),
       onMouse: (event, line, col, width) => this.#conversationMouse(event, line, col, width),
       pad: 1,
+      padRight: 0,
     });
     this.#inputPane = new Pane({
       body: (width, height) => {
@@ -2074,14 +2081,15 @@ export class BoardView {
   }
 
   #renderStream(width: number, height: number): readonly string[] {
-    const contentWidth = Math.max(1, width - 1);
+    // The auto scrollbar owns the pane's last column; text stops one cell short so a blank cell separates them.
+    const textWidth = Math.max(1, width - 2);
     this.#streamView.setHeight(height);
     this.#streamView.setLines(
       streamLines(
         this.#streamSnapshot(),
-        contentWidth,
+        textWidth,
         this.#style,
-        (text, textStyle) => this.#markdownRows(text, textStyle, contentWidth),
+        (text, textStyle) => this.#markdownRows(text, textStyle, textWidth),
         this.#deps.theme,
       ),
     );
@@ -2100,7 +2108,7 @@ export class BoardView {
   }
 
   #conversationContent(width: number, thread: Thread): string[] {
-    const bodyWidth = Math.max(1, width - 2);
+    const bodyWidth = Math.max(1, width - 3);
     const key = `${thread.id}|${turnStart(thread)}|${thread.messages.length}|${thread.messages.at(-1)?.at ?? thread.createdAt}|${width}`;
     const epoch = this.#deps.themeEpoch?.() ?? 0;
     const cache = this.#conversationCache;
@@ -2134,10 +2142,11 @@ export class BoardView {
   }
 
   #renderConversation(width: number, height: number): readonly string[] {
-    // The always-on scrollbar owns one column; the Markdown body spans the rest minus its 2-space indent.
+    // The always-on scrollbar owns the pane's last column; the Markdown body spans the rest minus its
+    // 2-space indent and one blank cell before the bar.
     const contentWidth = Math.max(1, width - 1);
     this.#conversationHeight = Math.max(1, height);
-    this.#setConversationSize(Math.max(1, contentWidth - 2), Math.max(1, height));
+    this.#setConversationSize(Math.max(1, contentWidth - 3), Math.max(1, height));
     const thread = this.#thread();
     this.#conversationView.setHeight(height);
     if (!thread) {
