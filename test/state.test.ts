@@ -1272,8 +1272,32 @@ describe("await heuristics", () => {
     expect(awaitsOperator(thread("plan", { planStage: "drafting" }))).toBe(false);
     expect(awaitsOperator(thread("plan", { planStage: "approved" }))).toBe(false);
     expect(awaitsOperator(thread("topic"))).toBe(true);
-    const answered = thread("topic", { messages: [{ author: "operator", text: "answer", at: 20 }] });
+    const answered = thread("topic", {
+      messages: [
+        { author: "operator", text: "Auth", at: 10 },
+        { author: "operator", text: "answer", at: 20 },
+      ],
+    });
     expect(awaitsOperator(answered)).toBe(false);
+  });
+
+  test("a freshly created topic waits on the operator until it writes", () => {
+    const state = createBoard();
+    applyEvent(state, buildCreateEvent(state, "Auth", 10));
+    const created = state.threads.get("t1")!;
+    expect(awaitsOperator(created)).toBe(true);
+    applyEvent(state, buildReplyEvent("t1", "answer", 20));
+    expect(awaitsOperator(created)).toBe(false);
+    applyEvent(state, buildPostEvent("t1", "Which?", undefined, 30));
+    expect(awaitsOperator(created)).toBe(true);
+    // A compaction notice over the opening still leaves the operator's first real message owed.
+    const fresh = thread("topic", {
+      messages: [
+        { author: "operator", text: "Auth", at: 10 },
+        { author: "director", text: "compacted", at: 20, label: COMPACTION_LABEL },
+      ],
+    });
+    expect(awaitsOperator(fresh)).toBe(true);
   });
 
   test("an open form on a topic waits on the operator", () => {
@@ -1323,7 +1347,12 @@ describe("await heuristics", () => {
   test("awaitsOperator agrees with threadStatus's waiting-for-you word", () => {
     const cases = [
       thread("topic"),
-      thread("topic", { messages: [{ author: "operator", text: "a", at: 20 }] }),
+      thread("topic", {
+        messages: [
+          { author: "operator", text: "Auth", at: 10 },
+          { author: "operator", text: "a", at: 20 },
+        ],
+      }),
       thread("plan", { planStage: "review" }),
       thread("plan", { planStage: "drafting" }),
       thread("plan", { planStage: "approved" }),

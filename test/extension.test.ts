@@ -1682,7 +1682,8 @@ describe("command", () => {
       subagents: () => 3,
       actions: [
         async ({ view }) => {
-          text = view.render(120).join("\n");
+          // A fresh topic adds `1 await`; only a wide frame fits the whole status run and badge.
+          text = view.render(200).join("\n");
           return { kind: "close" };
         },
       ],

@@ -5480,8 +5480,12 @@ describe("card status row", () => {
 
   test("a topic card names the side it waits on, and an open form blocks the director", () => {
     expect(threadStatus(thread("topic"), undefined)).toEqual({ text: "waiting for you", live: false });
-    const answered = thread("topic", { messages: [{ author: "operator", text: "answer", at: 20 }] });
-    expect(threadStatus(answered, undefined)).toEqual({ text: "waiting for agent", live: false });
+    // A freshly opened topic has only the operator's opening row, so the operator moves first.
+    const fresh = createBoard();
+    const freshId = create(fresh, "Auth", 10);
+    expect(threadStatus(fresh.threads.get(freshId)!, undefined)).toEqual({ text: "waiting for you", live: false });
+    applyEvent(fresh, buildReplyEvent(freshId, "answer", 20));
+    expect(threadStatus(fresh.threads.get(freshId)!, undefined)).toEqual({ text: "waiting for agent", live: false });
     // A form opened after the operator reply still blocks the director on the operator.
     const formBoard = createBoard();
     const id = open(formBoard, "Ask", "Which?", 10, FORM_HTML);

@@ -718,8 +718,8 @@ else `#conversationView`) and clamp at both ends. `threadStatus(thread, activity
 the Oversight card shows the session's own `working` line and an IRC mirror its worker's
 (`factsForThread(id)?.working`), each falling back to `idle` when nothing works; a plan card reads
 `drafting plan` / `waiting for you` / `approved` from `planStage`; a topic card reads `waiting for you`
-while an active form is open or `lastReplyMessage(thread)` is the director's (a compaction notice on
-top is skipped), else `waiting for agent`. A live row
+while an active form is open or `lastReplyMessage(thread)` is the director's or the thread's opening row
+(a compaction notice on top is skipped), else `waiting for agent`. A live row
 is shimmered through `#workingText` (the host `shimmerText` in the operator's `display.shimmer` style
 over `shimmerTiers`, or static muted text when the host's shimmer is off), a static
 word wears `muted` (the word lifts to `text` on the selected card; the four-cell indent is the same in both states),

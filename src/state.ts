@@ -793,13 +793,15 @@ export function asksQuestion(text: string): boolean {
 
 /**
  * Whether the operator's move comes next: never on Oversight or an IRC mirror, a plan in review,
- * and on a topic an open form or a director message with no reply after it.
+ * and on a topic an open form, a director message with no reply after it, or a thread whose last
+ * real message is still its opening — a freshly opened topic has asked the director nothing yet.
  */
 export function awaitsOperator(thread: Thread): boolean {
   if (thread.kind === "oversight" || thread.kind === "irc") return false;
   if (thread.kind === "plan") return thread.planStage === "review";
   if (activeFormMessage(thread) !== undefined) return true;
-  return lastReplyMessage(thread).author === "director";
+  const last = lastReplyMessage(thread);
+  return last.author === "director" || last === thread.messages[0];
 }
 
 /** A judge's 0..(levels-1) level index as a 0..100 score; anything unusable reads as 0. */
