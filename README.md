@@ -80,6 +80,8 @@ propose and choose **Save and stop**, or ask it to abandon the plan. An unanswer
 
 - Replies sent while the director is working are held until its next `vibe_wait` or turn end. A
   reply sent while a wait is already running goes through immediately.
+- A queued row draws dark and italic in Conversation, with a live `queued for:` age after its
+  timestamp; it returns to normal the moment it ships.
 - Pressing `Enter` on an empty composer sends only the newest queued item immediately; older items
   remain queued. This also applies if that item is being held behind an open form.
 - A queued reply on a thread with an unanswered form waits until that form is answered or the thread

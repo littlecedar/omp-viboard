@@ -1092,6 +1092,10 @@ export interface QueuedInput {
   threadId?: string;
   /** A form answer: it goes ahead of every queued item, oversight ones included. */
   front?: boolean;
+  /** The conversation row the item speaks for; derived, never persisted. */
+  row?: Message;
+  /** When it entered the queue; the row's timer counts from here. */
+  queuedAt?: number;
 }
 
 /** FIFO; a form answer joins the very front, an oversight message the front behind earlier oversight ones. */

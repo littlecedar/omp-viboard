@@ -143,6 +143,7 @@ interface HarnessOptions {
   sendIrcSteer?: (id: string, text: string) => { ok: true } | { ok: false; error: string };
   sendForm?: (id: string, data: Record<string, unknown>) => Promise<{ ok: true } | { ok: false; error: string }>;
   queueCounts?: () => { oversight: number; queued: number };
+  queuedRows?: () => ReadonlyMap<Message, number>;
   flushQueue?: () => void;
   createThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
   createPlanThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
@@ -233,6 +234,7 @@ function harness(options: HarnessOptions): Harness {
       return options.sendForm ? options.sendForm(id, data) : Promise.resolve({ ok: true } as const);
     },
     queueCounts: options.queueCounts,
+    queuedRows: options.queuedRows,
     flushQueue: options.flushQueue,
     createThread: options.createThread,
     createPlanThread: options.createPlanThread,
@@ -6135,6 +6137,93 @@ describe("irc threads", () => {
     const identity = harness({ board, ircThreads: () => irc, initialThreadId: "0-Explore" });
     expect(rightText(identity.view.render(120))).toContain("Director · ");
     expect(rightText(identity.view.render(120))).toContain("Explore · ");
+  });
+
+  // Queued rows: italic paint is visible only through a theme that declares the `em` attribute.
+  const emTheme = fakeTheme({
+    style: (tokens: string | undefined, text: string) => (tokens?.includes("em") ? `\x1b[3m${text}\x1b[23m` : text),
+  });
+  const queuedReply = (): { board: BoardState; row: Message } => {
+    const board = createBoard();
+    open(board, "One", "Which store?", 1_000);
+    applyEvent(board, buildReplyEvent("t1", "use sqlite", 5_000));
+    return { board, row: board.threads.get("t1")!.messages.at(-1)! };
+  };
+
+  test("a queued reply paints muted italic with its age at 85 and 120", () => {
+    const { board, row } = queuedReply();
+    vi.useFakeTimers();
+    try {
+      const queuedAt = Date.now() - 12_000;
+      for (const width of [85, 120]) {
+        const h = harness({
+          board,
+          theme: emTheme,
+          markdown: sgrMarkdown,
+          queuedRows: () => new Map([[row, queuedAt]]),
+        });
+        const lines = h.view.render(width);
+        const text = rightText(lines);
+        expect(text).toContain("Operator · ");
+        expect(text).toContain("queued for: 12s");
+        const divider = dividerColumn(lines);
+        expect(lines.find(line => plain(line).slice(divider + 1).includes("use sqlite"))).toContain("\x1b[3m");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a row that left the queue renders exactly as before the queue held it", () => {
+    const { board } = queuedReply();
+    const before = harness({ board, theme: emTheme, markdown: sgrMarkdown }).view.render(120);
+    const after = harness({
+      board,
+      theme: emTheme,
+      markdown: sgrMarkdown,
+      queuedRows: () => new Map(),
+    }).view.render(120);
+    expect(after.join("\n")).toBe(before.join("\n"));
+    expect(rightText(after)).not.toContain("queued for:");
+    expect(after.some(line => line.includes("\x1b[3m"))).toBe(false);
+  });
+
+  test("a queued age advances because the conversation cache is bypassed", () => {
+    const { board, row } = queuedReply();
+    vi.useFakeTimers();
+    try {
+      const queuedAt = Date.now() - 12_000;
+      const h = harness({
+        board,
+        theme: emTheme,
+        markdown: sgrMarkdown,
+        queuedRows: () => new Map([[row, queuedAt]]),
+      });
+      expect(rightText(h.view.render(120))).toContain("queued for: 12s");
+      vi.advanceTimersByTime(3_000);
+      expect(rightText(h.view.render(120))).toContain("queued for: 15s");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a queued form answer paints its values dark italic", () => {
+    const board = createBoard();
+    open(board, "One", "Which store?", 1_000);
+    applyEvent(board, buildReplyEvent("t1", "store: redis", 5_000, { store: "redis" }));
+    const row = board.threads.get("t1")!.messages.at(-1)!;
+    const lines = harness({
+      board,
+      theme: emTheme,
+      queuedRows: () => new Map([[row, 8_000]]),
+    }).view.render(120);
+    const divider = dividerColumn(lines);
+    const right = (needle: string): string | undefined =>
+      lines.find(line => plain(line).slice(divider + 1).includes(needle));
+    expect(rightText(lines)).toContain("answers:");
+    expect(rightText(lines)).toContain("store: redis");
+    expect(right("answers:")).toContain("\x1b[3m");
+    expect(right("store: redis")).toContain("\x1b[3m");
   });
 
   test("a compaction notice draws a labelled rule, not a speaker row", () => {

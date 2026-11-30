@@ -53,8 +53,12 @@ flowchart LR
   even while a form holds it, leaving older items queued; the placeholder `press enter again to send your last as a nudge/steer`
   is the contract, shown while the `queueCounts` totals are above zero. The queue is runtime only:
   `reload` clears it, a mid-turn compaction keeps it, and a failed delivery is reported through
-  `ctx.ui.notify` after the local row already exists. A plan review's `compact` decision records its
-  answer — append, apply, plan ack, refresh — before awaiting `compactFor`, so an interrupted or
+  `ctx.ui.notify` after the local row already exists. Each held item also carries the conversation
+  `row` it speaks for and its `queuedAt` stamp (both runtime only, never persisted), so the board
+  paints that row dark and italic with a live `queued for:` age; the map is derived from `queued`
+  on every frame, and a second Enter or a flush just stops finding the item there. A plan review's
+  `compact` decision records its answer — append, apply, plan ack, refresh — before awaiting
+  `compactFor`, so an interrupted or
   stalled compaction can never swallow the operator's decision; the role apply and the directive wait
   for the compaction to settle, and a failed compaction still notifies as a warning.
 - Thread spend is the one accounting that is not user input, and no host payload carries it: a
@@ -453,6 +457,8 @@ input behind the fullscreen overlay.
   and the posted revision snaps the window to that refinement plus the new plan; a refinement still
   awaiting its revision, and every non-refine reply, leave the window where it was (no pair → full
   history). `conversationLines` slices there and the `#conversationContent` cache key carries that index.
+  A thread with any message in the delivery queue bypasses that cache (the age changes every second) and
+  is never stored while queued; `#markdownRows` still caches bodies by text.
   `#syncForm` builds a `BoardForm` (`src/tui/form.ts`) from the thread's active form message and renders
   it as a framed panel on the host's tool surface (`theme.bg("toolPendingBg", …)`) from the Input pane's
   first body row: the panel edge is `borderMuted` chrome — the same dark grey as the board frame and an
@@ -501,9 +507,10 @@ input behind the fullscreen overlay.
   Mirrors expire on one contained host timer (`ircTimer`/`ircCtx`, cleared by `reload`), since a quiet
   board never repaints: `armClock` is called from the started path, the registry-removed path, a
   park/unpark, `armDeadlines` (the hook every deadline change goes through), and the board's open and
-  close. It ticks once a second while `countdownVisible()` — an open board with a thread whose
-  `min(nextAt, hardAt)` is finite (`updateCountdown`'s own test), or a parked mirror with
-  `ircMirrorIdleSeconds > 0` — so a card's `mm:ss` moves at rest; otherwise it samples at a fifth of
+  close. It ticks once a second while `countdownVisible()` — an open board with queued operator
+  input, a thread whose `min(nextAt, hardAt)` is finite (`updateCountdown`'s own test), or a parked
+  mirror with `ircMirrorIdleSeconds > 0` — so a card's `mm:ss` and every queued row's age move at
+  rest; otherwise it samples at a fifth of
   the idle window while mirrors exist (floored 1s, capped 60s), and arms nothing with neither. An
   unchanged cadence keeps its running timer, so a busy board never postpones the sweep it already has;
   a countdown tick repaints even when nothing was pruned. Each tick calls
@@ -927,8 +934,8 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  14 files, 856 tests, 7854 `expect()` calls, 0 failures, measured 2026-11-29 after the form wrapping
-  (the omp 19.2.1 TUI port: the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
+  14 files, 864 tests, 7887 `expect()` calls, 0 failures, measured 2026-11-29 after the queued-row
+  styling and timer (the omp 19.2.1 TUI port: the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
   vendored accent and billing helpers, the dropped mouse knob), the countdown clock (a board deadline or
   a parked mirror ticks once a second and repaints, no countdown arms no timer, the tick never
   postpones the deadline nudge), the `frame.focus` mask, the form's own chrome under both frame

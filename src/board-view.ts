@@ -137,6 +137,8 @@ export interface BoardViewDeps {
   sendForm(threadId: string, data: Record<string, unknown>): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Held operator input: oversight items and every other item, disjoint counts. */
   queueCounts?: () => { oversight: number; queued: number };
+  /** Conversation rows held in the delivery queue, mapped to when they entered it. */
+  queuedRows?: () => ReadonlyMap<Message, number>;
   /** Ship the newest held item now (the composer's second Enter). */
   flushQueue?: () => void;
   createThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
@@ -162,6 +164,14 @@ function pad2(value: number): string {
 function nextUpdateLabel(ms: number): string {
   const seconds = Math.min(99 * 60 + 59, Math.max(0, Math.ceil(ms / 1000)));
   return `${pad2(Math.floor(seconds / 60))}:${pad2(seconds % 60)}`;
+}
+
+/** How long a queued row has waited: `12s`, `1m 05s`, `1h 05m`. */
+function queuedAge(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${pad2(seconds % 60)}s`;
+  return `${Math.floor(seconds / 3600)}h ${pad2(Math.floor(seconds / 60) % 60)}m`;
 }
 
 function collapse(text: string): string {
@@ -571,12 +581,15 @@ export function conversationLines(
   render: (text: string, textStyle?: string) => readonly string[],
   now: number,
   theme?: Theme,
+  queued?: ReadonlyMap<Message, number>,
 ): string[] {
   const lines: string[] = [];
   const start = turnStart(thread);
   const messages = thread.messages.slice(start);
   const glyph = theme?.symbols.symbol("status.info") || "·";
   const rule = theme?.symbols.box.horizontal || "─";
+  // A held row reads dark and italic; outside the board a partial theme keeps the dim fallback.
+  const quiet = (text: string): string => (theme ? theme.style("muted em", text) : style("dim", text));
   messages.forEach((message, offset) => {
     const index = start + offset;
     if (isNotice(message)) {
@@ -595,18 +608,26 @@ export function conversationLines(
     if (!answered && !body && !form && !note) return;
     const name = speakerLabel(message);
     const label = truncateToWidth(name, 32);
-    lines.push(`${speakerPaint(label, style, theme)}${style("muted", ` · ${stamp(message.at, now)}`)}`);
+    const queuedAt = queued?.get(message);
+    const held = queuedAt !== undefined;
+    lines.push(
+      `${speakerPaint(label, style, theme)}${style("muted", ` · ${stamp(message.at, now)}`)}${
+        held ? style("muted", ` · queued for: ${queuedAge(now - queuedAt)}`) : ""
+      }`,
+    );
     if (answered) {
-      lines.push(style("muted", "  answers:"));
+      lines.push(held ? quiet("  answers:") : style("muted", "  answers:"));
       for (const [key, value] of Object.entries(message.data!)) {
         const text = replaceTabs(`${collapse(sanitizeText(key))}: ${formatValue(value)}`);
         // One cell short of the indent plus the bar's blank gap, like the markdown body above.
-        for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 5))) lines.push(`    ${wrapped}`);
+        for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 5))) {
+          lines.push(held ? quiet(`    ${wrapped}`) : `    ${wrapped}`);
+        }
       }
     } else if (body) {
-      for (const line of render(sanitizeText(body))) lines.push(`  ${line}`);
+      for (const line of render(sanitizeText(body), held ? "muted em" : undefined)) lines.push(`  ${line}`);
     }
-    if (form) lines.push(style("muted", "  [form]"));
+    if (form) lines.push(held ? quiet("  [form]") : style("muted", "  [form]"));
     if (note) lines.push(noticeRow(FORM_OPEN_ROW, width, style, glyph, rule));
     if (index < thread.messages.length - 1) lines.push("");
   });
@@ -2110,10 +2131,14 @@ export class BoardView {
 
   #conversationContent(width: number, thread: Thread): string[] {
     const bodyWidth = Math.max(1, width - 3);
+    // A queued row's age changes every second, so lines that paint one are never cached; the
+    // previously cached lines are exactly right again once the queue empties.
+    const queued = this.#deps.queuedRows?.();
+    const live = queued !== undefined && thread.messages.some(message => queued.has(message));
     const key = `${thread.id}|${turnStart(thread)}|${thread.messages.length}|${thread.messages.at(-1)?.at ?? thread.createdAt}|${width}`;
     const epoch = this.#deps.themeEpoch?.() ?? 0;
     const cache = this.#conversationCache;
-    if (cache?.key === key && cache.epoch === epoch) return cache.lines;
+    if (!live && cache?.key === key && cache.epoch === epoch) return cache.lines;
     const lines = conversationLines(
       thread,
       width,
@@ -2121,8 +2146,9 @@ export class BoardView {
       (text, textStyle) => this.#markdownRows(text, textStyle, bodyWidth),
       Date.now(),
       this.#deps.theme,
+      queued,
     );
-    this.#conversationCache = { key, epoch, lines };
+    if (!live) this.#conversationCache = { key, epoch, lines };
     return lines;
   }
 

@@ -111,6 +111,7 @@ import {
   sanitizeFormData,
   takeQueued,
   type BoardState,
+  type Message,
   type PlanDecision,
   type PlanMeta,
   type PlanStage,
@@ -1509,6 +1510,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    * frame; the mirror tick still runs so expiry stays punctual.
    */
   const countdownVisible = (): boolean =>
+    (openView !== undefined && queued.length > 0) ||
     (openView !== undefined &&
       deadlineWaits(deadlineConfig).some(wait => Number.isFinite(Math.min(wait.state.nextAt, wait.state.hardAt)))) ||
     (ircIdleMs > 0 && ircParked());
@@ -1594,6 +1596,15 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const inFlight = (ctx: ExtensionContext): boolean =>
     ctx.agent.kind === "main" && turnStartedAt !== undefined && !idleHost(ctx);
 
+  /** Rows currently held in the queue, each with the moment it entered it. Derived every frame. */
+  const queuedRows = (): ReadonlyMap<Message, number> => {
+    const rows = new Map<Message, number>();
+    for (const item of queued) {
+      if (item.row !== undefined && item.queuedAt !== undefined) rows.set(item.row, item.queuedAt);
+    }
+    return rows;
+  };
+
   /** Deliver now when idle or already at a yield point; otherwise hold until the next one. */
   const enqueueInput = (ctx: ExtensionContext, item: QueuedInput, failure: string): void => {
     if (!inFlight(ctx) || waitInFlight) {
@@ -1603,8 +1614,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       return;
     }
     enqueueQueued(queued, item);
+    item.queuedAt = Date.now();
     lastQueued = item;
     bump();
+    // One shared clock repaints the queued rows' ages while the board shows one.
+    armClock(ctx);
   };
 
   /** An open form on the item's own thread holds it until the operator answers or the thread closes. */
@@ -1633,6 +1647,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       if (lastQueued !== undefined && !held.includes(lastQueued)) lastQueued = undefined;
     }
     bump();
+    // A take or splice changes which rows are queued; the clock follows its new work.
+    armClock(ctx);
     for (const item of items) {
       try {
         await pi.sendUserMessage(item.message);
@@ -1658,13 +1674,15 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       pi.logger.warn("ViBoard: reply could not be saved; it may be missing after resume.");
     }
     applyEvent(board, event);
+    // The same synchronous block as the append: this is the row the reply just added.
+    const row = board.threads.get(threadId)?.messages.at(-1);
     void reloadDeadlines(ctx);
     pendingAckThreadId = threadId;
     refreshWidget(ctx);
     bump();
     enqueueInput(
       ctx,
-      { message, oversight: thread.kind === "oversight", threadId },
+      { message, oversight: thread.kind === "oversight", threadId, ...(row === undefined ? {} : { row }) },
       "ViBoard: reply saved locally but could not be delivered",
     );
     return { ok: true };
@@ -1729,6 +1747,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       ctx.ui.notify("ViBoard: form answer could not be saved; it may be missing after resume.", "warning");
     }
     applyEvent(board, event);
+    // Captured before a `save` decision closes the thread, so the answer still finds its row.
+    const row = board.threads.get(threadId)?.messages.at(-1);
     void reloadDeadlines(ctx);
     if (!isChoice) pendingAckThreadId = threadId;
     else pendingPlanAck = planAckPrompt(threadId, decision as PlanDecision);
@@ -1767,7 +1787,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     enqueueInput(
       ctx,
-      { message, oversight: latest.kind === "oversight", threadId, front: true },
+      { message, oversight: latest.kind === "oversight", threadId, front: true, ...(row === undefined ? {} : { row }) },
       "ViBoard: form answer saved locally but could not be delivered",
     );
     return { ok: true };
@@ -2391,6 +2411,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
               sendIrcSteer: (id, text) => sendIrcSteer(ctx, id, text),
               sendForm: (id, data) => sendFormToThread(ctx, id, data),
               queueCounts: () => queueCounts(queued),
+              queuedRows,
               flushQueue: () => void flushQueued(ctx, "last"),
               createThread: title => createThread(ctx, title),
               createPlanThread: title => createThread(ctx, title, "plan"),
@@ -2603,6 +2624,8 @@ Worker spend lands on the card named by the brief's first words: start every bri
     void refreshGit(ctx);
     await reloadDeadlines(ctx);
     armShimmer(ctx);
+    // The queue emptied above; no queued age needs frames on the new branch.
+    armClock(ctx);
   };
 
   pi.on("tool_execution_start", (event, ctx) => {

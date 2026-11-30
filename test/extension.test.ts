@@ -1333,6 +1333,7 @@ describe("command", () => {
       expect(pi.sent).toHaveLength(1);
       expect(pi.sent[0]!.text).toContain("User answers:");
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      expect(deps.queuedRows!().size).toBe(0);
       await close();
     });
 
@@ -1411,6 +1412,8 @@ describe("command", () => {
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       expect(deps.sendIrcSteer!("t2", "tighten")).toEqual({ ok: true });
       expect(pi.sent).toHaveLength(0);
+      // A steer has no Conversation row, so nothing is painted and the map stays empty.
+      expect(deps.queuedRows!().size).toBe(0);
       startWait(pi, fake);
       await drain();
       expect(pi.sent).toHaveLength(1);
@@ -1466,12 +1469,97 @@ describe("command", () => {
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await deps.sendReply("t1", "gone");
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      expect(deps.queuedRows!().size).toBe(1);
       await pi.handlers.get("session_switch")!({}, fake.ctx);
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      expect(deps.queuedRows!().size).toBe(0);
       startWait(pi, fake);
       await drain();
       expect(pi.sent).toHaveLength(0);
       await close();
+    });
+
+    test("held replies map to their own operator rows, even in one millisecond", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      vi.useFakeTimers();
+      try {
+        await deps.sendReply("t1", "first");
+        await deps.sendReply("t1", "second");
+        const rows = deps.queuedRows!();
+        const messages = deps.board().threads.get("t1")!.messages;
+        expect(rows.size).toBe(2);
+        expect([...rows.keys()]).toEqual(messages.slice(-2));
+        expect(new Set(rows.keys()).size).toBe(2);
+        // The frozen clock makes both enqueue stamps identical; identity is what separates them.
+        expect(new Set(rows.values()).size).toBe(1);
+      } finally {
+        vi.useRealTimers();
+      }
+      await close();
+    });
+
+    test("shipping a reply clears its row from the map", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t1", "first");
+      await deps.sendReply("t1", "second");
+      expect(deps.queuedRows!().size).toBe(2);
+      // Second Enter ships only the newest one.
+      deps.flushQueue!();
+      await drain();
+      expect(deps.queuedRows!().size).toBe(1);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      expect(deps.queuedRows!().size).toBe(0);
+      await close();
+    });
+
+    test("a form-held reply keeps its row until its answer ships it", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await openFormThread(pi, fake);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t2", "note");
+      expect(deps.queuedRows!().size).toBe(1);
+      startWait(pi, fake);
+      await drain();
+      endWait(pi, fake);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      expect(deps.queuedRows!().size).toBe(1);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await drain();
+      expect(await deps.sendForm("t2", { store: "redis" })).toEqual({ ok: true });
+      expect(deps.queuedRows!().size).toBe(2);
+      startWait(pi, fake);
+      await drain();
+      expect(deps.queuedRows!().size).toBe(0);
+      await close();
+    });
+
+    test("one shared clock repaints a queued age and stops once the queue ships", async () => {
+      vi.useFakeTimers();
+      try {
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          // No shimmer: this test counts the one-second queue clock's repaints alone.
+          shimmer: async () => undefined,
+        });
+        await openFormThread(pi, fake);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t2", "held");
+        const before = fake.renders;
+        vi.advanceTimersByTime(1_000);
+        expect(fake.renders).toBeGreaterThan(before);
+        deps.flushQueue!();
+        await drain();
+        const flushed = fake.renders;
+        vi.advanceTimersByTime(1_000);
+        expect(fake.renders).toBe(flushed);
+        await close();
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
