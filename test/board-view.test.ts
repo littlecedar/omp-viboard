@@ -6070,8 +6070,9 @@ describe("irc threads", () => {
     const labels: Thread["messages"] = [
       { author: "operator", text: "one", at: 2_000, label: "Director" },
       { author: "operator", text: "two", at: 2_100, label: "Operator" },
-      { author: "operator", text: "three", at: 2_200, label: "Explore" },
-      { author: "operator", text: "four", at: 2_300, label: "fixer" },
+      { author: "operator", text: "three", at: 2_200, label: "Advisor" },
+      { author: "operator", text: "four", at: 2_300, label: "Explore" },
+      { author: "operator", text: "five", at: 2_400, label: "fixer" },
     ];
     const irc = [ircThread(labels)];
     const h = harness({
@@ -6088,18 +6089,21 @@ describe("irc threads", () => {
     const lines = h.view.render(120);
     const director = line(lines, "Director");
     const operator = line(lines, "Operator");
+    const advisor = line(lines, "Advisor");
     const explore = line(lines, "Explore");
     const fixer = line(lines, "fixer");
-    expect(new Set([director, operator, explore]).size).toBe(3);
+    expect(new Set([director, operator, advisor, explore]).size).toBe(4);
     expect(director).not.toBe(operator);
     expect(director).not.toBe(explore);
     expect(operator).not.toBe(explore);
+    expect(advisor).not.toBe(explore);
     expect(explore).not.toBe(fixer);
     // Same worker name yields the same SGR on a second render.
     expect(line(h.view.render(120), "Explore")).toBe(explore);
     const text = rightText(lines);
     expect(text).toContain("Director · ");
     expect(text).toContain("Operator · ");
+    expect(text).toContain("Advisor · ");
     expect(text).toContain("Explore · ");
     expect(text).toContain("fixer · ");
     const directorLine = lines.find(row => plain(row).includes("Director · "))!;
@@ -6109,16 +6113,28 @@ describe("irc threads", () => {
     const operatorLine = lines.find(row => plain(row).includes("Operator · "))!;
     expect(labelSgrs(operatorLine, "Operator")).toHaveLength(8);
     expect(new Set(labelSgrs(operatorLine, "Operator")).size).toBe(8);
-    // Fixed palettes: Director gold #ffd75e → #c9962b, Operator blue #8fd3ff → #2f6fd0.
+    const advisorLine = lines.find(row => plain(row).includes("Advisor · "))!;
+    expect(labelSgrs(advisorLine, "Advisor")).toHaveLength(7);
+    expect(new Set(labelSgrs(advisorLine, "Advisor")).size).toBe(7);
+    // Fixed palettes: Director gold #ffd75e → #c9962b, Operator blue #8fd3ff → #2f6fd0, Advisor red #ff8f8f → #c02b2b.
     const ansi = (hex: string): string => fgSgr(hex, "truecolor");
     expect(labelSgrs(directorLine, "Director")[0]!).toBe(ansi("#ffd75e"));
     expect(labelSgrs(directorLine, "Director").at(-1)).toBe(ansi("#c9962b"));
     expect(labelSgrs(operatorLine, "Operator")[0]!).toBe(ansi("#8fd3ff"));
     expect(labelSgrs(operatorLine, "Operator").at(-1)).toBe(ansi("#2f6fd0"));
-    // The two roles never share a palette.
-    expect(
-      new Set([...labelSgrs(directorLine, "Director"), ...labelSgrs(operatorLine, "Operator")]).size,
-    ).toBe(16);
+    expect(labelSgrs(advisorLine, "Advisor")[0]!).toBe(ansi("#ff8f8f"));
+    expect(labelSgrs(advisorLine, "Advisor").at(-1)).toBe(ansi("#c02b2b"));
+    // The three roles never share a palette.
+    const roleStops = new Set([
+      ...labelSgrs(directorLine, "Director"),
+      ...labelSgrs(operatorLine, "Operator"),
+      ...labelSgrs(advisorLine, "Advisor"),
+    ]);
+    expect(roleStops.size).toBe(23);
+    for (const sgr of labelSgrs(advisorLine, "Advisor")) {
+      expect(labelSgrs(directorLine, "Director")).not.toContain(sgr);
+      expect(labelSgrs(operatorLine, "Operator")).not.toContain(sgr);
+    }
     expect(sgrAt(directorLine, plain(directorLine).indexOf(" · "))).toBe("\x1b[38;5;240m");
     // A theme swap while the board is open repaints labels; nothing is captured at mount.
     h.deps.theme = fakeTheme({
@@ -6132,7 +6148,18 @@ describe("irc threads", () => {
     // Fixed speaker palettes survive a token swap; the worker hash follows the new accent.
     expect(line(changed, "Director")).toBe(director);
     expect(line(changed, "Operator")).toBe(operator);
+    expect(line(changed, "Advisor")).toBe(advisor);
     expect(line(changed, "Explore")).not.toBe(explore);
+    // Advisor's red stops survive even when the theme repoints its own warning/error hexes.
+    h.deps.theme = fakeTheme({
+      has: () => true,
+      hex: (color: string) => (color === "warning" ? "#0000ff" : color === "error" ? "#00ffff" : "#e5e5e7"),
+      fg: speakerTheme.fg,
+    });
+    const retinted = h.view.render(120);
+    expect(labelSgrs(retinted.find(row => plain(row).includes("Advisor · "))!, "Advisor")).toEqual(
+      labelSgrs(advisorLine, "Advisor"),
+    );
     // The identity theme still renders plain labels without throwing.
     const identity = harness({ board, ircThreads: () => irc, initialThreadId: "0-Explore" });
     expect(rightText(identity.view.render(120))).toContain("Director · ");
@@ -6309,16 +6336,20 @@ describe("irc threads", () => {
       ircThread([
         { author: "operator", text: "one", at: 2_000, label: "Director" },
         { author: "operator", text: "two", at: 2_100, label: "Operator" },
+        { author: "operator", text: "three", at: 2_200, label: "Advisor" },
       ]),
     ];
     const accent = "\x1b[38;5;33m";
     const userMessage = "\x1b[38;5;45m";
+    const warning = "\x1b[38;5;250m";
     const unset = fakeTheme({ hex: () => "", fg: speakerTheme.fg });
     const lines = harness({ board, ircThreads: () => irc, theme: unset, initialThreadId: "0-Explore" }).view.render(120);
     const directorLine = lines.find(row => plain(row).includes("Director · "))!;
     const operatorLine = lines.find(row => plain(row).includes("Operator · "))!;
+    const advisorLine = lines.find(row => plain(row).includes("Advisor · "))!;
     expect(labelSgrs(directorLine, "Director")).toEqual(Array(8).fill(accent));
     expect(labelSgrs(operatorLine, "Operator")).toEqual(Array(8).fill(userMessage));
+    expect(labelSgrs(advisorLine, "Advisor")).toEqual(Array(7).fill(warning));
     expect(rightText(lines)).toContain("Director · ");
     const broken = fakeTheme({
       hex: () => {
@@ -6331,6 +6362,7 @@ describe("irc threads", () => {
     expect(labelSgrs(brokenLines.find(row => plain(row).includes("Operator · "))!, "Operator")).toEqual(
       Array(8).fill(userMessage),
     );
+    expect(labelSgrs(brokenLines.find(row => plain(row).includes("Advisor · "))!, "Advisor")).toEqual(Array(7).fill(warning));
   });
 
   test("speaker paint falls back to the accent when a role token or name color throws", () => {

@@ -934,8 +934,8 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  14 files, 864 tests, 7887 `expect()` calls, 0 failures, measured 2026-11-29 after the queued-row
-  styling and timer (the omp 19.2.1 TUI port: the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
+  14 files, 864 tests, 7913 `expect()` calls, 0 failures, measured 2026-11-29 after the queued-row
+  styling, the Advisor red speaker name and the timer (the omp 19.2.1 TUI port: the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
   vendored accent and billing helpers, the dropped mouse knob), the countdown clock (a board deadline or
   a parked mirror ticks once a second and repaints, no countdown arms no timer, the tick never
   postpones the deadline nudge), the `frame.focus` mask, the form's own chrome under both frame
@@ -1068,9 +1068,10 @@ submitted array while blank text unchecks it) and the settled-thread
  shimmer gate (an unselected working mirror arms the 66 ms timer, an idle Main still animates that
  mirror, a disabled host shimmer mode keeps it off while the text still renders, and the host idle
  oracle stops only the session's own stale run flag), the mirror activity line (every
- mirror card's own run activity, never the session's), speaker name colors (fixed Director gold and
- Operator blue gradients pinned at their first and last letter SGRs, the two palettes sharing no color,
- unchanged by a theme token swap, with a single-color fallback when the theme cannot resolve hexes, marker
+ mirror card's own run activity, never the session's), speaker name colors (fixed Director gold,
+ Operator blue and Advisor red gradients pinned at their first and last letter SGRs, the three palettes
+ sharing no color, unchanged by a theme token swap or a warning/error retint, with a single-color
+ fallback when the theme cannot resolve hexes, marker
  attribution, settle deltas, Oversight total, in-flight overlay not persisted, resume, 120/85-column
  titles), the plan gate (every open plan thread named with its stage duty — drafting not proposed, review
  not implementable, approved implement then close — the one-shot decision acknowledgment naming the
@@ -1171,9 +1172,10 @@ and unsubscribe paths.
   `formatList`/`formatReadThread`/`formatFormAnswer` strings, `Director`/`Operator` labels (never
   `director`/`operator` or the old `Agent`/`You`) so IRC conversations label rows `Director`/`<session name>` (the run id, never the agent label) and show a worker's tool calls only in that run's
 Stream pane (one dim `▸ read src/auth.ts` row with its result tail), never as conversation rows; speaker paint is
-`Director` a fixed gold gradient `#ffd75e`→`#c9962b`, `Operator` a fixed blue gradient `#8fd3ff`→`#2f6fd0`
-(each gated on the theme's own `accent`/`border` and `customMessageLabel`/`accent` hexes resolving, and falling
-back to a single `accent` / `user-message` token when they do not), every other name a stable session-accent hue derived from the name, timestamp muted, a notice row taking no speaker path at all (a `dim` rule and a `muted` label from `theme.symbols.symbol("status.info")` / `boxRound.horizontal`, the label in `error` for a runtime notice), the `▸` selection
+`Director` a fixed gold gradient `#ffd75e`→`#c9962b`, `Operator` a fixed blue gradient `#8fd3ff`→`#2f6fd0`,
+`Advisor` a fixed red gradient `#ff8f8f`→`#c02b2b` (each gated on the theme's own `accent`/`border`,
+`customMessageLabel`/`accent` and `warning`/`error` hexes resolving, and falling back to a single `accent` /
+`user-message` / `warning` token when they do not), every other name a stable session-accent hue derived from the name, timestamp muted, a notice row taking no speaker path at all (a `dim` rule and a `muted` label from `theme.symbols.symbol("status.info")` / `boxRound.horizontal`, the label in `error` for a runtime notice), the `▸` selection
   marker, the per-kind TYPE tokens (topic `TOPIC` `customMessageLabel`, plan `PLAN` `accent`, IRC `IRC`
   `success`, oversight `OVERSIGHT` `warning`) over a `text`-colored subject, the muted
   `mm:ss`, the lifted-money-green spend, the dotted-free single-space separation, and the `starting…` summary for an empty mirror,

@@ -551,11 +551,12 @@ function tokenLabel(color: ThemeColor, label: string, style: StyleFn): string {
   }
 }
 
-/** Fixed speaker palettes: warm light gold to deep gold, sky blue to deep blue. */
+/** Fixed speaker palettes: warm light gold to deep gold, sky blue to deep blue, light red to deep red. */
 const DIRECTOR_GOLD = { from: "#ffd75e", to: "#c9962b" };
 const OPERATOR_BLUE = { from: "#8fd3ff", to: "#2f6fd0" };
+const ADVISOR_RED = { from: "#ff8f8f", to: "#c02b2b" };
 
-/** Director and Operator names fade fixed palettes; worker names hash quietly. */
+/** Director, Operator and Advisor names fade fixed palettes; worker names hash quietly. */
 function speakerPaint(label: string, style: StyleFn, theme?: Theme): string {
   if (label === "Director")
     return gradientWord(theme, label, "accent", "border", DIRECTOR_GOLD) ?? tokenLabel("accent", label, style);
@@ -564,6 +565,8 @@ function speakerPaint(label: string, style: StyleFn, theme?: Theme): string {
       gradientWord(theme, label, "customMessageLabel", "accent", OPERATOR_BLUE) ??
       tokenLabel("userMessageText", label, style)
     );
+  if (label === "Advisor")
+    return gradientWord(theme, label, "warning", "error", ADVISOR_RED) ?? tokenLabel("warning", label, style);
   if (theme === undefined) return accentLabel(label, style);
   try {
     const ansi = sessionAccentSgr(theme, label);
