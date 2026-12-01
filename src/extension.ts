@@ -2395,6 +2395,13 @@ Worker spend lands on the card named by the brief's first words: start every bri
               board: () => board,
               threadCost: id => cardCost(id, ctx),
               requestUpdate,
+              compact: async () => {
+                try {
+                  await compactFor(ctx);
+                } catch (error) {
+                  ctx.ui.notify(`ViBoard: compaction failed (${messageOf(error)}).`, "warning");
+                }
+              },
               updateCountdown,
               factsForThread: id => mirrorFacts(id, ctx),
               ircThreads: () => irc.threads(),

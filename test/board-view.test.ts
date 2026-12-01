@@ -157,6 +157,7 @@ interface HarnessOptions {
   ircStream?: (id: string) => StreamSnapshot | undefined;
   updateCountdown?: (threadId: string) => number | undefined;
   requestUpdate?: (threadId: string) => void;
+  compact?: () => Promise<void> | void;
   factsForThread?: (threadId: string) => BoardStatusFacts | undefined;
   threadSort?: ThreadSort;
   /** Leave the dep unset so the board's own fallback decides the order. */
@@ -215,6 +216,7 @@ function harness(options: HarnessOptions): Harness {
     ircStream: options.ircStream,
     updateCountdown: options.updateCountdown,
     requestUpdate: options.requestUpdate,
+    compact: options.compact,
     factsForThread: options.factsForThread,
     threadSort: options.omitThreadSort ? undefined : (options.threadSort ?? "created"),
     drafts: () => options.drafts ?? new Map(),
@@ -1962,6 +1964,60 @@ describe("board view", () => {
     o.view.handleInput("\x12");
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
     expect(o.sent).toEqual([]);
+  });
+
+  test("bottom hints advertise ctrl-k compact only when the seam exists", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const withSeam = harness({ board, initialThreadId: t1, initialFocus: "input", compact: () => {} });
+    const wide = plain(withSeam.view.render(200).at(-1)!);
+    // Review first (the click target never moves), then compact before the create actions.
+    expect(wide.indexOf("ctrl-r review & close")).toBeLessThan(wide.indexOf("ctrl-k compact"));
+    expect(wide.indexOf("ctrl-k compact")).toBeLessThan(wide.indexOf("esc exit"));
+    const inputRun = (width: number): string => {
+      const bottom = plain(withSeam.view.render(width).at(-1)!);
+      const junction = bottom.indexOf("┴");
+      return bottom.slice(junction + 1).replace(/^[─ ]+/u, "").replace(/ ─╯$/u, "");
+    };
+    expect(inputRun(120)).toContain("ctrl-k compact");
+    // The narrow frame keeps its invariants: review survives, nothing is cut mid-word.
+    expect(inputRun(85)).toContain("ctrl-r review & close");
+    expect(inputRun(85)).not.toContain("…");
+    const without = harness({ board, initialThreadId: t1, initialFocus: "input" });
+    expect(plain(without.view.render(200).at(-1)!)).not.toContain("ctrl-k");
+  });
+
+  test("ctrl-k compacts once and shows the marker until the seam settles", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const settle = Promise.withResolvers<void>();
+    let calls = 0;
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "threads",
+      compact: () => {
+        calls += 1;
+        return settle.promise;
+      },
+    });
+    h.view.render(120);
+    h.view.handleInput("\x0b");
+    expect(calls).toBe(1);
+    expect(plain(h.view.render(120).at(-1)!)).toContain("compacting…");
+    // A second press while the compaction is in flight is a no-op.
+    h.view.handleInput("\x0b");
+    h.view.handleInput("\x0b");
+    expect(calls).toBe(1);
+    settle.resolve();
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(plain(h.view.render(120).at(-1)!)).not.toContain("compacting…");
+
+    // Without the seam the key is inert and draws no marker.
+    const inert = harness({ board, initialThreadId: t1, initialFocus: "input" });
+    inert.view.render(120);
+    inert.view.handleInput("\x0b");
+    expect(plain(inert.view.render(120).at(-1)!)).not.toContain("compacting…");
   });
 
   test("an empty composer recalls history and down restores it", async () => {

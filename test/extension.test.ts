@@ -1581,6 +1581,47 @@ describe("command", () => {
     expect(pi.entries.at(-1)!.data).toMatchObject({ kind: "reply", id: "t1", text: REVIEW_ROW, notice: "review" });
   });
 
+  test("ctrl-k through the board compacts the session once", async () => {
+    let calls = 0;
+    const { fake, command } = setup({
+      compact: async () => {
+        calls += 1;
+      },
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          view.handleInput("\x0b");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          return undefined;
+        },
+      ],
+    });
+    await command.handler("Fresh topic", fake.ctx);
+    expect(calls).toBe(1);
+    expect(fake.notes).toEqual([]);
+  });
+
+  test("a throwing ctrl-k compaction warns once and clears the marker", async () => {
+    let bottom = "";
+    const { fake, command } = setup({
+      compact: async () => {
+        throw new Error("boom");
+      },
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          view.handleInput("\x0b");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          bottom = view.render(120).at(-1)!;
+          return undefined;
+        },
+      ],
+    });
+    await command.handler("Fresh topic", fake.ctx);
+    expect(fake.notes).toEqual([{ message: "ViBoard: compaction failed (boom).", type: "warning" }]);
+    expect(plain(bottom)).not.toContain("compacting…");
+  });
+
   test("stream turn summary reaches the board and clears on next start", async () => {
     let text = "";
     const { pi, fake, command } = setup({

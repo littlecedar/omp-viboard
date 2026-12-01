@@ -112,6 +112,7 @@ as a temporary notice in that thread.
 | Answer a form | Select its thread; answer in Input, then submit |
 | Request a status update | `Ctrl+U` on the selected thread |
 | Request a review | `Ctrl+R`; the director decides whether to close the thread |
+| Compact the session | `Ctrl+K` in the board; the footer shows `compacting…` until it settles |
 | Start a plan | `Ctrl+P` or `/viboard plan <topic>` |
 | Decide on a plan | Submit the `Plan review` form; refine with feedback, execute, compact then execute, or save and stop |
 | Steer a worker | Select its `IRC` card, type in Input, and press `Enter`; the note goes through the director |
@@ -130,6 +131,7 @@ closes a plan without implementing it.
 | `Ctrl+F` | Focus the selected thread's active form |
 | `Ctrl+U` | Request a short status update |
 | `Ctrl+R` | Ask the director to review the thread |
+| `Ctrl+K` | Compact the session |
 | `Ctrl+N` / `Ctrl+P` | Create a topic thread / planning thread |
 | `Ctrl+S` | Toggle `created` / `activity` order (Threads pane) |
 | `Up` / `Down` (`k` / `j`) | Select threads, scroll Conversation, or move through form fields |

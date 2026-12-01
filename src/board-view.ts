@@ -81,6 +81,7 @@ function topRunWidth(frameWidth: number): number {
 }
 
 const REVIEW_ACTION = "ctrl-r review & close";
+const COMPACT_ACTION = "ctrl-k compact";
 const NEW_ACTION = "ctrl-n new";
 const PLAN_ACTION = "ctrl-p plan";
 const UPDATE_ACTION = "ctrl-u request update";
@@ -119,6 +120,8 @@ export interface BoardViewDeps {
   updateCountdown?: (threadId: string) => number | undefined;
   /** Ask the selected thread for a status update; the extension owns the aside and ignores unknown ids. */
   requestUpdate?: (threadId: string) => void;
+  /** Compact the session; the extension owns the host call and its failure notice. */
+  compact?: () => Promise<void> | void;
   /** A selected IRC mirror's own facts for the model and context segments; undefined keeps the session's. */
   factsForThread?: (threadId: string) => BoardStatusFacts | undefined;
   /** Runtime-only IRC threads mirroring running subagents (never session entries). */
@@ -1481,6 +1484,10 @@ export class BoardView {
       this.#requestReview();
       return true;
     }
+    if (key.id === "ctrl+k" && this.#deps.compact !== undefined && !this.#busy) {
+      void this.#compact();
+      return true;
+    }
     if (key.id === "ctrl+u") {
       const thread = this.#thread();
       if (thread && thread.kind !== "irc" && this.#deps.requestUpdate !== undefined) {
@@ -2595,6 +2602,19 @@ export class BoardView {
     void this.#sendReview(threadId);
   }
 
+  /** Ctrl-K / the footer action: compact the session on the host's own seam. */
+  async #compact(): Promise<void> {
+    if (this.#deps.compact === undefined || this.#progress !== undefined) return;
+    this.#progress = COMPACTING_NOTICE;
+    this.#deps.host.requestRender();
+    try {
+      await this.#deps.compact();
+    } finally {
+      this.#progress = undefined;
+      this.#deps.host.requestRender();
+    }
+  }
+
   async #sendReview(threadId: string): Promise<void> {
     this.#progress = "sending…";
     this.#notice = undefined;
@@ -2683,6 +2703,7 @@ export class BoardView {
   #footerHints(): string[] {
     const actions: string[] = [];
     if (this.#reviewable()) actions.push(REVIEW_ACTION);
+    if (this.#deps.compact !== undefined) actions.push(COMPACT_ACTION);
     if (this.#deps.createPlanThread !== undefined) actions.push(PLAN_ACTION);
     if (this.#deps.createThread !== undefined) actions.push(NEW_ACTION);
     // The pane's primary action, then the state-changing actions (review is about the selected

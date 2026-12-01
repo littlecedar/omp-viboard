@@ -804,12 +804,17 @@ horizontal glyph so the bottom row always ends ` ─╯`.
 `#footerHints()` orders the pane's navigation first (`↑/↓`; Input has no send hint), then
 `ctrl-u request update` when a board thread is selected and the seam exists, then actions
 (`ctrl-r review & close` only when reviewable — not oversight and no plan review open — then
-`ctrl-p plan`, then `ctrl-n new`, each when its seam exists), then `esc`, then view-only toggles; the
+`ctrl-k compact` when the seam exists, then `ctrl-p plan`, then `ctrl-n new`, each when its seam
+exists), then `esc`, then view-only toggles; the
 packer keeps that head, dropping parts from the tail as whole units until the joined run fits
 `rightContentRoom - 1` cells, and ellipsizes only if the lone part still overflows. `#reviewClick`
 measures the review run inside the drawn footer on the bottom frame row with the same eligibility gate,
 subtracting the two-cell tail from the frame-column math (`start = inner - rightTailWidth -
 visibleWidth(rightText) + 1 + offset`).
+`ctrl-k` (`#compact`) asks the board's `compact` dep to compact the session (`void`, so the frame keeps
+painting) and reuses the `compacting…` progress marker until the host settles; a press while a send or a
+compaction is in flight is a no-op (`#busy`/`#progress`), a failure is the extension's own
+`ctx.ui.notify` warning, and the plan-form compact decision keeps its separate `#compacting` busy panel.
 The board's activity rows repaint on their own contained timer (`SHIMMER_REPAINT_MS = 66`, `armShimmer`): one `ctx.setTimeout` tick
 re-arms itself only while the board is open, the host shimmer mode is enabled, and a displayed activity
 row is live (`feed.active` while the stored main context is not idle, or any working mirror whatever
@@ -862,6 +867,9 @@ Facts an operator or support reader relied on before the README was split; they 
   The note shows as an `Operator` row in the card, reaches only the director, and is relayed with
   `vibe_send`; the worker never receives the operator's message directly.
 - `ctrl-r` only requests a review; closing stays the director's decision and has no timeout.
+- `ctrl-k` compacts the session through the board's `compact` seam; the bottom border carries the
+  existing `compacting…` marker until the host settles, a second press while it runs is a no-op, and
+  the extension reports a failure with one `ViBoard: compaction failed (…).` warning.
 - `propose` without `text` posts the existing `local://<slug>-plan.md` as it stands. It refuses while
   any form on the plan thread is unanswered (`error: "form open"`, checked before the plan file is
   written or anything is appended): proposing would replace the operator's question with the review
@@ -934,7 +942,9 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  14 files, 864 tests, 7913 `expect()` calls, 0 failures, measured 2026-11-29 after the queued-row
+  14 files, 868 tests, 7928 `expect()` calls, 0 failures, measured 2026-12-01 after the ctrl-k board
+  compaction action and hint,
+  after the queued-row
   styling, the Advisor red speaker name and the timer (the omp 19.2.1 TUI port: the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
   vendored accent and billing helpers, the dropped mouse knob), the countdown clock (a board deadline or
   a parked mirror ticks once a second and repaints, no countdown arms no timer, the tick never
@@ -1206,9 +1216,13 @@ then the composer text (the strip's gauge uses `embedded` labels `42%` / `200K`,
 `percentage`/`annotated`/`off` modes; below 8 cells plain `42.0%/200K`, then `42.0%`, then none),
 the bottom border's one right-aligned hints indicator
   under Input carrying focus hints and actions (`ctrl-u request update` for a board thread with the seam,
-  `ctrl-r review & close` only reviewable, `ctrl-p plan`, `ctrl-n new`; `esc exit` for input focus;
+  `ctrl-r review & close` only reviewable, `ctrl-k compact` when the seam exists, `ctrl-p plan`,
+  `ctrl-n new`; `esc exit` for input focus;
   review clicks land on bottom row)
-  with a dropped tail part and the reserved ` ─╯` space+rule tail before the corner, the Input
+  with a dropped tail part and the reserved ` ─╯` space+rule tail before the corner,
+  the ctrl-k compaction (`ctrl-k compact` offered only with the seam and after review, one seam call per
+  press, a second press while pending inert, the `compacting…` marker until the promise settles, and
+  through the mounted board one call, a throwing seam warning once and clearing the marker), the Input
   strip's live `t/s` segment at its right edge
   (absent when idle), the Input strip's held-input indicator (`─┤ 1 oversight  3 queued ├─`, each count
   hidden at zero, the whole segment hidden when the queue is empty) beside the context reading, and
