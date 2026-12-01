@@ -442,7 +442,6 @@ export function cardLines(
   const gutter = selected ? style(paint, "▌") : undefined;
   const markerText = selected ? "▌ " : "  ";
   const parts = threadTitleParts(thread, cost, countdown);
-  const markerStyle = paint;
   const timeWidth = visibleWidth(time);
   let idPart = parts.id;
   let waitPart = parts.countdown;
@@ -479,7 +478,7 @@ export function cardLines(
   const head = headFor(subject);
   const gap = safeWidth - visibleWidth(head) - timeWidth;
   const styled = [
-    style(markerStyle, markerText),
+    style(paint, markerText),
     ...(idPart === "" ? [] : [style("muted", idPart)]),
     ...(waitPart === "" ? [] : [style("muted", waitPart)]),
     ...(spendPart === "" ? [] : [spendPaint(theme, style, spendPart)]),
@@ -646,8 +645,7 @@ function streamLines(
 ): string[] {
   const lines: string[] = [];
   if (snapshot.blocks.length === 0) {
-    if (!snapshot.turn) lines.push(style("muted", " no output yet"));
-    else lines.push(style("muted", snapshot.turn));
+    lines.push(style("muted", snapshot.turn || " no output yet"));
     return lines;
   }
   const proseStyle = theme.has("assistantMessageText") ? "assistantMessageText" : undefined;
@@ -1660,15 +1658,6 @@ export class BoardView {
     return counts ? counts.oversight + counts.queued : 0;
   }
 
-  /** Board threads only; IRC mirrors count as their own frame part. */
-  #boardCount(): number {
-    return this.#frameThreads().board;
-  }
-
-  #awaitCount(): number {
-    return this.#frameThreads().awaiting;
-  }
-
   #resolveSelection(): void {
     const threads = this.#threads();
     if (this.#selected !== undefined && threads.some(thread => thread.id === this.#selected)) return;
@@ -1827,8 +1816,8 @@ export class BoardView {
     this.#titlePrompt = mode;
     this.#autoFocusForm = false;
     this.#titleError = undefined;
+    // `clearDraft` empties the text too; a half-typed title is not a draft.
     this.#titleEditor.clearDraft();
-    this.#titleEditor.setText("");
     this.#deps.host.requestRender();
   }
 
@@ -1836,7 +1825,6 @@ export class BoardView {
     this.#titlePrompt = false;
     this.#titleError = undefined;
     this.#titleEditor.clearDraft();
-    this.#titleEditor.setText("");
     if (this.#titleFocus !== undefined) this.#focus = this.#titleFocus;
     this.#titleFocus = undefined;
   }
@@ -2515,13 +2503,13 @@ export class BoardView {
     const rightLimit = Math.max(0, total - divider - 5 - TOP_RIGHT_INSET);
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
     const facts = this.#status();
+    const { board: openCount, awaiting } = this.#frameThreads();
     type FramePart = { key: "brand" | "open" | "await" | "sort" | "badge"; text: string };
     const brand = {
       key: "brand" as const,
       text: brandWord(this.#deps.theme, "ViBoard", this.#deps.style?.brand, this.#accent?.quiet),
     };
-    const open = { key: "open" as const, text: this.#style("muted", `${this.#boardCount()} open`) };
-    const awaiting = this.#awaitCount();
+    const open = { key: "open" as const, text: this.#style("muted", `${openCount} open`) };
     const awaitPart =
       awaiting > 0 ? { key: "await" as const, text: this.#style("muted", `${awaiting} await`) } : undefined;
     const sortPart = { key: "sort" as const, text: this.#style("muted", `sort ${this.#sort}`) };
@@ -2542,12 +2530,12 @@ export class BoardView {
       const kept = parts.filter((part): part is FramePart => part !== undefined && part.text !== "");
       // Render order is priority order: counts drop from the tail first.
       while (kept.length > 1 && joinedWidth(kept) > limit) kept.pop();
-      const fullWidth = joinedWidth(kept);
-      const text = fullWidth <= limit ? kept.map(part => part.text).join(separator) : truncateToWidth(kept.map(part => part.text).join(separator), limit, Ellipsis.Omit);
+      const joined = kept.map(part => part.text).join(separator);
+      const fits = visibleWidth(joined) <= limit;
       const sortIndex = kept.findIndex(part => part.key === "sort");
       const sortPrefix = sortIndex > 0 ? visibleWidth(kept.slice(0, sortIndex).map(part => part.text).join(separator) + separator) : 0;
-      const sort = sortIndex < 0 || fullWidth > limit ? undefined : { start: 3 + sortPrefix, end: 3 + sortPrefix + visibleWidth(sortPart.text) };
-      return { text, sort };
+      const sort = sortIndex < 0 || !fits ? undefined : { start: 3 + sortPrefix, end: 3 + sortPrefix + visibleWidth(sortPart.text) };
+      return { text: fits ? joined : truncateToWidth(joined, limit, Ellipsis.Omit), sort };
     };
     // Without a column split there is no right segment; the left run fills the frame.
     if (divider < 2) return settle([brand, open, awaitPart, sortPart, badge], runWidth);

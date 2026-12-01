@@ -21,23 +21,6 @@ export function sliceWithWidth(text: string, start: number, length: number, stri
   return sliceCells(text, start, length, strict).text;
 }
 
-/**
- * The cells before `start` and from `end` on, each keeping the styles in effect there. The left
- * segment stays open (no trailing reset): `replaceCells` inserts its own reset before the tail.
- */
-function extractSegments(
-  text: string,
-  start: number,
-  end: number,
-  _tailWidth: number,
-  _strict = true,
-): { before: string; after: string } {
-  return {
-    before: sliceCells(text, 0, start).text,
-    after: sliceCells(text, end, Math.max(0, visibleWidth(text) - end)).text,
-  };
-}
-
 /** Replace `texts.length` cells at once: one segment extraction instead of one per cell. */
 export function replaceCells(line: string, start: number, texts: readonly string[]): string {
   const count = texts.length;
@@ -45,7 +28,10 @@ export function replaceCells(line: string, start: number, texts: readonly string
   const width = visibleWidth(line);
   if (start < 0 || start >= width) return line;
   const end = Math.min(width, start + count);
-  const { before, after } = extractSegments(line, start, end, width - end, true);
+  // Each segment keeps the styles in effect there; the left one stays open (no trailing reset),
+  // because the reset below sits before the tail.
+  const before = sliceCells(line, 0, start).text;
+  const after = sliceCells(line, end, Math.max(0, width - end)).text;
   const body = texts.join("");
   // A full reset stops the replaced cell's style from tinting the rest of the row.
   return after === "" ? `${before}${body}` : `${before}${body}\x1b[0m${after}`;

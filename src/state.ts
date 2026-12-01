@@ -763,32 +763,33 @@ const ASK_PHRASES = [
   "confirm which",
 ] as const;
 
-/** Whether the turn's last non-empty prose line asks the operator something. */
-export function awaitingInput(text: string): boolean {
-  const line = proseOnly(text)
+/** The prose's non-empty trimmed lines, once fenced and inline code are out of the way. */
+function proseLines(text: string): string[] {
+  return proseOnly(text)
     .split("\n")
     .map(part => part.trim())
-    .filter(part => part !== "")
-    .at(-1);
-  if (line === undefined) return false;
+    .filter(part => part !== "");
+}
+
+/** Whether one prose line asks the operator something; `mid` also accepts a question mark mid-line. */
+function asks(line: string, mid = false): boolean {
   const lower = line.toLowerCase();
-  return line.endsWith("?") || ASK_PHRASES.some(phrase => lower.includes(phrase));
+  return (
+    line.endsWith("?") ||
+    (mid && /\?\s+[A-Z0-9]/.test(line)) ||
+    ASK_PHRASES.some(phrase => lower.includes(phrase))
+  );
+}
+
+/** Whether the turn's last non-empty prose line asks the operator something. */
+export function awaitingInput(text: string): boolean {
+  const line = proseLines(text).at(-1);
+  return line !== undefined && asks(line);
 }
 
 /** Whether any prose line asks the operator something, wherever it sits in the message. */
 export function asksQuestion(text: string): boolean {
-  return proseOnly(text)
-    .split("\n")
-    .map(part => part.trim())
-    .filter(part => part !== "")
-    .some(line => {
-      const lower = line.toLowerCase();
-      return (
-        line.endsWith("?") ||
-        /\?\s+[A-Z0-9]/.test(line) ||
-        ASK_PHRASES.some(phrase => lower.includes(phrase))
-      );
-    });
+  return proseLines(text).some(line => asks(line, true));
 }
 
 /**
@@ -977,9 +978,10 @@ export function formatList(state: BoardState, sort: ThreadSort = "created"): str
         : thread.kind === "oversight"
           ? " [oversight]"
           : "";
-    const body = messageText(lastMessage(thread)).replace(/\s+/g, " ").trim();
+    const last = lastMessage(thread);
+    const body = messageText(last).replace(/\s+/g, " ").trim();
     const snippet = shorten(body || "[form]", 160);
-    lines.push(`- ${thread.id}${tag} "${thread.title}" · ${plural(count, "message")} · last: ${speakerWord(lastMessage(thread))} · "${snippet}"`);
+    lines.push(`- ${thread.id}${tag} "${thread.title}" · ${plural(count, "message")} · last: ${speakerWord(last)} · "${snippet}"`);
   }
   return lines.join("\n");
 }

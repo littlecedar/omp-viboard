@@ -9,7 +9,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { TurnUsageTally } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { ShimmerMode } from "@oh-my-pi/pi-tui/text/shimmer";
 import { signal } from "@oh-my-pi/pi-tui";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -1301,6 +1300,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const applyRoleFor =
     options.applyRole ?? ((ctx: ExtensionContext, role: string) => applyPlanRole(ctx.cwd, ctx.agent.id, role));
   const agentsFor = options.agents ?? ((ctx: ExtensionContext) => readAgentNames(ctx.cwd, ctx.agent.id));
+  /** The roster seam: a failed read keeps the previous list and never fails the caller. */
+  const refreshAgents = async (ctx: ExtensionContext): Promise<void> => {
+    try {
+      planAgents = await agentsFor(ctx);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not read the agent roster: ${messageOf(error)}`);
+    }
+  };
   const compactFor =
     options.compact ??
     (async (ctx: ExtensionContext) => {
@@ -1904,34 +1911,31 @@ Worker spend lands on the card named by the brief's first words: start every bri
         const threadId = requested || (open.length === 1 ? open[0]!.id : "");
         const thread = board.threads.get(threadId);
         if (!thread) {
-          return textResult(
-            missingThread(threadId),
-            { action: "post", error: "unknown thread", open: openThreads(board).length },
-          );
+          return textResult(missingThread(threadId), { action: "post", error: "unknown thread", open: open.length });
         }
         if (thread.status !== "open") {
           return textResult(`Viboard thread ${threadId} is closed. Open a new thread for a new topic.`, {
             action: "post",
             id: threadId,
             error: "closed thread",
-            open: openThreads(board).length,
+            open: open.length,
           });
         }
         const html = normalizeHtml(params.html);
         if (!html.ok) {
-          return textResult(html.error, { action: "post", id: threadId, error: html.error, open: openThreads(board).length });
+          return textResult(html.error, { action: "post", id: threadId, error: html.error, open: open.length });
         }
         const text = normalizeMessage(params.text);
         const formOnly = html.html !== undefined && (params.text ?? "").trim() === "";
         if (!text.ok && !formOnly) {
-          return textResult(text.error, { action: "post", id: threadId, error: text.error, open: openThreads(board).length });
+          return textResult(text.error, { action: "post", id: threadId, error: text.error, open: open.length });
         }
         if (html.html === undefined && text.ok && asksQuestion(text.text)) {
           return textResult(QUESTION_FORM_ERROR, {
             action: "post",
             id: threadId,
             error: "form required",
-            open: openThreads(board).length,
+            open: open.length,
           });
         }
         // The mirror already recorded this text in Oversight this turn; posting it again would repeat it there.
@@ -1939,7 +1943,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         if (thread.kind === "oversight" && html.html === undefined && text.ok && mirroredProse.has(text.text)) {
           return textResult(
             `${formatPostResult(threadId, conversationSize())} Already recorded in Oversight by this turn's prose mirror; not posted again.`,
-            { action: "post", id: threadId, open: openThreads(board).length },
+            { action: "post", id: threadId, open: open.length },
           );
         }
         const event = buildPostEvent(threadId, text.ok ? text.text : "", html.html, Date.now());
@@ -1950,19 +1954,16 @@ Worker spend lands on the card named by the brief's first words: start every bri
             action: "post",
             id: threadId,
             error: "append failed",
-            open: openThreads(board).length,
+            open: open.length,
           });
         }
         applyEvent(board, event);
         afterBoardChange(ctx);
-        return textResult(
-          withPlanStage(thread, formatPostResult(threadId, conversationSize())),
-          {
-            action: "post",
-            id: threadId,
-            open: openThreads(board).length,
-          },
-        );
+        return textResult(withPlanStage(thread, formatPostResult(threadId, conversationSize())), {
+          action: "post",
+          id: threadId,
+          open: open.length,
+        });
       }
 
       if (params.action === "plan") {
@@ -2004,11 +2005,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         }
         applyEvent(board, event);
         afterBoardChange(ctx);
-        try {
-          planAgents = await agentsFor(ctx);
-        } catch (error) {
-          pi.logger.warn(`ViBoard: could not read the agent roster: ${messageOf(error)}`);
-        }
+        await refreshAgents(ctx);
         return textResult(withPlanStage(board.threads.get(event.id), formatPlanOpenResult(event.id, path, openThreads(board).length, conversationSize())), {
           action: "plan",
           id: event.id,
@@ -2614,11 +2611,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     gitFacts = null;
     planAgents = [];
     styleSettings = await styleFor(ctx);
-    try {
-      planAgents = await agentsFor(ctx);
-    } catch (error) {
-      pi.logger.warn(`ViBoard: could not read the agent roster: ${messageOf(error)}`);
-    }
+    await refreshAgents(ctx);
     refreshWidget(ctx);
     await syncTool(ctx);
     void refreshGit(ctx);

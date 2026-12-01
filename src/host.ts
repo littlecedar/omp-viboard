@@ -49,6 +49,17 @@ export function judgeConfigured(settings: Pick<Settings, "getModelRole">): boole
 
 const AWAIT_JUDGE_TIMEOUT_MS = 4_000;
 
+/** The session's `judge` role chain for one purpose; the caller checks {@link judgeConfigured} first. */
+function judgeFor(ctx: ExtensionContext, settings: Settings, purpose: string) {
+  return resolveJudge({
+    settings,
+    registry: ctx.modelRegistry,
+    sessionModel: ctx.model,
+    sessionId: ctx.sessionManager.getSessionId(),
+    purpose,
+  });
+}
+
 const AWAIT_HUNGER_LEVELS = [
   "Finished; nothing is asked and nothing waits.",
   'A passing aside the work does not wait on ("let me know if you want changes").',
@@ -60,13 +71,7 @@ const AWAIT_HUNGER_LEVELS = [
 export async function askAwaitJudge(ctx: ExtensionContext, prose: string): Promise<number | undefined> {
   const settings = findScopedSettings(ctx.cwd) ?? (await Settings.loadReadOnly({ cwd: ctx.cwd }));
   if (!judgeConfigured(settings)) return undefined;
-  const judge = resolveJudge({
-    settings,
-    registry: ctx.modelRegistry,
-    sessionModel: ctx.model,
-    sessionId: ctx.sessionManager.getSessionId(),
-    purpose: "viboard-await",
-  });
+  const judge = judgeFor(ctx, settings, "viboard-await");
   const questions = {
     hunger: {
       type: "score",
@@ -95,13 +100,7 @@ export async function askPlanSplit(ctx: ExtensionContext, plan: string, title: s
   try {
     const settings = findScopedSettings(ctx.cwd) ?? (await Settings.loadReadOnly({ cwd: ctx.cwd }));
     if (!judgeConfigured(settings)) return undefined;
-    const judge = resolveJudge({
-      settings,
-      registry: ctx.modelRegistry,
-      sessionModel: ctx.model,
-      sessionId: ctx.sessionManager.getSessionId(),
-      purpose: "viboard-plan-split",
-    });
+    const judge = judgeFor(ctx, settings, "viboard-plan-split");
     const questions = {
       verdict: {
         type: "choice",

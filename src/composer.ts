@@ -1,5 +1,5 @@
 import { readdirSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import type {
   AutocompleteItem,

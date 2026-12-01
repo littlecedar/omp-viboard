@@ -1,7 +1,7 @@
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { type ColorDepth, FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { sessionAccentHex } from "./tui/accent";
-import type { ThemeColor } from "./tui/theme";
+import { themeHex, type ThemeColor } from "./tui/theme";
 
 /** Gradient start: saturated magenta. End is the theme's borderMuted. */
 const BRAND_FROM = "#ff2fd6";
@@ -46,11 +46,6 @@ function paintGradient(word: string, from: string, to: string, depth: ColorDepth
       return `${fgSgr(hex, depth)}${letter}${FG_DEFAULT}`;
     })
     .join("");
-}
-
-/** The hex a color key stands for, or undefined when the theme does not paint it. */
-function themeHex(theme: Theme, key: string): string | undefined {
-  return theme.has(key) ? theme.hex(key) : undefined;
 }
 
 /** Theme-colored gradient word; plain text when the theme cannot resolve colors. */

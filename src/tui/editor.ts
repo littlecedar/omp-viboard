@@ -320,11 +320,8 @@ export class EditorModel {
     const item = items[Math.min(this.#selectedSuggestion(), items.length - 1)];
     if (!item) return;
     const text = this.#text();
-    const at = Math.min(this.#cursor(), text.length);
+    const { line, col } = this.#caret();
     const lines = text.split("\n");
-    const before = text.slice(0, at);
-    const line = before.split("\n").length - 1;
-    const col = at - (before.lastIndexOf("\n") + 1);
     let next: { lines: string[]; cursorLine: number; cursorCol: number; onApplied?: () => void };
     try {
       next = this.#provider?.applyCompletion

@@ -16,7 +16,6 @@ import {
 import {
   type ChoiceField,
   type FormField,
-  type FormSpan,
   type HtmlForm,
   spansText,
 } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
