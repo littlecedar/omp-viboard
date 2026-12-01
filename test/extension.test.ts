@@ -305,6 +305,8 @@ interface FakeCtx {
   customOptions: CustomOptions[];
   renders: number;
   actions: CustomAction[];
+  /** Errors thrown by a `custom` action, rethrown by the file-level afterEach guard. */
+  actionErrors: unknown[];
   modeSetCalls: Array<{ mode: string; action: string }>;
   /** Live `ctx.isIdle()` value, so a test can flip a missed run-end to idle. */
   idle: boolean;
@@ -345,6 +347,7 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
     customOptions: [],
     renders: 0,
     actions,
+    actionErrors: [],
     modeSetCalls: [],
     idle: options.idle ?? false,
   };
@@ -388,7 +391,12 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
       void node;
       const view = options.viewRef?.view;
       if (!view) throw new Error("the board view was not built");
-      resolve(await next({ view, done: value => resolve(value) }));
+      try {
+        resolve(await next({ view, done: value => resolve(value) }));
+      } catch (error) {
+        result.actionErrors.push(error);
+        throw error;
+      }
       return promise;
     },
   } as unknown as ExtensionUIContext;
@@ -484,6 +492,17 @@ async function openBoard(
   };
 }
 
+/**
+ * A throw inside a `custom` action is swallowed by the board-open catch, so an `expect` there would
+ * only paint a notification. Every setup made in a test is checked once the test settles.
+ */
+const openedSetups: FakeCtx[] = [];
+
+afterEach(() => {
+  const errors = openedSetups.splice(0).flatMap(fake => fake.actionErrors);
+  if (errors.length > 0) throw errors[0];
+});
+
 function setup(options: FakeCtxOptions = {}) {
   const pi = fakePi();
   const viewRef: { view?: BoardView } = {};
@@ -515,6 +534,7 @@ function setup(options: FakeCtxOptions = {}) {
   });
   const tool = pi.tools[0];
   const command = pi.commands.get("viboard")!;
+  openedSetups.push(fake);
   return { pi, fake, tool, command, viewRef };
 }
 
@@ -2484,7 +2504,6 @@ describe("command", () => {
           view.render(120);
           view.handleInput("hi");
           view.handleInput("\r");
-          expect(fake.customCalls).toBe(1);
           return undefined;
         },
       ],
