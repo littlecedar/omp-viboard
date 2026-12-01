@@ -38,6 +38,7 @@ import viboardExtension, {
 } from "../src/extension";
 import { summaryText, type BoardView, type BoardViewDeps, type BoardViewResult } from "../src/board-view";
 import { DEFAULT_COMPOSER_SETTINGS } from "../src/composer";
+import type { CompactMap, CompactRun } from "../src/compaction";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type BoardUsage } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
 import type { IrcSession } from "../src/irc";
@@ -281,6 +282,7 @@ interface FakeCtxOptions {
   boardDeps?: (deps: BoardViewDeps) => void;
   applyRole?: (role: string) => boolean | Promise<boolean>;
   compact?: () => Promise<void>;
+  compactMap?: () => CompactMap | undefined | Promise<CompactMap | undefined>;
   customError?: Error;
   /** Host idle oracle seam; false (the default) stands for a turn in flight. */
   idle?: boolean;
@@ -509,6 +511,7 @@ function setup(options: FakeCtxOptions = {}) {
       return options.applyRole ? await options.applyRole(role) : true;
     },
     compact: options.compact,
+    compactMap: options.compactMap,
   });
   const tool = pi.tools[0];
   const command = pi.commands.get("viboard")!;
@@ -1620,6 +1623,199 @@ describe("command", () => {
     await command.handler("Fresh topic", fake.ctx);
     expect(fake.notes).toEqual([{ message: "ViBoard: compaction failed (boom).", type: "warning" }]);
     expect(plain(bottom)).not.toContain("compacting…");
+  });
+
+  test("ctrl-k paints the injected context map and settles on the committed counts", async () => {
+    vi.useFakeTimers();
+    try {
+      const release = Promise.withResolvers<void>();
+      let deps: BoardViewDeps | undefined;
+      let started: CompactRun | undefined;
+      let committed: CompactRun | undefined;
+      let settled: CompactRun | undefined;
+      const compactEvent = {
+        type: "session_compact",
+        compactionEntry: { type: "compaction", summary: "s", firstKeptEntryId: "x", tokensBefore: 100_000, tokensAfter: 20_000 },
+        fromExtension: false,
+      };
+      const { pi, fake, command } = setup({
+        compactMap: () => ({
+          window: 1_000_000,
+          used: 150_000,
+          free: 700_000,
+          buffer: 150_000,
+          segments: [{ id: "system-prompt", label: "System Prompt", tokens: 150_000 }],
+        }),
+        compact: () => release.promise,
+        boardDeps: value => {
+          deps = value;
+        },
+        actions: [
+          async ({ view }) => {
+            view.render(120);
+            view.handleInput("\x0b");
+            for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+            started = deps?.compactRun?.() === undefined ? undefined : { ...deps.compactRun()! };
+            pi.handlers.get("session_compact")!(compactEvent, fake.ctx);
+            committed = deps?.compactRun?.() === undefined ? undefined : { ...deps.compactRun()! };
+            vi.advanceTimersByTime(200);
+            release.resolve();
+            for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+            settled = deps?.compactRun?.() === undefined ? undefined : { ...deps.compactRun()! };
+            return undefined;
+          },
+        ],
+      });
+      await command.handler("Fresh topic", fake.ctx);
+      expect(started?.initiator).toBe("board");
+      expect(started?.phase).toBe("running");
+      expect(started?.map?.used).toBe(150_000);
+      expect(started?.beforeTokens).toBe(150_000);
+      expect(committed?.beforeTokens).toBe(100_000);
+      expect(committed?.afterTokens).toBe(20_000);
+      expect(settled?.phase).toBe("done");
+      expect(fake.notes).toEqual([]);
+      vi.advanceTimersByTime(1_500);
+      expect(deps?.compactRun?.()).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a fast ctrl-k never reports a visible panel", async () => {
+    vi.useFakeTimers();
+    try {
+      let deps: BoardViewDeps | undefined;
+      let seen: CompactRun | undefined;
+      const { fake, command } = setup({
+        compactMap: () => undefined,
+        compact: async () => {},
+        boardDeps: value => {
+          deps = value;
+        },
+        actions: [
+          async ({ view }) => {
+            view.render(120);
+            view.handleInput("\x0b");
+            for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+            seen = deps?.compactRun?.();
+            return undefined;
+          },
+        ],
+      });
+      await command.handler("Fresh topic", fake.ctx);
+      expect(seen).toBeUndefined();
+      expect(fake.notes).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a throwing ctrl-k reports failed and clears after the failed hold", async () => {
+    vi.useFakeTimers();
+    try {
+      let deps: BoardViewDeps | undefined;
+      let failed: CompactRun | undefined;
+      const { fake, command } = setup({
+        compactMap: () => undefined,
+        compact: async () => {
+          throw new Error("boom");
+        },
+        boardDeps: value => {
+          deps = value;
+        },
+        actions: [
+          async ({ view }) => {
+            view.render(120);
+            view.handleInput("\x0b");
+            for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+            failed = deps?.compactRun?.() === undefined ? undefined : { ...deps.compactRun()! };
+            return undefined;
+          },
+        ],
+      });
+      await command.handler("Fresh topic", fake.ctx);
+      expect(failed?.phase).toBe("failed");
+      expect(failed?.error).toBe("boom");
+      expect(fake.notes).toEqual([{ message: "ViBoard: compaction failed (boom).", type: "warning" }]);
+      vi.advanceTimersByTime(2_500);
+      expect(deps?.compactRun?.()).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a rejected context snapshot still starts the run and paints the bands", async () => {
+    vi.useFakeTimers();
+    try {
+      const release = Promise.withResolvers<void>();
+      let deps: BoardViewDeps | undefined;
+      let run: CompactRun | undefined;
+      let screen = "";
+      const { fake, command } = setup({
+        compactMap: async () => {
+          throw new Error("no modules");
+        },
+        compact: () => release.promise,
+        boardDeps: value => {
+          deps = value;
+        },
+        actions: [
+          async ({ view }) => {
+            view.render(120);
+            view.handleInput("\x0b");
+            for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+            run = deps?.compactRun?.() === undefined ? undefined : { ...deps.compactRun()! };
+            vi.advanceTimersByTime(200);
+            screen = view.render(120).join("\n");
+            release.resolve();
+            for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+            return undefined;
+          },
+        ],
+      });
+      await command.handler("Fresh topic", fake.ctx);
+      expect(run?.phase).toBe("running");
+      expect(run?.map).toBeUndefined();
+      expect(plain(screen)).toContain("Compacting context");
+      expect(plain(screen)).not.toContain("System Prompt");
+      expect(fake.notes).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("host auto-compaction marks the footer and never covers Input", async () => {
+    vi.useFakeTimers();
+    try {
+      let deps: BoardViewDeps | undefined;
+      const { pi, fake, command } = setup({
+        boardDeps: value => {
+          deps = value;
+        },
+        actions: [
+          async ({ view }) => {
+            view.render(120);
+            pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "compact" }, fake.ctx);
+            const start = view.render(120);
+            expect(plain(start.at(-1)!)).toContain("compacting…");
+            expect(plain(start.join("\n"))).toContain("Reply to this thread");
+            pi.handlers.get("auto_compaction_end")!({ action: "compact", result: {} }, fake.ctx);
+            expect(plain(view.render(120).at(-1)!)).not.toContain("compacting…");
+            pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "compact" }, fake.ctx);
+            pi.handlers.get("auto_compaction_end")!({ action: "compact", aborted: true, errorMessage: "boom" }, fake.ctx);
+            expect(deps?.compactRun?.()?.phase).toBe("failed");
+            expect(plain(view.render(120).join("\n"))).toContain("Reply to this thread");
+            vi.advanceTimersByTime(2_500);
+            expect(deps?.compactRun?.()).toBeUndefined();
+            return undefined;
+          },
+        ],
+      });
+      await command.handler("Fresh topic", fake.ctx);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("stream turn summary reaches the board and clears on next start", async () => {
@@ -6295,6 +6491,63 @@ describe("planning threads", () => {
     expect(pi.sent[0]!.text).toContain("chose to compact first");
     const read = await tool.execute("9", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
     expect(read.content[0]!.text).toContain("· approved");
+  });
+
+  test("a compact decision runs the overlay through running, settling and done", async () => {
+    vi.useFakeTimers();
+    try {
+      const compactRelease = Promise.withResolvers<void>();
+      const roleRelease = Promise.withResolvers<boolean>();
+      const parked = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const phases: Array<string | undefined> = [];
+      let deps: BoardViewDeps | undefined;
+      const { pi, fake, command } = setup({
+        roles: ROLES,
+        compactMap: () => undefined,
+        compact: () => compactRelease.promise,
+        applyRole: async () => await roleRelease.promise,
+        boardDeps: value => {
+          deps = value;
+        },
+        actions: [
+          async ({ view }) => {
+            await focusPlanForm(view, "Compact");
+            view.handleInput("\t");
+            view.handleInput("\t");
+            view.handleInput("\r");
+            for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+            parked.resolve();
+            await release.promise;
+            return undefined;
+          },
+        ],
+      });
+      await seed(
+        pi,
+        fake,
+        planEvents(
+          '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label><label><select name="role"><option value="slow">slow</option></select></label></form>',
+        ),
+      );
+      const opening = command.handler("", fake.ctx);
+      await parked.promise;
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      phases.push(deps?.compactRun?.()?.phase);
+      // Cross the reveal so the settled result gets its hold instead of the fast-path clear.
+      vi.advanceTimersByTime(200);
+      compactRelease.resolve();
+      for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+      phases.push(deps?.compactRun?.()?.phase);
+      roleRelease.resolve(true);
+      for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+      phases.push(deps?.compactRun?.()?.phase);
+      release.resolve();
+      await opening;
+      expect(phases).toEqual(["running", "settling", "done"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("a stalled compaction leaves the decision reply already recorded", async () => {

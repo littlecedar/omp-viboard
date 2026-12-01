@@ -49,6 +49,7 @@ import type { PaneLayout } from "../src/settings";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type StatusSettings } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
 import { StreamFeed, type StreamSnapshot } from "../src/stream";
+import type { CompactMap, CompactRun } from "../src/compaction";
 
 const identityTheme = fakeTheme();
 // Emits real SGR so a test can inspect how the board re-balances styles around a junction.
@@ -131,6 +132,19 @@ function create(state: BoardState, title: string, at: number): string {
   return event.id;
 }
 
+function compactMapFixture(): CompactMap {
+  return {
+    window: 10_000,
+    used: 5_000,
+    free: 4_000,
+    buffer: 1_000,
+    segments: [
+      { id: "system-prompt", label: "System Prompt", tokens: 1_000 },
+      { id: "assistant-messages", label: "Assistant Messages", tokens: 4_000 },
+    ],
+  };
+}
+
 interface HarnessOptions {
   board: BoardState;
   rows?: number;
@@ -158,6 +172,7 @@ interface HarnessOptions {
   updateCountdown?: (threadId: string) => number | undefined;
   requestUpdate?: (threadId: string) => void;
   compact?: () => Promise<void> | void;
+  compactRun?: () => CompactRun | undefined;
   factsForThread?: (threadId: string) => BoardStatusFacts | undefined;
   threadSort?: ThreadSort;
   /** Leave the dep unset so the board's own fallback decides the order. */
@@ -217,6 +232,7 @@ function harness(options: HarnessOptions): Harness {
     updateCountdown: options.updateCountdown,
     requestUpdate: options.requestUpdate,
     compact: options.compact,
+    compactRun: options.compactRun,
     factsForThread: options.factsForThread,
     threadSort: options.omitThreadSort ? undefined : (options.threadSort ?? "created"),
     drafts: () => options.drafts ?? new Map(),
@@ -1987,10 +2003,10 @@ describe("board view", () => {
     expect(plain(without.view.render(200).at(-1)!)).not.toContain("ctrl-k");
   });
 
-  test("ctrl-k compacts once and shows the marker until the seam settles", async () => {
+  test("ctrl-k compacts once while the injected run holds the marker", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
-    const settle = Promise.withResolvers<void>();
+    let run: CompactRun | undefined;
     let calls = 0;
     const h = harness({
       board,
@@ -1998,19 +2014,21 @@ describe("board view", () => {
       initialFocus: "threads",
       compact: () => {
         calls += 1;
-        return settle.promise;
       },
+      compactRun: () => run,
     });
     h.view.render(120);
     h.view.handleInput("\x0b");
     expect(calls).toBe(1);
+    // The extension starts the run after its snapshot: until it reports, the footer is clean.
+    expect(plain(h.view.render(120).at(-1)!)).not.toContain("compacting…");
+    run = { initiator: "board", phase: "running", startedAt: Date.now() };
     expect(plain(h.view.render(120).at(-1)!)).toContain("compacting…");
-    // A second press while the compaction is in flight is a no-op.
+    // A second press while the run is live is a no-op.
     h.view.handleInput("\x0b");
     h.view.handleInput("\x0b");
     expect(calls).toBe(1);
-    settle.resolve();
-    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    run = undefined;
     expect(plain(h.view.render(120).at(-1)!)).not.toContain("compacting…");
 
     // Without the seam the key is inert and draws no marker.
@@ -2018,6 +2036,18 @@ describe("board view", () => {
     inert.view.render(120);
     inert.view.handleInput("\x0b");
     expect(plain(inert.view.render(120).at(-1)!)).not.toContain("compacting…");
+  });
+
+  test("a host auto-compaction marks the footer and never covers Input", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    let run: CompactRun | undefined = { initiator: "host", phase: "running", startedAt: Date.now() };
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+    const host = h.view.render(120);
+    expect(plain(host.at(-1)!)).toContain("compacting…");
+    expect(rightText(host)).toContain("Reply to this thread");
+    run = undefined;
+    expect(plain(h.view.render(120).at(-1)!)).not.toContain("compacting…");
   });
 
   test("an empty composer recalls history and down restores it", async () => {
@@ -5135,11 +5165,13 @@ test("the input pane leads with context then the large prompt pip; the stream st
       '<form><label><input type="radio" name="decision" value="compact"> Compact context, then execute</label></form>';
     applyEvent(board, buildProposeEvent(t1, "local://auth-plan.md", "body", html, 20));
     const deferred = Promise.withResolvers<{ ok: true } | { ok: false; error: string }>();
+    let run: CompactRun | undefined = { initiator: "board", phase: "running", startedAt: Date.now() };
     const h = harness({
       board,
       rows: 63,
       initialThreadId: t1,
       initialFocus: "input",
+      compactRun: () => run,
       sendForm: () => deferred.promise,
     });
     h.view.render(120);
@@ -5150,6 +5182,8 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(rightText(hidden)).not.toContain("Compact context, then execute");
     expect(leftText(hidden)).toContain("body");
     expect(plain(hidden.at(-1)!)).toContain("compacting…");
+    // The extension clears the run before the submit settles; the form then comes back.
+    run = undefined;
     deferred.resolve({ ok: false, error: "compaction exploded" });
     await Promise.resolve();
     await Promise.resolve();
@@ -5160,44 +5194,103 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(plain(restored.at(-1)!)).not.toContain("compaction exploded");
   });
 
-  test("a pending compact decision paints a centered busy panel and ignores input", async () => {
+  test("a slow compaction covers Input only after the reveal and swallows keys", () => {
     const board = createBoard();
-    const opened = buildOpenEvent(board, "Plan", "plan it", undefined, 10, { path: "local://auth-plan.md" });
-    applyEvent(board, opened);
-    const t1 = opened.id;
-    const html =
-      '<form><label><input type="radio" name="decision" value="compact"> Compact context, then execute</label></form>';
-    applyEvent(board, buildProposeEvent(t1, "local://auth-plan.md", "body", html, 20));
-    const deferred = Promise.withResolvers<{ ok: true } | { ok: false; error: string }>();
-    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input", sendForm: () => deferred.promise });
+    const t1 = open(board, "One", "first", 1);
+    let run: CompactRun | undefined = {
+      initiator: "board",
+      phase: "running",
+      startedAt: Date.now(),
+      map: compactMapFixture(),
+    };
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
     h.view.render(120);
-    tabToForm(h.view);
-    clickText(h.view, "Compact context, then execute");
-    clickText(h.view, "Submit");
-    const busy = h.view.render(120);
-    const divider = dividerColumn(busy);
-    const paneWidth = 120 - divider - 2;
-    const right = rightText(busy).split("\n");
-    const row = right.findIndex(line => line.includes("Compacting…"));
-    expect(row).toBeGreaterThan(0);
-    // The busy line centers inside the inset body: one gutter cell on each side, then the centered label.
-    expect(right[row]!.indexOf("Compacting…")).toBe(1 + Math.floor((paneWidth - 2 - "Compacting…".length) / 2));
-    expect(plain(busy.at(-1)!)).toContain("compacting…");
-    expect(rightText(busy)).not.toContain("Reply to this thread");
-    // Nothing reaches the composer or the hidden form while the submit is in flight.
-    h.view.handleInput("abc");
-    h.view.handleInput("\x1b[B");
-    h.view.handleInput("\r");
-    expect(h.sent).toEqual([]);
-    expect(rightText(h.view.render(120))).toBe(rightText(busy));
-    deferred.resolve({ ok: true });
-    await Promise.resolve();
-    await Promise.resolve();
+    h.view.handleInput("draft");
+    expect(composerText(h.view.render(120))).toBe("draft");
+    // Before the reveal the composer is on screen and accepts input (the pure test pins the 150 ms edge).
+    expect(rightText(h.view.render(120))).not.toContain("Compacting context");
+    h.view.handleInput("!");
+    expect(composerText(h.view.render(120))).toBe("draft!");
+    // Past the reveal the overlay covers the pane: keys, paste and Input clicks are swallowed.
+    run = { initiator: "board", phase: "running", startedAt: Date.now() - 500, map: compactMapFixture() };
+    const covered = h.view.render(120);
+    expect(rightText(covered)).toContain("Compacting context");
+    expect(rightText(covered)).not.toContain("Reply to this thread");
+    h.view.handleInput("x");
+    h.view.handleInput("\x1b[200~pasted\x1b[201~");
+    // Clearing the run returns the same draft, focus and caret: nothing reached the covered composer.
+    run = undefined;
     const restored = h.view.render(120);
-    expect(rightText(restored)).not.toContain("Compacting…");
-    expect(plain(restored.at(-1)!)).not.toContain("compacting…");
-    // The answered review leaves the composer back in the pane.
-    expect(rightText(restored)).toContain("Reply to this thread");
+    expect(composerText(restored)).toBe("draft!");
+    expect(plain(restored.join("\n"))).toContain("▏");
+    expect(h.view.focus).toBe("input");
+  });
+
+  test("the compaction overlay never moves the panes", () => {
+    for (const width of [85, 120]) {
+      const board = createBoard();
+      const t1 = open(board, "One", "first", 10);
+      let run: CompactRun | undefined;
+      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+      const idle = h.view.render(width);
+      run = { initiator: "board", phase: "running", startedAt: Date.now() - 500, map: compactMapFixture() };
+      const covered = h.view.render(width);
+      run = undefined;
+      const restored = h.view.render(width);
+      expect(covered.length).toBe(idle.length);
+      expect(dividerColumn(covered)).toBe(dividerColumn(idle));
+      expect(dividerColumn(restored)).toBe(dividerColumn(idle));
+      expect(covered.every(line => visibleWidth(line) === width)).toBe(true);
+    }
+  });
+
+  test("a failed run paints the error and the composer returns when it clears", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    let run: CompactRun | undefined = {
+      initiator: "board",
+      phase: "failed",
+      startedAt: Date.now() - 500,
+      finishedAt: Date.now(),
+      beforeTokens: 182_400,
+      error: "Nothing to compact\nmore detail",
+    };
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+    const failed = h.view.render(120);
+    expect(rightText(failed)).toContain("compaction failed");
+    expect(rightText(failed)).toContain("Nothing to compact");
+    expect(rightText(failed)).not.toContain("more detail");
+    expect(rightText(failed)).not.toContain("Reply to this thread");
+    run = undefined;
+    expect(rightText(h.view.render(120))).toContain("Reply to this thread");
+  });
+
+  test("the map legend names host categories and a missing map paints the bands", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    let run: CompactRun | undefined = {
+      initiator: "board",
+      phase: "running",
+      startedAt: Date.now() - 500,
+      map: compactMapFixture(),
+    };
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      compactRun: () => run,
+      status: () => ({ cwd: "/tmp/viboard", contextPercent: 50, compactionPercent: 85 }),
+    });
+    const covered = rightText(h.view.render(120));
+    expect(covered).toContain("⛁ System Prompt");
+    expect(covered).toContain("⛃ Assistant Messages");
+    expect(covered).toContain("1k");
+    // Without a map: the same header, one status-facts band, and no category legend.
+    run = { initiator: "board", phase: "running", startedAt: Date.now() - 500 };
+    const bands = rightText(h.view.render(120));
+    expect(bands).toContain("Compacting context");
+    expect(bands).toContain("⛁");
+    expect(bands).not.toContain("System Prompt");
   });
 
   test("ctrl-s flips the thread order and the frame tracks it", () => {

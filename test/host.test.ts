@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgTuiMouse } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { borrowMouseCapture, judgeConfigured, readAgentNames, readPlanRoles } from "../src/host";
+import { borrowMouseCapture, judgeConfigured, readAgentNames, readCompactionMap, readPlanRoles } from "../src/host";
 
 async function tempDir(): Promise<string> {
   return mkdtemp(join(tmpdir(), "viboard-host-"));
@@ -49,6 +49,29 @@ describe("judge role", () => {
   test("judgeConfigured reads only the explicit role", () => {
     expect(judgeConfigured({ getModelRole: () => undefined })).toBe(false);
     expect(judgeConfigured({ getModelRole: role => (role === "judge" ? "@tiny" : undefined) })).toBe(true);
+  });
+});
+
+describe("compaction map", () => {
+  test("a missing or failing module load reads as no map", async () => {
+    expect(await readCompactionMap("no-such-agent", async () => undefined)).toBeUndefined();
+    expect(
+      await readCompactionMap("no-such-agent", async () => {
+        throw new Error("modules unavailable");
+      }),
+    ).toBeUndefined();
+  });
+
+  test("a snapshot that throws or a missing session reads as no map", async () => {
+    const modules = {
+      computeSessionContextBreakdown: () => {
+        throw new Error("boom");
+      },
+      buildSessionContextView: () => {
+        throw new Error("never called");
+      },
+    };
+    expect(await readCompactionMap("no-such-agent", async () => modules)).toBeUndefined();
   });
 });
 

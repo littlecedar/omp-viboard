@@ -29,6 +29,14 @@ export function contextLevel(percent: number, window: number): ContextLevel {
   return "normal";
 }
 
+/** `182.4k` token count: lowercase suffix, one decimal below a million. */
+export function formatTokenCount(n: number): string {
+  if (n < 1_000) return String(Math.round(n));
+  const unit = n < 1_000_000 ? 1_000 : 1_000_000;
+  const fixed = (n / unit).toFixed(1);
+  return `${fixed.endsWith(".0") ? fixed.slice(0, -2) : fixed}${unit === 1_000 ? "k" : "m"}`;
+}
+
 /** Theme color of a context level. */
 export function contextColor(level: ContextLevel): string {
   switch (level) {

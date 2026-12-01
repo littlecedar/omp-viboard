@@ -9,7 +9,7 @@ import { sessionAccentSgr } from "./tui/accent";
 import { boardNode } from "./tui/board-node";
 import { EditorModel, type AutocompleteView, type ComposerAutocomplete } from "./tui/editor";
 import { BoardForm } from "./tui/form";
-import { billingSummary } from "./tui/format";
+import { billingSummary, formatTokenCount } from "./tui/format";
 import { type BoardMouseEvent, decodeInput, type MouseEvent, toBoardMouse } from "./tui/keys";
 import { ColumnSplit, type LayoutChild, RowStack } from "./tui/layout";
 import { markdownRows } from "./tui/markdown";
@@ -25,6 +25,18 @@ import {
 } from "./tui/text";
 import { shimmerTiers, themeHex, type ThemeColor } from "./tui/theme";
 import { Viewport } from "./tui/viewport";
+import {
+  COMPACT_PRESENTATION,
+  COMPACT_SCAN_CELLS,
+  compactMapCells,
+  compactMapGeometry,
+  compactRunBusy,
+  compactRunCovering,
+  compactRunVisible,
+  compactScanCell,
+  formatCompactResult,
+  type CompactRun,
+} from "./compaction";
 import {
   activeFormMessage,
   awaitsOperator,
@@ -122,6 +134,8 @@ export interface BoardViewDeps {
   requestUpdate?: (threadId: string) => void;
   /** Compact the session; the extension owns the host call and its failure notice. */
   compact?: () => Promise<void> | void;
+  /** The live compaction run (board and host), or undefined when idle. */
+  compactRun?: () => CompactRun | undefined;
   /** A selected IRC mirror's own facts for the model and context segments; undefined keeps the session's. */
   factsForThread?: (threadId: string) => BoardStatusFacts | undefined;
   /** Runtime-only IRC threads mirroring running subagents (never session entries). */
@@ -876,8 +890,6 @@ export class BoardView {
   #focus: PaneFocus;
   #notice: { text: string; threadId: string | undefined } | undefined;
   #progress: string | undefined;
-  /** A compact-decision submit owns the Input pane until it settles: one dim busy line on the form surface. */
-  #compacting = false;
   get #busy(): boolean {
     return this.#progress !== undefined;
   }
@@ -994,7 +1006,8 @@ export class BoardView {
     });
     this.#inputPane = new Pane({
       body: (width, height) => {
-        if (this.#compacting) return this.#renderCompacting(width, height);
+        const overlay = this.#renderCompactOverlay(width, height);
+        if (overlay !== undefined) return overlay;
         if (this.#formVisible && this.#form) return this.#form.render(width, height, this.#paint);
         const popup =
           this.focused && this.#focus === "input" && this.#titlePrompt === false
@@ -1014,7 +1027,7 @@ export class BoardView {
         return popupRows === 0 ? composer : [...this.#renderSuggestions(popup, width, popupRows), ...composer];
       },
       onMouse: (event, line) => {
-        if (this.#compacting) return true;
+        if (this.#compactionCovering()) return true;
         if (event.wheel !== null && this.#formVisible && this.#form) {
           this.#form.wheel(event.wheel);
           this.#deps.host.requestRender();
@@ -1431,8 +1444,8 @@ export class BoardView {
 
   /** One key; true keeps it from the host (the board is a fullscreen modal). */
   #handleKey(key: KeyEvent): boolean {
-    // A compact submit owns the Input pane: typing and the form wait for it; escape still leaves.
-    if (this.#compacting && key.id !== "escape") return true;
+    // The overlay covers the composer: typing waits for it; escape keeps its normal meaning.
+    if (this.#compactionCovering() && key.id !== "escape") return true;
     if (this.#titlePrompt) {
       if (key.id === "escape") {
         this.#closeTitlePrompt();
@@ -1484,8 +1497,13 @@ export class BoardView {
       this.#requestReview();
       return true;
     }
-    if (key.id === "ctrl+k" && this.#deps.compact !== undefined && !this.#busy) {
-      void this.#compact();
+    if (
+      key.id === "ctrl+k" &&
+      this.#deps.compact !== undefined &&
+      !this.#busy &&
+      this.#deps.compactRun?.() === undefined
+    ) {
+      void this.#deps.compact();
       return true;
     }
     if (key.id === "ctrl+u") {
@@ -1579,7 +1597,7 @@ export class BoardView {
 
   /** A paste goes where the cursor is: the title prompt, the form's field, or the composer. */
   #handlePaste(paste: PasteEvent): boolean {
-    if (this.#compacting) return true;
+    if (this.#compactionCovering()) return true;
     if (this.#titlePrompt) return this.#titleEditor.handlePaste(paste);
     const form = this.#formVisible ? this.#form : undefined;
     if (form && (this.#focus === "form" || this.#focus === "input")) return form.handlePaste(paste);
@@ -1943,9 +1961,9 @@ export class BoardView {
     const threadId = this.#formThreadId;
     if (threadId === undefined || this.#busy) return;
     const refocusForm = this.#focus === "form";
-    // A plan review's compact decision waits on the host's compaction: the pane shows that wait.
-    this.#compacting = this.#formMessage?.choice === "plan" && data.decision === "compact";
-    this.#progress = this.#compacting ? COMPACTING_NOTICE : "sending…";
+    // A plan review's compact decision waits on the host's compaction: the extension's run covers
+    // the pane. Every other submit keeps its own sending marker.
+    this.#progress = this.#formMessage?.choice === "plan" && data.decision === "compact" ? undefined : "sending…";
     // The decision is submitted: take the form off screen now, not after the host's compaction delay.
     this.#formVisible = false;
     if (refocusForm) this.#focus = "input";
@@ -1964,25 +1982,182 @@ export class BoardView {
         this.#showNotice(result.error, threadId);
       }
     } finally {
-      this.#compacting = false;
       this.#progress = undefined;
       this.#deps.host.requestRender();
     }
   }
 
-  /** The compact submit's busy panel: the form's surface, dimmed, with one centered line. */
-  #renderCompacting(width: number, height: number): readonly string[] {
+  /** The live run, read per frame like `status()`/`stream()`; the extension owns its transitions. */
+  #compactionRun(): CompactRun | undefined {
+    return this.#deps.compactRun?.();
+  }
+
+  /** Whether an overlay (board run past the reveal) hides the composer and swallows input. */
+  #compactionCovering(): boolean {
+    return compactRunCovering(this.#compactionRun(), Date.now());
+  }
+
+  /** The Input pane's compaction overlay, or undefined while the composer keeps the pane. */
+  #renderCompactOverlay(width: number, height: number): readonly string[] | undefined {
+    const run = this.#compactionRun();
+    const now = Date.now();
+    if (run === undefined || !compactRunVisible(run, now)) return undefined;
     const safeWidth = Math.max(1, width);
-    const label = truncateToWidth("Compacting…", safeWidth, Ellipsis.Omit);
-    const labelWidth = visibleWidth(label);
-    const left = Math.max(0, Math.floor((safeWidth - labelWidth) / 2));
-    const padded = `${" ".repeat(left)}${this.#style("dim", label)}${" ".repeat(Math.max(0, safeWidth - left - labelWidth))}`;
-    const middle = Math.floor(height / 2);
-    const rows: string[] = [];
-    for (let at = 0; at < height; at += 1) {
-      rows.push(this.#deps.theme.bg("toolPendingBg", at === middle ? padded : " ".repeat(safeWidth)));
+    const rows = Math.max(0, Math.floor(height));
+    if (rows === 0) return [];
+    let lines: string[];
+    if (run.phase === "running") {
+      lines = [this.#compactHeader(run, safeWidth, now)];
+      if (rows >= 2) {
+        const gridHeight = Math.max(0, rows - 2);
+        if (gridHeight > 0) lines.push(...this.#compactMapRows(run, safeWidth, gridHeight, now));
+        lines.push(this.#compactLegendRow(run, safeWidth));
+      }
+    } else {
+      lines = this.#compactResultRows(run, safeWidth, rows);
     }
-    return rows;
+    while (lines.length < rows) lines.push("");
+    return lines.slice(0, rows).map(line => this.#compactSurface(line, safeWidth));
+  }
+
+  #compactHeader(run: CompactRun, width: number, now: number): string {
+    const map = run.map;
+    const label = this.#style("accent", "Compacting context");
+    const numbers =
+      map === undefined
+        ? ""
+        : this.#style("dim", ` · ${formatTokenCount(map.used)} of ${formatTokenCount(map.window)}`);
+    const left = ` ${label}${numbers}`;
+    const right = this.#style("dim", `${queuedAge(now - run.startedAt)} `);
+    const room = width - visibleWidth(left) - visibleWidth(right);
+    return room < 1 ? truncateToWidth(left, width, Ellipsis.Omit) : `${left}${" ".repeat(room)}${right}`;
+  }
+
+  #compactMapRows(run: CompactRun, width: number, height: number, now: number): string[] {
+    const map = run.map;
+    const geometry = map === undefined ? undefined : compactMapGeometry(width, height);
+    if (map === undefined || geometry === undefined) return this.#compactBandRows(width, height);
+    const cells = compactMapCells(map, geometry.columns, geometry.rows);
+    const scan = compactScanCell(now, run.startedAt, cells.length);
+    const grid: string[] = [];
+    for (let row = 0; row < geometry.rows; row += 1) {
+      const painted: string[] = [];
+      for (let col = 0; col < geometry.columns; col += 1) {
+        const index = row * geometry.columns + col;
+        const cell = cells[index] ?? { id: "free", full: false };
+        const color = this.#compactColor(cell.id);
+        const glyph = this.#compactSymbol(cell.id);
+        const scanning = (index - scan + cells.length) % cells.length < COMPACT_SCAN_CELLS;
+        painted.push(
+          scanning
+            ? this.#deps.theme.style(`strong ${color}`, glyph)
+            : cell.full
+              ? this.#style(color, glyph)
+              : this.#deps.theme.style(`faint ${color}`, glyph),
+        );
+      }
+      const line = painted.join(geometry.gap);
+      grid.push(`${" ".repeat(Math.max(0, Math.floor((width - visibleWidth(line)) / 2)))}${line}`);
+    }
+    const top = Math.max(0, Math.floor((height - geometry.rows) / 2));
+    const bottom = Math.max(0, height - geometry.rows - top);
+    return [
+      ...Array.from({ length: top }, () => ""),
+      ...grid,
+      ...Array.from({ length: bottom }, () => ""),
+    ];
+  }
+
+  /** No snapshot: one centered three-band bar from the status facts; no categories, no numbers. */
+  #compactBandRows(width: number, height: number): string[] {
+    const lines = Array.from({ length: height }, () => "");
+    const bar = this.#compactBand(width);
+    if (bar !== undefined) {
+      lines[Math.floor(height / 2)] = `${" ".repeat(
+        Math.max(0, Math.floor((width - visibleWidth(bar)) / 2)),
+      )}${bar}`;
+    }
+    return lines;
+  }
+
+  #compactBand(width: number): string | undefined {
+    const facts = this.#status();
+    const used = facts.contextPercent;
+    if (typeof used !== "number" || !Number.isFinite(used)) return undefined;
+    const threshold = facts.compactionPercent;
+    const cells = Math.max(1, Math.min(40, width - 4));
+    const usedPaint = `faint ${this.#compactColor("system-prompt")}`;
+    const bufferPaint = `faint ${this.#compactColor("buffer")}`;
+    const freePaint = `faint ${this.#compactColor("free")}`;
+    const usedGlyph = this.#compactSymbol("system-prompt");
+    const bufferGlyph = this.#compactSymbol("buffer");
+    const freeGlyph = this.#compactSymbol("free");
+    let bar = "";
+    for (let index = 0; index < cells; index += 1) {
+      const percent = ((index + 0.5) / cells) * 100;
+      if (percent <= used) bar += this.#deps.theme.style(usedPaint, usedGlyph);
+      else if (threshold !== undefined && Number.isFinite(threshold) && percent >= threshold) {
+        bar += this.#deps.theme.style(bufferPaint, bufferGlyph);
+      } else bar += this.#deps.theme.style(freePaint, freeGlyph);
+    }
+    return bar;
+  }
+
+  #compactLegendRow(run: CompactRun, width: number): string {
+    const map = run.map;
+    if (map === undefined) return "";
+    const segments = [
+      ...map.segments,
+      { id: "buffer", label: "Auto-Compact Buffer", tokens: map.buffer },
+      { id: "free", label: "Free Space", tokens: map.free },
+    ];
+    const parts: string[] = [];
+    for (const segment of segments) {
+      if (!(segment.tokens > 0)) continue;
+      const glyph = this.#compactSymbol(segment.id);
+      const name = `${glyph} ${segment.label}`;
+      parts.push(
+        `${this.#style(this.#compactColor(segment.id), name)} ${this.#style("dim", formatTokenCount(segment.tokens))}`,
+      );
+    }
+    if (parts.length === 0) return "";
+    return truncateToWidth(` ${parts.join(this.#style("dim", " · "))}`, width, Ellipsis.Omit);
+  }
+
+  #compactSymbol(id: string): string {
+    const symbol = COMPACT_PRESENTATION[id]?.symbol;
+    const glyph = symbol === undefined ? "" : this.#deps.theme.symbols.symbol(symbol);
+    return glyph || "·";
+  }
+
+  #compactColor(id: string): string {
+    const color = COMPACT_PRESENTATION[id]?.color ?? "muted";
+    return this.#deps.theme.has(color) ? color : "muted";
+  }
+
+  #compactResultRows(run: CompactRun, width: number, height: number): string[] {
+    const title =
+      run.phase === "failed"
+        ? this.#style("error", "compaction failed")
+        : this.#style("accent", formatCompactResult(run));
+    const detail =
+      run.phase === "settling" ? "finishing…" : run.phase === "failed" ? (run.error ?? "").split("\n")[0]! : "";
+    const content = [title, ...(detail === "" ? [] : [this.#style("dim", detail)])].map(text => {
+      const clipped = truncateToWidth(text, width, Ellipsis.Omit);
+      return `${" ".repeat(Math.max(0, Math.floor((width - visibleWidth(clipped)) / 2)))}${clipped}`;
+    });
+    const lines = Array.from({ length: Math.max(0, Math.floor((height - content.length) / 2)) }, () => "");
+    lines.push(...content);
+    while (lines.length < height) lines.push("");
+    return lines;
+  }
+
+  #compactSurface(line: string, width: number): string {
+    const clipped = truncateToWidth(line, width, Ellipsis.Omit);
+    return this.#deps.theme.bg(
+      "toolPendingBg",
+      `${clipped}${" ".repeat(Math.max(0, width - visibleWidth(clipped)))}`,
+    );
   }
 
   #move(delta: number): void {
@@ -2602,19 +2777,6 @@ export class BoardView {
     void this.#sendReview(threadId);
   }
 
-  /** Ctrl-K / the footer action: compact the session on the host's own seam. */
-  async #compact(): Promise<void> {
-    if (this.#deps.compact === undefined || this.#progress !== undefined) return;
-    this.#progress = COMPACTING_NOTICE;
-    this.#deps.host.requestRender();
-    try {
-      await this.#deps.compact();
-    } finally {
-      this.#progress = undefined;
-      this.#deps.host.requestRender();
-    }
-  }
-
   async #sendReview(threadId: string): Promise<void> {
     this.#progress = "sending…";
     this.#notice = undefined;
@@ -2641,8 +2803,9 @@ export class BoardView {
     const rightContentRoom = Math.max(0, rightRoom - rightTailWidth);
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
     const join = (parts: readonly string[]): string => parts.map(part => this.#style("dim", part)).join(separator);
-    // Left segment carries no hints: the in-flight marker, else a pure rule run.
-    const progress = this.#progress;
+    // Left segment carries no hints: the in-flight marker (a send or either compaction initiator),
+    // else a pure rule run.
+    const progress = compactRunBusy(this.#deps.compactRun?.()) ? COMPACTING_NOTICE : this.#progress;
     const leftText =
       progress === undefined
         ? ""

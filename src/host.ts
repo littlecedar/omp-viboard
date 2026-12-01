@@ -1,8 +1,10 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { resolveJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import type { computeSessionContextBreakdown as computeContextBreakdownType } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
+import type { buildSessionContextView as buildContextViewType } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { isAgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { isAgentViewSession, isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { findScopedSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgCycleOrder } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { getKnownRoleIds, getRoleInfo } from "@oh-my-pi/pi-coding-agent/config/model-roles";
@@ -10,6 +12,7 @@ import { cfgTuiMouse } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { discoverAgents } from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { logger } from "@oh-my-pi/pi-utils";
 import { hungerScore } from "./state";
+import { compactMapFromView, type CompactMap } from "./compaction";
 
 /**
  * Selectable plan-execution roles: the native cycle order first, then every other configured
@@ -164,4 +167,67 @@ export function borrowMouseCapture(settings: Settings, handle: MouseCaptureSetti
 export function borrowMouseCaptureFor(cwd: string): () => void {
   const settings = findScopedSettings(cwd);
   return settings ? borrowMouseCapture(settings) : () => {};
+}
+
+interface ContextViewModules {
+  computeSessionContextBreakdown: typeof computeContextBreakdownType;
+  buildSessionContextView: typeof buildContextViewType;
+}
+
+/**
+ * The `/context` modules, loaded once through a guarded dynamic import. A static import that fails
+ * under the omp extension loader would take the plugin down for a display feature: `context-view`
+ * reaches runtime edges this extension has never loaded (`./messages`,
+ * `@oh-my-pi/pi-ai/providers/transform-messages`). A failed load is one warning and no map; the
+ * overlay falls back to the status bands.
+ *
+ * shortcut: one load attempt per process, so a transient failure keeps the fallback until restart;
+ * upgrade when the host exposes a stable context API.
+ */
+let contextViewLoad: Promise<ContextViewModules | undefined> | undefined;
+function loadContextView(): Promise<ContextViewModules | undefined> {
+  contextViewLoad ??= Promise.all([
+    import("@oh-my-pi/pi-coding-agent/session/context-usage-runtime"),
+    import("@oh-my-pi/pi-coding-agent/session/context-view"),
+  ])
+    .then(([runtime, view]) => ({
+      computeSessionContextBreakdown: runtime.computeSessionContextBreakdown,
+      buildSessionContextView: view.buildSessionContextView,
+    }))
+    .catch(error => {
+      logger.warn(
+        `ViBoard: /context modules unavailable (${error instanceof Error ? error.message : String(error)}); the compaction overlay will use the status bands.`,
+      );
+      return undefined;
+    });
+  return contextViewLoad;
+}
+
+/**
+ * The host `/context` map for one agent, taken once at compaction start. Mirrors
+ * `command-controller.ts:1023-1056`: `computeSessionContextBreakdown` then
+ * `buildSessionContextView(session, breakdown)`, whose default argument would run the snapcompact
+ * wire-savings planner over the whole history — skipped here (cost, and storage-level numbers are
+ * what compaction rewrites). A failed load, a missing or non-local handle, an unknown window, or any
+ * throw yields `undefined`; the overlay then paints the status-facts bands.
+ *
+ * shortcut: the snapshot tokenizes the whole history once per compaction run, and a very large
+ * history can delay the first overlay frame; upgrade when the host exposes a progress API.
+ */
+export async function readCompactionMap(
+  agentId: string,
+  load: () => Promise<ContextViewModules | undefined> = loadContextView,
+): Promise<CompactMap | undefined> {
+  try {
+    const modules = await load();
+    if (!modules) return undefined;
+    const handle = AgentRegistry.global().get(agentId)?.session;
+    if (!handle || !isLocalAgentSession(handle)) return undefined;
+    const breakdown = modules.computeSessionContextBreakdown(handle);
+    if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) return undefined;
+    const view = modules.buildSessionContextView(handle, breakdown);
+    return compactMapFromView(view.breakdown, view.categories);
+  } catch {
+    return undefined;
+  }
 }

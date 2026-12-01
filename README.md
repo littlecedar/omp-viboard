@@ -96,7 +96,8 @@ propose and choose **Save and stop**, or ask it to abandon the plan. An unanswer
 A thread's latest active form is shown when that thread is selected. Forms support radio and
 checkbox groups, selects, text inputs, and textareas. A plan review form offers **Execute**,
 **Compact then execute**, **Refine**, and **Save and stop**. A compact decision is recorded before
-compaction starts; the Input pane shows `Compacting…` until the operation settles.
+compaction starts; the Input pane shows the context map while it runs and the real before → after
+counts when it settles.
 
 The director's prose appears in `Oversight` as each assistant message finishes. Advisor notes appear
 there too, or in the relevant `IRC` card for a worker. Advisor and system notice rows do not count as
@@ -112,7 +113,7 @@ as a temporary notice in that thread.
 | Answer a form | Select its thread; answer in Input, then submit |
 | Request a status update | `Ctrl+U` on the selected thread |
 | Request a review | `Ctrl+R`; the director decides whether to close the thread |
-| Compact the session | `Ctrl+K` in the board; the footer shows `compacting…` until it settles |
+| Compact the session | `Ctrl+K` in the board; the footer shows `compacting…` and the Input pane shows the context map until it settles |
 | Start a plan | `Ctrl+P` or `/viboard plan <topic>` |
 | Decide on a plan | Submit the `Plan review` form; refine with feedback, execute, compact then execute, or save and stop |
 | Steer a worker | Select its `IRC` card, type in Input, and press `Enter`; the note goes through the director |
