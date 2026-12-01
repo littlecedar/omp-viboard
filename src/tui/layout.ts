@@ -161,8 +161,7 @@ export class ColumnSplit implements LayoutChild {
   render(width: number): readonly string[] {
     const safeWidth = Math.max(0, Math.floor(width));
     this.#lastWidth = safeWidth;
-    const leftWidth = this.#leftWidth(safeWidth);
-    const rightWidth = Math.max(0, safeWidth - leftWidth - 1);
+    const { leftWidth, rightWidth } = this.measure(safeWidth);
     const left = this.left.render(leftWidth);
     const right = this.right.render(rightWidth);
     const divider = this.divider();
