@@ -963,8 +963,8 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  15 files, 893 tests, 8027 `expect()` calls, 0 failures, measured 2026-12-01 after the animated
-  compaction overlay,
+  15 files, 893 tests, 8034 `expect()` calls, 0 failures, measured 2026-12-01 after the animated
+  compaction overlay (host runs never cover Input),
   after the queued-row
   styling, the Advisor red speaker name and the timer (the omp 19.2.1 TUI port: the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
   vendored accent and billing helpers, the dropped mouse knob), the countdown clock (a board deadline or

@@ -32,7 +32,6 @@ import {
   compactMapGeometry,
   compactRunBusy,
   compactRunCovering,
-  compactRunVisible,
   compactScanCell,
   formatCompactResult,
   type CompactRun,
@@ -2001,7 +2000,8 @@ export class BoardView {
   #renderCompactOverlay(width: number, height: number): readonly string[] | undefined {
     const run = this.#compactionRun();
     const now = Date.now();
-    if (run === undefined || !compactRunVisible(run, now)) return undefined;
+    // Same predicate as the input gates: a host auto-compaction never covers the composer.
+    if (run === undefined || !compactRunCovering(run, now)) return undefined;
     const safeWidth = Math.max(1, width);
     const rows = Math.max(0, Math.floor(height));
     if (rows === 0) return [];

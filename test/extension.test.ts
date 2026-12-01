@@ -1789,6 +1789,7 @@ describe("command", () => {
     vi.useFakeTimers();
     try {
       let deps: BoardViewDeps | undefined;
+      const screens: Record<string, string> = {};
       const { pi, fake, command } = setup({
         boardDeps: value => {
           deps = value;
@@ -1797,22 +1798,32 @@ describe("command", () => {
           async ({ view }) => {
             view.render(120);
             pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "compact" }, fake.ctx);
+            // Cross the reveal: a long host run must still leave the composer in place.
+            vi.advanceTimersByTime(200);
             const start = view.render(120);
-            expect(plain(start.at(-1)!)).toContain("compacting…");
-            expect(plain(start.join("\n"))).toContain("Reply to this thread");
+            screens.start = plain(start.join("\n"));
+            screens.startFooter = plain(start.at(-1)!);
             pi.handlers.get("auto_compaction_end")!({ action: "compact", result: {} }, fake.ctx);
-            expect(plain(view.render(120).at(-1)!)).not.toContain("compacting…");
+            screens.endFooter = plain(view.render(120).at(-1)!);
             pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "compact" }, fake.ctx);
             pi.handlers.get("auto_compaction_end")!({ action: "compact", aborted: true, errorMessage: "boom" }, fake.ctx);
-            expect(deps?.compactRun?.()?.phase).toBe("failed");
-            expect(plain(view.render(120).join("\n"))).toContain("Reply to this thread");
+            screens.failedPhase = deps?.compactRun?.()?.phase ?? "";
+            screens.failed = plain(view.render(120).join("\n"));
             vi.advanceTimersByTime(2_500);
-            expect(deps?.compactRun?.()).toBeUndefined();
+            screens.cleared = deps?.compactRun?.() === undefined ? "yes" : "no";
             return undefined;
           },
         ],
       });
       await command.handler("Fresh topic", fake.ctx);
+      expect(screens.startFooter).toContain("compacting…");
+      expect(screens.start).toContain("Reply to this thread");
+      expect(screens.start).not.toContain("Compacting context");
+      expect(screens.endFooter).not.toContain("compacting…");
+      expect(screens.failedPhase).toBe("failed");
+      expect(screens.failed).toContain("Reply to this thread");
+      expect(screens.failed).not.toContain("compaction failed");
+      expect(screens.cleared).toBe("yes");
     } finally {
       vi.useRealTimers();
     }

@@ -2041,11 +2041,29 @@ describe("board view", () => {
   test("a host auto-compaction marks the footer and never covers Input", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
-    let run: CompactRun | undefined = { initiator: "host", phase: "running", startedAt: Date.now() };
+    // Past the reveal: a host run must still leave the composer in place.
+    let run: CompactRun | undefined = {
+      initiator: "host",
+      phase: "running",
+      startedAt: Date.now() - 500,
+    };
     const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
     const host = h.view.render(120);
     expect(plain(host.at(-1)!)).toContain("compacting…");
     expect(rightText(host)).toContain("Reply to this thread");
+    expect(rightText(host)).not.toContain("Compacting context");
+    // A failed host run never paints its error over the composer either.
+    run = {
+      initiator: "host",
+      phase: "failed",
+      startedAt: Date.now() - 500,
+      finishedAt: Date.now(),
+      error: "boom",
+    };
+    const failed = h.view.render(120);
+    expect(plain(failed.at(-1)!)).not.toContain("compacting…");
+    expect(rightText(failed)).toContain("Reply to this thread");
+    expect(rightText(failed)).not.toContain("compaction failed");
     run = undefined;
     expect(plain(h.view.render(120).at(-1)!)).not.toContain("compacting…");
   });
