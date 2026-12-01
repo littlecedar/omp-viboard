@@ -843,10 +843,13 @@ Facts an operator or support reader relied on before the README was split; they 
   bare field fragments are removed while the plain prose remains. A form-only `open`/`post` may carry
   empty text.
 - Keys go to the visible form even while focus is `"input"`, so typing edits the active form field;
-  `Esc` hands the pane back to the composer. A reply sent from the composer while the thread's form
-  is still active (after `Esc`) carries a note asking the director to revise the form if the input
-  changes a question; the form itself stays open. The Conversation pane draws the operator's words
-  first and the note as its own notice row.
+  `Esc` hands the pane back to the composer. Board action keys are matched before that dispatch, so
+  `ctrl+k` (the host editor's `editor.deleteToLineEnd` binding) and `ctrl+u`
+  (`editor.deleteToLineStart`) run the board action, not the editor motion, in the composer and form
+  fields. A reply sent from the composer while the thread's form is still active (after `Esc`)
+  carries a note asking the director to revise the form if the input changes a question; the form
+  itself stays open. The Conversation pane draws the operator's words first and the note as its own
+  notice row.
 - A notice row (compaction, `ctrl-u` update request, `ctrl-r` review request, the form-open note) draws
   as a labelled rule `───── ⓘ <text> ─────` in the Conversation pane and in a card summary, never as a
   speaker: no speaker paint, no timestamp, no Markdown. A `ctrl-r` request stores `review requested` in
