@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
-import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -274,13 +273,11 @@ interface FakeCtxOptions {
   activity?: () => string | undefined;
   model?: { name: string; thinking?: boolean };
   artifactsDir?: string;
-  roles?: ResolvedRoleModel[];
   agents?: string[];
   awaitJudge?: (ctx: ExtensionContext, prose: string) => Promise<number | undefined>;
   planJudge?: (plan: string, title: string) => Promise<boolean | undefined>;
   ircSession?: (id: string) => IrcSession | null;
   boardDeps?: (deps: BoardViewDeps) => void;
-  applyRole?: (role: string) => boolean | Promise<boolean>;
   compact?: () => Promise<void>;
   compactMap?: () => CompactMap | undefined | Promise<CompactMap | undefined>;
   customError?: Error;
@@ -298,7 +295,6 @@ interface FakeCtx {
   /** Live handles scheduled through `ctx.setTimeout`, so tests can prove clears. */
   timers: Set<unknown>;
   compactCalls: number;
-  appliedRoles: string[];
   widget: Array<{ content: unknown; options: unknown }>;
   notes: Array<{ message: string; type?: string }>;
   customCalls: number;
@@ -340,7 +336,6 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
     ctx: undefined as unknown as ExtensionContext,
     timers: new Set(),
     compactCalls: 0,
-    appliedRoles: [],
     widget: [],
     notes: [],
     customCalls: 0,
@@ -515,7 +510,6 @@ function setup(options: FakeCtxOptions = {}) {
     subagents: options.subagents,
     advisor: options.advisor,
     activity: options.activity,
-    roles: async () => options.roles,
     agents: async () => options.agents ?? [],
     awaitJudge: options.awaitJudge,
     planJudge: options.planJudge,
@@ -525,10 +519,6 @@ function setup(options: FakeCtxOptions = {}) {
       viewRef.view = view;
     },
     shimmer: options.shimmer ?? (async () => "classic"),
-    applyRole: async (_ctx, role) => {
-      fake.appliedRoles.push(role);
-      return options.applyRole ? await options.applyRole(role) : true;
-    },
     compact: options.compact,
     compactMap: options.compactMap,
   });
@@ -5798,11 +5788,6 @@ describe("thread spend", () => {
   });
 });
 
-function roleFixture(role: string, modelName: string): ResolvedRoleModel {
-  return { role, model: { name: modelName }, explicitThinkingLevel: false } as unknown as ResolvedRoleModel;
-}
-
-const ROLES = [roleFixture("default", "Claude Opus 4.8"), roleFixture("slow", "GPT-5.5")];
 const PLAN_PATH = "local://Auth-refresh-plan.md";
 
 function planEvents(html: string): unknown[] {
@@ -5950,7 +5935,7 @@ describe("planning threads", () => {
   test("plan tool results carry the stage, drafting or review", async () => {
     const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
     try {
-      const { pi, tool, fake } = setup({ artifactsDir: dir, roles: ROLES });
+      const { pi, tool, fake } = setup({ artifactsDir: dir });
       planWriter(pi);
       const planned = await tool.execute(
         "1",
@@ -5997,7 +5982,7 @@ describe("planning threads", () => {
   test("propose writes the plan from its text, posts it, and waits for the review answer before another", async () => {
     const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
     try {
-      const { pi, tool, fake } = setup({ artifactsDir: dir, roles: ROLES });
+      const { pi, tool, fake } = setup({ artifactsDir: dir });
       planWriter(pi);
       await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
       const body = "# Plan\n\n1. Add refresh.\n2. Roll back.\n";
@@ -6014,7 +5999,7 @@ describe("planning threads", () => {
       expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).text()).toBe(body.trim());
       expect(stored(pi, 1)).toMatchObject({ kind: "propose", id: "t1", path: PLAN_PATH });
       expect(stored(pi, 1).text).toContain("2. Roll back.");
-      expect(stored(pi, 1).html).toContain('<select name="role">');
+      expect(stored(pi, 1).html).toContain('<input type="radio" name="decision"');
 
       // Its own review form is unanswered, so a re-propose waits: nothing written, nothing appended.
       const revised = "# Plan\n\n1. Add refresh.\n2. Roll back.\n3. Emit metrics.\n";
@@ -6034,7 +6019,7 @@ describe("planning threads", () => {
   test("propose refuses a plan thread with an open question form and appends nothing", async () => {
     const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
     try {
-      const { pi, tool, fake } = setup({ artifactsDir: dir, roles: ROLES });
+      const { pi, tool, fake } = setup({ artifactsDir: dir });
       planWriter(pi);
       await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
       await tool.execute(
@@ -6066,7 +6051,7 @@ describe("planning threads", () => {
   test("propose lands once the operator answers the form", async () => {
     const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
     try {
-      const { pi, tool, fake } = setup({ artifactsDir: dir, roles: ROLES });
+      const { pi, tool, fake } = setup({ artifactsDir: dir });
       planWriter(pi);
       await seed(pi, fake, [
         { v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } },
@@ -6099,7 +6084,7 @@ describe("planning threads", () => {
   async function expectSinglePropose(options: FakeCtxOptions): Promise<void> {
     const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
     try {
-      const { pi, tool, fake } = setup({ artifactsDir: dir, roles: ROLES, ...options });
+      const { pi, tool, fake } = setup({ artifactsDir: dir, ...options });
       planWriter(pi);
       await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
       const result = await tool.execute(
@@ -6122,7 +6107,6 @@ describe("planning threads", () => {
     try {
       const { pi, tool, fake } = setup({
         artifactsDir: dir,
-        roles: ROLES,
         planJudge: async () => true,
         ephemeral: async request => {
           expect(request.tools).toBe(false);
@@ -6195,7 +6179,6 @@ describe("planning threads", () => {
     try {
       const { pi, tool, fake } = setup({
         artifactsDir: dir,
-        roles: ROLES,
         planJudge: async () => true,
         ephemeral: async () => ({ replyText: SPLIT_PARTS }),
       });
@@ -6269,21 +6252,20 @@ describe("planning threads", () => {
     }
   });
 
-  test("propose stores the plan body and the role choices", async () => {
+  test("propose stores the plan body and the decision form", async () => {
     const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
     try {
       await mkdir(join(dir, "local"), { recursive: true });
       await writeFile(join(dir, "local", "Auth-refresh-plan.md"), "# Plan\n\nstep one\n");
-      const { pi, tool, fake } = setup({ artifactsDir: dir, roles: ROLES });
+      const { pi, tool, fake } = setup({ artifactsDir: dir });
       await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
       const result = await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
       expect(result.content[0]!.text).toContain("is in review");
       const propose = stored(pi, 1);
       expect(propose).toMatchObject({ kind: "propose", id: "t1", path: PLAN_PATH });
       expect(propose.text?.startsWith(`Plan: ${PLAN_PATH}\n\n# Plan`)).toBe(true);
-      expect(propose.html).toContain('<select name="role">');
-      expect(propose.html).toContain('<option value="default" selected>default — Claude Opus 4.8</option>');
-      expect(propose.html).toContain('<option value="slow">slow — GPT-5.5</option>');
+      expect(propose.html).toContain('<input type="radio" name="decision"');
+      expect(propose.html).toContain('<textarea name="feedback">');
       expect(fake.notes).toContainEqual({
         message: "ViBoard: plan review waiting on thread t1; run /viboard to decide.",
         type: "info",
@@ -6299,7 +6281,7 @@ describe("planning threads", () => {
       await mkdir(join(dir, "local"), { recursive: true });
       const file = join(dir, "local", "Auth-refresh-plan.md");
       await writeFile(file, "# Plan\n\nstep one\n");
-      const { pi, tool, fake, command } = setup({ artifactsDir: dir, roles: ROLES });
+      const { pi, tool, fake, command } = setup({ artifactsDir: dir });
       await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
       await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
       fake.actions.push(async ({ view }) => {
@@ -6308,8 +6290,7 @@ describe("planning threads", () => {
         view.handleInput("\x1b[B"); // Compact -> Refine
         view.handleInput("\r"); // choose refine, move to feedback
         for (const char of "Add a rollback step.") view.handleInput(char);
-        view.handleInput("\t"); // feedback -> role
-        view.handleInput("\t"); // role -> submit
+        view.handleInput("\t"); // feedback -> submit
         view.handleInput("\r");
         for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
         return undefined;
@@ -6343,7 +6324,7 @@ describe("planning threads", () => {
       await mkdir(join(dir, "local"), { recursive: true });
       const file = join(dir, "local", "Auth-refresh-plan.md");
       await writeFile(file, "# Plan\n\nstep one\n");
-      const { pi, tool, fake, command } = setup({ artifactsDir: dir, roles: ROLES });
+      const { pi, tool, fake, command } = setup({ artifactsDir: dir });
       await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
       await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
       fake.actions.push(async ({ view }) => {
@@ -6352,7 +6333,6 @@ describe("planning threads", () => {
         view.handleInput("\x1b[B"); // Compact -> Refine
         view.handleInput("\r"); // choose refine, move to the feedback field
         for (const char of "Add a rollback step.") view.handleInput(char);
-        view.handleInput("\t");
         view.handleInput("\t");
         view.handleInput("\r");
         for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -6363,7 +6343,6 @@ describe("planning threads", () => {
         view.render(120);
         expect(view.focus).toBe("form");
         view.handleInput("\r"); // execute is preselected: choose it, move on
-        view.handleInput("\t");
         view.handleInput("\t");
         view.handleInput("\r");
         for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -6378,18 +6357,16 @@ describe("planning threads", () => {
         ),
       });
       expect(pi.sent.at(-1)!.options).toBeUndefined();
-      expect(fake.appliedRoles).toEqual(["default"]);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });
 
-  test("the board decision executes the plan on the default role", async () => {
-    const { pi, tool, fake, command } = setup({ roles: ROLES });
-    await seed(pi, fake, planEvents(planChoiceHtml(ROLES)));
+  test("the board decision executes the plan", async () => {
+    const { pi, tool, fake, command } = setup();
+    await seed(pi, fake, planEvents(planChoiceHtml()));
     fake.actions.push(async ({ view }) => {
       await focusPlanForm(view, "Execute the plan now");
-      view.handleInput("\t");
       view.handleInput("\t");
       view.handleInput("\t");
       view.handleInput("\r");
@@ -6402,72 +6379,27 @@ describe("planning threads", () => {
       { text: formatReplyMessage(thread, formatDecisionReply("t1", PLAN_PATH, "execute", "")) },
     ]);
     expect(pi.sent[0]!.options).toBeUndefined();
-    expect(fake.appliedRoles).toEqual(["default"]);
-    expect(stored(pi, 2)).toMatchObject({ kind: "reply", id: "t1", data: { decision: "execute", role: "default" } });
+    expect(stored(pi, 2)).toMatchObject({ kind: "reply", id: "t1", data: { decision: "execute" } });
     const read = await tool.execute("9", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
     expect(read.content[0]!.text).toContain("· approved");
   });
 
-  test("the board decision can pick another role", async () => {
-    const { pi, fake, command } = setup({ roles: ROLES });
-    await seed(pi, fake, planEvents(planChoiceHtml(ROLES)));
-    fake.actions.push(async ({ view }) => {
-      await focusPlanForm(view, "Execute the plan now");
-      view.handleInput("\t");
-      view.handleInput("\t");
-      view.handleInput("\x1b[C");
-      view.handleInput("\t");
-      view.handleInput("\r");
-      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
-      return undefined;
-    });
-    await command.handler("", fake.ctx);
-    expect(fake.appliedRoles).toEqual(["slow"]);
-    expect(stored(pi, 2)).toMatchObject({ data: { decision: "execute", role: "slow" } });
-  });
-
-  test("a role that no longer applies warns and still delivers", async () => {
-    const { pi, fake, command } = setup({ roles: ROLES, applyRole: () => false });
-    await seed(pi, fake, planEvents(planChoiceHtml(ROLES)));
-    fake.actions.push(async ({ view }) => {
-      await focusPlanForm(view, "Execute the plan now");
-      view.handleInput("\t");
-      view.handleInput("\t");
-      view.handleInput("\t");
-      view.handleInput("\r");
-      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
-      return undefined;
-    });
-    await command.handler("", fake.ctx);
-    expect(fake.notes).toContainEqual({
-      message: 'ViBoard: role "default" is no longer available; the plan runs on the current model.',
-      type: "warning",
-    });
-    expect(pi.sent).toHaveLength(1);
-  });
-
-  test("compact runs before the role apply and the directive", async () => {
+  test("compact runs before the directive", async () => {
     const order: string[] = [];
     const { pi, fake, command } = setup({
-      roles: ROLES,
       compact: async () => {
         order.push("compact");
-      },
-      applyRole: async () => {
-        order.push("role");
-        return true;
       },
     });
     await seed(
       pi,
       fake,
       planEvents(
-        '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label><label><select name="role"><option value="slow">slow</option></select></label></form>',
+        '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label></form>',
       ),
     );
     fake.actions.push(async ({ view }) => {
       await focusPlanForm(view, "Compact");
-      view.handleInput("\t");
       view.handleInput("\t");
       view.handleInput("\r");
       for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -6475,7 +6407,7 @@ describe("planning threads", () => {
     });
     const sentBefore = pi.sent.length;
     await command.handler("", fake.ctx);
-    expect(order).toEqual(["compact", "role"]);
+    expect(order).toEqual(["compact"]);
     expect(sentBefore).toBe(0);
     expect(pi.sent).toHaveLength(1);
     expect(pi.sent[0]!.text).toContain("chose to compact first");
@@ -6488,7 +6420,6 @@ describe("planning threads", () => {
       fromExtension: false,
     };
     const { pi, tool, fake, command } = setup({
-      roles: ROLES,
       compact: async () => {
         pi.handlers.get("session_compact")!(compactEvent, fake.ctx);
       },
@@ -6497,12 +6428,11 @@ describe("planning threads", () => {
       pi,
       fake,
       planEvents(
-        '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label><label><select name="role"><option value="slow">slow</option></select></label></form>',
+        '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label></form>',
       ),
     );
     fake.actions.push(async ({ view }) => {
       await focusPlanForm(view, "Compact");
-      view.handleInput("\t");
       view.handleInput("\t");
       view.handleInput("\r");
       for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -6523,27 +6453,23 @@ describe("planning threads", () => {
     expect(read.content[0]!.text).toContain("· approved");
   });
 
-  test("a compact decision runs the overlay through running, settling and done", async () => {
+  test("a compact decision runs the overlay through running and done", async () => {
     vi.useFakeTimers();
     try {
       const compactRelease = Promise.withResolvers<void>();
-      const roleRelease = Promise.withResolvers<boolean>();
       const parked = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       const phases: Array<string | undefined> = [];
       let deps: BoardViewDeps | undefined;
       const { pi, fake, command } = setup({
-        roles: ROLES,
         compactMap: () => undefined,
         compact: () => compactRelease.promise,
-        applyRole: async () => await roleRelease.promise,
         boardDeps: value => {
           deps = value;
         },
         actions: [
           async ({ view }) => {
             await focusPlanForm(view, "Compact");
-            view.handleInput("\t");
             view.handleInput("\t");
             view.handleInput("\r");
             for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -6557,7 +6483,7 @@ describe("planning threads", () => {
         pi,
         fake,
         planEvents(
-          '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label><label><select name="role"><option value="slow">slow</option></select></label></form>',
+          '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label></form>',
         ),
       );
       const opening = command.handler("", fake.ctx);
@@ -6569,12 +6495,9 @@ describe("planning threads", () => {
       compactRelease.resolve();
       for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
       phases.push(deps?.compactRun?.()?.phase);
-      roleRelease.resolve(true);
-      for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
-      phases.push(deps?.compactRun?.()?.phase);
       release.resolve();
       await opening;
-      expect(phases).toEqual(["running", "settling", "done"]);
+      expect(phases).toEqual(["running", "done"]);
     } finally {
       vi.useRealTimers();
     }

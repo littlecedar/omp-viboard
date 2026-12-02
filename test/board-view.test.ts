@@ -1,6 +1,5 @@
 import { describe, expect, test, vi } from "bun:test";
 import { computed, createRoot, signal } from "@oh-my-pi/pi-tui";
-import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { presetSymbols, ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
@@ -7200,7 +7199,7 @@ describe("form panel", () => {
 
   const SELECT_FORM = [
     "<form>",
-    '<label>Pick <select name="role"><option value="alpha">alpha</option><option value="beta" selected>beta</option><option value="gamma">gamma</option></select></label>',
+    '<label>Pick <select name="choice"><option value="alpha">alpha</option><option value="beta" selected>beta</option><option value="gamma">gamma</option></select></label>',
     '<label>Notes <input type="text" name="notes"></label>',
     "</form>",
   ].join("");
@@ -7249,7 +7248,7 @@ describe("form panel", () => {
     h.view.handleInput("\r");
     await Promise.resolve();
     await Promise.resolve();
-    expect(h.sentForms).toEqual([["t1", { role: "alpha", notes: "x" }]]);
+    expect(h.sentForms).toEqual([["t1", { choice: "alpha", notes: "x" }]]);
   });
 
   test("space on a select also keeps the value and moves on", async () => {
@@ -7261,34 +7260,7 @@ describe("form panel", () => {
     h.view.handleInput("\r");
     await Promise.resolve();
     await Promise.resolve();
-    expect(h.sentForms).toEqual([["t1", { role: "beta", notes: "y" }]]);
-  });
-
-  test("a plan review's role select reaches every role by stepping", () => {
-    const names = ["slow", "smol", "default", "vision", "plan", "commit", "tiny", "memory", "task", "advisor", "widget", "CONSULTANT"];
-    const roles = names.map(
-      name => ({ role: name, model: { name: `${name} model`, id: `x/${name}` } }) as unknown as ResolvedRoleModel,
-    );
-    const board = createBoard();
-    const opened = buildOpenEvent(board, "Auth refresh", "plan it", undefined, 10, { path: "local://auth-plan.md" });
-    applyEvent(board, opened);
-    applyEvent(board, buildProposeEvent(opened.id, "local://auth-plan.md", "Plan: body", planChoiceHtml(roles), 20));
-    const h = harness({ board, rows: 63, initialThreadId: opened.id, initialFocus: "input" });
-    h.view.render(120);
-    tabToForm(h.view);
-    // The select is the form's third field, after the decision radios and the feedback box.
-    h.view.handleInput("\t");
-    h.view.handleInput("\t");
-    const roleName = (): string => picker(h.view).split(" — ")[0]!;
-    expect(roleName()).toBe("default");
-    const seen = [roleName()];
-    for (let step = 0; step < names.length - 1; step += 1) {
-      h.view.handleInput("\x1b[C");
-      seen.push(roleName());
-    }
-    expect(seen).toEqual([...names.slice(2), ...names.slice(0, 2)]);
-    h.view.handleInput("\x1b[C");
-    expect(roleName()).toBe("default");
+    expect(h.sentForms).toEqual([["t1", { choice: "beta", notes: "y" }]]);
   });
 
   const TALL_FORM = ["<form>"]

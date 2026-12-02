@@ -1,4 +1,3 @@
-import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import {
   MAX_MESSAGE,
   MAX_PLAN_PARTS,
@@ -43,12 +42,8 @@ export const PLAN_CHOICES: ReadonlyArray<{ id: PlanDecision; label: string }> = 
 const SLUG = new RegExp(`^local://([A-Za-z0-9_-]{1,${MAX_SLUG}})-plan\\.md$`);
 const MARKER = /\[ViBoard plan (t\d+) ([A-Za-z0-9_-]{1,64})\]/;
 
-function escapeHtml(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-
-/** Plan-review form; the role picker mirrors the native tier slider and is omitted for a lone role. */
-export function planChoiceHtml(roles?: readonly ResolvedRoleModel[]): string {
+/** Plan-review form: the four decisions and the refine feedback box. */
+export function planChoiceHtml(): string {
   const lines = ["<form>"];
   PLAN_CHOICES.forEach((choice, index) => {
     lines.push(
@@ -56,16 +51,6 @@ export function planChoiceHtml(roles?: readonly ResolvedRoleModel[]): string {
     );
   });
   lines.push(`  <label>Feedback for refine <textarea name="feedback"></textarea></label>`);
-  if (roles && roles.length > 0) {
-    const defaultRole = roles.some(entry => entry.role === "default") ? "default" : roles[0]!.role;
-    const options = roles
-      .map(
-        entry =>
-          `<option value="${escapeHtml(entry.role)}"${entry.role === defaultRole ? " selected" : ""}>${escapeHtml(entry.role)} — ${escapeHtml(entry.model.name || entry.model.id)}</option>`,
-      )
-      .join("");
-    lines.push(`  <label>Continue with <select name="role">${options}</select></label>`);
-  }
   lines.push("</form>");
   return lines.join("\n");
 }

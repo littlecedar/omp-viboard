@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgTuiMouse } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { borrowMouseCapture, judgeConfigured, readAgentNames, readCompactionMap, readPlanRoles } from "../src/host";
+import { borrowMouseCapture, judgeConfigured, readAgentNames, readCompactionMap } from "../src/host";
 
 async function tempDir(): Promise<string> {
   return mkdtemp(join(tmpdir(), "viboard-host-"));
@@ -36,12 +36,6 @@ describe("agent roster", () => {
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
-  });
-});
-
-describe("role cycle", () => {
-  test("returns undefined without a live session for the agent id", async () => {
-    expect(await readPlanRoles(process.cwd(), "no-such-agent")).toBeUndefined();
   });
 });
 

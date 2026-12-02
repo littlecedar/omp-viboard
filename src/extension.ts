@@ -17,8 +17,7 @@ import { normalizePlanTitle, planFileUrlForSlug } from "@oh-my-pi/pi-coding-agen
 import { readPlanFile } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { invalidate, readFile } from "@oh-my-pi/pi-coding-agent/capability/fs";
-import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
-import { applyPlanRole, askAwaitJudge, askPlanSplit, borrowMouseCaptureFor, readAgentNames, readPlanRoles, readCompactionMap } from "./host";
+import { askAwaitJudge, askPlanSplit, borrowMouseCaptureFor, readAgentNames, readCompactionMap } from "./host";
 import {
   PLAN_PROMPT_MARKER,
   formatDecisionReply,
@@ -487,8 +486,6 @@ export interface ViboardExtensionOptions {
   advisor?: () => boolean;
   /** The host's own activity label, shown when a working agent has no intent to name. */
   activity?: () => string | undefined;
-  roles?: (ctx: ExtensionContext) => Promise<ResolvedRoleModel[] | undefined>;
-  applyRole?: (ctx: ExtensionContext, role: string) => Promise<boolean>;
   agents?: (ctx: ExtensionContext) => Promise<string[]>;
   /** JUDGE-role hunger vote for a turn's prose; default resolves the judge role. */
   awaitJudge?: (ctx: ExtensionContext, prose: string) => Promise<number | undefined>;
@@ -1306,9 +1303,6 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
   };
 
-  const rolesFor = options.roles ?? ((ctx: ExtensionContext) => readPlanRoles(ctx.cwd, ctx.agent.id));
-  const applyRoleFor =
-    options.applyRole ?? ((ctx: ExtensionContext, role: string) => applyPlanRole(ctx.cwd, ctx.agent.id, role));
   const agentsFor = options.agents ?? ((ctx: ExtensionContext) => readAgentNames(ctx.cwd, ctx.agent.id));
   /** The roster seam: a failed read keeps the previous list and never fails the caller. */
   const refreshAgents = async (ctx: ExtensionContext): Promise<void> => {
@@ -1847,7 +1841,6 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (decision === "refine" && feedback === "") {
       return { ok: false, error: "ViBoard: refine needs feedback; add a note or pick another option." };
     }
-    const role = isChoice ? String(data.role ?? "").trim() : "";
     const normalized = normalizeMessage(
       isChoice && thread.planPath
         ? formatDecisionReply(threadId, thread.planPath, decision as PlanDecision, feedback)
@@ -1883,7 +1876,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     refreshWidget(ctx);
     bump();
     // The answer is recorded before any compaction: a stalled or interrupted compaction must never
-    // swallow the operator's decision. Delivery and the role wait for the compaction to settle.
+    // swallow the operator's decision. Delivery waits for the compaction to settle.
     let planCompactRun: CompactRun | undefined;
     if (decision === "compact") {
       planCompactRun = await startBoardCompaction(ctx);
@@ -1895,17 +1888,6 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           finishBoardCompaction(ctx, planCompactRun, "failed", messageOf(error));
           ctx.ui.notify(`ViBoard: compaction failed (${messageOf(error)}); the plan runs with the current context.`, "warning");
         }
-      }
-    }
-    if ((decision === "execute" || decision === "compact") && role !== "") {
-      let applied = false;
-      try {
-        applied = await applyRoleFor(ctx, role);
-      } catch (error) {
-        pi.logger.warn(`ViBoard: could not apply role ${role}: ${messageOf(error)}`);
-      }
-      if (!applied) {
-        ctx.ui.notify(`ViBoard: role "${role}" is no longer available; the plan runs on the current model.`, "warning");
       }
     }
     enqueueInput(
@@ -2256,14 +2238,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         const tail = `\n\n… plan truncated; read ${path} for the rest.`;
         const room = MAX_MESSAGE - header.length - tail.length;
         const text = body.length <= room ? header + body : header + body.slice(0, room) + tail;
-        let roles: ResolvedRoleModel[] | undefined;
-        try {
-          roles = await rolesFor(ctx);
-        } catch (error) {
-          pi.logger.warn(`ViBoard: could not read model roles: ${messageOf(error)}`);
-          roles = undefined;
-        }
-        const html = planChoiceHtml(roles);
+        const html = planChoiceHtml();
         const checked = normalizeHtml(html);
         if (!checked.ok) {
           return textResult(checked.error, { action: "propose", id: thread.id, error: checked.error, open: open.length });

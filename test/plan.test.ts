@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import {
   PLAN_CHOICES,
   PLAN_FORM_SENTENCE,
@@ -20,12 +19,6 @@ import {
   planSubagentPrompt,
 } from "../src/plan";
 import { MAX_HTML, MAX_PLAN_PARTS, MAX_TITLE, normalizeHtml, PLAN_DECISIONS, type SplitPart, type Thread } from "../src/state";
-
-function role(name: string, modelName: string): ResolvedRoleModel {
-  return { role: name, model: { name: modelName, id: `x/${name}` }, explicitThinkingLevel: false } as unknown as ResolvedRoleModel;
-}
-
-const roles = [role("default", "Claude Opus 4.8"), role("slow", "GPT-5.5")];
 
 function planThread(id: string, stage: "drafting" | "review" | "approved"): Thread {
   return {
@@ -56,27 +49,6 @@ describe("plan form", () => {
     const html = planChoiceHtml();
     for (const decision of PLAN_DECISIONS) expect(html.split(`value="${decision}"`)).toHaveLength(2);
     expect(html.length).toBeLessThan(MAX_HTML);
-  });
-
-  test("renders the role cycle as a select with default preselected", () => {
-    const html = planChoiceHtml(roles);
-    expect(html).toBe(`<form>
-  <label><input type="radio" name="decision" value="execute" checked> Execute the plan now</label>
-  <label><input type="radio" name="decision" value="compact"> Compact context, then execute</label>
-  <label><input type="radio" name="decision" value="refine"> Refine the plan</label>
-  <label><input type="radio" name="decision" value="save"> Save the plan and stop</label>
-  <label>Feedback for refine <textarea name="feedback"></textarea></label>
-  <label>Continue with <select name="role"><option value="default" selected>default — Claude Opus 4.8</option><option value="slow">slow — GPT-5.5</option></select></label>
-</form>`);
-    expect(normalizeHtml(html).ok).toBe(true);
-  });
-
-  test("preselects the first role when default is absent and escapes markup", () => {
-    const html = planChoiceHtml([role("tiny<&>", 'M"odel')]);
-    expect(html).toContain(
-      `<option value="tiny&lt;&amp;&gt;" selected>tiny&lt;&amp;&gt; — M&quot;odel</option>`,
-    );
-    expect(PLAN_CHOICES).toHaveLength(4);
   });
 });
 
