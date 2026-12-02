@@ -1177,9 +1177,9 @@ lands). No `bunfig.toml`, no
 preload, no snapshots; each other test builds its own state.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts`. Add new behavior tests to the matching file;
 `test/status.test.ts` covers strip settings resolution and formatting, `test/style.test.ts` the style file
-parser and clamping, `test/plan.test.ts` the plan copy, choice form, and split prompt/parse/result, `test/host.test.ts` the agent
-roster plus the no-session role path, and `test/irc.test.ts` the runtime mirror's lifecycle, labels, caps,
-and unsubscribe paths.
+parser and clamping, `test/plan.test.ts` the plan copy, choice form, and split prompt/parse/result,
+`test/host.test.ts` the agent roster, the judge-role probe, the compaction map, and the mouse borrow, and
+`test/irc.test.ts` the runtime mirror's lifecycle, labels, caps, and unsubscribe paths.
 - Board tests drive the real `BoardView` headlessly: fake `BoardViewDeps` (`host` with
   `terminal.rows`/`terminal.columns` and `requestRender`), `fakeTheme()`/`hostMarkdown` from
   `test/helpers/tui.ts`, then `view.render(120)` and `view.handleInput()`. No global theme is involved:
