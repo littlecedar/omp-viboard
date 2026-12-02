@@ -2112,7 +2112,7 @@ describe("board view", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     const h = harness({ board, initialThreadId: t1, initialFocus: "threads", rows: 40 });
-    const lines = h.view.render(120);
+    const lines = h.view.render(160);
     const bottom = plain(lines.at(-1)!);
     const col = bottom.indexOf("ctrl-r review & close");
     expect(col).toBeGreaterThan(0);
@@ -2137,8 +2137,8 @@ describe("board view", () => {
     const right = bottom.slice(junction + 1);
     // The left segment carries no hints at all; the whole run sits under Input.
     expect(left.replace(/^╰[─ ]*/u, "").trim()).toBe("");
-    expect(right).toContain("ctrl-r review & close > esc exit > tab pane");
-    expect(right.replace(/ ─╯$/u, "").trimEnd().endsWith("tab pane")).toBe(true);
+    expect(right).toContain("tab pane > ctrl-r review & close > esc exit");
+    expect(right.replace(/ ─╯$/u, "").trimEnd().endsWith("esc exit")).toBe(true);
   });
 
   test("border rows keep a space and rule before the right corner", () => {
@@ -2158,7 +2158,7 @@ describe("board view", () => {
     expect(top).toContain("📁 /tmp/viboard ─");
     expect(top.at(-2)).toBe("─");
     const bottom = plain(h.view.render(120).at(-1)!);
-    expect(bottom).toContain("review & close ─╯");
+    expect(bottom).toContain("reply ─╯");
   });
 
   test("top border carries path then git and drops git before path", () => {
@@ -2355,7 +2355,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
   });
 
   test("the idle bottom border leaves the Stream-side rule run unbroken", () => {
-    for (const width of [120, 85]) {
+    for (const width of [160, 130]) {
       const board = createBoard();
       open(board, "One", "first", 10);
       const bottom = harness({ board }).view.render(width).map(plain).at(-1)!;
@@ -2408,24 +2408,41 @@ test("row 0 puts path in the right segment after muted counts", () => {
       const junction = bottom.indexOf("┴");
       return bottom.slice(junction + 1).replace(/^[─ ]+/u, "").replace(/ ─╯$/u, "");
     };
-    expect(run("input", 120)).toBe("ctrl-u request update > ctrl-r review & close > ctrl-p plan");
-    expect(run("input", 85)).toBe("ctrl-u request update > ctrl-r review & close");
+    expect(run("input", 120)).toBe("tab pane > ctrl-u request update > ctrl-r review & close");
+    expect(run("input", 85)).toBe("tab pane > ctrl-u request update");
     expect(run("input", 85)).not.toContain("…");
-    expect(run("threads", 120)).toBe("↑/↓ select > ctrl-u request update > enter or type to reply");
-    expect(run("threads", 85)).toBe("↑/↓ select > ctrl-u request update");
+    expect(run("threads", 120)).toBe("↑/↓ select > tab pane > ctrl-u request update");
+    expect(run("threads", 85)).toBe("↑/↓ select > tab pane > ctrl-u request update");
+  });
+
+  test("the tab hint survives the full action set at 120 columns", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const deps = {
+      board,
+      initialThreadId: t1,
+      requestUpdate: () => {},
+      compact: () => {},
+      createThread: () => ({ ok: true as const, id: "t2" }),
+      createPlanThread: () => ({ ok: true as const, id: "t2" }),
+    };
+    const input = plain(harness({ ...deps, initialFocus: "input" }).view.render(120).at(-1)!);
+    const threads = plain(harness({ ...deps, initialFocus: "threads" }).view.render(120).at(-1)!);
+    expect(input).toContain("tab pane > ctrl-u request update");
+    expect(threads).toContain("↑/↓ select > tab pane > ctrl-u request update");
   });
 
   test("a narrow frame drops whole hints from the tail of the priority list", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     const narrow = plain(harness({ board, initialThreadId: t1, initialFocus: "threads" }).view.render(80).at(-1)!);
-    // Priority order is `select`, `reply`, `esc exit`, `ctrl-s sort`, `tab pane`; the tail goes first,
-    // so only the pane's action and `esc` are left, and no part is cut mid-word.
+    // Priority order is `select`, `tab pane`, `reply`, `esc exit`, `ctrl-s sort`; the tail goes first,
+    // so only the navigation head is left, and no part is cut mid-word.
     expect(narrow).toContain("↑/↓ select");
-    expect(narrow).toContain("enter or type to reply");
+    expect(narrow).toContain("tab pane");
+    expect(narrow).not.toContain("enter or type to reply");
     expect(narrow).not.toContain("esc exit");
     expect(narrow).not.toContain("ctrl-s sort");
-    expect(narrow).not.toContain("tab pane");
     expect(narrow).not.toContain("…");
 
     const inputBoard = createBoard();
@@ -2433,7 +2450,8 @@ test("row 0 puts path in the right segment after muted counts", () => {
     const input = plain(
       harness({ board: inputBoard, initialThreadId: id, initialFocus: "input" }).view.render(60).at(-1)!,
     );
-    expect(input).toContain("ctrl-r review & close");
+    expect(input).toContain("tab pane");
+    expect(input).not.toContain("ctrl-r review & close");
     expect(input).not.toContain("esc exit");
     expect(input).not.toContain("…");
   });
@@ -2446,14 +2464,14 @@ test("row 0 puts path in the right segment after muted counts", () => {
     const thinLines = thin.view.render(120);
     expect(plain(thinLines[0]!)).toContain("ViBoard > 1 open > sort created");
     expect(plain(thinLines[0]!)).toContain("📁 /tmp/viboard");
-    expect(plain(thinLines.at(-1)!)).toContain("↑/↓ select > enter or type to reply");
+    expect(plain(thinLines.at(-1)!)).toContain("↑/↓ select > tab pane > enter or type to reply");
 
     const settings: StatusSettings = { ...DEFAULT_STATUS_SETTINGS, separator: "pipe" };
     const pipe = harness({ board, initialThreadId: t1, initialFocus: "threads", statusSettings: settings });
     const pipeLines = pipe.view.render(120);
     expect(plain(pipeLines[0]!)).toContain("ViBoard │ 1 open │ sort created");
     expect(plain(pipeLines[0]!)).toContain("📁 /tmp/viboard");
-    expect(plain(pipeLines.at(-1)!)).toContain("↑/↓ select │ enter or type to reply");
+    expect(plain(pipeLines.at(-1)!)).toContain("↑/↓ select │ tab pane │ enter or type to reply");
   });
 
   test("junction glow fades borderAccent into borderMuted along border cells only", () => {
@@ -3011,28 +3029,29 @@ test("row 0 puts path in the right segment after muted counts", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     const threads = plain(harness({ board, initialThreadId: t1, initialFocus: "threads" }).view.render(120).at(-1)!);
-    // Tail drop: view-only toggles and `esc` go before the review action.
-    for (const hint of ["↑/↓ select", "enter or type to reply", "ctrl-r review & close"]) {
+    // Tail drop: view-only toggles, `esc`, and the actions go before the navigation head.
+    for (const hint of ["↑/↓ select", "tab pane", "enter or type to reply"]) {
       expect(threads).toContain(hint);
     }
-    expect(threads).not.toContain("tab pane");
+    expect(threads).not.toContain("ctrl-r review & close");
     expect(threads).not.toContain("ctrl-s sort");
     const conversation = plain(
       harness({ board, initialThreadId: t1, initialFocus: "conversation" }).view.render(120).at(-1)!,
     );
-    for (const hint of ["↑/↓ scroll", "ctrl-r review & close", "esc exit"]) {
+    for (const hint of ["↑/↓ scroll", "tab pane", "ctrl-r review & close", "esc exit"]) {
       expect(conversation).toContain(hint);
     }
-    expect(conversation).toContain("pgup/pgdn page");
+    expect(conversation).not.toContain("pgup/pgdn page");
     expect(conversation).not.toContain("home/end");
     const formBoard = createBoard();
     const formId = open(formBoard, "One", "Which?", 10, FORM_HTML);
     const form = plain(
       harness({ board: formBoard, initialThreadId: formId, initialFocus: "threads" }).view.render(120).at(-1)!,
     );
-    for (const hint of ["↑/↓ move", "enter submit", "ctrl-r review & close", "esc back"]) {
+    for (const hint of ["↑/↓ move", "tab fields", "enter submit", "ctrl-r review & close"]) {
       expect(form).toContain(hint);
     }
+    expect(form).not.toContain("esc back");
     expect(form).not.toContain("space pick");
   });
 
@@ -6595,7 +6614,8 @@ describe("irc threads", () => {
     expect(footer).toContain("ctrl-n new");
     expect(footer).not.toContain("enter or type reply");
     expect(footer).toContain("enter or type to steer");
-    expect(footer).toContain("esc exit");
+    expect(footer).toContain("↑/↓ select > tab pane");
+    expect(footer).not.toContain("esc exit");
     expect(plain(lines[0]!)).not.toContain("0-Explore");
   });
 

@@ -2869,19 +2869,19 @@ export class BoardView {
     if (this.#deps.compact !== undefined) actions.push(COMPACT_ACTION);
     if (this.#deps.createPlanThread !== undefined) actions.push(PLAN_ACTION);
     if (this.#deps.createThread !== undefined) actions.push(NEW_ACTION);
-    // The pane's primary action, then the state-changing actions (review is about the selected
-    // thread, so it outranks navigation), then `esc`, then view-only toggles that drop first.
+    // Navigation first (the pane's arrows and Tab), then the pane's primary action, then the
+    // state-changing actions, then `esc`, then view-only toggles that drop first.
     const update = this.#updateAction();
     const parts =
       this.#focus === "threads"
         ? this.#readOnly()
-          ? ["↑/↓ select", update, "enter or type to steer", ...actions, "esc exit", "ctrl-s sort", "tab pane"]
-          : ["↑/↓ select", update, "enter or type to reply", ...actions, "esc exit", "ctrl-s sort", "tab pane"]
+          ? ["↑/↓ select", "tab pane", update, "enter or type to steer", ...actions, "esc exit", "ctrl-s sort"]
+          : ["↑/↓ select", "tab pane", update, "enter or type to reply", ...actions, "esc exit", "ctrl-s sort"]
         : this.#focus === "conversation"
-          ? ["↑/↓ scroll", update, ...actions, "esc exit", "pgup/pgdn page", "home/end", "tab pane"]
+          ? ["↑/↓ scroll", "tab pane", update, ...actions, "esc exit", "pgup/pgdn page", "home/end"]
           : this.#focus === "form"
-            ? ["↑/↓ move", update, "enter submit", ...actions, "esc back", "tab fields", "space pick"]
-            : [update, ...actions, "esc exit", "tab pane"];
+            ? ["↑/↓ move", "tab fields", update, "enter submit", ...actions, "esc back", "space pick"]
+            : ["tab pane", update, ...actions, "esc exit"];
     const kept = parts.filter(part => part !== "");
     if (this.#focus !== "form" && this.#threads().some(thread => activeFormMessage(thread) !== undefined)) {
       const planChoice = this.#threads().some(thread => activeFormMessage(thread)?.choice === "plan");
