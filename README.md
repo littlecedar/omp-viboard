@@ -49,14 +49,14 @@ it, run `omp plugin uninstall omp-viboard`. For a linked development checkout in
 
 ## The board
 
-![ViBoard at 120 columns: thread cards and the live stream on the left, the selected thread's conversation and the composer on the right](docs/board.png)
+![ViBoard at 120 columns: thread cards and the live stream on the left, the selected thread's conversation and the composer on the right](assets/board.png)
 
 The four panes are Threads, Stream, Conversation, and Input. Thread cards show their type, status,
 and spend; a thread with an armed reply deadline shows its countdown. The top border shows open and
 waiting counts, sort order, working directory, git branch, and session name. The Stream strip shows
 the model and live token rate; the Input strip shows context usage.
 
-![The same board with a release-window form open in the Input pane](docs/form.png)
+![The same board with a release-window form open in the Input pane](assets/form.png)
 
 Forms appear in the Input pane, with each field in its own frame and the active field highlighted.
 Use `Tab` to move between fields, `Enter` or `Space` to choose or keep an answer, and `Ctrl+Enter`

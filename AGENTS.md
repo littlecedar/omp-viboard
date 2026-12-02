@@ -549,9 +549,9 @@ prose is `assistantMessageText` when the theme defines it. A `tool` block is one
 | `skills/` | Agent-facing skill shipped with the plugin (`skills/<name>/SKILL.md`); omp's `omp-plugins` sub-discovery scans an extension package's `skills/` children, so no manifest key declares it. Frontmatter is exactly `name` (equal to the directory) and `description`, and the body is plain grammatical English. `viboard/SKILL.md` restates the plan-thread protocol the director must follow (worker read-only, never steered off the plan, a pending review is never approval) |
 | `test/` | `bun:test` suite, one file per source module plus `skill.test.ts` for the shipped skill (13 files) |
 | `package.json` | Manifest, scripts, and the `omp` contribution block (entry + settings knobs) |
-| root | `README.md` (operator manual), `docs/` (the README's board captures), `LICENSE`, `tsconfig.json`, `bun.lock`, `.gitignore` |
+| root | `README.md` (operator manual), `assets/` (the README's board captures), `LICENSE`, `tsconfig.json`, `bun.lock`, `.gitignore` |
 
-`docs/board.png` and `docs/form.png` are live captures of the board at 120x40 (tmux `capture-pane -p -e`
+`assets/board.png` and `assets/form.png` are live captures of the board at 120x40 (tmux `capture-pane -p -e`
 → SGR→SVG → PNG); re-shoot them whenever the frame, card template, strips or form panel change, and
 commit them with the README so GitHub renders them.
 
