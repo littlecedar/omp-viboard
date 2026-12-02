@@ -551,9 +551,12 @@ prose is `assistantMessageText` when the theme defines it. A `tool` block is one
 | `package.json` | Manifest, scripts, and the `omp` contribution block (entry + settings knobs) |
 | root | `README.md` (operator manual), `assets/` (the README's board captures), `LICENSE`, `tsconfig.json`, `bun.lock`, `.gitignore` |
 
-`assets/board.png` and `assets/form.png` are live captures of the board at 120x40 (tmux `capture-pane -p -e`
-→ SGR→SVG → PNG); re-shoot them whenever the frame, card template, strips or form panel change, and
-commit them with the README so GitHub renders them.
+`assets/board.png` and `assets/form.png` are headless captures of the real board at 120x40: a
+throwaway `.omp/capture.ts` (git-ignored) builds a demo `BoardState` with the extension's own event
+builders, renders `BoardView` with the host's live default theme (`currentTheme()`), converts the SGR
+rows to SVG at 8.4x17 cells in Hack Nerd Font Mono, and runs `rsvg-convert` to PNG. Re-shoot them
+with `PATH="$HOME/.bun/bin:$PATH" bun .omp/capture.ts` whenever the frame, card template, strips or
+form panel change, and commit them with the README so GitHub renders them.
 
 There are no scripts, fixtures, or migrations. `src/tui/accent.ts` and the usage/billing
 formatters in `src/tui/format.ts` are vendored host helpers (the host's own modules do not load from an
