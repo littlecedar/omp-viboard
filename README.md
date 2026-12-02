@@ -7,7 +7,7 @@ A plain vibe-mode session is one stream, so a question can stop the work until y
 adds a four-pane board with one history per topic, optional forms, and replies that reach the
 director as ordinary user messages at a safe handoff point.
 
-> Private omp extension · AGPL-3.0-only · TypeScript source, no build step
+> Public omp extension · AGPL-3.0-only · TypeScript source, no build step
 
 ## On this page
 
@@ -38,14 +38,14 @@ to submit. `Esc` leaves the form.
 
 ## Install and start
 
-Install and link the extension from your project directory:
+Install the extension from the public repository:
 
 ```sh
-bun install
-omp plugin link "$(pwd)"
+omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git
 ```
 
-Restart omp, enter vibe mode with `/vibe` (or `/vibe <prompt>`), then open the board with
+It installs from the public repository with no local checkout. Restart omp, enter vibe mode with
+`/vibe` (or `/vibe <prompt>`), then open the board with
 `/viboard`. In a fresh session, this creates the permanent `Oversight` thread, displayed as
 `General`, and focuses Input.
 
@@ -57,8 +57,10 @@ Close the board with `Esc`; run `/viboard` again to reopen it. Outside the board
 `/viboard <topic>` to open a topic thread or `/viboard plan <topic>` to open a planning thread.
 Inside the board, use `Ctrl+N` and `Ctrl+P` respectively.
 
-For a one-off development run without linking, use `omp --extension ./src/extension.ts`. To remove
-the linked extension, run `omp plugin uninstall omp-viboard`.
+For a one-off development run without installing, use `omp --extension ./src/extension.ts`. To
+update, run `omp plugin upgrade omp-viboard`, which reinstalls from the recorded source; to remove
+it, run `omp plugin uninstall omp-viboard`. For a linked development checkout instead:
+`bun install && omp plugin link "$(pwd)"`.
 
 ## How it works
 
@@ -266,6 +268,8 @@ a session loads, so changes require a new session or an omp restart.
 ## Development
 
 ```sh
+git clone https://forgejo.littlecedar.net/littlecedar/omp-viboard.git
+cd omp-viboard
 bun install
 bun run check    # tsc --noEmit && bun test
 ```
