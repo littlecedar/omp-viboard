@@ -2137,8 +2137,8 @@ describe("board view", () => {
     const right = bottom.slice(junction + 1);
     // The left segment carries no hints at all; the whole run sits under Input.
     expect(left.replace(/^╰[─ ]*/u, "").trim()).toBe("");
-    expect(right).toContain("ctrl-r review & close > esc exit");
-    expect(right.replace(/ ─╯$/u, "").trimEnd().endsWith("esc exit")).toBe(true);
+    expect(right).toContain("ctrl-r review & close > esc exit > tab pane");
+    expect(right.replace(/ ─╯$/u, "").trimEnd().endsWith("tab pane")).toBe(true);
   });
 
   test("border rows keep a space and rule before the right corner", () => {
@@ -2410,6 +2410,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
     };
     expect(run("input", 120)).toBe("ctrl-u request update > ctrl-r review & close > ctrl-p plan");
     expect(run("input", 85)).toBe("ctrl-u request update > ctrl-r review & close");
+    expect(run("input", 85)).not.toContain("…");
     expect(run("threads", 120)).toBe("↑/↓ select > ctrl-u request update > enter or type to reply");
     expect(run("threads", 85)).toBe("↑/↓ select > ctrl-u request update");
   });

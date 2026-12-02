@@ -962,8 +962,8 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  15 files, 887 tests, 7997 `expect()` calls, 0 failures, measured 2026-12-01 after the plan review
-  form shrank to its four decisions (host runs never cover Input),
+  15 files, 887 tests, 7998 `expect()` calls, 0 failures, measured 2026-12-02 after the input
+  focus hint run gained `tab pane`, the plan review form shrank to its four decisions (host runs never cover Input),
   after the queued-row
   styling, the Advisor red speaker name and the timer (the omp 19.2.1 TUI port: the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
   vendored accent and billing helpers, the dropped mouse knob), the countdown clock (a board deadline or
@@ -1238,7 +1238,7 @@ then the composer text (the strip's gauge uses `embedded` labels `42%` / `200K`,
 the bottom border's one right-aligned hints indicator
   under Input carrying focus hints and actions (`ctrl-u request update` for a board thread with the seam,
   `ctrl-r review & close` only reviewable, `ctrl-k compact` when the seam exists, `ctrl-p plan`,
-  `ctrl-n new`; `esc exit` for input focus;
+  `ctrl-n new`; `esc exit` and `tab pane` for input focus;
   review clicks land on bottom row)
   with a dropped tail part and the reserved ` ─╯` space+rule tail before the corner,
   the ctrl-k compaction (`ctrl-k compact` offered only with the seam and after review, one seam call per

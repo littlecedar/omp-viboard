@@ -2881,7 +2881,7 @@ export class BoardView {
           ? ["↑/↓ scroll", update, ...actions, "esc exit", "pgup/pgdn page", "home/end", "tab pane"]
           : this.#focus === "form"
             ? ["↑/↓ move", update, "enter submit", ...actions, "esc back", "tab fields", "space pick"]
-            : [update, ...actions, "esc exit"];
+            : [update, ...actions, "esc exit", "tab pane"];
     const kept = parts.filter(part => part !== "");
     if (this.#focus !== "form" && this.#threads().some(thread => activeFormMessage(thread) !== undefined)) {
       const planChoice = this.#threads().some(thread => activeFormMessage(thread)?.choice === "plan");
