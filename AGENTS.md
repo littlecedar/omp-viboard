@@ -7,8 +7,8 @@ non-blocking question board: the director agent asks in threads, the operator an
 in a fullscreen TUI, and each answer arrives back to the agent as a plain user message — held while a
 turn runs, then delivered at the director's next `vibe_wait` or when the turn ends. Threads,
 messages, forms, and drafts persist in the session branch. Published from a public repository rather
-than npm (`"private": true` stays in the manifest because it installs from git), AGPL-3.0-only, no
-build step: the extension is shipped and loaded as TypeScript source.
+than npm — `"private": true` keeps it off the registry — AGPL-3.0-only, no build step: the extension
+is shipped and loaded as TypeScript source.
 
 ## Architecture & Data Flow
 
