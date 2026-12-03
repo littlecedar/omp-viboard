@@ -98,8 +98,11 @@ propose and choose **Save and stop**, or ask it to abandon the plan. An unanswer
 A thread's latest active form is shown when that thread is selected. Forms support radio and
 checkbox groups, selects, text inputs, and textareas. A plan review form offers **Execute**,
 **Compact then execute**, **Refine**, and **Save and stop**. A compact decision is recorded before
-compaction starts; the Input pane shows the context map while it runs and the real before → after
+compaction starts; the Input pane shows the context map while it runs, shimmers the categories the
+summarizer is rewriting, then erases the dropped cells before showing the real before → after
 counts when it settles.
+
+![A board compaction mid-sweep: the Input pane shows the context map with the committed 620k → 300k removal partly erased from the tail of the used run, a strong leading cell, the category legend, and the compacting marker on the footer](assets/compact.png)
 
 The director's prose appears in `Oversight` as each assistant message finishes. Advisor notes appear
 there too, or in the relevant `IRC` card for a worker. Advisor and system notice rows do not count as
