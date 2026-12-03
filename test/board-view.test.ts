@@ -388,7 +388,7 @@ function inner(lines: readonly string[]): string[] {
   return lines.slice(1, lines.length - footerRowCount(lines));
 }
 
-/** Rows the wrapped hint block drew: from the divider's bottom tee to the last corner row. */
+/** Rows the footer block drew: from the divider's bottom tee to the last corner row. */
 function footerRowCount(lines: readonly string[]): number {
   const divider = dividerColumn(lines);
   if (divider < 0) return 1;
@@ -2571,7 +2571,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
     }
   });
 
-  test("the wrapped footer keeps one height across focuses", () => {
+  test("the footer keeps one height across focuses", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     const h = harness({

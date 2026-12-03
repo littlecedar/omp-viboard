@@ -1278,13 +1278,14 @@ and the Input first line's accent `❯` prompt pip from `theme.symbols.symbol("n
 then the composer text (the strip's gauge uses `embedded` labels `42%` / `200K`, `borderAccent` used run,
 `border` remainder, `context.speculation` / `context.compaction` ticks at host cells;
 `percentage`/`annotated`/`off` modes; below 8 cells plain `42.0%/200K`, then `42.0%`, then none),
-the bottom border's wrapped hint block
+the bottom border's full-width hint run
   under Input carrying focus hints and actions (`ctrl-u request update` for a board thread with the seam,
   `ctrl-r review & close` only reviewable, `ctrl-k compact` when the seam exists, `ctrl-p plan`,
   `ctrl-n new`; Tab rides in the navigation head — `tab pane` after the arrows (first for input focus),
   `tab fields` after `↑/↓ move`;
-  every indicator whole on its wrapped row at 85 and 120 columns with all seams, the review click landing on
-  the row it was drawn on, the block keeping one height across focuses, and the reserved ` ─╯` space+rule tail
+  every drawn indicator whole with the tail dropped as whole units when the run is full at 85 and 120
+  columns with all seams, the junction cell reserved, the review click landing on the row and columns it
+  was drawn on, the block keeping one height across focuses, and the reserved ` ─╯` space+rule tail
   before the corner),
   the ctrl-k compaction (`ctrl-k compact` offered only with the seam and after review, one seam call per
   press, a second press while pending inert, the `compacting…` marker until the promise settles, and
