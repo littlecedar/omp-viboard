@@ -74,8 +74,6 @@ function usage(overrides: Partial<BoardUsage> = {}): BoardUsage {
     premiumRequests: 0,
     cost: 0,
     subagentCost: 0,
-    aiuNano: 0,
-    aiuUnknownCalls: 0,
     ...overrides,
   };
 }
@@ -193,14 +191,6 @@ describe("status strips", () => {
     expect(text).toBe("demo-model");
     expect(text).not.toContain("$");
     expect(text).not.toContain("42.0%");
-  });
-
-  test("the cost extra bills server-reported AI credits", () => {
-    const text = streamText(
-      { usage: usage({ aiuNano: 4_560_000_000, aiuUnknownCalls: 1 }) },
-      { settings: { ...DEFAULT_STATUS_SETTINGS, stream: ["cost"] } },
-    );
-    expect(text).toBe("4.56+ cr");
   });
 
   test("the stream strip carries no rate; form marker leads", () => {

@@ -991,7 +991,7 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  15 files, 902 tests, 8205 `expect()` calls, 0 failures, measured 2026-12-03 after the form
+  15 files, 901 tests, 8204 `expect()` calls, 0 failures, measured 2026-12-03 after the form
   header's blank-text count (an empty field is not answered, a prefilled one is), after the summarize
   shimmer (the real `session.compacting` set marks its category cells, reduced motion static), after
   the compaction delete sweep (the committed removal erases the map tail before the result line,
@@ -1264,7 +1264,7 @@ Stream pane (one dim `▸ read src/auth.ts` row with its result tail), never as 
   (`propose` writes `local://<slug>-plan.md`; `formatPlanOpenResult`/`formatProposeResult` say so),
   the `┬ ┴ ├ ┤` junctions with the accent-to-muted glow (six cells horizontally, three vertically by default) and the
   `┼` cross where both strips share a row, the Stream strip order (`● ask form` /
-  `● plan review`, model with the compact effort glyph in front (`◒ m`, the host default) or the thinking-level word after a `dim` separator when `compactThinkingLevel` is off (`m · ◒ high`, `m · ◒ off`), and the advisor icon `m 👁` when configured; cost only when a custom preset lists it, no context, no rate here),
+  `● plan review`, model with the compact effort glyph in front (`◒ m`, the host default) or the thinking-level word after a `dim` separator when `compactThinkingLevel` is off (`m · ◒ high`, `m · ◒ off`), and the advisor icon `m 👁` when configured; cost is never drawn, no context, no rate here),
 Input strip (`session_name` with the Context-Reactive Line before it; path/git moved to the top border) and separator glyph,
 and the Input first line's accent `❯` prompt pip from `theme.symbols.symbol("nav.cursor")` with no context,
 then the composer text (the strip's gauge uses `embedded` labels `42%` / `200K`, `borderAccent` used run,
