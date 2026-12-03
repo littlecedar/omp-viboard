@@ -128,6 +128,7 @@ import {
   COMPACT_FAILED_HOLD_MS,
   COMPACT_REVEAL_MS,
   compactDeleteActive,
+  compactSummarizeCategories,
   type CompactMap,
   type CompactPhase,
   type CompactRun,
@@ -1621,6 +1622,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     error?: string,
   ): void => {
     if (run === undefined) return;
+    run.summarizing = undefined;
     run.phase = phase;
     run.finishedAt = Date.now();
     if (error !== undefined) run.error = error;
@@ -1656,6 +1658,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       // The map's dropped cells sweep out from the moment the committed pair lands.
       run.deleteStartedAt ??= Date.now();
     }
+    // The summarize window ends when the host commits; the delete sweep takes over the map.
+    run.summarizing = undefined;
   };
 
   /**
@@ -2929,6 +2933,14 @@ Worker spend lands on the card named by the brief's first words: start every bri
     if (ctx.agent.kind === "main") {
       noteCompactCommit(event.compactionEntry.tokensBefore, event.compactionEntry.tokensAfter);
     }
+  });
+  // The host's real summarize set, before its LLM call: a pure observer. Returning nothing leaves
+  // the summary prompt, context, and message selection untouched; this only marks the board's map.
+  pi.on("session.compacting", (event, ctx) => {
+    if (ctx.agent.kind !== "main") return;
+    const run = compactRun;
+    if (run?.initiator !== "board" || run.phase !== "running") return;
+    run.summarizing = compactSummarizeCategories(event.messages);
   });
   // A host auto-compaction is observable but never covers Input: the footer word only, because the
   // operator may be typing mid-turn. The committed notice rows still land from `session_compact`.

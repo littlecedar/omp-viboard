@@ -86,7 +86,7 @@ flowchart LR
   whatever thread that work served.
 - Lifecycle wiring (`src/extension.ts:2255-2483`): `agent_start`, `message_start`, `message_update`,
   `message_end`, `agent_end`, `session_start`, `session_switch`, `session_branch`, `session_tree`,
-  `session_compact`, `mode_changed`, `context`, `before_agent_start`. Stream blocks come from
+  `session_compact`, `session.compacting`, `mode_changed`, `context`, `before_agent_start`. Stream blocks come from
   `message_update` deltas; the turn
   summary comes from `message_end` usage; `agent_end` closes the block list.
   Each main-session assistant message's text parts (trimmed, non-empty, in order) go through
@@ -820,9 +820,17 @@ summarizes the oldest message history and keeps the newest `keepRecentTokens` su
 `after..before` tail of the used run, clamped to the map's own used count. The sweep is time-derived
 from the commit stamp (`deleteStartedAt`) and rides the same 66 ms shimmer ticks as the scan; reduced
 motion (no shimmer style) shows the result line at once, and a run that never painted the panel
-(under the reveal) shows nothing. A failure
-shows its first line and keeps the extension's warning. Host auto-compaction never covers Input, only
-the footer word. Keys, paste and Input clicks wait while the overlay covers the pane (`escape` still
+(under the reveal) shows nothing. While the host is summarizing a board run, the map marks the cells
+of the categories the real summarize set covers: `session.compacting` (a typed, non-veto customization
+hook that fires before the LLM call with the exact `messagesToSummarize + turnPrefixMessages`) is
+observed purely — the handler returns nothing, so the host's prompt, context, and message selection
+are untouched — and `compactSummarizeCategories` maps those message shapes to `user-messages`,
+`assistant-messages`, `assistant-thinking`, `tool-calls`, and `tool-output`. Those cells paint strong
+with one moving host-shimmer band on the same 66 ms clock; reduced motion keeps them static. REAL:
+the phase and the summarized messages. MODELLED: which map cells represent them (the board's category
+window). The window clears at `session_compact` or when the run settles, and a host auto-compaction
+never covers Input. A failure
+shows its first line and keeps the extension's warning. Keys, paste and Input clicks wait while the overlay covers the pane (`escape` still
 leaves the board), and the composer returns byte-identical with its draft and caret. A notice
 never draws here, so it hides neither the hints nor the review target. Thread activity lives only
 on each card's status row; the shimmer gate (`shimmerWorking` in `src/extension.ts`) arms on `feed.active`
@@ -981,9 +989,10 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  15 files, 894 tests, 8179 `expect()` calls, 0 failures, measured 2026-12-03 after the compaction
-  delete sweep (the committed removal erases the map tail before the result line, reduced motion
-  static), after the wrapped footer
+  15 files, 898 tests, 8196 `expect()` calls, 0 failures, measured 2026-12-03 after the summarize
+  shimmer (the real `session.compacting` set marks its category cells, reduced motion static), after
+  the compaction delete sweep (the committed removal erases the map tail before the result line,
+  reduced motion static), after the wrapped footer
   hint block (whole indicators on extra framed rows, one height per width), after the tab hints
   moved into the navigation head, the plan review form shrank to its four decisions (host runs never cover Input),
   after the queued-row

@@ -32,6 +32,8 @@ export interface CompactRun {
   finishedAt?: number;
   /** When the committed before → after pair landed; starts the delete sweep. */
   deleteStartedAt?: number;
+  /** Categories the host's real summarize set maps to, set from `session.compacting`; cleared at commit. */
+  summarizing?: readonly string[];
   map?: CompactMap;
   beforeTokens?: number;
   afterTokens?: number;
@@ -251,6 +253,55 @@ export function compactDeleteState(
   const span = cells.to - cells.from + 1;
   const gone = Math.min(span, Math.floor(progress * span));
   return { ...cells, span, gone, leading: cells.to - gone };
+}
+
+/** The message-bearing categories the host summarizer can rewrite, in display order. */
+export const COMPACT_SUMMARIZE_CATEGORIES = [
+  "user-messages",
+  "assistant-messages",
+  "assistant-thinking",
+  "tool-calls",
+  "tool-output",
+] as const;
+
+/**
+ * Categories the real summarize set covers, from the messages' own shapes. The host hands
+ * `session.compacting` the exact `messagesToSummarize + turnPrefixMessages`; this maps them the way
+ * the `/context` viewer allocates messages, never guessing at system-prompt or tool-schema categories.
+ */
+export function compactSummarizeCategories(
+  messages: readonly { readonly role?: string; readonly content?: unknown }[],
+): string[] {
+  const seen = new Set<string>();
+  for (const message of messages) {
+    const role = typeof message?.role === "string" ? message.role : "";
+    if (role === "assistant") {
+      const content = message.content;
+      if (typeof content === "string") {
+        seen.add("assistant-messages");
+        continue;
+      }
+      if (!Array.isArray(content)) continue;
+      for (const block of content) {
+        if (block === null || typeof block !== "object") continue;
+        const type: unknown = "type" in block ? block.type : undefined;
+        if (type === "thinking" || type === "redactedThinking") seen.add("assistant-thinking");
+        else if (type === "toolCall") seen.add("tool-calls");
+        else if (type === "text" || type === "fallback") seen.add("assistant-messages");
+        else if (type === "anthropicServerTool") {
+          const inner: unknown = "block" in block ? block.block : undefined;
+          const innerType: unknown =
+            inner !== null && typeof inner === "object" && "type" in inner ? inner.type : undefined;
+          seen.add(innerType === "server_tool_use" ? "tool-calls" : "tool-output");
+        }
+      }
+    } else if (role === "toolResult" || role === "bashExecution" || role === "pythonExecution") {
+      seen.add("tool-output");
+    } else if (role !== "") {
+      seen.add("user-messages");
+    }
+  }
+  return COMPACT_SUMMARIZE_CATEGORIES.filter(id => seen.has(id));
 }
 
 /** `compacted · 182.4k → 41.2k tokens`; the committed entry's short form when `after` is absent. */

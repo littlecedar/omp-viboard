@@ -48,7 +48,7 @@ import type { PaneLayout } from "../src/settings";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type StatusSettings } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
 import { StreamFeed, type StreamSnapshot } from "../src/stream";
-import { COMPACT_DELETE_MS, type CompactMap, type CompactRun } from "../src/compaction";
+import { COMPACT_DELETE_MS, COMPACT_SCAN_CELLS, type CompactMap, type CompactRun } from "../src/compaction";
 
 const identityTheme = fakeTheme();
 // Emits real SGR so a test can inspect how the board re-balances styles around a junction.
@@ -5458,6 +5458,44 @@ test("the input pane leads with context then the large prompt pip; the stream st
     const settled = rightText(h.view.render(120));
     expect(settled).toContain("compacted · 5k → 2k tokens");
     expect(settled).not.toContain("Compacting context");
+  });
+
+  test("the map shimmers the summarized categories while the window is live", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    // A theme that marks the host's strong style; the moving band uses the real shimmer text.
+    const theme = fakeTheme({
+      style: (tokens: string | undefined, text: string) => (tokens?.includes("strong") ? `[${text}]` : text),
+    });
+    const base: CompactRun = {
+      initiator: "board",
+      phase: "running",
+      startedAt: Date.now() - 500,
+      map: compactMapFixture(),
+    };
+    let current: CompactRun = base;
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => current, theme });
+    const marked = (lines: readonly string[]): number => (rightText(lines).match(/\[/g) ?? []).length;
+    // Without the window only the 3-cell scan band is strong.
+    expect(marked(h.view.render(120))).toBe(COMPACT_SCAN_CELLS);
+    current = { ...base, summarizing: ["assistant-messages"] };
+    const shimmered = marked(h.view.render(120));
+    expect(shimmered).toBeGreaterThan(COMPACT_SCAN_CELLS);
+    // Reduced motion keeps the summarized cells marked, statically.
+    const reduced = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      compactRun: () => current,
+      theme,
+      shimmer: () => undefined,
+    });
+    const staticCount = marked(reduced.view.render(120));
+    expect(staticCount).toBeGreaterThan(COMPACT_SCAN_CELLS);
+    expect(staticCount).toBeGreaterThanOrEqual(shimmered);
+    // The commit clears the window: the map falls back to the scan band.
+    current = base;
+    expect(marked(h.view.render(120))).toBe(COMPACT_SCAN_CELLS);
   });
 
   test("the map legend names host categories and a missing map paints the bands", () => {

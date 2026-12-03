@@ -1693,6 +1693,92 @@ describe("command", () => {
     }
   });
 
+  test("session.compacting marks the summarized categories only for a board run", async () => {
+    const release = Promise.withResolvers<void>();
+    let deps: BoardViewDeps | undefined;
+    let summarizing: readonly string[] | undefined;
+    let afterSub: readonly string[] | undefined;
+    let cleared: readonly string[] | undefined;
+    let committed: CompactRun | undefined;
+    const { pi, fake, command } = setup({
+      compactMap: () => ({
+        window: 1_000,
+        used: 100,
+        free: 800,
+        buffer: 100,
+        segments: [{ id: "assistant-messages", label: "Assistant Messages", tokens: 100 }],
+      }),
+      compact: () => release.promise,
+      boardDeps: value => {
+        deps = value;
+      },
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          // Inert with no board run: the observer only marks an active run.
+          pi.handlers.get("session.compacting")!(
+            { sessionId: "s", messages: [{ role: "user", content: "hi" }] },
+            fake.ctx,
+          );
+          expect(deps?.compactRun?.()).toBeUndefined();
+          view.handleInput("\x0b");
+          for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+          expect(deps?.compactRun?.()?.phase).toBe("running");
+          const event = {
+            sessionId: "s",
+            messages: [
+              { role: "user", content: "hi" },
+              {
+                role: "assistant",
+                content: [{ type: "text" }, { type: "thinking" }, { type: "toolCall" }],
+              },
+              { role: "toolResult", content: [] },
+            ],
+          };
+          pi.handlers.get("session.compacting")!(event, fake.ctx);
+          summarizing = deps?.compactRun?.()?.summarizing;
+          // A subagent session's event never marks the main board's run.
+          pi.handlers.get("session.compacting")!(
+            { sessionId: "s", messages: [{ role: "assistant", content: [{ type: "thinking" }] }] },
+            fakeCtx(pi, { kind: "sub" }).ctx,
+          );
+          afterSub = deps?.compactRun?.()?.summarizing;
+          pi.handlers.get("session_compact")!(
+            {
+              type: "session_compact",
+              compactionEntry: {
+                type: "compaction",
+                summary: "s",
+                firstKeptEntryId: "x",
+                tokensBefore: 100,
+                tokensAfter: 40,
+              },
+              fromExtension: false,
+            },
+            fake.ctx,
+          );
+          committed = deps?.compactRun?.() === undefined ? undefined : { ...deps.compactRun()! };
+          cleared = committed?.summarizing;
+          release.resolve();
+          for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+          return undefined;
+        },
+      ],
+    });
+    await command.handler("Fresh topic", fake.ctx);
+    expect(summarizing).toEqual([
+      "user-messages",
+      "assistant-messages",
+      "assistant-thinking",
+      "tool-calls",
+      "tool-output",
+    ]);
+    expect(afterSub).toEqual(summarizing);
+    expect(cleared).toBeUndefined();
+    expect(committed?.afterTokens).toBe(40);
+    expect(typeof committed?.deleteStartedAt).toBe("number");
+  });
+
   test("a fast ctrl-k never reports a visible panel", async () => {
     vi.useFakeTimers();
     try {

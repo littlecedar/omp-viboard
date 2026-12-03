@@ -28,6 +28,7 @@ import { Viewport } from "./tui/viewport";
 import {
   COMPACT_PRESENTATION,
   COMPACT_SCAN_CELLS,
+  COMPACT_SCAN_STEP_MS,
   compactDeleteProgress,
   compactDeleteState,
   compactMapCells,
@@ -2066,6 +2067,20 @@ export class BoardView {
       this.#deps.shimmer?.() === undefined ? undefined : compactDeleteState(run, cells.length, now);
     const sweep = removal !== undefined && removal.gone < removal.span ? removal : undefined;
     const scan = sweep === undefined ? compactScanCell(now, run.startedAt, cells.length) : -1;
+    // While the host summarizes, the cells of the categories the real summarize set maps to carry a
+    // strong base and one moving host-shimmer band; the phase is real, the map span is the model.
+    const summarize = run.phase === "running" ? run.summarizing : undefined;
+    const summarizedCells: number[] = [];
+    if (summarize !== undefined && summarize.length > 0) {
+      for (let index = 0; index < cells.length; index += 1) {
+        if (summarize.includes(cells[index]!.id)) summarizedCells.push(index);
+      }
+    }
+    const shimmer = this.#deps.shimmer?.();
+    const shimmerBand =
+      summarizedCells.length === 0
+        ? -1
+        : Math.floor((now - run.startedAt) / COMPACT_SCAN_STEP_MS) % summarizedCells.length;
     const grid: string[] = [];
     for (let row = 0; row < geometry.rows; row += 1) {
       const painted: string[] = [];
@@ -2078,16 +2093,22 @@ export class BoardView {
         const leading = sweep !== undefined && index === sweep.leading;
         const scanning =
           sweep === undefined && (index - scan + cells.length) % cells.length < COMPACT_SCAN_CELLS;
+        const summarized = summarizedCells.includes(index);
+        const band = shimmer !== undefined && summarizedCells[shimmerBand] === index;
         painted.push(
           gone
             ? " "
             : leading
               ? this.#deps.theme.style(`strong ${color}`, glyph)
-              : scanning
-                ? this.#deps.theme.style(`strong ${color}`, glyph)
-                : cell.full
-                  ? this.#style(color, glyph)
-                  : this.#deps.theme.style(`faint ${color}`, glyph),
+              : summarized
+                ? band
+                  ? shimmerText(glyph, now, shimmer, shimmerTiers(this.#deps.theme))
+                  : this.#deps.theme.style(`strong ${color}`, glyph)
+                : scanning
+                  ? this.#deps.theme.style(`strong ${color}`, glyph)
+                  : cell.full
+                    ? this.#style(color, glyph)
+                    : this.#deps.theme.style(`faint ${color}`, glyph),
         );
       }
       const line = painted.join(geometry.gap);

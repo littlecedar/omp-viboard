@@ -14,6 +14,7 @@ import {
   compactRunCovering,
   compactRunVisible,
   compactScanCell,
+  compactSummarizeCategories,
   formatCompactResult,
   type CompactMap,
   type CompactRun,
@@ -178,6 +179,38 @@ describe("delete sweep", () => {
     expect(compactDeleteActive(settled(), COMPACT_DELETE_MS / 2)).toBe(true);
     expect(compactDeleteActive(settled(), COMPACT_DELETE_MS)).toBe(false);
     expect(compactDeleteState(settled(), 10, COMPACT_DELETE_MS)?.gone).toBe(3);
+  });
+});
+
+describe("summarize categories", () => {
+  test("maps the real summarize set's message shapes onto the viewer categories", () => {
+    expect(
+      compactSummarizeCategories([
+        { role: "user", content: "hello" },
+        {
+          role: "assistant",
+          content: [{ type: "thinking" }, { type: "text" }, { type: "toolCall" }],
+        },
+        { role: "toolResult", content: [] },
+        { role: "bashExecution", content: "ls" },
+        { role: "custom", content: "note" },
+      ]),
+    ).toEqual(["user-messages", "assistant-messages", "assistant-thinking", "tool-calls", "tool-output"]);
+  });
+
+  test("dedupes, ignores empty assistants, and splits server tool blocks", () => {
+    expect(compactSummarizeCategories([])).toEqual([]);
+    expect(compactSummarizeCategories([{ role: "assistant", content: [] }])).toEqual([]);
+    expect(
+      compactSummarizeCategories([
+        { role: "assistant", content: [{ type: "anthropicServerTool", block: { type: "server_tool_use" } }] },
+        { role: "assistant", content: [{ type: "anthropicServerTool", block: { type: "web_search_tool_result" } }] },
+        { role: "assistant", content: [{ type: "text" }] },
+        { role: "assistant", content: [{ type: "text" }] },
+      ]),
+    ).toEqual(["assistant-messages", "tool-calls", "tool-output"]);
+    // A missing role contributes nothing.
+    expect(compactSummarizeCategories([{}])).toEqual([]);
   });
 });
 
