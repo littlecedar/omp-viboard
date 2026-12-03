@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
+  COMPACT_DELETE_MS,
   COMPACT_REVEAL_MS,
   allocateCompactSegments,
+  compactDeleteActive,
+  compactDeleteCells,
+  compactDeleteProgress,
+  compactDeleteState,
   compactMapCells,
   compactMapFromView,
   compactMapGeometry,
@@ -135,6 +140,44 @@ describe("run visibility", () => {
     expect(compactScanCell(1_199, 0, 10)).toBe(9);
     expect(compactScanCell(1_200, 0, 10)).toBe(0);
     expect(compactScanCell(500, 0, 0)).toBe(0);
+  });
+});
+
+describe("delete sweep", () => {
+  const map: CompactMap = {
+    window: 10_000,
+    used: 5_000,
+    free: 4_000,
+    buffer: 1_000,
+    segments: [{ id: "system-prompt", label: "System Prompt", tokens: 5_000 }],
+  };
+  const settled = (overrides: Partial<CompactRun> = {}): CompactRun =>
+    run({ phase: "done", map, beforeTokens: 5_000, afterTokens: 2_000, finishedAt: 0, deleteStartedAt: 0, ...overrides });
+
+  test("progress runs only for a settled run with a committed pair", () => {
+    expect(compactDeleteProgress(settled(), 0)).toBe(0);
+    expect(compactDeleteProgress(settled(), COMPACT_DELETE_MS / 2)).toBe(0.5);
+    expect(compactDeleteProgress(settled(), COMPACT_DELETE_MS + 50)).toBe(1);
+    expect(compactDeleteProgress(run({ phase: "running", map, beforeTokens: 5_000, afterTokens: 2_000 }), 2_000)).toBeUndefined();
+    expect(compactDeleteProgress(run({ phase: "done", beforeTokens: 5_000, afterTokens: 2_000 }), 2_000)).toBeUndefined();
+    expect(compactDeleteProgress(settled({ afterTokens: 5_000 }), 2_000)).toBeUndefined();
+    expect(compactDeleteProgress(settled({ afterTokens: 6_000 }), 2_000)).toBeUndefined();
+    expect(compactDeleteProgress(settled({ phase: "failed" }), 2_000)).toBeUndefined();
+  });
+
+  test("the removed span is the after..before tail of the used run", () => {
+    expect(compactDeleteCells(settled(), 10)).toEqual({ from: 2, to: 4 });
+    // Clamped to the map's own used count.
+    expect(compactDeleteCells(settled({ beforeTokens: 8_000, afterTokens: 4_000 }), 10)).toEqual({ from: 4, to: 4 });
+    expect(compactDeleteCells(settled({ afterTokens: 5_000 }), 10)).toBeUndefined();
+  });
+
+  test("the sweep erases the tail cells first and keeps one leading cell", () => {
+    const third = compactDeleteState(settled(), 10, COMPACT_DELETE_MS / 3)!;
+    expect(third).toEqual({ from: 2, to: 4, span: 3, gone: 1, leading: 3 });
+    expect(compactDeleteActive(settled(), COMPACT_DELETE_MS / 2)).toBe(true);
+    expect(compactDeleteActive(settled(), COMPACT_DELETE_MS)).toBe(false);
+    expect(compactDeleteState(settled(), 10, COMPACT_DELETE_MS)?.gone).toBe(3);
   });
 });
 

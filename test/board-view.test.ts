@@ -48,7 +48,7 @@ import type { PaneLayout } from "../src/settings";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type StatusSettings } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
 import { StreamFeed, type StreamSnapshot } from "../src/stream";
-import type { CompactMap, CompactRun } from "../src/compaction";
+import { COMPACT_DELETE_MS, type CompactMap, type CompactRun } from "../src/compaction";
 
 const identityTheme = fakeTheme();
 // Emits real SGR so a test can inspect how the board re-balances styles around a junction.
@@ -172,6 +172,7 @@ interface HarnessOptions {
   requestUpdate?: (threadId: string) => void;
   compact?: () => Promise<void> | void;
   compactRun?: () => CompactRun | undefined;
+  shimmer?: BoardViewDeps["shimmer"];
   factsForThread?: (threadId: string) => BoardStatusFacts | undefined;
   threadSort?: ThreadSort;
   /** Leave the dep unset so the board's own fallback decides the order. */
@@ -282,7 +283,7 @@ function harness(options: HarnessOptions): Harness {
         return epoch;
       }),
     revision: () => renders,
-    shimmer: () => "classic",
+    shimmer: options.shimmer ?? (() => "classic"),
     onConversationSizeChange: size => sizes.push(size),
   };
   const view = new BoardView(deps);
@@ -5417,6 +5418,46 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(rightText(failed)).not.toContain("Reply to this thread");
     run = undefined;
     expect(rightText(h.view.render(120))).toContain("Reply to this thread");
+  });
+
+  test("the settled map erases the committed dropped cells before the result line", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    // A theme that marks the host's strong style, the sweep's leading cell.
+    const theme = fakeTheme({
+      style: (tokens: string | undefined, text: string) => (tokens?.includes("strong") ? `[${text}]` : text),
+    });
+    let run: CompactRun | undefined = {
+      initiator: "board",
+      phase: "done",
+      startedAt: Date.now() - 1_000,
+      finishedAt: Date.now(),
+      map: compactMapFixture(),
+      beforeTokens: 5_000,
+      afterTokens: 2_000,
+    };
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run, theme });
+    const during = rightText(h.view.render(120));
+    expect(during).toContain("Compacting context");
+    expect(during).toContain("System Prompt");
+    expect(during).not.toContain("compacted · 5k → 2k tokens");
+    // The leading removed cell flashes strong; the scan band is off during the sweep.
+    expect((during.match(/\[/g) ?? []).length).toBe(1);
+    // Reduced motion keeps it static: the committed result shows at once.
+    const reduced = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      compactRun: () => run,
+      theme,
+      shimmer: () => undefined,
+    });
+    expect(rightText(reduced.view.render(120))).toContain("compacted · 5k → 2k tokens");
+    // Past the sweep the result line replaces the map.
+    run = { ...run, finishedAt: Date.now() - COMPACT_DELETE_MS - 1 };
+    const settled = rightText(h.view.render(120));
+    expect(settled).toContain("compacted · 5k → 2k tokens");
+    expect(settled).not.toContain("Compacting context");
   });
 
   test("the map legend names host categories and a missing map paints the bands", () => {

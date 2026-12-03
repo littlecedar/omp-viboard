@@ -30,6 +30,8 @@ export interface CompactRun {
   phase: CompactPhase;
   startedAt: number;
   finishedAt?: number;
+  /** When the committed before → after pair landed; starts the delete sweep. */
+  deleteStartedAt?: number;
   map?: CompactMap;
   beforeTokens?: number;
   afterTokens?: number;
@@ -43,6 +45,8 @@ export const COMPACT_FAILED_HOLD_MS = 2_500;
 /** The scan highlight is modelled time only: a 3-cell band stepping every 120 ms. */
 export const COMPACT_SCAN_STEP_MS = 120;
 export const COMPACT_SCAN_CELLS = 3;
+/** The dropped-cell sweep is modelled time only: the committed removal erases over this long. */
+export const COMPACT_DELETE_MS = 700;
 
 /**
  * Category colors and map glyph keys, copied from the host `/context` viewer
@@ -185,6 +189,68 @@ export function compactRunCovering(run: CompactRun | undefined, now: number): bo
 export function compactScanCell(now: number, startedAt: number, count: number): number {
   if (count <= 0) return 0;
   return Math.max(0, Math.floor((now - startedAt) / COMPACT_SCAN_STEP_MS)) % count;
+}
+
+/**
+ * Delete-sweep progress 0..1 for a settled run with a committed `before → after` pair and a map;
+ * undefined while the pair is absent or the run is not settling/done. Time only.
+ */
+export function compactDeleteProgress(run: CompactRun | undefined, now: number): number | undefined {
+  if (run === undefined || run.map === undefined) return undefined;
+  if (run.phase !== "settling" && run.phase !== "done") return undefined;
+  const before = run.beforeTokens;
+  const after = run.afterTokens;
+  if (before === undefined || after === undefined) return undefined;
+  if (!Number.isFinite(before) || !Number.isFinite(after) || before <= 0 || after < 0 || before <= after) {
+    return undefined;
+  }
+  const started = run.deleteStartedAt ?? run.finishedAt ?? run.startedAt;
+  return Math.min(1, Math.max(0, (now - started) / COMPACT_DELETE_MS));
+}
+
+/** Whether the delete sweep is still painting (it ends when the committed result line takes over). */
+export function compactDeleteActive(run: CompactRun | undefined, now: number): boolean {
+  const progress = compactDeleteProgress(run, now);
+  return progress !== undefined && progress < 1;
+}
+
+/**
+ * The map cells the committed removal covers: the `after..before` tail of the used run, clamped to
+ * the map's own used count. MODELLED: the map is a category window in display order, while the host
+ * summarizes the oldest message history and keeps a recent suffix; the committed counts are real,
+ * this span's place in the map is the board's linear-window model.
+ */
+export function compactDeleteCells(
+  run: CompactRun,
+  count: number,
+): { from: number; to: number } | undefined {
+  const map = run.map;
+  const before = run.beforeTokens;
+  const after = run.afterTokens;
+  if (map === undefined || before === undefined || after === undefined || count <= 0) return undefined;
+  if (!(map.window > 0) || !Number.isFinite(map.window)) return undefined;
+  const used = Math.max(0, Math.min(map.window, map.used));
+  const start = Math.max(0, Math.min(used, after));
+  const end = Math.max(start, Math.min(used, before));
+  if (end <= start) return undefined;
+  const perCell = map.window / count;
+  const from = Math.min(count - 1, Math.floor(start / perCell));
+  const to = Math.min(count - 1, Math.max(from, Math.ceil(end / perCell) - 1));
+  return { from, to };
+}
+
+/** The erase sweep's state: the removed cell range, how many tail cells are gone, and the leading cell. */
+export function compactDeleteState(
+  run: CompactRun,
+  count: number,
+  now: number,
+): { from: number; to: number; span: number; gone: number; leading: number } | undefined {
+  const progress = compactDeleteProgress(run, now);
+  const cells = compactDeleteCells(run, count);
+  if (progress === undefined || cells === undefined) return undefined;
+  const span = cells.to - cells.from + 1;
+  const gone = Math.min(span, Math.floor(progress * span));
+  return { ...cells, span, gone, leading: cells.to - gone };
 }
 
 /** `compacted · 182.4k → 41.2k tokens`; the committed entry's short form when `after` is absent. */

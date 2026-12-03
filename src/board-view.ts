@@ -28,6 +28,8 @@ import { Viewport } from "./tui/viewport";
 import {
   COMPACT_PRESENTATION,
   COMPACT_SCAN_CELLS,
+  compactDeleteProgress,
+  compactDeleteState,
   compactMapCells,
   compactMapGeometry,
   compactRunBusy,
@@ -2022,7 +2024,11 @@ export class BoardView {
     const rows = Math.max(0, Math.floor(height));
     if (rows === 0) return [];
     let lines: string[];
-    if (run.phase === "running") {
+    // A settled run with a committed before → after pair keeps the map one delete sweep longer;
+    // reduced motion (no shimmer style) goes straight to the result line.
+    const deleteProgress = compactDeleteProgress(run, now);
+    const deleting = deleteProgress !== undefined && deleteProgress < 1 && this.#deps.shimmer?.() !== undefined;
+    if (run.phase === "running" || deleting) {
       lines = [this.#compactHeader(run, safeWidth, now)];
       if (rows >= 2) {
         const gridHeight = Math.max(0, rows - 2);
@@ -2054,7 +2060,12 @@ export class BoardView {
     const geometry = map === undefined ? undefined : compactMapGeometry(width, height);
     if (map === undefined || geometry === undefined) return this.#compactBandRows(width, height);
     const cells = compactMapCells(map, geometry.columns, geometry.rows);
-    const scan = compactScanCell(now, run.startedAt, cells.length);
+    // A settled run's committed removal erases the tail of the used run; the leading cell flashes
+    // strong while the rest of the span is already gone. Reduced motion paints the plain map.
+    const removal =
+      this.#deps.shimmer?.() === undefined ? undefined : compactDeleteState(run, cells.length, now);
+    const sweep = removal !== undefined && removal.gone < removal.span ? removal : undefined;
+    const scan = sweep === undefined ? compactScanCell(now, run.startedAt, cells.length) : -1;
     const grid: string[] = [];
     for (let row = 0; row < geometry.rows; row += 1) {
       const painted: string[] = [];
@@ -2063,13 +2074,20 @@ export class BoardView {
         const cell = cells[index] ?? { id: "free", full: false };
         const color = this.#compactColor(cell.id);
         const glyph = this.#compactSymbol(cell.id);
-        const scanning = (index - scan + cells.length) % cells.length < COMPACT_SCAN_CELLS;
+        const gone = sweep !== undefined && index > sweep.to - sweep.gone && index <= sweep.to;
+        const leading = sweep !== undefined && index === sweep.leading;
+        const scanning =
+          sweep === undefined && (index - scan + cells.length) % cells.length < COMPACT_SCAN_CELLS;
         painted.push(
-          scanning
-            ? this.#deps.theme.style(`strong ${color}`, glyph)
-            : cell.full
-              ? this.#style(color, glyph)
-              : this.#deps.theme.style(`faint ${color}`, glyph),
+          gone
+            ? " "
+            : leading
+              ? this.#deps.theme.style(`strong ${color}`, glyph)
+              : scanning
+                ? this.#deps.theme.style(`strong ${color}`, glyph)
+                : cell.full
+                  ? this.#style(color, glyph)
+                  : this.#deps.theme.style(`faint ${color}`, glyph),
         );
       }
       const line = painted.join(geometry.gap);

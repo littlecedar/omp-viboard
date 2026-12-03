@@ -127,6 +127,7 @@ import {
   COMPACT_DONE_HOLD_MS,
   COMPACT_FAILED_HOLD_MS,
   COMPACT_REVEAL_MS,
+  compactDeleteActive,
   type CompactMap,
   type CompactPhase,
   type CompactRun,
@@ -1486,8 +1487,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (openView === undefined) return false;
     // A disabled mode (or reduced motion) paints the rows statically; our timer must not animate them.
     if (shimmerMode === undefined) return false;
-    // The compaction overlay's scan is time-derived: these ticks are its animation clock.
+    // The compaction overlay's scan and delete sweep are time-derived: these ticks are their clock.
     if (compactRun?.initiator === "board" && compactRun.phase === "running") return true;
+    if (compactDeleteActive(compactRun, Date.now())) return true;
     // The same oracle `statusFacts` reads, applied to the session's own line only: a missed run-end
     // leaves `feed.active` set while the host reports idle. Mirrors below are unaffected.
     if (feed.active && !idleHost(shimmerCtx)) return true;
@@ -1649,7 +1651,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const run = compactRun;
     if (run?.initiator !== "board" || run.phase === "done" || run.phase === "failed") return;
     if (typeof before === "number" && Number.isFinite(before) && before > 0) run.beforeTokens = before;
-    if (typeof after === "number" && Number.isFinite(after)) run.afterTokens = after;
+    if (typeof after === "number" && Number.isFinite(after)) {
+      run.afterTokens = after;
+      // The map's dropped cells sweep out from the moment the committed pair lands.
+      run.deleteStartedAt ??= Date.now();
+    }
   };
 
   /**

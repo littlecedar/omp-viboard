@@ -1683,6 +1683,7 @@ describe("command", () => {
       expect(started?.beforeTokens).toBe(150_000);
       expect(committed?.beforeTokens).toBe(100_000);
       expect(committed?.afterTokens).toBe(20_000);
+      expect(typeof committed?.deleteStartedAt).toBe("number");
       expect(settled?.phase).toBe("done");
       expect(fake.notes).toEqual([]);
       vi.advanceTimersByTime(1_500);
