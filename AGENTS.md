@@ -989,7 +989,8 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  15 files, 899 tests, 8199 `expect()` calls, 0 failures, measured 2026-12-03 after the summarize
+  15 files, 901 tests, 8204 `expect()` calls, 0 failures, measured 2026-12-03 after the form
+  header's blank-text count (an empty field is not answered, a prefilled one is), after the summarize
   shimmer (the real `session.compacting` set marks its category cells, reduced motion static), after
   the compaction delete sweep (the committed removal erases the map tail before the result line,
   reduced motion static), after the wrapped footer

@@ -7125,6 +7125,39 @@ describe("form panel", () => {
     expect(h.sent).toEqual([]);
   });
 
+  test("a blank text field is not counted as answered, but a typed one is", () => {
+    const form = [
+      "<form>",
+      '<label><input type="radio" name="db" value="sqlite"> SQLite</label>',
+      '<label><input type="radio" name="db" value="postgres"> Postgres</label>',
+      '<label>Notes <input type="text" name="notes"></label>',
+      "</form>",
+    ].join("");
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, form);
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input" });
+    expect(plain(h.view.render(120).join("\n"))).toContain("0 of 2 answered");
+    h.view.handleInput(" ");
+    // The radio is answered; the blank text field beside it is not.
+    expect(plain(h.view.render(120).join("\n"))).toContain("1 of 2 answered");
+    clickRow(h.view, "Notes");
+    h.view.handleInput("x");
+    expect(plain(h.view.render(120).join("\n"))).toContain("2 of 2 answered");
+  });
+
+  test("a prefilled text default counts as answered", () => {
+    const board = createBoard();
+    const t1 = open(
+      board,
+      "One",
+      "Notes?",
+      10,
+      '<form><label>Notes <input type="text" name="notes" value="prefilled"></label></form>',
+    );
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input" });
+    expect(plain(h.view.render(120).join("\n"))).toContain("1 of 1 answered");
+  });
+
   test("the automatic Other row takes two keystrokes through the board", () => {
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, FORM_HTML);

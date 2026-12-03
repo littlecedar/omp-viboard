@@ -471,7 +471,13 @@ export class BoardForm {
     const content: Row[] = [];
     const total = this.#form.fields.length;
     const answers = this.data();
-    const answered = this.#form.fields.filter(field => field.name !== "" && answers[field.name] !== undefined).length;
+    // A blank text field keeps its payload key, so its presence alone is not an answer.
+    const answered = this.#form.fields.filter(field => {
+      if (field.name === "") return false;
+      const value = answers[field.name];
+      if (value === undefined) return false;
+      return field.kind !== "text" || typeof value !== "string" || value.trim() !== "";
+    }).length;
     // A block that only repeats a field's question draws once, as the question.
     const questions = new Set(this.#questions.values());
     const blank = (): void => {
