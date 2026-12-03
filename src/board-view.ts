@@ -778,14 +778,20 @@ interface PaneRect {
 /** One-cell border around the fullscreen board; the border rows carry status and footer. */
 class BoardFrame {
   #height = 1;
+  #footerRows = 1;
 
   constructor(
     private readonly content: LayoutChild,
     private readonly top: (width: number) => string,
-    private readonly bottom: (width: number) => string,
+    private readonly bottom: (width: number) => readonly string[],
     private readonly glyphs: () => FrameGlyphs,
     private readonly style: StyleFn,
   ) {}
+
+  /** Rows the footer drew last frame: the body ends above them, and mouse routing stops there. */
+  get footerRows(): number {
+    return this.#footerRows;
+  }
 
   setHeight(height: number): void {
     this.#height = Math.max(2, Math.floor(height));
@@ -810,27 +816,37 @@ class BoardFrame {
         `${topJoin}${topFill}${glyphs.horizontal}${glyphs.topRight}`,
       )}`,
     ];
+    // Wrapped key hints grow the frame from the bottom: the body loses the extra rows, the frame
+    // stays rectangular, and the final row keeps the reserved ` ─╯` corner.
+    const footer = this.bottom(inner).map(row => truncateToWidth(row, inner));
+    const footerRows = Math.max(1, footer.length);
+    this.#footerRows = footerRows;
+    this.content.setHeight?.(Math.max(0, this.#height - 1 - footerRows));
     const body = this.content.render(inner);
-    for (let row = 0; row < this.#height - 2; row += 1) {
+    for (let row = 0; row < this.#height - 1 - footerRows; row += 1) {
       const line = truncateToWidth(body[row] ?? "", inner);
       const pad = " ".repeat(Math.max(0, inner - visibleWidth(line)));
       lines.push(
         `${this.style("borderMuted", glyphs.vertical)}${line}${pad}${this.style("borderMuted", glyphs.vertical)}`,
       );
     }
-    // The footer owns its two chrome cells; only a shortfall is padded here.
-    const bottomText = truncateToWidth(this.bottom(inner), inner);
-    lines.push(
-      this.style(
-        "borderMuted",
-        `${glyphs.bottomLeft}${bottomText}${glyphs.horizontal.repeat(Math.max(0, inner - visibleWidth(bottomText)))}${glyphs.bottomRight}`,
-      ),
-    );
+    for (let index = 0; index < footerRows; index += 1) {
+      const last = index === footerRows - 1;
+      const text = footer[index] ?? "";
+      // Hint text ends in its own reset; each chrome segment carries its own muted SGR so the
+      // fill and the corner never inherit the reset.
+      lines.push(
+        `${this.style("borderMuted", last ? glyphs.bottomLeft : glyphs.teeRight)}${text}${this.style(
+          "borderMuted",
+          `${glyphs.horizontal.repeat(Math.max(0, inner - visibleWidth(text)))}${last ? glyphs.bottomRight : glyphs.teeLeft}`,
+        )}`,
+      );
+    }
     return lines;
   }
 
   routeMouse(event: BoardMouseEvent, line: number, col: number): void {
-    if (line <= 0 || line >= this.#height - 1 || col <= 0) return;
+    if (line <= 0 || line >= this.#height - this.#footerRows || col <= 0) return;
     this.content.routeMouse?.(event, line - 1, col - 1);
   }
 
@@ -1069,7 +1085,7 @@ export class BoardView {
     this.#root = new BoardFrame(
       this.#split,
       width => this.#frameStatusLayout(width).text,
-      width => this.#footerLayout(width).line,
+      width => this.#footerLayout(width).rows,
       () => this.#frameGlyphs(),
       this.#style,
     );
@@ -2467,7 +2483,10 @@ export class BoardView {
     if (leftRow !== undefined && leftRow === rightRow && event.row === leftRow + 1 && event.col === divider) {
       return "cross";
     }
-    if (event.col === divider && event.row > 0 && event.row < this.#lastHeight - 1) return "columns";
+    // The pane divider ends where the wrapped footer block begins.
+    if (event.col === divider && event.row > 0 && event.row < this.#lastHeight - this.#root.footerRows) {
+      return "columns";
+    }
     if (leftRow !== undefined && event.row === leftRow + 1 && event.col < divider) return "threads";
     if (rightRow !== undefined && event.row === rightRow + 1 && event.col > divider) return "conversation";
     return undefined;
@@ -2475,7 +2494,8 @@ export class BoardView {
 
   #resize(event: BoardMouseEvent): void {
     const innerWidth = Math.max(1, this.#lastWidth - 2);
-    const innerHeight = Math.max(1, this.#lastHeight - 2);
+    // The split owns the rows above the wrapped footer block.
+    const innerHeight = Math.max(1, this.#lastHeight - 1 - this.#root.footerRows);
     const cross = this.#drag === "cross";
     if (cross || this.#drag === "columns") {
       const min = 24 / innerWidth;
@@ -2544,7 +2564,7 @@ export class BoardView {
       if (row < 0 || row >= lines.length) return;
       // Frame rows may carry status/hint text across the divider; only paint a rule cell. Both
       // borders hold the horizontal rule at the junction column, so an unlit tee leaves a muted rule.
-      if (row === 0 || row === lines.length - 1) {
+      if (row === 0 || row >= lines.length - this.#root.footerRows) {
         const cell = lines[row]!.replace(/\x1b\[[0-9;]*m/g, "")[at];
         if (cell !== glyphs.horizontal) return;
       }
@@ -2558,7 +2578,8 @@ export class BoardView {
       lines[row] = replaceCell(lines[row]!, at, paint);
     };
     patch(0, col, glyphs.teeDown);
-    patch(lines.length - 1, col, glyphs.teeUp);
+    // The pane divider ends on the first footer row, above any wrapped hint rows.
+    patch(lines.length - this.#root.footerRows, col, glyphs.teeUp);
     const leftRow = this.#left.childRect(1)?.row;
     const rightRow = this.#right.childRect(1)?.row;
     // Both strips on one row join the two rules, so the divider is a cross, not a tee.
@@ -2632,13 +2653,14 @@ export class BoardView {
         lines[row] = replaceCell(lines[row]!, at, `${ansi}${vertical}`);
       }
     };
-    const last = lines.length - 1;
+    // The bottom block's top row carries the pane divider's tee; rows below it are plain hints.
+    const footerTop = lines.length - this.#root.footerRows;
     glow(0, col, -1);
     glow(0, col, 1);
-    glow(last, col, -1);
-    glow(last, col, 1);
+    glow(footerTop, col, -1);
+    glow(footerTop, col, 1);
     glowColumn(col, 0, 1);
-    glowColumn(col, last, -1);
+    glowColumn(col, footerTop, -1);
     const leftRow = this.#left.childRect(1)?.row;
     if (leftRow !== undefined) {
       glow(leftRow + 1, col, -1);
@@ -2788,21 +2810,29 @@ export class BoardView {
   }
 
   /**
-   * Bottom border: under Stream the live progress marker alone (otherwise a rule run); under Input the
-   * single key-hint indicator, actions included. Messages live in the conversation now.
+   * Bottom border block: under Stream the in-flight marker (a send or either compaction initiator),
+   * else a pure rule run; under Input the key hints, actions included, wrapping whole indicators onto
+   * as many border rows as they need. The block keeps a stable row count per width — the widest hint
+   * set any focus can ask for — so a focus, selection, or form change never resizes the panes.
    */
-  #footerLayout(width: number): { line: string; review: { start: number; end: number } | undefined } {
+  #footerLayout(width: number): {
+    rows: string[];
+    review: { row: number; start: number; end: number } | undefined;
+  } {
     const inner = Math.max(1, width);
     const divider = this.#split.measure(inner).dividerCol;
     const usable = Math.max(0, inner - 2);
     const leftRoom = Math.max(0, divider - 2);
     const rightStart = Math.max(0, divider - 1);
     const rightRoom = Math.max(0, usable - rightStart);
-    // Bottom border ends with ` ─` against the corner, so hints lose those two cells.
+    // Each border row ends with ` ─` against the corner, so hints lose those two cells.
     const rightTailWidth = Math.min(2, rightRoom);
     const rightContentRoom = Math.max(0, rightRoom - rightTailWidth);
+    // One cell of breathing room before the run, as on the single-row border.
+    const hintRoom = Math.max(0, rightContentRoom - 1);
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
-    const join = (parts: readonly string[]): string => parts.map(part => this.#style("dim", part)).join(separator);
+    const styled = (part: string): string => this.#style("dim", part);
+    const join = (parts: readonly string[]): string => parts.map(styled).join(separator);
     // Left segment carries no hints: the in-flight marker (a send or either compaction initiator),
     // else a pure rule run.
     const progress = compactRunBusy(this.#deps.compactRun?.()) ? COMPACTING_NOTICE : this.#progress;
@@ -2810,49 +2840,119 @@ export class BoardView {
       progress === undefined
         ? ""
         : truncateToWidth(this.#style("muted", progress), Math.max(0, leftRoom - 1), Ellipsis.Omit);
-    // Hints share the right segment: the packer keeps the head of the priority list and drops the tail.
-    let rightText = "";
-    let review: { start: number; end: number } | undefined;
-    if (progress === undefined) {
-      let kept = this.#footerHints();
-      while (kept.length > 1 && visibleWidth(join(kept)) > Math.max(0, rightContentRoom - 1)) {
-        kept = kept.slice(0, -1);
-      }
-      rightText = truncateToWidth(join(kept), Math.max(0, rightContentRoom - 1), Ellipsis.Omit);
-      const reviewIndex = kept.indexOf(this.#style("dim", REVIEW_ACTION));
-      if (reviewIndex >= 0) {
-        const offset =
-          reviewIndex === 0 ? 0 : visibleWidth(kept.slice(0, reviewIndex).map(part => this.#style("dim", part)).join(separator) + separator);
-        const start = inner - rightTailWidth - visibleWidth(rightText) + 1 + offset;
-        review = { start, end: start + visibleWidth(REVIEW_ACTION) };
-      }
-    }
+    // Hints keep their priority order; a row takes the next indicators that fit whole and the run
+    // continues below. A single indicator wider than the room still gets its own row. Spare rows the
+    // widest focus set reserved sit above the live run, so the split never moves between focuses.
+    const budget = this.#footerRowBudget(inner);
+    const live = this.#wrapHints(this.#footerHints(), hintRoom, separator, budget);
+    const hintRows = [...Array.from({ length: Math.max(0, budget - live.length) }, () => [] as string[]), ...live];
     const horizontal = this.#frameGlyphs().horizontal;
-    // Left segment runs to the pane's last column (`divider - 2`); the junction cell carries the rule
-    // and `#patchJunctions` overwrites it with a tee when the mask lights it.
-    const leftGap = Math.max(0, leftRoom - visibleWidth(leftText));
-    const leftCells =
-      leftText === ""
-        ? this.#style("borderMuted", horizontal.repeat(leftRoom))
-        : `${leftText}${this.#style(
-            "borderMuted",
-            leftGap === 0 ? "" : leftGap === 1 ? horizontal : ` ${horizontal.repeat(leftGap - 1)}`,
-          )}`;
     const middle = this.#style("borderMuted", horizontal);
     const rightTail =
       rightTailWidth === 2
         ? this.#style("borderMuted", ` ${horizontal}`)
         : this.#style("borderMuted", horizontal.repeat(rightTailWidth));
-    const rightCells =
-      this.#style(
-        "borderMuted",
-        `${horizontal.repeat(Math.max(0, rightContentRoom - (rightText === "" ? 0 : 1) - visibleWidth(rightText)))}${
-          rightText === "" ? "" : " "
-        }`,
-      ) + rightText + rightTail;
     // Rule when idle, space before a live status, so an empty left run never breaks the rule.
     const lead = this.#style("borderMuted", leftText === "" ? `${horizontal}${horizontal}` : `${horizontal} `);
-    return { line: `${lead}${leftCells}${middle}${rightCells}`, review };
+    const rows: string[] = [];
+    let review: { row: number; start: number; end: number } | undefined;
+    for (const [index, parts] of hintRows.entries()) {
+      const rightText = truncateToWidth(join(parts), hintRoom, Ellipsis.Omit);
+      // Only the first row carries the live marker; every row keeps the left rule run under Stream.
+      const left = index === 0 ? leftText : "";
+      // Left segment runs to the pane's last column (`divider - 2`); the junction cell carries the rule
+      // and `#patchJunctions` overwrites it with a tee when the mask lights it.
+      const leftGap = Math.max(0, leftRoom - visibleWidth(left));
+      const leftCells =
+        left === ""
+          ? this.#style("borderMuted", horizontal.repeat(leftRoom))
+          : `${left}${this.#style(
+              "borderMuted",
+              leftGap === 0 ? "" : leftGap === 1 ? horizontal : ` ${horizontal.repeat(leftGap - 1)}`,
+            )}`;
+      const rightCells =
+        rightText === ""
+          ? this.#style("borderMuted", horizontal.repeat(rightRoom))
+          : this.#style(
+              "borderMuted",
+              `${horizontal.repeat(Math.max(0, rightContentRoom - 1 - visibleWidth(rightText)))} `,
+            ) +
+            rightText +
+            rightTail;
+      const reviewIndex = parts.indexOf(REVIEW_ACTION);
+      if (reviewIndex >= 0) {
+        const offset =
+          reviewIndex === 0
+            ? 0
+            : visibleWidth(parts.slice(0, reviewIndex).map(styled).join(separator) + separator);
+        const start = inner - rightTailWidth - visibleWidth(rightText) + 1 + offset;
+        review = { row: index, start, end: start + visibleWidth(REVIEW_ACTION) };
+      }
+      rows.push(`${lead}${leftCells}${middle}${rightCells}`);
+    }
+    return { rows, review };
+  }
+
+  /** Greedy whole-indicator wrap: each row takes the next parts that fit, never splitting one. */
+  #wrapHints(parts: readonly string[], hintRoom: number, separator: string, maxRows = Number.POSITIVE_INFINITY): string[][] {
+    const rows: string[][] = [[]];
+    let rowWidth = 0;
+    for (const part of parts) {
+      const row = rows.at(-1)!;
+      const joinWidth = row.length === 0 ? 0 : visibleWidth(separator);
+      if (row.length > 0 && rowWidth + joinWidth + visibleWidth(part) > hintRoom) {
+        // A terminal too short for every hint row drops whole tail indicators, never cuts one.
+        if (rows.length >= maxRows) break;
+        rows.push([part]);
+        rowWidth = visibleWidth(part);
+      } else {
+        row.push(part);
+        rowWidth += joinWidth + visibleWidth(part);
+      }
+    }
+    return rows;
+  }
+
+  /** One frame's footer row budget; the hint sets and seam list are fixed, so one entry per width. */
+  #footerRowCache: { width: number; cap: number; rows: number } | undefined;
+
+  /** Rows the footer block reserves: the widest hint set any focus can show at this width. */
+  #footerRowBudget(inner: number): number {
+    // Leave the top border and at least two body rows on a very short terminal.
+    const cap = Math.max(1, Math.floor(this.#deps.host.terminal.rows) - 3);
+    if (this.#footerRowCache?.width === inner && this.#footerRowCache.cap === cap) {
+      return this.#footerRowCache.rows;
+    }
+    const divider = this.#split.measure(inner).dividerCol;
+    const usable = Math.max(0, inner - 2);
+    const rightStart = Math.max(0, divider - 1);
+    const rightRoom = Math.max(0, usable - rightStart);
+    const hintRoom = Math.max(0, rightRoom - Math.min(2, rightRoom) - 1);
+    const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
+    let rows = 1;
+    for (const parts of this.#footerReserveHints()) {
+      rows = Math.max(rows, this.#wrapHints(parts, hintRoom, separator, cap).length);
+    }
+    rows = Math.min(rows, cap);
+    this.#footerRowCache = { width: inner, cap, rows };
+    return rows;
+  }
+
+  /** Every hint any focus can ask for, conditionals forced on: the block's row budget is stable. */
+  #footerReserveHints(): string[][] {
+    const actions: string[] = [REVIEW_ACTION];
+    if (this.#deps.compact !== undefined) actions.push(COMPACT_ACTION);
+    if (this.#deps.createPlanThread !== undefined) actions.push(PLAN_ACTION);
+    if (this.#deps.createThread !== undefined) actions.push(NEW_ACTION);
+    const update = this.#deps.requestUpdate !== undefined ? UPDATE_ACTION : "";
+    // The longer form wins both conditional slots: the live list is always a subset.
+    const form = "ctrl-f plan review";
+    return [
+      ["↑/↓ select", "tab pane", update, "enter or type to reply", ...actions, "esc exit", "ctrl-s sort", form],
+      ["↑/↓ select", "tab pane", update, "enter or type to steer", ...actions, "esc exit", "ctrl-s sort", form],
+      ["↑/↓ scroll", "tab pane", update, ...actions, "esc exit", "pgup/pgdn page", "home/end", form],
+      ["↑/↓ move", "tab fields", update, "enter submit", ...actions, "esc back", "space pick"],
+    ].map(parts => parts.filter(part => part !== ""));
   }
 
   /** The host's shimmer over the working text; a disabled style keeps it a static muted word. */
@@ -2915,12 +3015,12 @@ export class BoardView {
     this.#deps.host.requestRender();
   }
 
-  /** The review hint lives on the bottom border now; its rect is measured from the drawn run. */
+  /** The review hint lives on its drawn footer row now; its rect is measured from that run. */
   #reviewClick(event: BoardMouseEvent): boolean {
     if (!event.leftClick || this.#selected === undefined || this.#busy) return false;
-    // Mouse rows are frame-local 0-based; the bottom border is the last one.
-    if (event.row !== this.#lastHeight - 1) return false;
-    const { review } = this.#footerLayout(Math.max(1, this.#lastWidth - 2));
-    return review !== undefined && event.col >= review.start && event.col < review.end;
+    const { rows, review } = this.#footerLayout(Math.max(1, this.#lastWidth - 2));
+    if (review === undefined) return false;
+    const row = this.#lastHeight - rows.length + review.row;
+    return event.row === row && event.col >= review.start && event.col < review.end;
   }
 }

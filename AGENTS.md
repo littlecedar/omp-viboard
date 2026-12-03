@@ -390,7 +390,12 @@ or `presetSymbols("nerd")["icon.context"]` selects the operator-chosen `🪣` (u
 ascii keeps `ctx:` and an unmatched theme keeps the host icon; the live theme getter makes a preset swap
 repaint without reopening. `StatusSettings.separator`
 (default `powerline-thin`, from `statusLine.separator`) supplies the join glyph for strips, the top border,
-and border key hints through `statusSeparator`; a blank glyph joins with one space. Git facts are
+and border key hints through `statusSeparator`; a blank glyph joins with one space. The bottom border is
+a footer block: hints wrap whole indicators onto as many border rows as the widest hint set any focus can
+ask for at the current width (each extra row is framed `├ … ┤`, the pane divider's `┴` sits on the block's
+first row, and the final row keeps the `╰ … ─╯` corner), so a focus, selection, form, or compaction change
+never resizes the panes; a terminal too short for the block drops whole tail indicators and never cuts one.
+The review hint's click rect is measured on the row it was drawn on. Git facts are
 read through single-flight `pi.exec("git", …)` on board open, `agent_end`, and reload; failures hide
 the git segment. `#frameGlyphs()` resolves every border glyph per render from the live theme's symbol families
 (`boxRound` corners, horizontal and vertical; `boxSharp` tees and cross), so the operator's `symbolPreset`
@@ -965,7 +970,8 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  15 files, 888 tests, 8004 `expect()` calls, 0 failures, measured 2026-12-02 after the tab hints
+  15 files, 890 tests, 8156 `expect()` calls, 0 failures, measured 2026-12-03 after the wrapped footer
+  hint block (whole indicators on extra framed rows, one height per width), after the tab hints
   moved into the navigation head, the plan review form shrank to its four decisions (host runs never cover Input),
   after the queued-row
   styling, the Advisor red speaker name and the timer (the omp 19.2.1 TUI port: the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
@@ -1114,8 +1120,9 @@ submitted array while blank text unchecks it) and the settled-thread
 order (`activity` default, `ctrl-s` toggle, a reorder on a short overflowing list keeping the selection and
 revealing the selected card's whole range while its notice lands in the conversation, per-kind TYPE tokens), the titleless Threads, Stream, Conversation and Input
 panes (first row is content; Input's first line starts one cell in with the accent `❯` pip and no context, Conversation's at its first message), the pane inset (at 85 and 120 columns every Conversation, Input and Stream content row starts on a blank cell with its text one cell in; Input also ends on a blank, while Conversation and Stream put a blank cell before their scrollbar in the pane's last column against the right frame, Threads rows keep their card gutter and gain none, the form panel's box edges sit one cell in from the divider and the frame while the compact busy line centers in the inset body, and the border, strips and junctions are untouched), the context reading flush at the strip's first cell before the session name (gauge from a 15-cell share up to the 40-cell cap: 27/33/38/38 at 85/94/120/160 with that name; embedded labels, preset speculation/compaction ticks, no-boundary and narrow-fallback cases in all three symbol presets), the strip's fill running on as rule straight from the gauge to the queue segment (or the right frame) with no blank cell at 85 and 120, each armed thread card's plain `mm:ss` right after its `[t#]` id (per-thread values differ, unarmed threads and running IRC mirrors draw none, a parked mirror shows its remaining TTL, a narrow card drops it whole, never a partial, 85/120-column widths stay exact), the top border dropping git then path with no countdown, the session name surviving while the reading drops, `off` and no-reading cases, configured extras after the name, the preset prompt pip (unicode `❯`, nerd chevron, ascii `>`), both border rows ending ` ─╮`/` ─╯` after reserving the space and rule against the corner, the two-segment top border whose left group takes one breathing cell before the rule fill (flush at 85, where it exactly fills the column) and whose right segment starts one rule cell right of the `┬` junction and carries path then git (git drops first, then path, no selected-thread title), the frame's
-`sort <mode>` carrier and its click target measured on the drawn run (dropped from the left segment's tail before the counts, no stale target when the segment is dropped or truncated), `┬` painted in split mode, the tiny-frame left-group fallback, the idle bottom border's unbroken left rule run at 120 and 85 columns, the consolidated bottom-border hints indicator
-(focus hints and actions in one right-aligned run, review clickable on the bottom row), the runtime notice rows
+`sort <mode>` carrier and its click target measured on the drawn run (dropped from the left segment's tail before the counts, no stale target when the segment is dropped or truncated), `┬` painted in split mode, the tiny-frame left-group fallback, the idle bottom border's unbroken left rule run at 120 and 85 columns, the wrapped bottom-border hint block
+(focus hints and actions wrap whole indicators onto extra framed rows, the review hint clickable on the row it
+was drawn on, and the block's height stays put across focus changes), the runtime notice rows
 (a failed send draws an `error` labelled rule at the conversation tail at 85/120/160 columns with the border
 hints intact, a long error truncates with an ellipsis, a notice stays in its own thread and a switch clears it,
 a successful send clears it, and a board-level notice with no thread sits under ` no open threads`), the rate living on the
@@ -1238,13 +1245,14 @@ and the Input first line's accent `❯` prompt pip from `theme.symbols.symbol("n
 then the composer text (the strip's gauge uses `embedded` labels `42%` / `200K`, `borderAccent` used run,
 `border` remainder, `context.speculation` / `context.compaction` ticks at host cells;
 `percentage`/`annotated`/`off` modes; below 8 cells plain `42.0%/200K`, then `42.0%`, then none),
-the bottom border's one right-aligned hints indicator
+the bottom border's wrapped hint block
   under Input carrying focus hints and actions (`ctrl-u request update` for a board thread with the seam,
   `ctrl-r review & close` only reviewable, `ctrl-k compact` when the seam exists, `ctrl-p plan`,
   `ctrl-n new`; Tab rides in the navigation head — `tab pane` after the arrows (first for input focus),
   `tab fields` after `↑/↓ move`;
-  review clicks land on bottom row)
-  with a dropped tail part and the reserved ` ─╯` space+rule tail before the corner,
+  every indicator whole on its wrapped row at 85 and 120 columns with all seams, the review click landing on
+  the row it was drawn on, the block keeping one height across focuses, and the reserved ` ─╯` space+rule tail
+  before the corner),
   the ctrl-k compaction (`ctrl-k compact` offered only with the seam and after review, one seam call per
   press, a second press while pending inert, the `compacting…` marker until the promise settles, and
   through the mounted board one call, a throwing seam warning once and clearing the marker), the Input

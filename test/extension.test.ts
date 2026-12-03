@@ -1812,9 +1812,10 @@ describe("command", () => {
             vi.advanceTimersByTime(200);
             const start = view.render(120);
             screens.start = plain(start.join("\n"));
-            screens.startFooter = plain(start.at(-1)!);
+            // The wrapped footer block: the marker rides its first row, hints follow below.
+            screens.startFooter = plain(start.slice(1).join("\n"));
             pi.handlers.get("auto_compaction_end")!({ action: "compact", result: {} }, fake.ctx);
-            screens.endFooter = plain(view.render(120).at(-1)!);
+            screens.endFooter = plain(view.render(120).slice(1).join("\n"));
             pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "compact" }, fake.ctx);
             pi.handlers.get("auto_compaction_end")!({ action: "compact", aborted: true, errorMessage: "boom" }, fake.ctx);
             screens.failedPhase = deps?.compactRun?.()?.phase ?? "";
