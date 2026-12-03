@@ -52,7 +52,7 @@ export const COMPACT_DELETE_MS = 700;
 
 /**
  * Category colors and map glyph keys, copied from the host `/context` viewer
- * (`ui/overlays/panels/context-viewer.tsx` 19.2.1); ids from `session/context-view-model.ts`.
+ * (`ui/overlays/panels/context-viewer.tsx` 19.4.1); ids from `session/context-view-model.ts`.
  * Only ids, theme keys and symbol keys are copied; the glyphs come from the resolved theme.
  */
 export const COMPACT_PRESENTATION: Record<string, { color: string; symbol: string }> = {

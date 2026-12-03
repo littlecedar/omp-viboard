@@ -474,9 +474,10 @@ input behind the fullscreen overlay.
   it as a framed panel on the host's tool surface (`theme.bg("toolPendingBg", …)`) from the Input pane's
   first body row: the panel edge is `borderMuted` chrome — the same dark grey as the board frame and an
   inactive field block — with the title label in `accent`; the host's `parseHtmlForm` AST drawn by hand,
-  each field its own `╭─ question ──╮` block with an accent border on the active field, `◉`/`☑` option
-  rows, a `▸` select line, text fields as inset editor lines, option and select text wrapped at the
-  block width with continuation rows hanging under their label, a question too long for the top edge
+  each field its own `╭─ question ──╮` block with an accent border on the active field, `◉` and the
+  theme's checkbox glyph (`☑`, or `▣` on a terminal without emoji support) option rows, a `▸` select
+  line, text fields as inset editor lines, option and select text wrapped at the block width with
+  continuation rows hanging under their label, a question too long for the top edge
   drawn as wrapped rows inside a plain-edged block, an automatic `Other` row inside its group
   (the cursor lands in its editor on a step or a click but only its typed text checks it: a radio
   group's checked set is exactly that row while the text is non-empty and empty again once cleared, and
@@ -707,7 +708,7 @@ whole-board hit and its role widget routes every report to `BoardView`, whose `B
 mouse capture is on, so the board borrows it for its own lifetime: `borrowMouseCaptureFor` in
 `src/host.ts` writes the host's runtime-override layer for `tui.mouse` (never config.yml) when the
 board opens and clears it on close, which the host's `interactive-mode` listener applies live to the
-same session settings instance (checked against `@oh-my-pi/pi-coding-agent` 19.2.1). The old plugin
+same session settings instance (checked against `@oh-my-pi/pi-coding-agent` 19.4.1). The old plugin
 `mouse` knob is gone. Wheel over Threads steps the selection, wheel over Conversation, Stream or a
 visible form scrolls, a left click focuses the pane and selects the
 clicked card, dividers drag, and the sort segment and the review hint stay clickable. A press on a
@@ -955,7 +956,7 @@ Facts an operator or support reader relied on before the README was split; they 
   `dist/` pipeline without changing the manifest too.
 - The four host packages are pinned to the exact version the running `omp` bundles, never a caret
   range: `@oh-my-pi/pi-coding-agent`, `@oh-my-pi/pi-tui`, `@oh-my-pi/pi-utils`, `@oh-my-pi/pi-natives`
-  (19.2.1 on 2026-11-26, matching `omp --version`). omp is a rolling auto-updating release, so the running host
+  (19.4.1 on 2026-12-03, matching `omp --version`). omp is a rolling auto-updating release, so the running host
   is the authority for behaviour: refresh before any host-facing work with `bun run refresh-host`
   (it reads the real `omp --version` — the script strips `node_modules/.bin` from PATH, because a bun
   script would otherwise run the dev-dependency `omp` binary — and re-pins all four), then `bun install`
@@ -990,7 +991,7 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  15 files, 901 tests, 8204 `expect()` calls, 0 failures, measured 2026-12-03 after the form
+  15 files, 902 tests, 8205 `expect()` calls, 0 failures, measured 2026-12-03 after the form
   header's blank-text count (an empty field is not answered, a prefilled one is), after the summarize
   shimmer (the real `session.compacting` set marks its category cells, reduced motion static), after
   the compaction delete sweep (the committed removal erases the map tail before the result line,

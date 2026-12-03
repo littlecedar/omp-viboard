@@ -2,10 +2,11 @@
  * Session accent: the host's own per-session color, derived from the session
  * title so concurrent sessions read apart at a glance.
  *
- * Vendored from `@oh-my-pi/pi-coding-agent/src/ui/status/accent.ts` (19.2.1):
- * the host's UI modules are not resolvable from an extension, so the board
- * carries the algorithm and the host's exports stay the reference. Re-check it
- * on every host refresh (`bun run refresh-host`).
+ * Vendored from `@oh-my-pi/pi-coding-agent/src/ui/status/accent.ts` and
+ * `src/ui/theme/accent-hue.ts` (19.4.1): the host's UI modules are not
+ * resolvable from an extension, so the board carries the algorithm and the
+ * host's exports stay the reference. Re-check it on every host refresh
+ * (`bun run refresh-host`).
  */
 import { hexToOklch, hueDistance, oklchCusp, oklchToHex, relativeLuminance } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";

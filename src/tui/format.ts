@@ -1,8 +1,10 @@
 /**
  * Board-side formatting: context usage, billing, thinking-level tokens, status
  * separators and the turn summary line. The usage and billing helpers are
- * vendored from `@oh-my-pi/pi-coding-agent/src/ui/status/format.ts` (19.2.1),
- * whose module an extension cannot resolve; re-check them on a host refresh.
+ * vendored from `@oh-my-pi/pi-coding-agent/src/ui/status/format.ts` (19.4.1),
+ * whose module an extension cannot resolve; `thinkingToken` and
+ * `separatorGlyphs` mirror `ui/status/segments.ts` and `ui/styles/status/top.ts`.
+ * Re-check them on a host refresh.
  */
 import type { SymbolSet, Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatDuration, formatNumber, normalizePremiumRequests } from "@oh-my-pi/pi-utils";
@@ -67,13 +69,22 @@ export interface Billing {
   readonly pricingPeriod?: "peak" | "off-peak";
   /** Subagent-tree spend, shown `(+…)` after the session's own. */
   readonly subagentCost?: number;
+  /** Server-reported AI credits; `unknownCalls` makes the figure a lower bound (`+`). */
+  readonly aiu?: { readonly nano: number; readonly unknownCalls: number };
   readonly advisor?: { readonly cost: number; readonly usingSubscription: boolean };
 }
 
+const NANO_AIU_PER_CREDIT = 1e9;
+
+/** AI credits at `digits` decimals; a trailing `+` marks a lower bound (calls without a billing frame). */
+function formatAiuCredits(aiu: { readonly nano: number; readonly unknownCalls: number }, digits: number): string {
+  return `${(aiu.nano / NANO_AIU_PER_CREDIT).toFixed(digits)}${aiu.unknownCalls > 0 ? "+" : ""}`;
+}
+
 /**
- * `$0.42`, `$1.234 ★ 3`, `S1.20 (+0.30)`, `(sub)`…: the session's spend with
- * its unit printed once, subagent spend, the pricing period, premium requests
- * and advisor spend. Undefined when there is nothing to bill.
+ * `$0.42`, `$1.234 ★ 3`, `S1.20 (+0.30) 4.56+ cr`, `(sub)`…: the session's spend
+ * with its unit printed once, subagent spend, the pricing period, premium
+ * requests, AI credits and advisor spend. Undefined when there is nothing to bill.
  */
 export function billingSummary(billing: Billing, symbols: SymbolSet): string | undefined {
   const premium = normalizePremiumRequests(billing.premiumRequests);
@@ -85,6 +96,7 @@ export function billingSummary(billing: Billing, symbols: SymbolSet): string | u
     !advisorCost &&
     !billing.usingSubscription &&
     !premium &&
+    !billing.aiu &&
     !billing.pricingPeriod
   ) {
     return undefined;
@@ -104,6 +116,7 @@ export function billingSummary(billing: Billing, symbols: SymbolSet): string | u
   if (subagentCost) parts.push(`(+${subagentCost.toFixed(billing.digits)})`);
   if (billing.pricingPeriod) parts.push(billing.pricingPeriod === "peak" ? "↑" : "↓");
   if (premium) parts.push(`★ ${formatNumber(premium)}`);
+  if (billing.aiu) parts.push(`${formatAiuCredits(billing.aiu, billing.digits)} cr`);
   if (advisorCost && billing.advisor) {
     const usingSubscription = billing.advisor.usingSubscription;
     const unit = shown === usingSubscription ? "" : usingSubscription ? subscriptionUnit : "$";

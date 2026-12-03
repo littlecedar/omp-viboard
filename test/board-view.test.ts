@@ -7254,7 +7254,8 @@ describe("form panel", () => {
     h.view.handleInput(" ");
     toOther(h);
     for (const char of "manual") h.view.handleInput(char);
-    expect(rightText(h.view.render(120))).toContain("☑ Other");
+    const checked = h.deps.theme.symbols.symbol("checkbox.checked");
+    expect(rightText(h.view.render(120))).toContain(`${checked} Other`);
     h.view.handleInput("\r");
     await Promise.resolve();
     await Promise.resolve();
@@ -7265,7 +7266,8 @@ describe("form panel", () => {
     const h = formHarness(CHECKBOX_FORM);
     toOther(h);
     for (const char of "manual") h.view.handleInput(char);
-    expect(rightText(h.view.render(120))).toContain("☑ Other");
+    const checked = h.deps.theme.symbols.symbol("checkbox.checked");
+    expect(rightText(h.view.render(120))).toContain(`${checked} Other`);
     for (let step = 0; step < 6; step += 1) h.view.handleInput("\x7f");
     expect(rightText(h.view.render(120))).toContain("☐ Other");
     h.view.handleInput("\r");

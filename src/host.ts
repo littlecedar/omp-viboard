@@ -106,7 +106,7 @@ export interface MouseCaptureSetting {
 /**
  * Turn the terminal's mouse capture on until the returned release runs, once.
  *
- * Host-private, checked against @oh-my-pi/pi-coding-agent 19.2.1: `Setting.override` writes only
+ * Host-private, checked against @oh-my-pi/pi-coding-agent 19.4.1: `Setting.override` writes only
  * the runtime-override layer (never config.yml), and `modes/interactive-mode.ts` listens on the
  * session's own instance — `cfgTuiMouse.listen(this.settings, on => this.shell.setInlineMouse(on
  * ? "any" : "off"))` — so the override enables capture live and `clearOverride` restores the

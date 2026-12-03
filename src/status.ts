@@ -64,6 +64,9 @@ export interface BoardUsage {
   premiumRequests: number;
   cost: number;
   subagentCost: number;
+  /** Server-reported AI credits (nano-AIU) of the session's own calls, and lower-bound misses. */
+  aiuNano: number;
+  aiuUnknownCalls: number;
 }
 
 export interface BoardGit {
@@ -383,6 +386,10 @@ function segment(id: StripSegmentId, input: StatusTextInput, contextLine: Contex
                 usingSubscription: facts.subscription === true,
                 premiumRequests: usage.premiumRequests,
                 digits: 2,
+                aiu:
+                  usage.aiuNano > 0 || usage.aiuUnknownCalls > 0
+                    ? { nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls }
+                    : undefined,
               },
               theme.symbols,
             ) ?? `$${usage.cost.toFixed(2)}`,
