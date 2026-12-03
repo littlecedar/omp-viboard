@@ -2892,7 +2892,8 @@ export class BoardView {
         ? this.#style("borderMuted", ` ${horizontal}`)
         : this.#style("borderMuted", horizontal.repeat(rightTailWidth));
     // Rule when idle, space before a live status, so an empty left run never breaks the rule.
-    const lead = this.#style("borderMuted", leftText === "" ? `${horizontal}${horizontal}` : `${horizontal} `);
+    const leadFor = (left: string): string =>
+      this.#style("borderMuted", left === "" ? `${horizontal}${horizontal}` : `${horizontal} `);
     const rows: string[] = [];
     let review: { row: number; start: number; end: number } | undefined;
     for (const [index, parts] of hintRows.entries()) {
@@ -2927,7 +2928,7 @@ export class BoardView {
         const start = inner - rightTailWidth - visibleWidth(rightText) + 1 + offset;
         review = { row: index, start, end: start + visibleWidth(REVIEW_ACTION) };
       }
-      rows.push(`${lead}${leftCells}${middle}${rightCells}`);
+      rows.push(`${leadFor(left)}${leftCells}${middle}${rightCells}`);
     }
     return { rows, review };
   }

@@ -2065,6 +2065,23 @@ describe("board view", () => {
     expect(footerText(inert.view.render(120))).not.toContain("compacting…");
   });
 
+  test("a footer row below the progress marker keeps its rule run unbroken", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    let run: CompactRun | undefined = { initiator: "board", phase: "running", startedAt: Date.now() };
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const top = footerTop(lines);
+    expect(plain(lines[top]!)).toContain("compacting…");
+    // Only the marker row spends a cell on the status; rows below are pure rule up to the divider.
+    for (const row of lines.slice(top + 1)) {
+      expect(plain(row).slice(1, divider)).toBe("─".repeat(divider - 1));
+    }
+    run = undefined;
+    expect(footerText(h.view.render(120))).not.toContain("compacting…");
+  });
+
   test("a host auto-compaction marks the footer and never covers Input", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
