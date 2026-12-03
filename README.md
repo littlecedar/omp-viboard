@@ -156,9 +156,11 @@ characters or 10 lines is shown as one `pasted N lines · X.X KB` chip until the
 and sent message retain the full text. Vim mode is inert because extensions cannot access it on this
 host.
 
-The bottom border lists the keys for the focused pane. When they do not fit one row, the indicators
-wrap whole onto extra border rows instead of being cut at the right margin. The block keeps a fixed
-height at a given terminal width, so changing focus or opening a form never resizes the panes.
+The bottom border lists the keys for the focused pane, running the whole frame width and across the
+pane divider. At normal widths it keeps one row and drops whole tail indicators when the run is full,
+never cutting one mid-word; only a terminal too narrow for the leading indicator wraps whole indicators
+onto extra border rows. The block keeps a fixed height at a given terminal width, so changing focus or
+opening a form never resizes the panes.
 
 ## Settings
 
