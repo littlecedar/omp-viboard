@@ -95,6 +95,7 @@ import {
   formatWidgetLines,
   isPlanDecision,
   lastReplyMessage,
+  nearDuplicate,
   REVIEW_REQUEST,
   REVIEW_ROW,
   sanitizeText,
@@ -560,6 +561,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let turnProse: string[] = [];
   /** Prose the mirror already appended this turn; posting that same text to Oversight would repeat it. */
   const mirroredProse = new Set<string>();
+  /** Exact or near match among this turn's mirrored bodies; one reply can differ by markdown and a word. */
+  const alreadyMirrored = (text: string): boolean => {
+    if (mirroredProse.has(text)) return true;
+    for (const mirrored of mirroredProse) if (nearDuplicate(mirrored, text)) return true;
+    return false;
+  };
   let statusSettings: StatusSettings = DEFAULT_STATUS_SETTINGS;
   let styleSettings: StyleSettings = DEFAULT_STYLE_SETTINGS;
   let activeMs = 0;
@@ -1385,9 +1392,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const oversight = openThreads(board).find(thread => thread.kind === "oversight");
     if (oversight === undefined) return;
     const posted = new Set<string>();
+    const oversightPosted: string[] = [];
     for (const thread of openThreads(board)) {
       for (const message of thread.messages) {
-        if (message.author === "director" && message.at >= turnStart) posted.add(message.text.trim());
+        if (message.author === "director" && message.at >= turnStart) {
+          posted.add(message.text.trim());
+          if (thread.kind === "oversight") oversightPosted.push(message.text);
+        }
       }
     }
     let appended = false;
@@ -1395,6 +1406,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       // shortcut: prose over one message row is truncated so the row survives replay validation
       const body = text.slice(0, MAX_MESSAGE);
       if (posted.has(body)) continue;
+      // The same reply posted to Oversight this turn can differ by markdown and a word or two.
+      if (oversightPosted.some(existing => nearDuplicate(existing, body))) continue;
       const event = buildPostEvent(oversight.id, body, undefined, Date.now());
       try {
         pi.appendEntry(EVENT_TYPE, event);
@@ -1404,6 +1417,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
       applyEvent(board, event);
       mirroredProse.add(body);
+      oversightPosted.push(body);
       appended = true;
     }
     if (!appended) return;
@@ -2050,7 +2064,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         }
         // The mirror already recorded this text in Oversight this turn; posting it again would repeat it there.
         // A post carrying a form always appends: the form is the content, and skipping it would drop it.
-        if (thread.kind === "oversight" && html.html === undefined && text.ok && mirroredProse.has(text.text)) {
+        if (thread.kind === "oversight" && html.html === undefined && text.ok && alreadyMirrored(text.text)) {
           return textResult(
             `${formatPostResult(threadId, conversationSize())} Already recorded in Oversight by this turn's prose mirror; not posted again.`,
             { action: "post", id: threadId, open: open.length },

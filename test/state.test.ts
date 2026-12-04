@@ -28,6 +28,7 @@ import {
   buildProposeEvent,
   buildReplyEvent,
   buildSplitEvent,
+  compareText,
   createBoard,
   enqueueQueued,
   formatAdvisorNotes,
@@ -54,6 +55,7 @@ import {
   latestFormMessage,
   messageBody,
   messageText,
+  nearDuplicate,
   normalizeHtml,
   normalizeMessage,
   normalizeTitle,
@@ -71,6 +73,7 @@ import {
   sanitizeFormData,
   sanitizeText,
   takeQueued,
+  textSimilarity,
   type BoardEvent,
   type BoardState,
   type Message,
@@ -1406,5 +1409,37 @@ describe("queued input", () => {
       queued: 2,
     });
     expect(queueCounts([])).toEqual({ oversight: 0, queued: 0 });
+  });
+});
+
+describe("near-duplicate text", () => {
+  // The operator-reported pair: one reply posted by the tool, then mirrored as the turn's final prose.
+  const POSTED =
+    "Good to hear. The checkout is the live plugin through that symlink, so future fixes land the same way — push, and the next omp start serves the new source. Current state: 0.27.2, gate green at 901 pass / 8204 expects, tree clean, roster empty.";
+  const MIRRORED =
+    "Good to hear. The checkout is the live plugin through that symlink, so future fixes land the same way — push, and the next omp start serves the new source.\n\nCurrent state: **0.27.2** (`ff2be12`), gate green at 901 pass / 0 fail / 8204 expects, tree clean, worker roster empty.";
+
+  test("compareText drops inline markers, collapses whitespace and lowercases", () => {
+    expect(compareText("**A**\n\n`b`  _c_")).toBe("a b c");
+  });
+
+  test("the reported post/mirror pair is a near duplicate at 0.932", () => {
+    expect(textSimilarity(POSTED, MIRRORED)).toBeCloseTo(0.9318, 4);
+    expect(nearDuplicate(POSTED, MIRRORED)).toBe(true);
+    expect(nearDuplicate(MIRRORED, POSTED)).toBe(true);
+  });
+
+  test("a same-turn follow-up that shares an opening is not a near duplicate", () => {
+    const followUp =
+      "Good to hear. Now the next bug is the footer: at 120 columns the right hint run collides with the junction and drops a cell, so the separator moves left of the divider. I will fix the budget helper and add an 85-column case.";
+    const otherBody =
+      "Good to hear. Now the next bug is the footer: the plan review form's Save decision closes the thread before the ack lands, so a resumed session shows the card closed with no record of the decision. I will move the ack ahead of the close.";
+    expect(textSimilarity(followUp, otherBody)).toBeCloseTo(0.2542, 4);
+    expect(nearDuplicate(followUp, otherBody)).toBe(false);
+  });
+
+  test("a short pair never collapses by the near rule", () => {
+    expect(nearDuplicate("ok", "ok")).toBe(false);
+    expect(nearDuplicate("ok", "**ok**")).toBe(false);
   });
 });

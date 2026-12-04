@@ -3428,6 +3428,119 @@ describe("Oversight prose mirror", () => {
     expect(stored(pi, rows)).toMatchObject({ kind: "post", id: "t1", text: "A different word." });
   });
 
+  // The operator-reported pair: one reply posted by the tool, then mirrored as the turn's final prose.
+  const POSTED =
+    "Good to hear. The checkout is the live plugin through that symlink, so future fixes land the same way — push, and the next omp start serves the new source. Current state: 0.27.2, gate green at 901 pass / 8204 expects, tree clean, roster empty.";
+  const MIRRORED =
+    "Good to hear. The checkout is the live plugin through that symlink, so future fixes land the same way — push, and the next omp start serves the new source.\n\nCurrent state: **0.27.2** (`ff2be12`), gate green at 901 pass / 0 fail / 8204 expects, tree clean, worker roster empty.";
+
+  test("a near-identical mirror of a same-turn post is skipped", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await tool.execute("1", { action: "post", thread: "t1", text: POSTED }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart(MIRRORED)], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await drain();
+
+    expect(pi.entries).toHaveLength(2);
+    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: POSTED });
+    const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain("(open, oversight, 2 messages)");
+    expect(read.content[0]!.text).not.toContain("worker roster");
+  });
+
+  test("a near-identical post of a mirrored reply is skipped", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart(MIRRORED)], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: MIRRORED });
+    const rows = pi.entries.length;
+    const post = await tool.execute("1", { action: "post", thread: "t1", text: POSTED }, undefined, undefined, fake.ctx);
+    expect(pi.entries).toHaveLength(rows);
+    expect(post.details).toMatchObject({ action: "post", id: "t1" });
+    expect(post.content[0]!.text).toContain("Already recorded in Oversight");
+    const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect((read.content[0]!.text.match(/Good to hear\./g) ?? []).length).toBe(1);
+  });
+
+  test("a same-turn follow-up that shares an opening still lands", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    const followUp =
+      "Good to hear. Now the next bug is the footer: at 120 columns the right hint run collides with the junction and drops a cell, so the separator moves left of the divider. I will fix the budget helper and add an 85-column case.";
+    const otherBody =
+      "Good to hear. Now the next bug is the footer: the plan review form's Save decision closes the thread before the ack lands, so a resumed session shows the card closed with no record of the decision. I will move the ack ahead of the close.";
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await tool.execute("1", { action: "post", thread: "t1", text: followUp }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart(otherBody)], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await drain();
+
+    expect(pi.entries).toHaveLength(3);
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: otherBody });
+  });
+
+  test("a near-identical post to another thread still appends there", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t2", title: "Panes", text: "Fix gap", at: 2 } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await tool.execute("1", { action: "post", thread: "t2", text: POSTED }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart(MIRRORED)], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await drain();
+
+    expect(pi.entries).toHaveLength(4);
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t2", text: POSTED });
+    expect(stored(pi, 3)).toMatchObject({ kind: "post", id: "t1", text: MIRRORED });
+  });
+
+  test("a short near pair is left alone; only the exact rule collapses it", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await tool.execute("1", { action: "post", thread: "t1", text: "ok" }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart("**ok**")], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await drain();
+
+    expect(pi.entries).toHaveLength(3);
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: "**ok**" });
+  });
+
+  test("a form post of a near-mirrored body still appends", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      { message: { role: "assistant", content: [textPart(MIRRORED)], usage: USAGE, stopReason: "stop" } },
+      fake.ctx,
+    );
+    const rows = pi.entries.length;
+    const form = "<form><input name=when></form>";
+    await tool.execute("1", { action: "post", thread: "t1", text: POSTED, html: form }, undefined, undefined, fake.ctx);
+    expect(pi.entries).toHaveLength(rows + 1);
+    expect(stored(pi, rows)).toMatchObject({ kind: "post", id: "t1", text: POSTED, html: form });
+  });
+
   test("a tool-only or empty-prose turn appends nothing", async () => {
     const { pi, fake } = setup();
     await seedOversight(pi, fake);

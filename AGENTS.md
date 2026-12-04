@@ -96,12 +96,20 @@ flowchart LR
   re-flush dedupes to nothing. The mirror builds its dedupe set from every director row with `at >=
   turnStartedAt`, so text already posted to any open thread by a tool call in the same turn is skipped
   (that post is the explicit thread tie), the earlier messages of the turn are not repeated, and an
-  identical paragraph repeated inside one turn collapses to one row. The dedupe is bidirectional: the
+  identical paragraph repeated inside one turn collapses to one row. A near-identical row in the same
+  Oversight thread and turn is skipped too: `nearDuplicate` compares the real normalized text (inline
+  `*`/`_`/backtick markers stripped, whitespace collapsed, lowercased, token-set Jaccard over its
+  words) under a modelled rule — both bodies at least 120 normalized characters and similarity at
+  least 0.9, the quoted post/mirror pair measuring 0.932 — so a same-turn follow-up that shares an
+  opening but changes the body (0.25) still lands, a short pair never collapses by the near rule
+  (identical short text still collapses exactly), and a near row in another thread never suppresses
+  the mirror, because only that post is that thread's answer. The dedupe is bidirectional: the
   mirror records each body it appends in a module-level `mirroredProse` set, cleared at main-session
-  `agent_start`, and a `viboard` `post` of that same text with no `html` to the Oversight thread makes no
-  second row — it returns the ordinary post result plus a note that the text is already recorded. A post
-  carrying a form always appends, because the form is the content, and the same text posted to any other
-  thread still appends there, because that post is that thread's answer. A failed
+  `agent_start`, and a `viboard` `post` of that same or a near-identical text with no `html` to the
+  Oversight thread makes no second row — it returns the ordinary post result plus a note that the text
+  is already recorded. A post carrying a form always appends, because the form is the content, and
+  the same or a near-identical text posted to any other thread still appends there, because that post
+  is that thread's answer. A failed
   append logs one `pi.logger.warn` and skips that row; only when it appended does the mirror call
   `reloadDeadlines`, `refreshWidget`, and `bump`. Thinking blocks and tool calls never leave the Stream
   pane, a turn with no prose appends nothing, no open Oversight thread appends nothing, and a subagent
@@ -1005,7 +1013,9 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  15 files, 901 tests, 8204 `expect()` calls, 0 failures, measured 2026-12-03 after the vendored
+  15 files, 911 tests, 8230 `expect()` calls, 0 failures, measured 2026-12-03 after the near-duplicate
+  mirror rule (the quoted post/mirror pair collapses at 0.932, a shared-opening follow-up at 0.25
+  stays, and a short pair only collapses exactly), after the vendored
   `wrapBeside` (19.4.2 dropped it from `text/width`, so the import failed at load under the real host),
   after the form header's blank-text count (an empty field is not answered, a prefilled one is), after the summarize
   shimmer (the real `session.compacting` set marks its category cells, reduced motion static), after

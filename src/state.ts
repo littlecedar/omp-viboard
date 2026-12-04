@@ -677,6 +677,46 @@ export function lastReplyMessage(thread: Thread): Message {
   return thread.messages[0];
 }
 
+/**
+ * Comparison form of a message body: inline markdown emphasis/code markers out, whitespace collapsed,
+ * lowercased. The post/mirror pair of one reply differs by exactly these.
+ */
+export function compareText(text: string): string {
+  return text
+    .replace(/[*_`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+/** Distinct words of a comparison form; punctuation splits, so a dotted version splits too. */
+function compareWords(text: string): Set<string> {
+  return new Set(text.split(/[^\p{L}\p{N}]+/u).filter(word => word !== ""));
+}
+
+/** Token-set Jaccard similarity of two bodies, 0..1. */
+export function textSimilarity(a: string, b: string): number {
+  const left = compareWords(compareText(a));
+  const right = compareWords(compareText(b));
+  let shared = 0;
+  for (const word of left) if (right.has(word)) shared += 1;
+  const union = left.size + right.size - shared;
+  return union === 0 ? 0 : shared / union;
+}
+
+/** A body shorter than this is cheap to read twice, so only the exact rule collapses it. */
+const NEAR_DUPLICATE_MIN_CHARS = 120;
+/** Conservative: the quoted post/mirror pair measures 0.932, a shared-opening follow-up 0.25. */
+const NEAR_DUPLICATE_SIMILARITY = 0.9;
+
+/** Whether two bodies are the same reply in different clothes: markdown, a SHA, a word or two. */
+export function nearDuplicate(a: string, b: string): boolean {
+  const left = compareText(a);
+  const right = compareText(b);
+  if (left.length < NEAR_DUPLICATE_MIN_CHARS || right.length < NEAR_DUPLICATE_MIN_CHARS) return false;
+  return textSimilarity(a, b) >= NEAR_DUPLICATE_SIMILARITY;
+}
+
 /** One host advisor note as the transcript carries it; unknown fields are dropped on the way in. */
 export interface AdvisorNote {
   note: string;
