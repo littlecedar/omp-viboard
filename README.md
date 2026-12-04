@@ -49,7 +49,7 @@ it, run `omp plugin uninstall omp-viboard`. For a linked development checkout in
 
 ## The board
 
-![ViBoard at 120 columns: thread cards show a working oversight thread, a plan in review, a topic with a reply countdown and spend, and a running IRC worker; the top border carries the counts, sort, subagent badge, directory, branch and session name, the Stream strip carries the model, thinking level, advisor icon and live token rate, and the Input strip carries the context gauge and held-input counts](assets/board.png)
+![ViBoard at 120 columns: thread cards show a working oversight thread, a plan in review, a topic with a reply countdown and spend, and a running IRC worker; the top border carries the counts, sort, subagent badge, directory, branch and session name, the Stream strip carries the model, thinking level, advisor icon and live token rate, the Input strip carries the context gauge and held-input counts, and the bottom row carries the key hints above a plain border](assets/board.png)
 
 The four panes are Threads, Stream, Conversation, and Input. Thread cards show their type, status,
 and spend; a thread with an armed reply deadline shows its countdown. The top border shows open and
@@ -102,7 +102,7 @@ compaction starts; the Input pane shows the context map while it runs, shimmers 
 summarizer is rewriting, then erases the dropped cells before showing the real before → after
 counts when it settles.
 
-![A board compaction mid-sweep: the Input pane shows the context map with the committed 620k → 300k removal partly erased from the tail of the used run, a strong leading cell, the category legend, and the compacting marker on the footer](assets/compact.png)
+![A board compaction mid-sweep: the Input pane shows the context map with the committed 620k → 300k removal partly erased from the tail of the used run, a strong leading cell, the category legend, and the compacting marker on the bottom row](assets/compact.png)
 
 The director's prose appears in `Oversight` as each assistant message finishes. Advisor notes appear
 there too, or in the relevant `IRC` card for a worker. Advisor and system notice rows do not count as
@@ -118,7 +118,7 @@ as a temporary notice in that thread.
 | Answer a form | Select its thread; answer in Input, then submit |
 | Request a status update | `Ctrl+U` on the selected thread |
 | Request a review | `Ctrl+R`; the director decides whether to close the thread |
-| Compact the session | `Ctrl+K` in the board; the footer shows `compacting…` and the Input pane shows the context map until it settles |
+| Compact the session | `Ctrl+K` in the board; the bottom row shows `compacting…` and the Input pane shows the context map until it settles |
 | Start a plan | `Ctrl+P` or `/viboard plan <topic>` |
 | Decide on a plan | Submit the `Plan review` form; refine with feedback, execute, compact then execute, or save and stop |
 | Steer a worker | Select its `IRC` card, type in Input, and press `Enter`; the note goes through the director |
@@ -156,11 +156,14 @@ characters or 10 lines is shown as one `pasted N lines · X.X KB` chip until the
 and sent message retain the full text. Vim mode is inert because extensions cannot access it on this
 host.
 
-The bottom border lists the keys for the focused pane as one right-justified run that ends at the
-corner tail, with the rule fill to its left; the pane divider's verticals stop above it, so the border
-stays one continuous row. When the run is full it drops whole tail indicators, never cutting one
-mid-word; a terminal too narrow for the leading indicator shows the rule only. The footer is always
-one row, so changing focus or opening a form never resizes the panes.
+The bottom chrome is three rows: a separator whose `┴` sits at the pane divider (the divider's
+verticals end there), a bottom row with the keys for the focused pane as one right-justified run, and
+a plain border. The run ends at the ` ─` tail with the rule fill to its left; when the run is full it
+drops whole tail indicators, never cutting one mid-word, and a terminal too narrow for the leading
+indicator shows the rule only. The live marker (`sending…` or `compacting…`) takes the bottom row
+left-justified instead of the hints. The chrome is always three rows, so changing focus or opening a
+form never resizes the panes; below seven terminal rows the compact shape returns the hints and the
+marker to the bottom border.
 
 ## Settings
 

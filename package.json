@@ -1,6 +1,6 @@
 {
   "name": "omp-viboard",
-  "version": "0.29.4",
+  "version": "0.30.0",
   "description": "Threaded, non-blocking question board with HTML forms for omp vibe mode",
   "private": true,
   "type": "module",

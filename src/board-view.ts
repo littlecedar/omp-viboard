@@ -755,10 +755,14 @@ interface FrameGlyphs {
   horizontal: string;
   vertical: string;
   teeDown: string;
+  teeUp: string;
   teeLeft: string;
   teeRight: string;
   cross: string;
 }
+
+/** Top border + at least 3 body rows + separator + bottom row + border. */
+const FULL_FRAME_MIN_ROWS = 7;
 
 /** Which frame cells carry the accent this render, and each cell's place inside its lit run. */
 interface FrameMask {
@@ -777,7 +781,7 @@ interface PaneRect {
   right: number;
 }
 
-/** One-cell border around the fullscreen board; the border rows carry status and footer. */
+/** One-cell border around the fullscreen board; the top border carries status, the bottom row the footer. */
 class BoardFrame {
   #height = 1;
 
@@ -791,7 +795,15 @@ class BoardFrame {
 
   setHeight(height: number): void {
     this.#height = Math.max(2, Math.floor(height));
-    this.content.setHeight?.(this.#height - 2);
+    this.content.setHeight?.(this.#bodyHeight());
+  }
+
+  #fullChrome(): boolean {
+    return this.#height >= FULL_FRAME_MIN_ROWS;
+  }
+
+  #bodyHeight(): number {
+    return this.#height - (this.#fullChrome() ? 4 : 2);
   }
 
   render(width: number): readonly string[] {
@@ -812,16 +824,24 @@ class BoardFrame {
         `${topJoin}${topFill}${glyphs.horizontal}${glyphs.topRight}`,
       )}`,
     ];
-    // The bottom border is one container: the footer builder owns all `inner` cells, and the frame
-    // adds only the corners and any shortfall pad.
+    // In full chrome the footer builder owns the bottom row's `inner` cells and the frame adds the
+    // side rules and any shortfall pad; in compact chrome it owns the border row itself.
     const footer = truncateToWidth(this.bottom(inner), inner);
     const body = this.content.render(inner);
-    for (let row = 0; row < this.#height - 2; row += 1) {
+    for (let row = 0; row < this.#bodyHeight(); row += 1) {
       const line = truncateToWidth(body[row] ?? "", inner);
       const pad = " ".repeat(Math.max(0, inner - visibleWidth(line)));
       lines.push(
         `${this.style("borderMuted", glyphs.vertical)}${line}${pad}${this.style("borderMuted", glyphs.vertical)}`,
       );
+    }
+    if (this.#fullChrome()) {
+      const rule = glyphs.horizontal.repeat(inner);
+      const pad = " ".repeat(Math.max(0, inner - visibleWidth(footer)));
+      lines.push(this.style("borderMuted", `${glyphs.teeRight}${rule}${glyphs.teeLeft}`));
+      lines.push(`${this.style("borderMuted", glyphs.vertical)}${footer}${pad}${this.style("borderMuted", glyphs.vertical)}`);
+      lines.push(this.style("borderMuted", `${glyphs.bottomLeft}${rule}${glyphs.bottomRight}`));
+      return lines;
     }
     // Hint text ends in its own reset; each chrome segment carries its own muted SGR so the
     // fill and the corner never inherit the reset.
@@ -835,7 +855,7 @@ class BoardFrame {
   }
 
   routeMouse(event: BoardMouseEvent, line: number, col: number): void {
-    if (line <= 0 || line >= this.#height - 1 || col <= 0) return;
+    if (line <= 0 || line > this.#bodyHeight() || col <= 0) return;
     this.content.routeMouse?.(event, line - 1, col - 1);
   }
 
@@ -1103,6 +1123,7 @@ export class BoardView {
       horizontal: symbols.box.horizontal,
       vertical: symbols.box.vertical,
       teeDown: symbols.sharp.teeDown,
+      teeUp: symbols.sharp.teeUp,
       teeLeft: symbols.sharp.teeLeft,
       teeRight: symbols.sharp.teeRight,
       cross: symbols.sharp.cross,
@@ -1424,10 +1445,10 @@ export class BoardView {
           ? this.#editor.node
           : undefined;
     this.#paint.setFocus(this.focused ? (formEditor ?? inputEditor ?? null) : null);
-    this.#root.setHeight(Math.max(1, Math.floor(this.#deps.host.terminal.rows)));
+    this.#root.setHeight(Math.max(2, Math.floor(this.#deps.host.terminal.rows)));
     const safeWidth = Math.max(1, width);
     this.#lastWidth = safeWidth;
-    this.#lastHeight = Math.max(1, Math.floor(this.#deps.host.terminal.rows));
+    this.#lastHeight = Math.max(2, Math.floor(this.#deps.host.terminal.rows));
     this.#accent = this.#accentStops();
     const lines = [...this.#root.render(safeWidth)];
     const mask = this.#frameMask(safeWidth, lines.length);
@@ -2499,6 +2520,22 @@ export class BoardView {
     )}${this.#style("borderMuted", ` ${glyphs.teeRight}${glyphs.horizontal}`)}`;
   }
 
+  #fullChrome(): boolean {
+    return this.#lastHeight >= FULL_FRAME_MIN_ROWS;
+  }
+
+  #bodyHeight(): number {
+    return this.#lastHeight - (this.#fullChrome() ? 4 : 2);
+  }
+
+  #separatorRow(): number | undefined {
+    return this.#fullChrome() ? this.#lastHeight - 3 : undefined;
+  }
+
+  #footerRow(): number {
+    return this.#fullChrome() ? this.#lastHeight - 2 : this.#lastHeight - 1;
+  }
+
   #dividerAt(event: BoardMouseEvent): "columns" | "threads" | "conversation" | "cross" | undefined {
     const divider = this.#split.measure(Math.max(1, this.#lastWidth - 2)).dividerCol + 1;
     const leftRow = this.#left.childRect(1)?.row;
@@ -2507,8 +2544,8 @@ export class BoardView {
     if (leftRow !== undefined && leftRow === rightRow && event.row === leftRow + 1 && event.col === divider) {
       return "cross";
     }
-    // The pane divider ends one row above the bottom border.
-    if (event.col === divider && event.row > 0 && event.row < this.#lastHeight - 1) {
+    // The pane divider ends at the separator (or the compact bottom border).
+    if (event.col === divider && event.row > 0 && event.row <= this.#bodyHeight()) {
       return "columns";
     }
     if (leftRow !== undefined && event.row === leftRow + 1 && event.col < divider) return "threads";
@@ -2518,8 +2555,8 @@ export class BoardView {
 
   #resize(event: BoardMouseEvent): void {
     const innerWidth = Math.max(1, this.#lastWidth - 2);
-    // The split owns the rows above the bottom border.
-    const innerHeight = Math.max(1, this.#lastHeight - 2);
+    // The split owns the body rows, above the separator or the compact border.
+    const innerHeight = Math.max(1, this.#bodyHeight());
     const cross = this.#drag === "cross";
     if (cross || this.#drag === "columns") {
       const min = 24 / innerWidth;
@@ -2601,8 +2638,10 @@ export class BoardView {
       lines[row] = replaceCell(lines[row]!, at, paint);
     };
     patch(0, col, glyphs.teeDown);
-    // The bottom border is one continuous container: the divider's verticals end one row above it,
-    // so no tee is patched into the hint row and no hint can be cut.
+    // The separator is the lower panes' bottom boundary: the divider's verticals end there, so the
+    // tee joins them without touching the bottom row or the hint run.
+    const separator = this.#separatorRow();
+    if (separator !== undefined) patch(separator, col, glyphs.teeUp);
     const leftRow = this.#left.childRect(1)?.row;
     const rightRow = this.#right.childRect(1)?.row;
     // Both strips on one row join the two rules, so the divider is a cross, not a tee.
@@ -2676,12 +2715,24 @@ export class BoardView {
         lines[row] = replaceCell(lines[row]!, at, `${ansi}${vertical}`);
       }
     };
-    // The bottom border carries no junction: only the divider's verticals above it glow.
-    const footerTop = lines.length - 1;
+    // The separator (or the compact border) is the frame's lower boundary; the plain bottom border
+    // carries no junction, so only the verticals above the boundary glow.
+    const footerTop = this.#separatorRow() ?? lines.length - 1;
     glow(0, col, -1);
     glow(0, col, 1);
     glowColumn(col, 0, 1);
     glowColumn(col, footerTop, -1);
+    const separator = this.#separatorRow();
+    if (separator !== undefined) {
+      glow(separator, col, -1);
+      glow(separator, col, 1);
+      glow(separator, 0, 1);
+      glow(separator, width - 1, -1);
+      glowColumn(0, separator, -1);
+      glowColumn(0, separator, 1);
+      glowColumn(width - 1, separator, -1);
+      glowColumn(width - 1, separator, 1);
+    }
     const leftRow = this.#left.childRect(1)?.row;
     if (leftRow !== undefined) {
       glow(leftRow + 1, col, -1);
@@ -2831,11 +2882,12 @@ export class BoardView {
   }
 
   /**
-   * The bottom border's one container: the in-flight marker (a send or either compaction initiator)
+   * The bottom row's one container: the in-flight marker (a send or either compaction initiator)
    * owns the row when present, left-justified; otherwise the key hints sit as one right-justified
-   * run that ends at the ` ─` tail before the corner, with the rule fill to its left. The run keeps
-   * the head of the priority list and drops whole tail indicators; a terminal too narrow to seat
-   * even the leading hint shows rule only, never a cut hint and never a second row.
+   * run that ends at the ` ─` tail before the corner, with the rule fill to its left. Below seven
+   * terminal rows the same container is the compact frame's bottom border. The run keeps the head
+   * of the priority list and drops whole tail indicators; a terminal too narrow to seat even the
+   * leading hint shows rule only, never a cut hint and never a second row.
    */
   #footerLayout(width: number): {
     row: string;
@@ -2941,11 +2993,11 @@ export class BoardView {
     this.#deps.host.requestRender();
   }
 
-  /** The review hint lives on the bottom border row; its rect is measured from the drawn run. */
+  /** The review hint lives on the bottom row; its rect is measured from the drawn run. */
   #reviewClick(event: BoardMouseEvent): boolean {
     if (!event.leftClick || this.#selected === undefined || this.#busy) return false;
     const { review } = this.#footerLayout(Math.max(1, this.#lastWidth - 2));
     if (review === undefined) return false;
-    return event.row === this.#lastHeight - 1 && event.col >= review.start && event.col < review.end;
+    return event.row === this.#footerRow() && event.col >= review.start && event.col < review.end;
   }
 }
