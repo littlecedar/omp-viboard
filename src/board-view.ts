@@ -2215,11 +2215,12 @@ export class BoardView {
     }
     if (this.#scrollbarPress(this.#threadsView, event, line, col, width)) return true;
     if (!event.leftClick) return false;
+    // A click anywhere in the pane focuses it; only a card under the pointer changes the selection.
+    this.#focus = "threads";
     const threads = this.#threads();
     const index = cardIndexAt(line, this.#threadsView.getScrollOffset());
-    if (index < 0 || index >= threads.length) return true;
-    this.#focus = "threads";
-    this.#select(threads[index]!.id);
+    if (index >= 0 && index < threads.length) this.#select(threads[index]!.id);
+    else this.#deps.host.requestRender();
     return true;
   }
 

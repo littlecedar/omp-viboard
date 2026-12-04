@@ -3976,12 +3976,35 @@ test("the input pane leads with context then the large prompt pip; the stream st
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     open(board, "Two", "second", 11);
-    const h = harness({ board });
+    const h = harness({ board, initialFocus: "input" });
     h.view.render(120);
-    // Created order puts t1 first; clicking the second card selects it.
+    // Created order puts t1 first; clicking the second card selects it and focuses the pane.
     expect(h.view.selectedThreadId).toBe(t1);
+    expect(h.view.focus).toBe("input");
     clickText(h.view, "Two");
     expect(h.view.selectedThreadId).toBe("t2");
+    expect(h.view.focus).toBe("threads");
+  });
+
+  test("a click on empty thread-list space focuses the pane without changing the selection", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    open(board, "Two", "second", 11);
+    const h = harness({ board, initialFocus: "input" });
+    const lines = h.view.render(120);
+    expect(h.view.selectedThreadId).toBe(t1);
+    const body = leftText(lines).split("\n");
+    // Past the last card's five rows, so the click lands on pane space and not a card's trailing blank.
+    const lastCard = body.findIndex(row => row.includes("[t2]"));
+    const blank = body.findIndex(
+      (row, index) => index > lastCard + 4 && index < threadsBodyHeight(lines) && row.trim() === "",
+    );
+    expect(lastCard).toBeGreaterThan(0);
+    expect(blank).toBeGreaterThan(lastCard + 4);
+    // Terminal rows sit one below the body line (top border at row 1), matching the card-click tests.
+    h.view.handleInput(`\x1b[<0;4;${blank + 2}M`);
+    expect(h.view.focus).toBe("threads");
+    expect(h.view.selectedThreadId).toBe(t1);
   });
 
   test("conversation wheel leaves the tail", () => {

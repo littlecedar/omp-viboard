@@ -721,8 +721,8 @@ mouse capture is on, so the board borrows it for its own lifetime: `borrowMouseC
 board opens and clears it on close, which the host's `interactive-mode` listener applies live to the
 same session settings instance (checked against `@oh-my-pi/pi-coding-agent` 19.4.3). The old plugin
 `mouse` knob is gone. Wheel over Threads steps the selection, wheel over Conversation, Stream or a
-visible form scrolls, a left click focuses the pane and selects the
-clicked card, dividers drag, and the sort segment and the review hint stay clickable. A press on a
+visible form scrolls, a left click anywhere in a pane focuses it and a click on a thread
+card in the list selects that card, dividers drag, and the sort segment and the review hint stay clickable. A press on a
 pane's scrollbar column grabs the thumb and motion drags the view to the pointer, clamped at both
 track ends, while a press on the track pages one screen. `Viewport.scrollbarThumb`/`scrollbarHit`/
 `scrollbarOffsetForRow` own that geometry, and the board's `#scrollDrag` maps board rows through the
@@ -1010,7 +1010,8 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  15 files, 911 tests, 8330 `expect()` calls, 0 failures, measured 2026-12-03 after the near-duplicate
+  15 files, 912 tests, 8337 `expect()` calls, 0 failures, measured 2026-12-04 after the plain thread-list
+  click focus (`#threadsMouse` focuses on any pane click, a card click still selects), after the near-duplicate
   mirror rule (the quoted post/mirror pair collapses at 0.932, a shared-opening follow-up at 0.25
   stays, and a short pair only collapses exactly), after the vendored
   `wrapBeside` (19.4.2 dropped it from `text/width`, so the import failed at load under the real host),
