@@ -1,6 +1,6 @@
 {
   "name": "omp-viboard",
-  "version": "0.29.2",
+  "version": "0.29.3",
   "description": "Threaded, non-blocking question board with HTML forms for omp vibe mode",
   "private": true,
   "type": "module",
@@ -142,10 +142,10 @@
     }
   },
   "devDependencies": {
-    "@oh-my-pi/pi-coding-agent": "19.4.2",
-    "@oh-my-pi/pi-natives": "19.4.2",
-    "@oh-my-pi/pi-tui": "19.4.2",
-    "@oh-my-pi/pi-utils": "19.4.2",
+    "@oh-my-pi/pi-coding-agent": "19.4.3",
+    "@oh-my-pi/pi-natives": "19.4.3",
+    "@oh-my-pi/pi-tui": "19.4.3",
+    "@oh-my-pi/pi-utils": "19.4.3",
     "@types/bun": "^1.3.0",
     "typescript": "^5.9.0"
   }

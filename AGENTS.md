@@ -719,7 +719,7 @@ whole-board hit and its role widget routes every report to `BoardView`, whose `B
 mouse capture is on, so the board borrows it for its own lifetime: `borrowMouseCaptureFor` in
 `src/host.ts` writes the host's runtime-override layer for `tui.mouse` (never config.yml) when the
 board opens and clears it on close, which the host's `interactive-mode` listener applies live to the
-same session settings instance (checked against `@oh-my-pi/pi-coding-agent` 19.4.2). The old plugin
+same session settings instance (checked against `@oh-my-pi/pi-coding-agent` 19.4.3). The old plugin
 `mouse` knob is gone. Wheel over Threads steps the selection, wheel over Conversation, Stream or a
 visible form scrolls, a left click focuses the pane and selects the
 clicked card, dividers drag, and the sort segment and the review hint stay clickable. A press on a
@@ -968,7 +968,7 @@ Facts an operator or support reader relied on before the README was split; they 
   `dist/` pipeline without changing the manifest too.
 - The four host packages are pinned to the exact version the running `omp` bundles, never a caret
   range: `@oh-my-pi/pi-coding-agent`, `@oh-my-pi/pi-tui`, `@oh-my-pi/pi-utils`, `@oh-my-pi/pi-natives`
-  (19.4.2 on 2026-12-03, matching `omp --version`). omp is a rolling auto-updating release, so the running host
+  (19.4.3 on 2026-12-03, matching `omp --version`). omp is a rolling auto-updating release, so the running host
   is the authority for behaviour: refresh before any host-facing work with `bun run refresh-host`
   (it reads the real `omp --version` — the script strips `node_modules/.bin` from PATH, because a bun
   script would otherwise run the dev-dependency `omp` binary — and re-pins all four), then `bun install`
