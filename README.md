@@ -11,11 +11,14 @@ director as ordinary user messages at a safe handoff point.
 
 ## Install and start
 
-Install the extension from the public repository:
+Install the newest release tag from the public repository:
 
 ```sh
-omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git
+omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git#v0.30.4
 ```
+
+Drop the `#vX.Y.Z` fragment to follow `main` instead, the development tip, which may break between
+releases.
 
 It installs from the public repository with no local checkout. Restart omp, enter vibe mode with
 `/vibe` (or `/vibe <prompt>`), then open the board with
@@ -30,9 +33,10 @@ Close the board with `Esc`; run `/viboard` again to reopen it. Outside the board
 `/viboard <topic>` to open a topic thread or `/viboard plan <topic>` to open a planning thread.
 Inside the board, use `Ctrl+N` and `Ctrl+P` respectively.
 
-For a one-off development run without installing, use `omp --extension ./src/extension.ts`. To
-update, run `omp plugin upgrade omp-viboard`, which reinstalls from the recorded source; to remove
-it, run `omp plugin uninstall omp-viboard`. For a linked development checkout instead:
+For a one-off development run without installing, use `omp --extension ./src/extension.ts`. To move to
+a newer release, install its tag (`omp plugin install <url>#vX.Y.Z`). `omp plugin upgrade omp-viboard`
+re-installs the ref you installed and will not advance a git install. To remove it, run
+`omp plugin uninstall omp-viboard`. For a linked development checkout instead:
 `bun install && omp plugin link "$(pwd)"`.
 
 ## On this page

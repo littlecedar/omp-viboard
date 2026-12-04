@@ -601,12 +601,23 @@ bun test -t "manifest defaults" # one test name (also --test-name-pattern)
 Run against a live omp (pick one):
 
 ```sh
-omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git  # public install; upgrade with omp plugin upgrade omp-viboard
+omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git#v0.30.4   # newest release tag
+omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git#main   # rolling development tip, may break
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, then restart omp
+git worktree add ../omp-viboard-wt <branch> && (cd ../omp-viboard-wt && bun install)   # branch experiment, run with omp --extension ../omp-viboard-wt/src/extension.ts
 omp plugin uninstall omp-viboard
 omp plugin config set omp-viboard promptNudgeGap 2   # or /settings -> Plugins -> omp-viboard
 ```
+
+`omp plugin upgrade` only re-installs the recorded ref and cannot advance a git install; to move,
+install the new tag (the changed ref forces a fresh resolution).
+
+**Live plugin hazard:** `~/.omp/plugins/node_modules/omp-viboard` is a symlink to this checkout, so any
+`git checkout` or `git bisect` here silently changes the running plugin, and `omp plugin list` reports
+that branch's version. Use a worktree for experiments; `.omp/capture.ts` exists only in the main
+checkout, so copy it into a worktree that needs a capture re-shoot. Never run `omp plugin install <url>`
+on this host: it replaces the symlink with a package copy, after which the checkout is no longer live.
 
 There is no `build`, `lint`, `format`, `dev`, or coverage script, and no CI: `bun run check` locally is
 the only gate, so run it before yielding a code change.
@@ -617,6 +628,19 @@ Semantic versioning, hand-bumped in `package.json` on every commit that is pushe
 stays `0` until release, so a 0.x minor may carry breaking changes. A feature or behavior change is a
 minor bump, a fix or docs-only change a patch. A multi-commit push carries a bump in each commit, never
 one bump for the series.
+
+`main` is the only long-lived branch, and the default. A release is an annotated tag `vX.Y.Z` on `main`
+HEAD whose commit's `package.json` version is `X.Y.Z`; a pushed tag is never moved. Versions on `main`
+may advance between tags, so a tag can skip numbers. Cut one when the gate is green and HEAD's version
+is the one you want:
+
+```sh
+bun run check
+v=$(jq -r .version package.json)
+test -z "$(git tag -l "v$v")" || { echo "v$v already exists"; exit 1; }
+git tag -a "v$v" -m "ViBoard $v"
+git push origin "v$v"
+```
 
 ## Code Conventions & Common Patterns
 
