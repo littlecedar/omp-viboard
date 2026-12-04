@@ -755,7 +755,6 @@ interface FrameGlyphs {
   horizontal: string;
   vertical: string;
   teeDown: string;
-  teeUp: string;
   teeLeft: string;
   teeRight: string;
   cross: string;
@@ -781,20 +780,14 @@ interface PaneRect {
 /** One-cell border around the fullscreen board; the border rows carry status and footer. */
 class BoardFrame {
   #height = 1;
-  #footerRows = 1;
 
   constructor(
     private readonly content: LayoutChild,
     private readonly top: (width: number) => string,
-    private readonly bottom: (width: number) => readonly string[],
+    private readonly bottom: (width: number) => string,
     private readonly glyphs: () => FrameGlyphs,
     private readonly style: StyleFn,
   ) {}
-
-  /** Rows the footer drew last frame: the body ends above them, and mouse routing stops there. */
-  get footerRows(): number {
-    return this.#footerRows;
-  }
 
   setHeight(height: number): void {
     this.#height = Math.max(2, Math.floor(height));
@@ -819,37 +812,30 @@ class BoardFrame {
         `${topJoin}${topFill}${glyphs.horizontal}${glyphs.topRight}`,
       )}`,
     ];
-    // Wrapped key hints grow the frame from the bottom: the body loses the extra rows, the frame
-    // stays rectangular, and the final row keeps the reserved ` ─╯` corner.
-    const footer = this.bottom(inner).map(row => truncateToWidth(row, inner));
-    const footerRows = Math.max(1, footer.length);
-    this.#footerRows = footerRows;
-    this.content.setHeight?.(Math.max(0, this.#height - 1 - footerRows));
+    // The bottom border is one container: the footer builder owns all `inner` cells, and the frame
+    // adds only the corners and any shortfall pad.
+    const footer = truncateToWidth(this.bottom(inner), inner);
     const body = this.content.render(inner);
-    for (let row = 0; row < this.#height - 1 - footerRows; row += 1) {
+    for (let row = 0; row < this.#height - 2; row += 1) {
       const line = truncateToWidth(body[row] ?? "", inner);
       const pad = " ".repeat(Math.max(0, inner - visibleWidth(line)));
       lines.push(
         `${this.style("borderMuted", glyphs.vertical)}${line}${pad}${this.style("borderMuted", glyphs.vertical)}`,
       );
     }
-    for (let index = 0; index < footerRows; index += 1) {
-      const last = index === footerRows - 1;
-      const text = footer[index] ?? "";
-      // Hint text ends in its own reset; each chrome segment carries its own muted SGR so the
-      // fill and the corner never inherit the reset.
-      lines.push(
-        `${this.style("borderMuted", last ? glyphs.bottomLeft : glyphs.teeRight)}${text}${this.style(
-          "borderMuted",
-          `${glyphs.horizontal.repeat(Math.max(0, inner - visibleWidth(text)))}${last ? glyphs.bottomRight : glyphs.teeLeft}`,
-        )}`,
-      );
-    }
+    // Hint text ends in its own reset; each chrome segment carries its own muted SGR so the
+    // fill and the corner never inherit the reset.
+    lines.push(
+      `${this.style("borderMuted", glyphs.bottomLeft)}${footer}${this.style(
+        "borderMuted",
+        `${glyphs.horizontal.repeat(Math.max(0, inner - visibleWidth(footer)))}${glyphs.bottomRight}`,
+      )}`,
+    );
     return lines;
   }
 
   routeMouse(event: BoardMouseEvent, line: number, col: number): void {
-    if (line <= 0 || line >= this.#height - this.#footerRows || col <= 0) return;
+    if (line <= 0 || line >= this.#height - 1 || col <= 0) return;
     this.content.routeMouse?.(event, line - 1, col - 1);
   }
 
@@ -1088,7 +1074,7 @@ export class BoardView {
     this.#root = new BoardFrame(
       this.#split,
       width => this.#frameStatusLayout(width).text,
-      width => this.#footerLayout(width).rows,
+      width => this.#footerLayout(width).row,
       () => this.#frameGlyphs(),
       this.#style,
     );
@@ -1117,7 +1103,6 @@ export class BoardView {
       horizontal: symbols.box.horizontal,
       vertical: symbols.box.vertical,
       teeDown: symbols.sharp.teeDown,
-      teeUp: symbols.sharp.teeUp,
       teeLeft: symbols.sharp.teeLeft,
       teeRight: symbols.sharp.teeRight,
       cross: symbols.sharp.cross,
@@ -1173,7 +1158,6 @@ export class BoardView {
       [glyphs.bottomLeft]: true,
       [glyphs.bottomRight]: true,
       [glyphs.teeDown]: true,
-      [glyphs.teeUp]: true,
       [glyphs.teeLeft]: true,
       [glyphs.teeRight]: true,
       [glyphs.cross]: true,
@@ -2522,8 +2506,8 @@ export class BoardView {
     if (leftRow !== undefined && leftRow === rightRow && event.row === leftRow + 1 && event.col === divider) {
       return "cross";
     }
-    // The pane divider ends where the wrapped footer block begins.
-    if (event.col === divider && event.row > 0 && event.row < this.#lastHeight - this.#root.footerRows) {
+    // The pane divider ends one row above the bottom border.
+    if (event.col === divider && event.row > 0 && event.row < this.#lastHeight - 1) {
       return "columns";
     }
     if (leftRow !== undefined && event.row === leftRow + 1 && event.col < divider) return "threads";
@@ -2533,8 +2517,8 @@ export class BoardView {
 
   #resize(event: BoardMouseEvent): void {
     const innerWidth = Math.max(1, this.#lastWidth - 2);
-    // The split owns the rows above the wrapped footer block.
-    const innerHeight = Math.max(1, this.#lastHeight - 1 - this.#root.footerRows);
+    // The split owns the rows above the bottom border.
+    const innerHeight = Math.max(1, this.#lastHeight - 2);
     const cross = this.#drag === "cross";
     if (cross || this.#drag === "columns") {
       const min = 24 / innerWidth;
@@ -2601,13 +2585,12 @@ export class BoardView {
     }
     const patch = (row: number, at: number, glyph: string): void => {
       if (row < 0 || row >= lines.length) return;
-      // Frame rows may carry status/hint text across the divider; only paint a rule cell. Both
-      // borders hold the horizontal rule at the junction column, so an unlit tee leaves a muted rule.
-      if (row === 0 || row >= lines.length - this.#root.footerRows) {
+      // The top border may carry status text across the divider; only paint a rule cell there.
+      if (row === 0) {
         const cell = lines[row]!.replace(/\x1b\[[0-9;]*m/g, "")[at];
         if (cell !== glyphs.horizontal) return;
       }
-      // A junction always exists in split mode: the mask picks its color, never whether it is drawn.
+      // The mask picks the junction's color; the rule-cell guard above picks whether it exists.
       const lit = mask === undefined || mask.lit[row * width + at] === 1;
       const paint = !lit
         ? this.#style("borderMuted", glyph)
@@ -2617,8 +2600,8 @@ export class BoardView {
       lines[row] = replaceCell(lines[row]!, at, paint);
     };
     patch(0, col, glyphs.teeDown);
-    // The pane divider ends on the first footer row, above any wrapped hint rows.
-    patch(lines.length - this.#root.footerRows, col, glyphs.teeUp);
+    // The bottom border is one continuous container: the divider's verticals end one row above it,
+    // so no tee is patched into the hint row and no hint can be cut.
     const leftRow = this.#left.childRect(1)?.row;
     const rightRow = this.#right.childRect(1)?.row;
     // Both strips on one row join the two rules, so the divider is a cross, not a tee.
@@ -2692,12 +2675,10 @@ export class BoardView {
         lines[row] = replaceCell(lines[row]!, at, `${ansi}${vertical}`);
       }
     };
-    // The bottom block's top row carries the pane divider's tee; rows below it are plain hints.
-    const footerTop = lines.length - this.#root.footerRows;
+    // The bottom border carries no junction: only the divider's verticals above it glow.
+    const footerTop = lines.length - 1;
     glow(0, col, -1);
     glow(0, col, 1);
-    glow(footerTop, col, -1);
-    glow(footerTop, col, 1);
     glowColumn(col, 0, 1);
     glowColumn(col, footerTop, -1);
     const leftRow = this.#left.childRect(1)?.row;
@@ -2849,202 +2830,54 @@ export class BoardView {
   }
 
   /**
-   * Bottom border block: the in-flight marker (a send or either compaction initiator) owns the row
-   * when present, else the key hints, actions included, run the full inner width. The pane divider's
-   * junction keeps one structural cell between the two hint runs, so a hint character is never
-   * overwritten. The run keeps one row and drops whole tail indicators rather than cut one; only a
-   * terminal too narrow to seat the leading indicator wraps whole indicators onto rows below the
-   * junction row. The block keeps a stable row count per width — the widest hint set any focus can
-   * ask for — so a focus, selection, or form change never resizes the panes.
+   * The bottom border's one container: the in-flight marker (a send or either compaction initiator)
+   * owns the row when present, left-justified; otherwise the key hints sit as one right-justified
+   * run that ends at the ` ─` tail before the corner, with the rule fill to its left. The run keeps
+   * the head of the priority list and drops whole tail indicators; a terminal too narrow to seat
+   * even the leading hint shows rule only, never a cut hint and never a second row.
    */
   #footerLayout(width: number): {
-    rows: string[];
-    review: { row: number; start: number; end: number } | undefined;
+    row: string;
+    review: { start: number; end: number } | undefined;
   } {
     const inner = Math.max(1, width);
-    const { lead, tail, junction, leftRoom, rightRoom, fullRoom } = this.#footerGeometry(inner);
+    const lead = Math.min(2, inner);
+    const tail = Math.min(2, Math.max(0, inner - lead));
+    const room = Math.max(0, inner - lead - tail);
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
     const styled = (part: string): string => this.#style("dim", part);
     const join = (parts: readonly string[]): string => parts.map(styled).join(separator);
     const horizontal = this.#frameGlyphs().horizontal;
     const rule = (cells: number): string => this.#style("borderMuted", horizontal.repeat(Math.max(0, cells)));
-    const progress = compactRunBusy(this.#deps.compactRun?.()) ? COMPACTING_NOTICE : this.#progress;
-    const leftText =
-      progress === undefined
-        ? ""
-        : truncateToWidth(this.#style("muted", progress), Math.max(0, leftRoom - 1), Ellipsis.Omit);
-    const budget = this.#footerRowBudget(inner);
-    const hints = progress === undefined ? this.#footerHints() : [];
-    const packed = this.#packFooterHints(hints, leftRoom, rightRoom, separator);
-    // A run that seats nothing is a terminal too narrow for the leading hint: wrap whole indicators
-    // onto rows below the junction row instead of cutting or dropping the whole list.
-    const split = packed.left.length + packed.right.length > 0;
-    type FooterRow = { left: string; right: string } | { full: string };
-    // The marker owns the first row and the rule run below it; hint rows sit at the block's foot.
-    const hintRows: FooterRow[] = [];
-    if (progress !== undefined) {
-      hintRows.push({ left: leftText, right: "" });
-      while (hintRows.length < budget) hintRows.push({ left: "", right: "" });
-    } else if (split) {
-      hintRows.push({ left: join(packed.left), right: join(packed.right) });
-    } else {
-      const live: FooterRow[] = this.#wrapHints(hints, fullRoom, separator, Math.max(1, budget - 1)).map(parts => ({
-        full: join(parts),
-      }));
-      while (hintRows.length + live.length < budget) hintRows.push({ left: "", right: "" });
-      hintRows.push(...live);
-    }
-    const leadFor = (left: string): string =>
-      this.#style("borderMuted", left === "" || lead === 0 ? horizontal.repeat(lead) : `${horizontal.repeat(lead - 1)} `);
     const tailCells = tail === 2 ? ` ${horizontal}` : horizontal.repeat(tail);
-    const rows: string[] = [];
-    let review: { row: number; start: number; end: number } | undefined;
-    for (const row of hintRows) {
-      if ("full" in row) {
-        // A wrapped row owns the whole run, junction cell included; the junction row above it is rule.
-        rows.push(`${leadFor(row.full)}${row.full}${rule(fullRoom - visibleWidth(row.full))}${tailCells}`);
-        continue;
-      }
-      const leftCells = row.left + rule(leftRoom - visibleWidth(row.left));
-      const rightCells = row.right + rule(rightRoom - visibleWidth(row.right));
-      rows.push(`${leadFor(row.left)}${leftCells}${this.#style("borderMuted", horizontal)}${rightCells}${tailCells}`);
+    const progress = compactRunBusy(this.#deps.compactRun?.()) ? COMPACTING_NOTICE : this.#progress;
+    if (progress !== undefined) {
+      // The marker keeps its old left-justified seat after the rule-and-breathing lead.
+      const text = truncateToWidth(this.#style("muted", progress), room, Ellipsis.Omit);
+      const leadCells = lead === 0 ? "" : `${rule(lead - 1)} `;
+      return { row: `${leadCells}${text}${rule(room - visibleWidth(text))}${tailCells}`, review: undefined };
     }
-    if (split && progress === undefined) {
-      const run = packed.left.includes(REVIEW_ACTION)
-        ? { parts: packed.left, start: 1 + lead }
-        : packed.right.includes(REVIEW_ACTION)
-          ? { parts: packed.right, start: 1 + junction + 1 }
-          : undefined;
-      if (run !== undefined) {
-        const at = run.parts.indexOf(REVIEW_ACTION);
-        const offset = at === 0 ? 0 : visibleWidth(join(run.parts.slice(0, at))) + visibleWidth(separator);
-        const start = run.start + offset;
-        review = { row: hintRows.length - 1, start, end: start + visibleWidth(REVIEW_ACTION) };
-      }
-    }
-    return { rows, review };
+    const kept = this.#fitFooterHints(this.#footerHints(), room, separator);
+    const run = join(kept);
+    const fill = Math.max(0, lead + room - visibleWidth(run));
+    const at = kept.indexOf(REVIEW_ACTION);
+    const offset = at < 0 ? 0 : visibleWidth(join(kept.slice(0, at))) + (at === 0 ? 0 : visibleWidth(separator));
+    const review =
+      at < 0 ? undefined : { start: 1 + fill + offset, end: 1 + fill + offset + visibleWidth(REVIEW_ACTION) };
+    return { row: `${rule(fill)}${run}${tailCells}`, review };
   }
 
-  /**
-   * Footer block geometry for an inner width: the rule-and-breathing lead, the ` ─` tail before the
-   * corner, the reserved junction cell, and the hint runs on either side of it.
-   */
-  #footerGeometry(inner: number): {
-    lead: number;
-    tail: number;
-    junction: number;
-    leftRoom: number;
-    rightRoom: number;
-    fullRoom: number;
-  } {
-    const junction = this.#split.measure(Math.max(1, inner)).dividerCol;
-    const lead = Math.min(2, junction);
-    const tail = Math.min(2, Math.max(0, inner - junction - 1));
-    return {
-      lead,
-      tail,
-      junction,
-      leftRoom: Math.max(0, junction - lead),
-      rightRoom: Math.max(0, inner - junction - 1 - tail),
-      fullRoom: Math.max(0, inner - lead - tail),
-    };
-  }
-
-  /** Greedy whole-indicator pack across the junction: a part that misses one run starts the next. */
-  #packFooterHints(
-    parts: readonly string[],
-    leftRoom: number,
-    rightRoom: number,
-    separator: string,
-  ): { left: string[]; right: string[] } {
-    const left: string[] = [];
-    const right: string[] = [];
-    let target = left;
-    let room = leftRoom;
+  /** Whole-indicator prefix that fits: the head of the priority list survives, the whole tail drops. */
+  #fitFooterHints(parts: readonly string[], room: number, separator: string): string[] {
+    const kept: string[] = [];
     let used = 0;
     for (const part of parts) {
-      const width = visibleWidth(part);
-      const joinWidth = target.length === 0 ? 0 : visibleWidth(separator);
-      if (used + joinWidth + width > room) {
-        // A part that cannot start the right run either ends the list; the tail drops whole.
-        if (target !== left || width > rightRoom) break;
-        target = right;
-        room = rightRoom;
-        used = 0;
-        target.push(part);
-        used = width;
-        continue;
-      }
-      target.push(part);
-      used += joinWidth + width;
+      const join = kept.length === 0 ? 0 : visibleWidth(separator);
+      if (used + join + visibleWidth(part) > room) break;
+      kept.push(part);
+      used += join + visibleWidth(part);
     }
-    return { left, right };
-  }
-
-  /** Greedy whole-indicator wrap: each row takes the next parts that fit, never splitting one. */
-  #wrapHints(parts: readonly string[], hintRoom: number, separator: string, maxRows = Number.POSITIVE_INFINITY): string[][] {
-    const rows: string[][] = [[]];
-    let rowWidth = 0;
-    for (const part of parts) {
-      const width = visibleWidth(part);
-      // A terminal narrower than an indicator drops it whole; a hint is never cut mid-word.
-      if (width > hintRoom) continue;
-      const row = rows.at(-1)!;
-      const joinWidth = row.length === 0 ? 0 : visibleWidth(separator);
-      if (row.length > 0 && rowWidth + joinWidth + width > hintRoom) {
-        // A terminal too short for every hint row drops whole tail indicators, never cuts one.
-        if (rows.length >= maxRows) break;
-        rows.push([part]);
-        rowWidth = width;
-      } else {
-        row.push(part);
-        rowWidth += joinWidth + width;
-      }
-    }
-    return rows;
-  }
-
-  /** One frame's footer row budget; the hint sets and seam list are fixed, so one entry per width. */
-  #footerRowCache: { width: number; cap: number; rows: number } | undefined;
-
-  /** Rows the footer block reserves: the widest hint set any focus can show at this width. */
-  #footerRowBudget(inner: number): number {
-    // Leave the top border and at least two body rows on a very short terminal.
-    const cap = Math.max(1, Math.floor(this.#deps.host.terminal.rows) - 3);
-    if (this.#footerRowCache?.width === inner && this.#footerRowCache.cap === cap) {
-      return this.#footerRowCache.rows;
-    }
-    const { leftRoom, rightRoom, fullRoom } = this.#footerGeometry(inner);
-    const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
-    let rows = 1;
-    for (const parts of this.#footerReserveHints()) {
-      // The full-width run keeps one row and drops whole tail indicators, so only a set that cannot
-      // seat its leading indicator grows the block: one junction row above the wrapped hints.
-      const packed = this.#packFooterHints(parts, leftRoom, rightRoom, separator);
-      if (packed.left.length + packed.right.length > 0) continue;
-      const wrapped = this.#wrapHints(parts, fullRoom, separator, Math.max(1, cap - 1)).length;
-      rows = Math.max(rows, Math.min(cap, wrapped + 1));
-    }
-    rows = Math.min(rows, cap);
-    this.#footerRowCache = { width: inner, cap, rows };
-    return rows;
-  }
-
-  /** Every hint any focus can ask for, conditionals forced on: the block's row budget is stable. */
-  #footerReserveHints(): string[][] {
-    const actions: string[] = [REVIEW_ACTION];
-    if (this.#deps.compact !== undefined) actions.push(COMPACT_ACTION);
-    if (this.#deps.createPlanThread !== undefined) actions.push(PLAN_ACTION);
-    if (this.#deps.createThread !== undefined) actions.push(NEW_ACTION);
-    const update = this.#deps.requestUpdate !== undefined ? UPDATE_ACTION : "";
-    // The longer form wins both conditional slots: the live list is always a subset.
-    const form = "ctrl-f plan review";
-    return [
-      ["↑/↓ select", "tab pane", update, "enter or type to reply", ...actions, "esc exit", "ctrl-s sort", form],
-      ["↑/↓ select", "tab pane", update, "enter or type to steer", ...actions, "esc exit", "ctrl-s sort", form],
-      ["↑/↓ scroll", "tab pane", update, ...actions, "esc exit", "pgup/pgdn page", "home/end", form],
-      ["↑/↓ move", "tab fields", update, "enter submit", ...actions, "esc back", "space pick"],
-    ].map(parts => parts.filter(part => part !== ""));
+    return kept;
   }
 
   /** The host's shimmer over the working text; a disabled style keeps it a static muted word. */
@@ -3054,7 +2887,7 @@ export class BoardView {
     return shimmerText(text, Date.now(), mode, shimmerTiers(this.#deps.theme));
   }
 
-  /** Key hints, highest priority first: the right packer keeps the head and drops the tail. */
+  /** Key hints, highest priority first: the fitter keeps the head and drops the whole tail. */
   #footerHints(): string[] {
     const actions: string[] = [];
     if (this.#reviewable()) actions.push(REVIEW_ACTION);
@@ -3107,12 +2940,11 @@ export class BoardView {
     this.#deps.host.requestRender();
   }
 
-  /** The review hint lives on its drawn footer row now; its rect is measured from that run. */
+  /** The review hint lives on the bottom border row; its rect is measured from the drawn run. */
   #reviewClick(event: BoardMouseEvent): boolean {
     if (!event.leftClick || this.#selected === undefined || this.#busy) return false;
-    const { rows, review } = this.#footerLayout(Math.max(1, this.#lastWidth - 2));
+    const { review } = this.#footerLayout(Math.max(1, this.#lastWidth - 2));
     if (review === undefined) return false;
-    const row = this.#lastHeight - rows.length + review.row;
-    return event.row === row && event.col >= review.start && event.col < review.end;
+    return event.row === this.#lastHeight - 1 && event.col >= review.start && event.col < review.end;
   }
 }

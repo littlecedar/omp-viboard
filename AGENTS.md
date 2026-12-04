@@ -399,19 +399,16 @@ ascii keeps `ctx:` and an unmatched theme keeps the host icon; the live theme ge
 repaint without reopening. `StatusSettings.separator`
 (default `powerline-thin`, from `statusLine.separator`) supplies the join glyph for strips, the top border,
 and border key hints through `statusSeparator`; a blank glyph joins with one space. The bottom border is
-a footer block: the live marker owns the row when present; otherwise the hints run the whole inner width,
-starting after the corner's rule and breathing cell and flowing across the pane divider's reserved `┴`
-junction cell, so no hint character is overwritten. At normal widths the block keeps one row and drops
-whole tail indicators when the run is full, never cutting one mid-word; only a terminal too narrow to
-seat the leading indicator wraps whole indicators onto extra rows below the junction row (each extra row
-is framed `├ … ┤`, and the final row keeps the `╰ … ─╯` corner). The block keeps a stable row count per
-width — the widest hint set any focus can ask for — so a focus, selection, form, or compaction change
-never resizes the panes, and a terminal too short drops whole tail indicators. The review hint's click
-rect is measured on the row and columns it was drawn on. Git facts are
+one container: the live marker owns the row when present, left-justified; otherwise the key hints sit
+as one right-justified run that ends at the ` ─` tail before the corner, with the rule fill to its
+left. The divider's verticals stop one row above the border, and the border row is continuous — no
+`┴` is patched into it, so no hint is cut. The block is always exactly one row: a run that cannot seat
+its leading indicator drops it whole, and the tail drops whole indicators in priority order, never
+cutting one mid-word. The review hint's click rect is measured on the drawn run. Git facts are
 read through single-flight `pi.exec("git", …)` on board open, `agent_end`, and reload; failures hide
 the git segment. `#frameGlyphs()` resolves every border glyph per render from the live theme's symbol families
 (`boxRound` corners, horizontal and vertical; `boxSharp` tees and cross), so the operator's `symbolPreset`
-shows through — unicode and nerd keep `╭ ╮ ╰ ╯` with `├ ┤ ┬ ┴ ┼`, ascii renders all `+` with `-`/`|` rules —
+shows through — unicode and nerd keep `╭ ╮ ╰ ╯` with `├ ┤ ┬ ┼`, ascii renders all `+` with `-`/`|` rules —
 and a preset swap repaints the open board with no reopen and no extra listener: the extension's `theme` getter
 returns `currentTheme()` (the host's live theme signal), and nothing captures glyphs at
 construction. `BoardView.render` derives this render's session accent stops once
@@ -422,13 +419,13 @@ is the `borderMuted` chrome are touched, corners included despite nested style r
 gauge's used run and remainder keep their own paints), and never repaints a cell inside a pane body:
 the four `#paneRect` bodies gate both the corner and the muted arm, so a form's panel and field blocks
 keep their own chrome while only the outer border, divider column and strip rows take the ramp. It
-patches `┬ ┴ ├ ┤` over the divider (tees in
+patches `┬ ├ ┤` over the divider (tees in
 the bright accent ANSI when stops exist, else `borderAccent`), then fades border cells outward from
 each junction from the bright accent to the quiet stop over
 `style.glow.cells` cells (six by default; zero or `glow.enabled: false` skips the fade and leaves the
 junction glyphs accent-colored): horizontal cells along the border rows over the full run, and vertical
 cells up and down the border columns (both frame edges and the divider) over half the run,
-`ceil(cells / 2)` (three by default), beside `┬`, `┴`, and the inner `├`/`┤` junctions.
+`ceil(cells / 2)` (three by default), beside `┬` and the inner `├`/`┤` junctions.
 Only cells whose glyph equals the frame horizontal or vertical glyph are recolored, so strip text is
 untouched. `style.frame.focus` masks that paint: `live` (the default) lights the focused pane plus
 Stream only while its feed is active (`#streamSnapshot().active`, the gate the rate segment reads),
@@ -439,8 +436,10 @@ pane's boundary is the one-cell ring around its rect (`#paneRect`, from `#split.
 divider column beside it, and the strip row toward its neighbour, so the divider column is shared by both
 columns and a strip row lights when either neighbour does; `form` focus lights the Input pane. Lit cells
 ramp inside their own lit run (`#frameMask` stores each cell's `across`/`down` position, bright at the
-run's start). Every junction glyph is always drawn in split mode — `┬`/`┴` on the frame rows, `├`/`┤` at
-the strip rows' outer edges, `┼` where both strips share a row — and the mask picks only its color: the
+run's start). Every junction glyph that exists is drawn in split mode — `┬` on the top border, `├`/`┤` at
+the strip rows' outer edges, `┼` where both strips share a row — and the bottom border is a single
+continuous container: it carries no tee, and the divider's verticals end one row above it. The mask
+picks only the junction's color: the
 accent ramp where lit, the frame's `borderMuted` bytes where not; only lit junctions glow. Without stops
 every path is today's `borderAccent`/`borderMuted` output byte for byte, and with `frame.focus: off` no
 mask exists, so the same bytes come out. The
@@ -808,15 +807,14 @@ through `#toggleSort` exactly like `ctrl-s`, and a dropped or clipped `sort` has
 the thread cache and reveals the selected card under the new order, so a thread that moves to the far end
 stays on screen instead of looking closed. The bottom border
 (`#footerLayout`) owns
-`inner` cells: it draws its two leading chrome cells — `──` when the left run is a pure
-rule run, `─ ` when it starts with text — then the hint run's two sides around the reserved junction
-cell, then the ` ─` tail; `BoardFrame` adds only the corners and any shortfall pad. The hint run begins
-at frame column 3 and flows across the divider: the junction cell carries the `┴` and is never part of
-a hint. The live progress marker (`sending…`, or `compacting…` while a compaction run is busy, `muted`
-and truncated to the left run's room - 1) owns the row while one is in flight: hints are hidden and the
-right run is a pure rule, so an idle and a working board draw the same unbroken border. With no marker,
-the packer fills the left run first, continues in the right run after the junction, and drops whole
-tail indicators when both runs are full. The Input pane's compaction overlay (`src/compaction.ts`, `#renderCompactOverlay`) paints the
+`inner` cells: it draws a rule lead, then either the live progress marker (`sending…`, or
+`compacting…` while a compaction run is busy, `muted`, left-justified after the lead) or the key
+hints as one right-justified run against the ` ─` tail, with the rule fill to its left;
+`BoardFrame` adds only the corners and any shortfall pad. The row always ends ` ─╯`, the divider's
+verticals stop one row above it, and the border row is continuous — no `┴` and no junction cell, so no
+hint is ever cut. The fitter keeps the hint list's head and drops whole tail indicators when the
+container is full; a terminal too narrow for the leading hint shows the rule only. An idle and a
+working board draw the same unbroken border. The Input pane's compaction overlay (`src/compaction.ts`, `#renderCompactOverlay`) paints the
 host `/context` map while a board run is past its 150 ms reveal: the ten host categories allocated onto
 used tokens by the host's largest-remainder rule, the free and auto-compact-buffer cells, the host
 glyphs and colors, a header with before tokens and elapsed time, and a legend. The scan band is
@@ -856,24 +854,23 @@ while the host's shared shimmer mode is disabled (`shimmerEnabled()`);
 the stored main context's idle oracle (`ctx.isIdle()`, capability guarded) gates only the session's
 own `feed.active` line, so it settles a run whose `agent_end` never landed while a working mirror
 still arms the timer whatever Main's idle state; `bump` re-arms it. The junction column `dividerCol + 1`
-carries the horizontal rule, which `#patchJunctions` overwrites with `┴` when the mask lights it (an
-unlit junction keeps the muted rule, never a gap). The footer's hint run packs focus hints and actions
-from frame column 3 across the whole `inner` width: the left run is `dividerCol - 2` cells, the
-junction cell separates the runs, and the right run takes the rest before the ` ─` tail (the styled
-horizontal glyph), so the bottom row always ends ` ─╯`. The tail reserves its two cells against the
-corner, and the junction cell is structural — no hint ever sits on it.
+carries the horizontal rule on the top border, which `#patchJunctions` overwrites with `┬` when the
+mask lights it (an unlit junction keeps the muted rule, never a gap); the bottom border is one
+continuous container, so its row carries no tee and the divider's verticals stop one row above it. The
+footer's one row (`#footerLayout`) owns all `inner` cells: a rule lead and a ` ─` tail bracket the
+container, the marker row keeps its old left-justified seat after the lead when a send or a compaction
+run is in flight, and otherwise the hint run is right-justified against the tail with the rule fill to
+its left. The row always ends ` ─╯`, and the border row is continuous, so no hint is ever cut.
 `#footerHints()` orders the pane's navigation first (`↑/↓`; Input has no send hint), then
 `ctrl-u request update` when a board thread is selected and the seam exists, then actions
 (`ctrl-r review & close` only when reviewable — not oversight and no plan review open — then
 `ctrl-k compact` when the seam exists, then `ctrl-p plan`, then `ctrl-n new`, each when its seam
-exists), then `esc`, then view-only toggles; the
-packer keeps that head, fills the left run, continues in the right run after the junction, and drops
-parts from the tail as whole units when both runs are full — never cutting one mid-word. Only a
-terminal too narrow to seat the leading indicator wraps whole indicators onto rows below the junction
-row. `#reviewClick`
-measures the review run inside the drawn footer on the row it was packed into, with the same
-eligibility gate: the left run starts at frame column 3 and the right run at `dividerCol + 2`, plus the
-visible offset of the preceding parts and separators.
+exists), then `esc`, then view-only toggles; `#fitFooterHints` keeps the longest whole-indicator
+prefix that fits the container, so that head survives and the whole tail drops as units — never a
+mid-word cut, and never a second footer row. A terminal too narrow to seat the leading hint shows the
+rule only. `#reviewClick` measures the review run inside the drawn row: its drawn start column (from
+the right-justified fill) plus the visible offset of the preceding parts and separators, with the same
+eligibility gate.
 `ctrl-k` asks the board's `compact` dep to compact the session (`void`, so the frame keeps painting);
 the extension's own run drives both the footer `compacting…` marker (running or settling, board or
 host) and the Input overlay. A press while a send or a run is in flight is a no-op (`#busy`, or
@@ -1013,16 +1010,16 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  15 files, 911 tests, 8230 `expect()` calls, 0 failures, measured 2026-12-03 after the near-duplicate
+  15 files, 911 tests, 8330 `expect()` calls, 0 failures, measured 2026-12-03 after the near-duplicate
   mirror rule (the quoted post/mirror pair collapses at 0.932, a shared-opening follow-up at 0.25
   stays, and a short pair only collapses exactly), after the vendored
   `wrapBeside` (19.4.2 dropped it from `text/width`, so the import failed at load under the real host),
   after the form header's blank-text count (an empty field is not answered, a prefilled one is), after the summarize
   shimmer (the real `session.compacting` set marks its category cells, reduced motion static), after
   the compaction delete sweep (the committed removal erases the map tail before the result line,
-  reduced motion static), after the full-width footer hint run (one row at normal widths, whole tail
-  indicators drop when the run is full, the junction cell stays structural, and whole indicators wrap
-  only when the terminal cannot seat the leading one), after the tab hints
+  reduced motion static), after the right-justified footer run (one row at every width, the whole tail
+  drops in priority order, the bottom border is continuous with no junction tee, and the review rect
+  follows the drawn run), after the tab hints
   moved into the navigation head, the plan review form shrank to its four decisions (host runs never cover Input),
   after the queued-row
   styling, the Advisor red speaker name and the timer (the omp 19.2.1 TUI port: the `viboard` canvas node, `EditorModel`, `BoardForm`, `Viewport`, `RowStack`/`ColumnSplit`, the
@@ -1171,9 +1168,8 @@ submitted array while blank text unchecks it) and the settled-thread
 order (`activity` default, `ctrl-s` toggle, a reorder on a short overflowing list keeping the selection and
 revealing the selected card's whole range while its notice lands in the conversation, per-kind TYPE tokens), the titleless Threads, Stream, Conversation and Input
 panes (first row is content; Input's first line starts one cell in with the accent `❯` pip and no context, Conversation's at its first message), the pane inset (at 85 and 120 columns every Conversation, Input and Stream content row starts on a blank cell with its text one cell in; Input also ends on a blank, while Conversation and Stream put a blank cell before their scrollbar in the pane's last column against the right frame, Threads rows keep their card gutter and gain none, the form panel's box edges sit one cell in from the divider and the frame while the compact busy line centers in the inset body, and the border, strips and junctions are untouched), the context reading flush at the strip's first cell before the session name (gauge from a 15-cell share up to the 40-cell cap: 27/33/38/38 at 85/94/120/160 with that name; embedded labels, preset speculation/compaction ticks, no-boundary and narrow-fallback cases in all three symbol presets), the strip's fill running on as rule straight from the gauge to the queue segment (or the right frame) with no blank cell at 85 and 120, each armed thread card's plain `mm:ss` right after its `[t#]` id (per-thread values differ, unarmed threads and running IRC mirrors draw none, a parked mirror shows its remaining TTL, a narrow card drops it whole, never a partial, 85/120-column widths stay exact), the top border dropping git then path with no countdown, the session name surviving while the reading drops, `off` and no-reading cases, configured extras after the name, the preset prompt pip (unicode `❯`, nerd chevron, ascii `>`), both border rows ending ` ─╮`/` ─╯` after reserving the space and rule against the corner, the two-segment top border whose left group takes one breathing cell before the rule fill (flush at 85, where it exactly fills the column) and whose right segment starts one rule cell right of the `┬` junction and carries path then git (git drops first, then path, no selected-thread title), the frame's
-`sort <mode>` carrier and its click target measured on the drawn run (dropped from the left segment's tail before the counts, no stale target when the segment is dropped or truncated), `┬` painted in split mode, the tiny-frame left-group fallback, the idle bottom border's unbroken left rule run at 120 and 85 columns, the wrapped bottom-border hint block
-(focus hints and actions wrap whole indicators onto extra framed rows, the review hint clickable on the row it
-was drawn on, and the block's height stays put across focus changes), the runtime notice rows
+`sort <mode>` carrier and its click target measured on the drawn run (dropped from the left segment's tail before the counts, no stale target when the segment is dropped or truncated), `┬` painted in split mode, the tiny-frame left-group fallback, the idle bottom border's unbroken rule fill at 120 and 85 columns, the one right-justified footer run
+(focus hints and actions as one right-justified run ending at the ` ─` tail, the whole tail dropped by priority at 85 and 120 columns with all seams, the bottom border continuous with no junction tee, the review hint clickable on the drawn run, and the block staying one row across focus changes), the runtime notice rows
 (a failed send draws an `error` labelled rule at the conversation tail at 85/120/160 columns with the border
 hints intact, a long error truncates with an ellipsis, a notice stays in its own thread and a switch clears it,
 a successful send clears it, and a board-level notice with no thread sits under ` no open threads`), the rate living on the
@@ -1288,7 +1284,7 @@ Stream pane (one dim `▸ read src/auth.ts` row with its result tail), never as 
   that rule only after displayed text), its separator glyph from `statusLine.separator`
   (plus the `👥 N` subagent badge) and no key hints there, the plan card's `PLAN` type token (the stage lives only on its status row), the plan-from-`text` propose contract
   (`propose` writes `local://<slug>-plan.md`; `formatPlanOpenResult`/`formatProposeResult` say so),
-  the `┬ ┴ ├ ┤` junctions with the accent-to-muted glow (six cells horizontally, three vertically by default) and the
+  the `┬ ├ ┤` junctions with the accent-to-muted glow (six cells horizontally, three vertically by default) and the
   `┼` cross where both strips share a row, the Stream strip order (`● ask form` /
   `● plan review`, model with the compact effort glyph in front (`◒ m`, the host default) or the thinking-level word after a `dim` separator when `compactThinkingLevel` is off (`m · ◒ high`, `m · ◒ off`), and the advisor icon `m 👁` when configured; cost is never drawn, no context, no rate here),
 Input strip (`session_name` with the Context-Reactive Line before it; path/git moved to the top border) and separator glyph,
@@ -1296,15 +1292,15 @@ and the Input first line's accent `❯` prompt pip from `theme.symbols.symbol("n
 then the composer text (the strip's gauge uses `embedded` labels `42%` / `200K`, `borderAccent` used run,
 `border` remainder, `context.speculation` / `context.compaction` ticks at host cells;
 `percentage`/`annotated`/`off` modes; below 8 cells plain `42.0%/200K`, then `42.0%`, then none),
-the bottom border's full-width hint run
+the bottom border's one right-justified hint run
   under Input carrying focus hints and actions (`ctrl-u request update` for a board thread with the seam,
   `ctrl-r review & close` only reviewable, `ctrl-k compact` when the seam exists, `ctrl-p plan`,
   `ctrl-n new`; Tab rides in the navigation head — `tab pane` after the arrows (first for input focus),
   `tab fields` after `↑/↓ move`;
-  every drawn indicator whole with the tail dropped as whole units when the run is full at 85 and 120
-  columns with all seams, the junction cell reserved, the review click landing on the row and columns it
-  was drawn on, the block keeping one height across focuses, and the reserved ` ─╯` space+rule tail
-  before the corner),
+  every drawn indicator whole with the tail dropped as whole units by priority at 85 and 120
+  columns with all seams, the rule fill to its left, no junction tee on the border row, the review
+  click landing on the drawn run, the block keeping one row across focuses, and the reserved ` ─╯`
+  space+rule tail before the corner),
   the ctrl-k compaction (`ctrl-k compact` offered only with the seam and after review, one seam call per
   press, a second press while pending inert, the `compacting…` marker until the promise settles, and
   through the mounted board one call, a throwing seam warning once and clearing the marker), the Input
