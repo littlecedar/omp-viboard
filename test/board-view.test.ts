@@ -2131,9 +2131,12 @@ describe("board view", () => {
     const divider = dividerColumn(lines);
     const top = footerTop(lines);
     expect(plain(lines[top]!)).toContain("compacting…");
-    // The marker owns the row: no key hints, and the right side is a pure rule run to the frame.
+    // The marker owns the row: no key hints, and the right side is a blank run to the frame.
     expect(footerText(lines)).not.toContain("tab pane");
-    expect(plain(lines[top]!).slice(divider + 1)).toMatch(/^[─ ]+│$/u);
+    const row = plain(lines[top]!);
+    expect(row.slice(divider + 1)).toMatch(/^ +│$/u);
+    // The interior after the marker is spaces, never rule fill.
+    expect(row.slice(row.indexOf("compacting…") + "compacting…".length, -1)).toMatch(/^ +$/u);
     expect(bottomBorderText(lines)).toMatch(/^╰─+╯$/u);
     run = undefined;
     expect(footerText(h.view.render(120))).not.toContain("compacting…");
@@ -2226,7 +2229,7 @@ describe("board view", () => {
     // The same column on the top border and a blank bottom column are not review targets.
     h.view.handleInput(`\x1b[<0;${col + 1};1M`);
     h.view.handleInput("\x1b[<0;4;40M");
-    // Neither the separator nor a rule cell of the bottom row requests review.
+    // Neither the separator nor a blank fill cell of the bottom row requests review.
     h.view.handleInput(`\x1b[<0;${col + 1};${hintRow}M`);
     h.view.handleInput(`\x1b[<0;4;${hintRow + 1}M`);
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -2253,7 +2256,7 @@ describe("board view", () => {
       createThread: () => ({ ok: true, id: "t2" }),
       createPlanThread: () => ({ ok: true, id: "t3" }),
     });
-    // Room is inner - lead - tail; the run ends at the ` ─` tail, and the rule fill is to its left.
+    // Room is inner - lead - tail; the run ends at the blank tail, and the blank fill is to its left.
     const cases = [
       {
         width: 120,
@@ -2280,9 +2283,11 @@ describe("board view", () => {
       const lines = h.view.render(width);
       const row = plain(lines[footerTop(lines)]!);
       expect(lines).toHaveLength(40);
-      expect(row.endsWith(" ─│")).toBe(true);
-      expect(row.slice(1, start)).toMatch(/^─+$/u);
+      expect(row.endsWith("  │")).toBe(true);
+      expect(row.slice(1, start)).toMatch(/^ +$/u);
       expect(row.indexOf(visible[0]!)).toBe(start);
+      // Blank fill around the content: no rule before or after the run.
+      expect(row).not.toContain("─");
       for (const hint of visible) expect(row).toContain(hint);
       for (const hint of dropped) expect(row).not.toContain(hint);
       // One continuous container: no divider tee cuts a hint, and nothing is cut mid-word.
@@ -2306,10 +2311,10 @@ describe("board view", () => {
       expect(bottom.endsWith("──╯")).toBe(true);
       expect(visibleWidth(lines[0]!)).toBe(width);
       expect(visibleWidth(lines.at(-1)!)).toBe(width);
-      // The bottom row keeps its framed right corner, and a rule cell sits before it.
+      // The bottom row keeps its framed right corner, and a blank cell sits before it.
       const footer = plain(lines[footerTop(lines)]!);
-      expect(footer.endsWith(" ─│")).toBe(true);
-      expect(footer.at(-2)).toBe("─");
+      expect(footer.endsWith("  │")).toBe(true);
+      expect(footer.at(-2)).toBe(" ");
     }
     const top = plain(h.view.render(120)[0]!);
     expect(top).toContain("📁 /tmp/viboard ─");
@@ -2505,7 +2510,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(sgrAt(h.view.render(120)[thumbRow]!, col)).not.toBe(thumb);
   });
 
-  test("the idle bottom row keeps an unbroken rule fill into the run", () => {
+  test("the idle bottom row keeps a blank fill into the run", () => {
     for (const width of [160, 130]) {
       const board = createBoard();
       open(board, "One", "first", 10);
@@ -2513,10 +2518,10 @@ test("row 0 puts path in the right segment after muted counts", () => {
       const bottom = plain(lines[footerTop(lines)]!);
       const start = bottom.indexOf("↑/↓ select");
       expect(start).toBeGreaterThan(1);
-      // The fill runs straight into the run: no gap and no divider tee where a status would sit.
-      expect(bottom.slice(1, start)).toMatch(/^─+$/u);
+      // The blank fill runs straight into the run: no divider tee where a status would sit.
+      expect(bottom.slice(1, start)).toMatch(/^ +$/u);
       expect(bottom).not.toContain("┴");
-      expect(bottom.endsWith(" ─│")).toBe(true);
+      expect(bottom.endsWith("  │")).toBe(true);
       expect(bottomBorderText(lines)).toMatch(/^╰─+╯$/u);
     }
   });
@@ -2531,7 +2536,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
     const row = plain(lines[footerTop(lines)]!);
     const start = row.indexOf("↑/↓ select");
     expect(start).toBeGreaterThan(1);
-    expect(row.slice(1, start)).toMatch(/^─+$/u);
+    expect(row.slice(1, start)).toMatch(/^ +$/u);
     expect(row).not.toContain("┴");
     const formBoard = createBoard();
     const formId = open(formBoard, "One", "Which?", 10, FORM_HTML);
@@ -2542,7 +2547,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(form).toContain("↑/↓ move");
     expect(form).toContain("enter submit");
     const formRow = plain(formLines[footerTop(formLines)]!);
-    expect(formRow.slice(1, formRow.indexOf("↑/↓ move"))).toMatch(/^─+$/u);
+    expect(formRow.slice(1, formRow.indexOf("↑/↓ move"))).toMatch(/^ +$/u);
     expect(formRow).not.toContain("┴");
   });
 
@@ -2614,7 +2619,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
     const tiny = footerText(tinyLines);
     for (const hint of ["↑/↓ select", "tab pane", "esc exit"]) expect(tiny).not.toContain(hint);
     expect(tiny).not.toContain("…");
-    expect(tiny).toMatch(/^│─+ ─│$/u);
+    expect(tiny).toMatch(/^│ +│$/u);
   });
 
   test("all seams keep one footer row of whole hints at 85 and 120 columns", () => {
@@ -2662,7 +2667,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
       expect(row).not.toContain("…");
       expect(row).not.toContain("┴");
       expect(row.startsWith("│")).toBe(true);
-      expect(row.endsWith(" ─│")).toBe(true);
+      expect(row.endsWith("  │")).toBe(true);
       expect(bottomBorderText(lines)).toMatch(/^╰─+╯$/u);
       // The body rows above the separator end on the frame rules.
       for (const line of inner(lines)) expect(plain(line)).toMatch(/^[│├].*[│┤]$/u);
@@ -3732,7 +3737,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(bottom).not.toContain("Working…");
     expect(bottom).not.toContain("t/s");
     expect(bottom).not.toContain("┴");
-    expect(bottom.endsWith(" ─│")).toBe(true);
+    expect(bottom.endsWith("  │")).toBe(true);
     expect(bottomBorderText(lines)).toMatch(/^╰─+╯$/u);
     // The rate sits on the Stream strip's right edge, after the model; the Input strip has none.
     const stream = leftText(lines).split("\n").find(row => row.includes("t/s"))!;
@@ -3773,7 +3778,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(bottom).not.toContain("t/s");
     expect(bottom).not.toContain("w");
     expect(bottom).not.toContain("┴");
-    expect(bottom.endsWith(" ─│")).toBe(true);
+    expect(bottom.endsWith("  │")).toBe(true);
     expect(bottomBorderText(lines)).toMatch(/^╰─+╯$/u);
     // The card row clips at its own width instead of wrapping or spilling into the divider.
     const card = leftText(lines);

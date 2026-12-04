@@ -2884,10 +2884,11 @@ export class BoardView {
   /**
    * The bottom row's one container: the in-flight marker (a send or either compaction initiator)
    * owns the row when present, left-justified; otherwise the key hints sit as one right-justified
-   * run that ends at the ` ─` tail before the corner, with the rule fill to its left. Below seven
-   * terminal rows the same container is the compact frame's bottom border. The run keeps the head
+   * run that ends at the blank tail before the corner, with blank fill to its left. Below seven
+   * terminal rows the same container is the compact frame's bottom border, where the fill stays
+   * rule because the footer is the border row itself. The run keeps the head
    * of the priority list and drops whole tail indicators; a terminal too narrow to seat even the
-   * leading hint shows rule only, never a cut hint and never a second row.
+   * leading hint shows blank fill only, never a cut hint and never a second row.
    */
   #footerLayout(width: number): {
     row: string;
@@ -2902,13 +2903,16 @@ export class BoardView {
     const join = (parts: readonly string[]): string => parts.map(styled).join(separator);
     const horizontal = this.#frameGlyphs().horizontal;
     const rule = (cells: number): string => this.#style("borderMuted", horizontal.repeat(Math.max(0, cells)));
-    const tailCells = tail === 2 ? ` ${horizontal}` : horizontal.repeat(tail);
+    // Full chrome pads the bottom row with blanks; compact chrome IS the border row, so it keeps rules.
+    const blank = this.#fullChrome();
+    const tailCells = blank ? " ".repeat(tail) : tail === 2 ? ` ${horizontal}` : horizontal.repeat(tail);
     const progress = compactRunBusy(this.#deps.compactRun?.()) ? COMPACTING_NOTICE : this.#progress;
     if (progress !== undefined) {
-      // The marker keeps its old left-justified seat after the rule-and-breathing lead.
+      // The marker keeps its old left-justified seat after the one-cell breathing lead.
       const text = truncateToWidth(this.#style("muted", progress), room, Ellipsis.Omit);
-      const leadCells = lead === 0 ? "" : `${rule(lead - 1)} `;
-      return { row: `${leadCells}${text}${rule(room - visibleWidth(text))}${tailCells}`, review: undefined };
+      const leadCells = lead === 0 ? "" : blank ? " ".repeat(lead) : `${rule(lead - 1)} `;
+      const rest = Math.max(0, room - visibleWidth(text));
+      return { row: `${leadCells}${text}${blank ? " ".repeat(rest) : rule(rest)}${tailCells}`, review: undefined };
     }
     const kept = this.#fitFooterHints(this.#footerHints(), room, separator);
     const run = join(kept);
@@ -2917,7 +2921,7 @@ export class BoardView {
     const offset = at < 0 ? 0 : visibleWidth(join(kept.slice(0, at))) + (at === 0 ? 0 : visibleWidth(separator));
     const review =
       at < 0 ? undefined : { start: 1 + fill + offset, end: 1 + fill + offset + visibleWidth(REVIEW_ACTION) };
-    return { row: `${rule(fill)}${run}${tailCells}`, review };
+    return { row: `${blank ? " ".repeat(fill) : rule(fill)}${run}${tailCells}`, review };
   }
 
   /** Whole-indicator prefix that fits: the head of the priority list survives, the whole tail drops. */

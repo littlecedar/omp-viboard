@@ -402,13 +402,14 @@ and bottom-row key hints through `statusSeparator`; a blank glyph joins with one
 terminal rows up the bottom chrome is three rows: a full-width separator whose `┴` sits exactly at the
 pane divider column, a full-width bottom row, and a plain `╰────╯` border. The divider's verticals end
 at the separator. The bottom row is one container: the live marker owns it when present, left-justified;
-otherwise the key hints sit as one right-justified run that ends at the ` ─` tail before the corner, with
-the rule fill to its left. The block is always exactly one row: a run that cannot seat its leading
+otherwise the key hints sit as one right-justified run that ends at the blank two-cell tail before the
+corner, with blank fill to its left — the row pads with spaces, never the border's rule. The block is
+always exactly one row: a run that cannot seat its leading
 indicator drops it whole, and the tail drops whole indicators in priority order, never cutting one
 mid-word. The review hint's click rect is measured on the drawn run. Below seven rows the compact shape
-keeps today's footer-in-the-border row. Git facts are
-read through single-flight `pi.exec("git", …)` on board open, `agent_end`, and reload; failures hide
-the git segment. `#frameGlyphs()` resolves every border glyph per render from the live theme's symbol families
+keeps today's footer-in-the-border row, where the lead, fill and tail stay rule because the footer is
+the border row. Git facts are read through single-flight `pi.exec("git", …)` on board open, `agent_end`,
+and reload; failures hide the git segment. `#frameGlyphs()` resolves every border glyph per render from the live theme's symbol families
 (`boxRound` corners, horizontal and vertical; `boxSharp` tees including `teeUp` (`┴`) and their cross), so the operator's `symbolPreset`
 shows through — unicode and nerd keep `╭ ╮ ╰ ╯` with `├ ┤ ┬ ┼ ┴`, ascii renders all `+` with `-`/`|` rules —
 and a preset swap repaints the open board with no reopen and no extra listener: the extension's `theme` getter
@@ -814,14 +815,15 @@ through `#toggleSort` exactly like `ctrl-s`, and a dropped or clipped `sort` has
 the thread cache and reveals the selected card under the new order, so a thread that moves to the far end
 stays on screen instead of looking closed. The bottom row
 (`#footerLayout`) owns
-`inner` cells: it draws a rule lead, then either the live progress marker (`sending…`, or
+`inner` cells: it draws a blank lead, then either the live progress marker (`sending…`, or
 `compacting…` while a compaction run is busy, `muted`, left-justified after the lead) or the key
-hints as one right-justified run against the ` ─` tail, with the rule fill to its left;
-`BoardFrame` adds the side rules and any shortfall pad. The row always ends ` ─│`; the separator above
+hints as one right-justified run against the blank two-cell tail, with the blank fill to its left;
+`BoardFrame` adds the side rules and any shortfall pad. The row always ends `  │`; the separator above
 it carries the `┴`, and the plain border below it ends `──╯`, so no hint is ever cut. Below seven
-terminal rows the same builder owns the compact border row. The fitter keeps the hint list's head and
+terminal rows the same builder owns the compact border row, where the lead, fill and tail stay rule.
+The fitter keeps the hint list's head and
 drops whole tail indicators when the container is full; a terminal too narrow for the leading hint
-shows the rule only. An idle and a working board draw the same unbroken chrome. The Input pane's compaction overlay (`src/compaction.ts`, `#renderCompactOverlay`) paints the
+shows a blank row. An idle and a working board draw the same unbroken chrome. The Input pane's compaction overlay (`src/compaction.ts`, `#renderCompactOverlay`) paints the
 host `/context` map while a board run is past its 150 ms reveal: the ten host categories allocated onto
 used tokens by the host's largest-remainder rule, the free and auto-compact-buffer cells, the host
 glyphs and colors, a header with before tokens and elapsed time, and a legend. The scan band is
@@ -1017,8 +1019,8 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  15 files, 912 tests, 8337 `expect()` calls, 0 failures, measured 2026-12-04 after the plain thread-list
-  click focus (`#threadsMouse` focuses on any pane click, a card click still selects), after the near-duplicate
+  15 files, 915 tests, 8471 `expect()` calls, 0 failures, measured 2026-12-04 after the blank bottom row
+  (the row pads with spaces around the marker and hints, the compact border keeps its rules), after the near-duplicate
   mirror rule (the quoted post/mirror pair collapses at 0.932, a shared-opening follow-up at 0.25
   stays, and a short pair only collapses exactly), after the vendored
   `wrapBeside` (19.4.2 dropped it from `text/width`, so the import failed at load under the real host),

@@ -158,12 +158,13 @@ host.
 
 The bottom chrome is three rows: a separator whose `┴` sits at the pane divider (the divider's
 verticals end there), a bottom row with the keys for the focused pane as one right-justified run, and
-a plain border. The run ends at the ` ─` tail with the rule fill to its left; when the run is full it
-drops whole tail indicators, never cutting one mid-word, and a terminal too narrow for the leading
-indicator shows the rule only. The live marker (`sending…` or `compacting…`) takes the bottom row
-left-justified instead of the hints. The chrome is always three rows, so changing focus or opening a
-form never resizes the panes; below seven terminal rows the compact shape returns the hints and the
-marker to the bottom border.
+a plain border. The row pads with blanks around its content: the run ends at a two-cell blank tail,
+with blank fill to its left; when the run is full it drops whole tail indicators, never cutting one
+mid-word, and a terminal too narrow for the leading indicator leaves the row blank. The live marker
+(`sending…` or `compacting…`) takes the bottom row left-justified instead of the hints. The chrome is
+always three rows, so changing focus or opening a form never resizes the panes; below seven terminal
+rows the compact shape returns the hints and the marker to the bottom border, where the fill stays
+rule because the footer is the border row.
 
 ## Settings
 
