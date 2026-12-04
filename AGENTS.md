@@ -712,7 +712,7 @@ whole-board hit and its role widget routes every report to `BoardView`, whose `B
 mouse capture is on, so the board borrows it for its own lifetime: `borrowMouseCaptureFor` in
 `src/host.ts` writes the host's runtime-override layer for `tui.mouse` (never config.yml) when the
 board opens and clears it on close, which the host's `interactive-mode` listener applies live to the
-same session settings instance (checked against `@oh-my-pi/pi-coding-agent` 19.4.1). The old plugin
+same session settings instance (checked against `@oh-my-pi/pi-coding-agent` 19.4.2). The old plugin
 `mouse` knob is gone. Wheel over Threads steps the selection, wheel over Conversation, Stream or a
 visible form scrolls, a left click focuses the pane and selects the
 clicked card, dividers drag, and the sort segment and the review hint stay clickable. A press on a
@@ -958,12 +958,12 @@ Facts an operator or support reader relied on before the README was split; they 
 ## Runtime/Tooling Preferences
 
 - Bun is required for tooling: `bun test`, `bun:test` imports, `Bun.file()` in tests, `types: ["bun"]`
-  (measured with Bun 1.4.3). Node cannot run the suite. Source code itself uses no Bun or Node APIs.
+  (measured with Bun 1.4.5). Node cannot run the suite. Source code itself uses no Bun or Node APIs.
 - No bundle, no emit, no bundler config. `omp.extensions` points at TypeScript source, so never add a
   `dist/` pipeline without changing the manifest too.
 - The four host packages are pinned to the exact version the running `omp` bundles, never a caret
   range: `@oh-my-pi/pi-coding-agent`, `@oh-my-pi/pi-tui`, `@oh-my-pi/pi-utils`, `@oh-my-pi/pi-natives`
-  (19.4.1 on 2026-12-03, matching `omp --version`). omp is a rolling auto-updating release, so the running host
+  (19.4.2 on 2026-12-03, matching `omp --version`). omp is a rolling auto-updating release, so the running host
   is the authority for behaviour: refresh before any host-facing work with `bun run refresh-host`
   (it reads the real `omp --version` — the script strips `node_modules/.bin` from PATH, because a bun
   script would otherwise run the dev-dependency `omp` binary — and re-pins all four), then `bun install`
@@ -971,10 +971,16 @@ Facts an operator or support reader relied on before the README was split; they 
   test that fails when the host changes — the `viboard` canvas role in `src/tui/board-node.ts` (painter
   and widget keyed by role, since the host's canvas adapter paints no hits) is the pinned example. The
   host's `ui/*` and `modes/*` source modules are not loadable from an extension when they pull
-  `pi-natives` or `pi-agent-core`, so the board vendors the two helpers it needs (`src/tui/accent.ts`,
-  the billing/context formatters in `src/tui/format.ts`) and imports only modules that load
+  `pi-natives` or `pi-agent-core`, so the board vendors the helpers it needs (`src/tui/accent.ts`,
+  the billing/context formatters in `src/tui/format.ts`, `wrapBeside` in `src/tui/form.ts`) and
+  imports only modules that load
   (`config/*`, `tools/html-form/*`, `task/session-observer-registry`,
-  `modes/view-model/overlays/*`, `utils/render-utils`). Source imports deep, unversioned subpaths
+  `modes/view-model/overlays/*`, `utils/render-utils`). Verify an export in the bundled surface, not
+  just the source tree: the running `omp` serves a fixed virtual-module registry
+  (`omp-legacy-pi-bundled:`), so a name can be in the pinned package's source and still fail at load —
+  19.4.2 dropped `wrapBeside` from `text/width` in both, and the dev gate only saw it after
+  `refresh-host` (the typecheck then fails; the load probe `omp -p --extension ./src/extension.ts`
+  fails at startup). Source imports deep, unversioned subpaths
   (`@oh-my-pi/pi-tui/term/*`, `@oh-my-pi/pi-tui/text/*`, `@oh-my-pi/pi-coding-agent/modes/settings`,
   `.../utils/token-rate`, `.../extensibility/plugins/loader`, `@oh-my-pi/pi-utils/dirs`), so refresh all
   four together. `@oh-my-pi/pi-agent-core` is host-provided only, never imported here.
@@ -990,7 +996,8 @@ Facts an operator or support reader relied on before the README was split; they 
   bundled registry; its `pi-natives` import fails under the extension graph's `?mtime` paths), so
   `composerAutocomplete` implements the same contract over the host's native `fuzzyFind`, plus
   `readdirSync` for a directory listing. `src/tui/form.ts` inlines the host's `boxRows` for the same
-  reason (`ui/styles/panels/common` is not bundled).
+  reason (`ui/styles/panels/common` is not bundled), and vendors `wrapBeside`, which 19.4.2 removed
+  from `text/width`.
 
 ## Testing & QA
 
@@ -998,8 +1005,9 @@ Facts an operator or support reader relied on before the README was split; they 
 - Framework: `bun:test` (`describe` / `test` / `expect`; `vi` fake timers in `test/board-view.test.ts`, the
   extension's deadline describe, the Oversight prose mirror and advisor notes describes, and the stream
   pane's rate tests, the only groups using `beforeEach`/`afterEach`).
-  15 files, 901 tests, 8204 `expect()` calls, 0 failures, measured 2026-12-03 after the form
-  header's blank-text count (an empty field is not answered, a prefilled one is), after the summarize
+  15 files, 901 tests, 8204 `expect()` calls, 0 failures, measured 2026-12-03 after the vendored
+  `wrapBeside` (19.4.2 dropped it from `text/width`, so the import failed at load under the real host),
+  after the form header's blank-text count (an empty field is not answered, a prefilled one is), after the summarize
   shimmer (the real `session.compacting` set marks its category cells, reduced motion static), after
   the compaction delete sweep (the committed removal erases the map tail before the result line,
   reduced motion static), after the full-width footer hint run (one row at normal widths, whole tail

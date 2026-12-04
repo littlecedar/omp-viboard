@@ -5,7 +5,7 @@
  */
 import type { KeyEvent, PasteEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { PaintEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { padTo, wrapBeside } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, spaces } from "@oh-my-pi/pi-tui/text/width";
 import {
   choiceValue,
   defaultFormData,
@@ -25,6 +25,23 @@ import type { BoardTheme } from "./theme";
 
 /** The host's tool-block surface: the form reads as a panel, not rows floating on the transcript. */
 const FORM_BG = "toolPendingBg";
+
+/**
+ * `content` wrapped beside `prefix`: the first row starts with `prefix`, the
+ * others with `continuation` (default: blank cells as wide as `prefix`).
+ *
+ * Vendored from `@oh-my-pi/pi-tui/src/text/width.ts` (19.4.1): 19.4.2 dropped
+ * the export from the package and from the bundled surface the running host
+ * serves, so importing it fails at load. Re-check it on every host refresh
+ * (`bun run refresh-host`).
+ */
+function wrapBeside(prefix: string, content: string, width: number, continuation?: string): string[] {
+  const prefixWidth = visibleWidth(prefix);
+  const next = continuation ?? spaces(prefixWidth);
+  const rows = wrapTextWithAnsi(content, Math.max(1, width - Math.max(prefixWidth, visibleWidth(next))));
+  if (rows.length === 0) return [prefix];
+  return rows.map((row, index) => `${index === 0 ? prefix : next}${row}`);
+}
 
 /** A rounded box titled ` title ` on its top edge; rows wider than the inside are cut. */
 function boxRows(theme: BoardTheme, title: string, content: readonly string[], width: number): string[] {
