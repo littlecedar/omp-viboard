@@ -14,7 +14,7 @@ director as ordinary user messages at a safe handoff point.
 Install the newest release tag from the public repository:
 
 ```sh
-omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git#v0.30.4
+omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git#v0.31.4
 ```
 
 Drop the `#vX.Y.Z` fragment to follow `main` instead, the development tip, which may break between
