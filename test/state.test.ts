@@ -26,6 +26,7 @@ import {
   buildOpenEvent,
   buildPostEvent,
   buildProposeEvent,
+  buildRecallEvent,
   buildReplyEvent,
   buildSplitEvent,
   compareText,
@@ -47,6 +48,7 @@ import {
   FORM_INPUT_NOTE,
   hasForm,
   hasFormNote,
+  hasQueueMarker,
   hungerScore,
   isPlanDecision,
   lastAuthor,
@@ -64,6 +66,7 @@ import {
   orderedThreads,
   parseDraftEvent,
   parseEvent,
+  parseQueueMarker,
   proseOnly,
   queueCounts,
   rebuildBoard,
@@ -72,6 +75,7 @@ import {
   REVIEW_ROW,
   sanitizeFormData,
   sanitizeText,
+  splitComposer,
   takeQueued,
   textSimilarity,
   type BoardEvent,
@@ -1409,6 +1413,93 @@ describe("queued input", () => {
       queued: 2,
     });
     expect(queueCounts([])).toEqual({ oversight: 0, queued: 0 });
+  });
+});
+
+describe("deferred composer markers", () => {
+  test("parseQueueMarker strips the marker and one following space", () => {
+    expect(parseQueueMarker("-> hello")).toBe("hello");
+    expect(parseQueueMarker("->hello")).toBe("hello");
+    expect(parseQueueMarker("->  hello")).toBe(" hello");
+    expect(parseQueueMarker("-> ")).toBe("");
+    expect(parseQueueMarker("->")).toBe("");
+    expect(parseQueueMarker(" -> hello")).toBeUndefined();
+    expect(parseQueueMarker("hello")).toBeUndefined();
+    expect(hasQueueMarker("-> hello")).toBe(true);
+    expect(hasQueueMarker(" -> hello")).toBe(false);
+  });
+
+  test("splitComposer keeps unmarked lines as one reply and marker lines in order", () => {
+    expect(splitComposer("intro\n-> first\nmore\n->second")).toEqual({
+      ok: true,
+      ordinary: "intro\nmore",
+      marked: ["first", "second"],
+    });
+    expect(splitComposer("\n  intro  \n")).toEqual({ ok: true, ordinary: "intro", marked: [] });
+    expect(splitComposer("-> only")).toEqual({ ok: true, ordinary: "", marked: ["only"] });
+  });
+
+  test("a bare marker refuses the whole buffer", () => {
+    const split = splitComposer("intro\n->\n-> next");
+    expect(split.ok).toBe(false);
+    if (!split.ok) expect(split.error).toContain("needs a prompt");
+    expect(splitComposer("->   ").ok).toBe(false);
+  });
+
+  test("a leading-space marker line is ordinary text", () => {
+    expect(splitComposer(" -> not deferred")).toEqual({ ok: true, ordinary: "-> not deferred", marked: [] });
+  });
+});
+
+describe("recall events", () => {
+  const withReply = () => {
+    const state = createBoard();
+    const opened = open(state, "One", "first", 10);
+    applyEvent(state, buildReplyEvent(opened.id, "hello", 20));
+    return { state, id: opened.id };
+  };
+
+  test("round-trips through parseEvent", () => {
+    const event = buildRecallEvent("t1", 20, "hello", 30);
+    expect(parseEvent(event)).toEqual(event);
+    expect(parseEvent({ ...event, rowAt: "20" })).toBeUndefined();
+    expect(parseEvent({ ...event, text: "" })).toBeUndefined();
+  });
+
+  test("removes the newest operator row with that stamp and text", () => {
+    const { state, id } = withReply();
+    applyEvent(state, buildReplyEvent(id, "hello", 20));
+    expect(applyEvent(state, buildRecallEvent(id, 20, "hello", 30))).toBe(true);
+    expect(state.threads.get(id)!.messages.map(message => message.text)).toEqual(["first", "hello"]);
+    // The newest duplicate goes first.
+    expect(applyEvent(state, buildRecallEvent(id, 20, "hello", 31))).toBe(true);
+    expect(state.threads.get(id)!.messages.map(message => message.text)).toEqual(["first"]);
+  });
+
+  test("is a no-op for an absent row or a director's words", () => {
+    const { state, id } = withReply();
+    expect(applyEvent(state, buildRecallEvent(id, 99, "hello", 30))).toBe(false);
+    applyEvent(state, buildPostEvent(id, "posted", undefined, 40));
+    expect(applyEvent(state, buildRecallEvent(id, 40, "posted", 41))).toBe(false);
+  });
+
+  test("removes a row queued before its thread closed", () => {
+    const { state, id } = withReply();
+    applyEvent(state, buildCloseEvent(id, 25));
+    expect(applyEvent(state, buildRecallEvent(id, 20, "hello", 30))).toBe(true);
+    expect(state.threads.get(id)!.messages.map(message => message.text)).toEqual(["first"]);
+  });
+
+  test("replays to the same conversation, and a repeated recall changes nothing", () => {
+    const state = createBoard();
+    const opened = buildOpenEvent(state, "One", "first", undefined, 10);
+    const reply = buildReplyEvent(opened.id, "hello", 20);
+    const recall = buildRecallEvent(opened.id, 20, "hello", 30);
+    const entries = [entry(opened), entry(reply), entry(recall)];
+    expect(rebuildBoard(entries).threads.get("t1")!.messages.map(message => message.text)).toEqual(["first"]);
+    expect(
+      rebuildBoard([...entries, entry(recall)]).threads.get("t1")!.messages.map(message => message.text),
+    ).toEqual(["first"]);
   });
 });
 

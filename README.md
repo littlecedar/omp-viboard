@@ -27,7 +27,8 @@ It installs from the public repository with no local checkout. Restart omp, ente
 
 The director opens topic threads as it needs them. Type in Input and press `Enter` to reply. Your
 message is queued while the director works and delivered at its next `vibe_wait` or when the turn
-ends. Press `Enter` again on an empty composer to send the newest queued message immediately.
+ends. `Enter` on an empty composer recalls the next queued prompt for that thread into Input as
+`-> text`, and `Ctrl+Up` recalls the newest one; the recalled row leaves Conversation.
 
 Close the board with `Esc`; run `/viboard` again to reopen it. Outside the board, run
 `/viboard <topic>` to open a topic thread or `/viboard plan <topic>` to open a planning thread.
@@ -88,8 +89,15 @@ propose and choose **Save and stop**, or ask it to abandon the plan. An unanswer
   reply sent while a wait is already running goes through immediately.
 - A queued row draws dark and italic in Conversation, with a live `queued for:` age after its
   timestamp; it returns to normal the moment it ships.
-- Pressing `Enter` on an empty composer sends only the newest queued item immediately; older items
-  remain queued. This also applies if that item is being held behind an open form.
+- A composer line whose first two characters are `->` is a deferred prompt. `Enter` sends the
+  unmarked lines as one ordinary reply first, then queues each `->` line as its own message, in line
+  order, with the marker stripped. A bare `->` line refuses the whole buffer with a notice and sends
+  nothing. Deferred prompts always queue, even while the director is idle, and ship at the next
+  delivery point.
+- Pressing `Enter` on an empty composer recalls the next queued prompt for the selected thread (the
+  first item carrying composer text) into Input as `-> text`; `Ctrl+Up` recalls the newest one. The
+  recalled row leaves Conversation. The placeholder `enter recalls the next queued prompt` shows
+  while input is queued and the composer is empty.
 - A queued reply on a thread with an unanswered form waits until that form is answered or the thread
   is closed. A queued form answer goes to the front of the queue, ahead of other held replies.
 - Form answers ask the director to respond in that thread. The Stream is live activity; Conversation
@@ -147,13 +155,15 @@ closes a plan without implementing it.
 | `Up` / `Down` (`k` / `j`) | Select threads, scroll Conversation, or move through form fields |
 | `PgUp` / `PgDn` | Page the focused pane |
 | `Home` / `End` | Jump to the start or end of the focused pane |
-| `Enter` | Focus Input; send from Input; choose or advance in a form |
+| `Enter` | Focus Input; send from Input (empty: recall the next queued prompt); choose or advance in a form |
+| `Ctrl+Up` | Recall the newest queued prompt (Input, empty composer) |
 | `Shift+Enter` | Insert a newline in Input |
 | `Ctrl+Enter` | Submit a form |
 | `Esc` | Leave a form, then Input, then close the board |
 
-When a queued message exists, `Enter` on an empty composer sends the newest one immediately. Typing
-a letter while Threads has focus moves directly to Input. The composer supports undo (`Ctrl+Z`),
+When queued prompts exist, `Enter` on an empty composer recalls the next one for the selected thread
+into Input as `-> text`, and `Ctrl+Up` recalls the newest. Typing a letter while Threads has focus
+moves directly to Input. The composer supports undo (`Ctrl+Z`),
 selection, word deletion, yank, and up/down history. `@file` and `/command` suggestions appear above
 the composer; use arrows, `Tab`, or `Enter` to accept, and `Esc` to dismiss. A paste over 1,000
 characters or 10 lines is shown as one `pasted N lines · X.X KB` chip until the next edit; the draft
@@ -259,9 +269,10 @@ a session loads, so changes require a new session or an omp restart.
   even with tmux's own `mouse` option off; `set -g mouse on` is optional and adds tmux bindings. With
   capture enabled, shift-drag selects text. Keyboard navigation works without mouse reports.
 - **A reply seems ignored.** While the director works, replies wait for `vibe_wait` or turn end. The
-  composer says `press enter again to send your last as a nudge/steer` when input is queued; a second
-  `Enter` on an empty composer sends only the newest item. A reply on a thread with an unanswered
-  form stays held until the form is answered or the thread is closed if it is queued. A reply sent
+  composer says `enter recalls the next queued prompt` when input is queued; `Enter` on an empty
+  composer recalls the next queued prompt for that thread, and `Ctrl+Up` the newest. A reply on a
+  thread with an unanswered form stays held until the form is answered or the thread is closed if
+  it is queued. A reply sent
   while the director is idle, or while a wait is already running, goes through immediately. The
   `waiting` count means a form is blocking the director.
 - **The director keeps getting reminders.** Increase `initialReplyDeadlineSeconds` or

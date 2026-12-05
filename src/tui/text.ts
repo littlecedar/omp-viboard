@@ -41,3 +41,9 @@ export function replaceCells(line: string, start: number, texts: readonly string
 export function replaceCell(line: string, col: number, text: string): string {
   return replaceCells(line, col, [text]);
 }
+
+/** Replace `length` cells with one styled chunk of the same width. */
+export function replaceSpan(line: string, start: number, length: number, text: string): string {
+  if (length <= 0) return line;
+  return replaceCells(line, start, [text, ...Array<string>(length - 1).fill("")]);
+}

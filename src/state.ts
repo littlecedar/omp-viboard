@@ -126,6 +126,16 @@ export interface ProposeEvent {
   at: number;
 }
 
+/** One recalled queued row: the conversation message it removes, named by its stamp and text. */
+export interface RecallEvent {
+  v: 1;
+  kind: "recall";
+  id: string;
+  rowAt: number;
+  text: string;
+  at: number;
+}
+
 /** One child plan a split creates: its id, title, plan file, and the scope row it opens on. */
 export interface SplitPart {
   id: string;
@@ -175,6 +185,7 @@ export type BoardEvent =
   | CloseEvent
   | ProposeEvent
   | SplitEvent
+  | RecallEvent
   | CostEvent;
 
 export type Validation = { ok: true; text: string } | { ok: false; error: string };
@@ -345,6 +356,11 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       if (parts === undefined) return undefined;
       return { v: EVENT_VERSION, kind: "split", id, parts, at };
     }
+    case "recall": {
+      if (typeof value.rowAt !== "number" || !Number.isFinite(value.rowAt)) return undefined;
+      if (typeof value.text !== "string" || value.text.length < 1 || value.text.length > MAX_MESSAGE) return undefined;
+      return { v: EVENT_VERSION, kind: "recall", id, rowAt: value.rowAt, text: value.text, at };
+    }
     case "cost": {
       if (typeof value.runId !== "string" || value.runId.length < 1 || value.runId.length > MAX_RUN_ID) return undefined;
       if (typeof value.cost !== "number" || !Number.isFinite(value.cost) || value.cost < 0) return undefined;
@@ -383,6 +399,20 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
   if (event.kind === "cost") {
     state.costs.set(event.id, (state.costs.get(event.id) ?? 0) + event.cost);
     return true;
+  }
+  // A recall removes the queued row from the conversation, so a thread closed after queueing it
+  // still drops the row on replay.
+  if (event.kind === "recall") {
+    const thread = state.threads.get(event.id);
+    if (!thread) return false;
+    for (let index = thread.messages.length - 1; index >= 0; index -= 1) {
+      const message = thread.messages[index]!;
+      if (message.author === "operator" && message.at === event.rowAt && message.text === event.text) {
+        thread.messages.splice(index, 1);
+        return true;
+      }
+    }
+    return false;
   }
 
   const thread = state.threads.get(event.id);
@@ -573,6 +603,10 @@ export function buildReplyEvent(
     ...(data ? { data } : {}),
     ...(notice === undefined ? {} : { notice }),
   };
+}
+
+export function buildRecallEvent(id: string, rowAt: number, text: string, now: number): RecallEvent {
+  return { v: EVENT_VERSION, kind: "recall", id, rowAt, text, at: now };
 }
 
 export function buildAdvisorEvent(id: string, text: string, now: number): AdvisorEvent {
@@ -1138,6 +1172,10 @@ export interface QueuedInput {
   row?: Message;
   /** When it entered the queue; the row's timer counts from here. */
   queuedAt?: number;
+  /** The composer text it carries, restored by a recall; absent for form answers and steers. */
+  text?: string;
+  /** A `->` deferred prompt: it always queues, even idle or during a wait, and sends at a turn end. */
+  deferred?: boolean;
 }
 
 /** FIFO; a form answer joins the very front, an oversight message the front behind earlier oversight ones. */
@@ -1168,4 +1206,42 @@ export function queueCounts(queue: readonly QueuedInput[]): { oversight: number;
   let oversight = 0;
   for (const item of queue) if (item.oversight) oversight += 1;
   return { oversight, queued: queue.length - oversight };
+}
+
+/** A composer line starting with these two cells is a deferred prompt, not part of the reply. */
+export const QUEUE_MARKER = "->";
+
+/** Whether the line is a deferred prompt: the marker must be its first two characters. */
+export function hasQueueMarker(line: string): boolean {
+  return line.startsWith(QUEUE_MARKER);
+}
+
+/** The prompt a marker line carries: the line without `->` and one following space; undefined when unmarked. */
+export function parseQueueMarker(line: string): string | undefined {
+  if (!hasQueueMarker(line)) return undefined;
+  const rest = line.slice(QUEUE_MARKER.length);
+  return rest.startsWith(" ") ? rest.slice(1) : rest;
+}
+
+export type ComposerSplit =
+  | { ok: true; ordinary: string; marked: string[] }
+  | { ok: false; error: string };
+
+/**
+ * Split a composer buffer: unmarked lines are one reply, every marker line its own deferred prompt.
+ * A marker with no prompt is refused whole, so a half-sent buffer cannot lose its text.
+ */
+export function splitComposer(text: string): ComposerSplit {
+  const ordinary: string[] = [];
+  const marked: string[] = [];
+  for (const line of text.split("\n")) {
+    const prompt = parseQueueMarker(line);
+    if (prompt === undefined) {
+      ordinary.push(line);
+      continue;
+    }
+    if (prompt.trim() === "") return { ok: false, error: "ViBoard: a -> line needs a prompt after the marker." };
+    marked.push(prompt);
+  }
+  return { ok: true, ordinary: ordinary.join("\n").trim(), marked };
 }

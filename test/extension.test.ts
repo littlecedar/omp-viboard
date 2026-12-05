@@ -1382,20 +1382,64 @@ describe("command", () => {
       await close();
     });
 
-    test("the second Enter ships the newest reply even while a form holds it", async () => {
+    test("a deferred prompt queues while idle and ships at the turn end", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
-      await openFormThread(pi, fake);
-      await pi.handlers.get("agent_start")!({}, fake.ctx);
-      await deps.sendReply("t2", "held");
-      // A full flush leaves it queued, so the second Enter still owns the newest item.
-      startWait(pi, fake);
-      await drain();
-      endWait(pi, fake);
+      expect(await deps.sendReply("t1", "later", true)).toEqual({ ok: true });
       expect(pi.sent).toHaveLength(0);
-      deps.flushQueue!();
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drain();
-      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t2] Migration\n\nheld"]);
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nlater"]);
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      await close();
+    });
+
+    test("a deferred prompt waits even while a wait is in flight", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      startWait(pi, fake);
+      expect(await deps.sendReply("t1", "not yet", true)).toEqual({ ok: true });
+      expect(pi.sent).toHaveLength(0);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      endWait(pi, fake);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nnot yet"]);
+      await close();
+    });
+
+    test("head and newest recall pick different items of their own thread", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedMixed });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t2", "first");
+      await deps.sendReply("t2", "second");
+      // Oversight items join the front, so t2's replies sit behind this one.
+      await deps.sendReply("t1", "over");
+      expect(deps.recallQueued!("t2", "head")).toBe("first");
+      expect(deps.queueCounts!()).toEqual({ oversight: 1, queued: 1 });
+      expect(deps.recallQueued!("t2", "newest")).toBe("second");
+      expect(deps.recallQueued!("t1", "head")).toBe("over");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      // Every recall removed its row from the conversation, and only its row.
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["General"]);
+      expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).toEqual(["Topic"]);
+      const recalls = pi.entries.flatMap((_, index) => {
+        const data = stored(pi, index);
+        return data.kind === "recall" ? [data] : [];
+      });
+      expect(recalls).toHaveLength(3);
+      await close();
+    });
+
+    test("a failed recall append still takes the item back", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t1", "keep me");
+      pi.appendError = new Error("disk");
+      expect(deps.recallQueued!("t1", "head")).toBe("keep me");
+      expect(pi.logger.warn).toContain("ViBoard: recall could not be saved; the row may return after resume.");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      expect(deps.queuedRows!().size).toBe(0);
       await close();
     });
 
@@ -1443,40 +1487,6 @@ describe("command", () => {
       await close();
     });
 
-    test("the second Enter ships only the newest held reply", async () => {
-      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
-      await pi.handlers.get("agent_start")!({}, fake.ctx);
-      await deps.sendReply("t1", "first");
-      await deps.sendReply("t1", "second");
-      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 2 });
-      deps.flushQueue!();
-      await drain();
-      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nsecond"]);
-      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
-      await close();
-    });
-
-    test("the second Enter ships the newest item even when an oversight item sits in front", async () => {
-      const { pi, fake, deps, close } = await openBoard({ seed: seedMixed });
-      await pi.handlers.get("agent_start")!({}, fake.ctx);
-      await deps.sendReply("t2", "ordinary");
-      // Enqueued last, so it sits at the front behind earlier oversight items, not at the tail.
-      await deps.sendReply("t1", "over");
-      expect(deps.queueCounts!()).toEqual({ oversight: 1, queued: 1 });
-      deps.flushQueue!();
-      await drain();
-      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] General\n\nover"]);
-      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
-      // A wait still takes what is left, in order.
-      startWait(pi, fake);
-      await drain();
-      expect(pi.sent.map(entry => entry.text)).toEqual([
-        "[ViBoard thread t1] General\n\nover",
-        "[ViBoard thread t2] Topic\n\nordinary",
-      ]);
-      await close();
-    });
-
     test("a session switch drops the queue", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await pi.handlers.get("agent_start")!({}, fake.ctx);
@@ -1512,19 +1522,19 @@ describe("command", () => {
       await close();
     });
 
-    test("shipping a reply clears its row from the map", async () => {
+    test("recalling a reply clears its row from the map", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await deps.sendReply("t1", "first");
       await deps.sendReply("t1", "second");
       expect(deps.queuedRows!().size).toBe(2);
-      // Second Enter ships only the newest one.
-      deps.flushQueue!();
-      await drain();
+      // A recall takes the newest one back into the composer.
+      expect(deps.recallQueued!("t1", "newest")).toBe("second");
       expect(deps.queuedRows!().size).toBe(1);
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drain();
       expect(deps.queuedRows!().size).toBe(0);
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nfirst"]);
       await close();
     });
 
@@ -1564,7 +1574,7 @@ describe("command", () => {
         const before = fake.renders;
         vi.advanceTimersByTime(1_000);
         expect(fake.renders).toBeGreaterThan(before);
-        deps.flushQueue!();
+        expect(deps.recallQueued!("t2", "head")).toBe("held");
         await drain();
         const flushed = fake.renders;
         vi.advanceTimersByTime(1_000);

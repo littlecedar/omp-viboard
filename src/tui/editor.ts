@@ -15,7 +15,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { layoutText, rowOf } from "@oh-my-pi/pi-tui/term/painters/editor";
-import type { PaintEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import type { Block, PaintEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { type WidgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import type {
   AutocompleteItem,
@@ -239,9 +239,14 @@ export class EditorModel {
     return handled;
   }
 
+  /** Rows and caret at `width`; `env`'s focus decides whether the caret is drawn. */
+  paint(width: number, env: PaintEnvironment): Pick<Block, "rows" | "cursor"> {
+    return renderBlock(this.node, Math.max(1, width), { env });
+  }
+
   /** Rows at `width`; `env`'s focus decides whether the caret is drawn. */
   render(width: number, env: PaintEnvironment): readonly string[] {
-    return renderBlock(this.node, Math.max(1, width), { env }).rows;
+    return this.paint(width, env).rows;
   }
 
   /** The visual row holding the caret at `width`, for keeping it on screen. */
@@ -303,6 +308,12 @@ export class EditorModel {
       this.#options.onChange?.();
       this.#requestSuggestions();
     }
+  }
+
+  /** Put `text` in the field as a fresh draft, caret at its end, through `onChange`. */
+  replaceDraft(text: string): void {
+    this.#historyIndex = -1;
+    this.#recall(text);
   }
 
   /** Put recalled text in the field with the caret at its end. */

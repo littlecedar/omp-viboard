@@ -17,6 +17,7 @@ import {
   Ellipsis,
   replaceCell,
   replaceCells,
+  replaceSpan,
   replaceTabs,
   sliceWithWidth,
   truncateToWidth,
@@ -46,12 +47,15 @@ import {
   formHtml,
   formatFormInput,
   hasFormNote,
+  hasQueueMarker,
   messageBody,
   normalizeMessage,
   openThreads,
   orderedThreads,
+  QUEUE_MARKER,
   REVIEW_REQUEST,
   sanitizeText,
+  splitComposer,
   type BoardState,
   type ConversationSize,
   type Message,
@@ -151,15 +155,17 @@ export interface BoardViewDeps {
   saveDraft(threadId: string, text: string): void;
   /** Host autocomplete for the composer; absent disables the suggestion popup. */
   autocomplete?: ComposerAutocomplete;
-  sendReply(threadId: string, text: string): Promise<{ ok: true } | { ok: false; error: string }>;
+  sendReply(threadId: string, text: string, deferred?: boolean): Promise<{ ok: true } | { ok: false; error: string }>;
   sendIrcSteer?(threadId: string, text: string): { ok: true } | { ok: false; error: string };
   sendForm(threadId: string, data: Record<string, unknown>): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Held operator input: oversight items and every other item, disjoint counts. */
   queueCounts?: () => { oversight: number; queued: number };
   /** Conversation rows held in the delivery queue, mapped to when they entered it. */
   queuedRows?: () => ReadonlyMap<Message, number>;
-  /** Ship the newest held item now (the composer's second Enter). */
-  flushQueue?: () => void;
+  /** Take a queued item back into the composer: its thread's newest, or the head in delivery order. */
+  recallQueued?: (threadId: string, which: "newest" | "head") => string | undefined;
+  /** A composer edit: the extension re-arms the shimmer clock while a deferred marker is shown. */
+  onComposerChange?: () => void;
   createThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
   createPlanThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
   cwd: string;
@@ -965,16 +971,11 @@ export class BoardView {
         if (this.#loadingDraft) return;
         this.#dirtyText = this.#editor.text();
         this.#scheduleDraftSave();
+        this.#deps.onComposerChange?.();
       },
       onSubmit: text => {
         this.#editor.clearDraft();
-        // A plain Enter over an empty buffer is the second Enter: ship the newest held item.
-        if (text === "" && this.#queuedTotal() > 0) {
-          this.#deps.flushQueue?.();
-          this.#deps.host.requestRender();
-          return;
-        }
-        void this.#send(text);
+        void this.#submit(text);
       },
     });
     this.#loadText(this.#selected === undefined ? "" : (deps.drafts().get(this.#selected) ?? ""));
@@ -1046,7 +1047,8 @@ export class BoardView {
         if (chip !== undefined) return [truncateToWidth(this.#style("accent", chip), Math.max(1, width), Ellipsis.Omit)];
         // Prompt pip from the theme's nav cursor symbol: ❯ unicode, nerd chevron, > ascii.
         const prefix = this.#style("accent", `${this.#deps.theme.symbols.symbol("nav.cursor")} `);
-        const [first = "", ...rest] = this.#editor.render(Math.max(1, width - visibleWidth(prefix)), this.#paint);
+        const painted = this.#editor.paint(Math.max(1, width - visibleWidth(prefix)), this.#paint);
+        const [first = "", ...rest] = this.#composerRows(painted.rows, painted.cursor);
         const composer = [`${prefix}${first}`, ...rest];
         return popupRows === 0 ? composer : [...this.#renderSuggestions(popup, width, popupRows), ...composer];
       },
@@ -1393,10 +1395,30 @@ export class BoardView {
     this.#node.dispose();
   }
 
-  /** The composer's placeholder: the second-Enter nudge, a steer hint on a mirror, else the reply prompt. */
+  /** Whether a deferred prompt in the composer needs the shimmer clock: mode defined and a `->` line. */
+  composerShimmer(): boolean {
+    if (this.#deps.shimmer?.() === undefined) return false;
+    return this.#editor.text().split("\n").some(line => hasQueueMarker(line));
+  }
+
+  /** Shimmer each deferred prompt's two marker cells; the caret's own marker cells stay the painter's. */
+  #composerRows(
+    rows: readonly string[],
+    cursor: { readonly row: number; readonly col: number } | undefined,
+  ): readonly string[] {
+    if (this.#deps.shimmer?.() === undefined) return rows;
+    const marker = this.#workingText(QUEUE_MARKER);
+    return rows.map((row, index) => {
+      if (!plainText(row).startsWith(QUEUE_MARKER)) return row;
+      if (cursor !== undefined && cursor.row === index && cursor.col < QUEUE_MARKER.length) return row;
+      return replaceSpan(row, 0, QUEUE_MARKER.length, marker);
+    });
+  }
+
+  /** The composer's placeholder: the recall hint while input is queued, a steer hint on a mirror, else the reply prompt. */
   #placeholder(): string {
-    return this.#queuedTotal() > 0
-      ? "press enter again to send your last as a nudge/steer"
+    return this.#queuedTotal() > 0 && this.#editor.text() === ""
+      ? "enter recalls the next queued prompt"
       : this.#readOnly()
         ? "Steer this worker (via the director)"
         : "Reply to this thread";
@@ -1563,6 +1585,15 @@ export class BoardView {
       return true;
     }
     if (this.#focus === "input") {
+      // Ctrl+Up over an empty composer recalls the newest queued prompt; otherwise it is the editor's.
+      if (key.id === "ctrl+up" && this.#editor.text() === "") {
+        const recalled = this.#selected === undefined ? undefined : this.#deps.recallQueued?.(this.#selected, "newest");
+        if (recalled !== undefined) {
+          this.#editor.replaceDraft(`${QUEUE_MARKER} ${recalled}`);
+          this.#deps.host.requestRender();
+          return true;
+        }
+      }
       this.#editor.handleKey(key);
       this.#deps.host.requestRender();
       return true;
@@ -1700,7 +1731,7 @@ export class BoardView {
     return this.#thread()?.kind === "irc";
   }
 
-  /** Held input the composer's second Enter can ship; self-heals when a wait drains the queue. */
+  /** Held input the composer can recall; self-heals when a wait drains the queue. */
   #queuedTotal(): number {
     const counts = this.#deps.queueCounts?.();
     return counts ? counts.oversight + counts.queued : 0;
@@ -1796,28 +1827,89 @@ export class BoardView {
     if (this.#selected !== undefined && !this.#readOnly()) this.#deps.saveDraft(this.#selected, text);
   }
 
-  async #send(text: string): Promise<void> {
+  /**
+   * One Enter: an empty buffer recalls the thread's queue head, a plain reply goes through the
+   * single-message path, and `->` lines split off into deferred prompts in line order.
+   */
+  async #submit(text: string): Promise<void> {
     const threadId = this.#selected;
     if (threadId === undefined || this.#busy) return;
+    if (text === "") {
+      const recalled = this.#deps.recallQueued?.(threadId, "head");
+      if (recalled !== undefined) this.#editor.replaceDraft(`${QUEUE_MARKER} ${recalled}`);
+      return;
+    }
+    // A mirror steer has no queue to defer into: the whole buffer is the note.
+    if (this.#readOnly()) {
+      await this.#send(text);
+      return;
+    }
+    const split = splitComposer(text);
+    if (!split.ok) {
+      // Nothing is sent and the buffer stays in the composer for the operator to fix.
+      this.#restoreDraft(threadId, text);
+      this.#showNotice(split.error, threadId);
+      this.#deps.host.requestRender();
+      return;
+    }
+    if (split.marked.length === 0) {
+      await this.#send(text);
+      return;
+    }
+    const marked = split.marked.map(line => `${QUEUE_MARKER} ${line}`);
+    if (split.ordinary !== "" && !(await this.#send(split.ordinary))) {
+      // The ordinary reply failed; #send put it back, and the marked lines never left either.
+      this.#restoreDraft(threadId, [split.ordinary, ...marked].join("\n"));
+      return;
+    }
+    this.#progress = "sending…";
+    this.#notice = undefined;
+    this.#deps.host.requestRender();
+    for (let index = 0; index < split.marked.length; index += 1) {
+      const result = await this.#deps.sendReply(threadId, split.marked[index]!, true);
+      if (!result.ok) {
+        this.#progress = undefined;
+        this.#restoreDraft(threadId, marked.slice(index).join("\n"));
+        this.#showNotice(result.error, threadId);
+        this.#deps.host.requestRender();
+        return;
+      }
+    }
+    this.#progress = undefined;
+    this.#dirtyText = undefined;
+    this.#cancelSave();
+    this.#deps.saveDraft(threadId, "");
+    this.#deps.host.requestRender();
+  }
+
+  /** Put `text` back in the composer after a failed send and save it as the draft. */
+  #restoreDraft(threadId: string, text: string): void {
+    this.#loadText(text);
+    this.#deps.saveDraft(threadId, text);
+  }
+
+  /** Send one ordinary reply; false when it stayed unsent (the field then holds it again). */
+  async #send(text: string): Promise<boolean> {
+    const threadId = this.#selected;
+    if (threadId === undefined || this.#busy) return false;
     const normalized = normalizeMessage(text);
     if (!normalized.ok) {
       this.#showNotice(normalized.error, threadId);
       this.#deps.host.requestRender();
-      return;
+      return false;
     }
     if (this.#readOnly()) {
       this.#steer(threadId, normalized.text);
-      return;
+      return true;
     }
     const thread = this.#thread();
     const body = thread && activeFormMessage(thread) ? formatFormInput(normalized.text) : normalized.text;
     const appended = normalizeMessage(body);
     if (!appended.ok) {
-      this.#loadText(normalized.text);
-      this.#deps.saveDraft(threadId, normalized.text);
+      this.#restoreDraft(threadId, normalized.text);
       this.#showNotice(appended.error, threadId);
       this.#deps.host.requestRender();
-      return;
+      return false;
     }
     this.#progress = "sending…";
     this.#notice = undefined;
@@ -1830,11 +1922,11 @@ export class BoardView {
       this.#deps.saveDraft(threadId, "");
       this.#notice = undefined;
     } else {
-      this.#loadText(normalized.text);
-      this.#deps.saveDraft(threadId, normalized.text);
+      this.#restoreDraft(threadId, normalized.text);
       this.#showNotice(result.error, threadId);
     }
     this.#deps.host.requestRender();
+    return result.ok;
   }
 
   /** Send an operator steer note for an IRC mirror; the director relays it to the worker. */

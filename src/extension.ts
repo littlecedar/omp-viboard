@@ -77,6 +77,7 @@ import {
   buildOpenEvent,
   buildPostEvent,
   buildProposeEvent,
+  buildRecallEvent,
   buildReplyEvent,
   buildSplitEvent,
   createBoard,
@@ -520,8 +521,6 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let drafts = new Map<string, string>();
   /** Operator input held while the director works; runtime only, cleared by a reload. */
   const queued: QueuedInput[] = [];
-  /** The item the operator enqueued last; the second Enter ships exactly this one. */
-  let lastQueued: QueuedInput | undefined;
   /** True while a `vibe_wait` runs: the director is already at a yield point, so input goes at once. */
   let waitInFlight = false;
   let feed = new StreamFeed();
@@ -1502,6 +1501,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (openView === undefined) return false;
     // A disabled mode (or reduced motion) paints the rows statically; our timer must not animate them.
     if (shimmerMode === undefined) return false;
+    // Deferred prompts in the composer shimmer their markers on the same clock.
+    if (openView.composerShimmer()) return true;
     // The compaction overlay's scan and delete sweep are time-derived: these ticks are their clock.
     if (compactRun?.initiator === "board" && compactRun.phase === "running") return true;
     if (compactDeleteActive(compactRun, Date.now())) return true;
@@ -1742,7 +1743,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
 
   /** Deliver now when idle or already at a yield point; otherwise hold until the next one. */
   const enqueueInput = (ctx: ExtensionContext, item: QueuedInput, failure: string): void => {
-    if (!inFlight(ctx) || waitInFlight) {
+    // A deferred prompt is the point of the queue: it never ships at once, even when idle.
+    if (!item.deferred && (!inFlight(ctx) || waitInFlight)) {
       void pi.sendUserMessage(item.message).catch((error: unknown) => {
         ctx.ui.notify(`${failure} (${messageOf(error)}).`, "error");
       });
@@ -1750,7 +1752,6 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     enqueueQueued(queued, item);
     item.queuedAt = Date.now();
-    lastQueued = item;
     bump();
     // One shared clock repaints the queued rows' ages while the board shows one.
     armClock(ctx);
@@ -1762,27 +1763,16 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     return thread !== undefined && thread.status === "open" && activeFormMessage(thread) !== undefined;
   };
 
-  /** Send held input in order; `last` ships only the item the operator just enqueued. */
-  const flushQueued = async (ctx: ExtensionContext, mode: "all" | "last" = "all"): Promise<void> => {
+  /** Send held input in order; a form-held item stays queued in place for a later flush. */
+  const flushQueued = async (ctx: ExtensionContext): Promise<void> => {
     if (queued.length === 0) return;
-    let items: QueuedInput[];
-    if (mode === "last") {
-      const item = lastQueued;
-      lastQueued = undefined;
-      if (item === undefined || !takeQueued(queued, item)) return;
-      items = [item];
-    } else {
-      // Held items stay queued in place; the rest keep their order.
-      const held: QueuedInput[] = [];
-      items = [];
-      for (const item of queued) (formHolds(item) ? held : items).push(item);
-      if (items.length === 0) return;
-      queued.splice(0, queued.length, ...held);
-      // A held item is still the one a second Enter ships.
-      if (lastQueued !== undefined && !held.includes(lastQueued)) lastQueued = undefined;
-    }
+    const held: QueuedInput[] = [];
+    const items: QueuedInput[] = [];
+    for (const item of queued) (formHolds(item) ? held : items).push(item);
+    if (items.length === 0) return;
+    queued.splice(0, queued.length, ...held);
     bump();
-    // A take or splice changes which rows are queued; the clock follows its new work.
+    // A splice changes which rows are queued; the clock follows its new work.
     armClock(ctx);
     for (const item of items) {
       try {
@@ -1793,10 +1783,30 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
   };
 
+  /** Take one queued item back into the composer: its thread's newest, or the head in delivery order. */
+  const recallQueued = (ctx: ExtensionContext, threadId: string, which: "newest" | "head"): string | undefined => {
+    const items = queued.filter(item => item.threadId === threadId && item.text !== undefined);
+    const item = which === "head" ? items[0] : items.at(-1);
+    if (item === undefined || item.row === undefined || item.text === undefined) return undefined;
+    // The event names the row exactly (a review request's row text differs from its message).
+    const event = buildRecallEvent(threadId, item.row.at, item.row.text, Date.now());
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch {
+      pi.logger.warn("ViBoard: recall could not be saved; the row may return after resume.");
+    }
+    applyEvent(board, event);
+    takeQueued(queued, item);
+    bump();
+    armClock(ctx);
+    return item.text;
+  };
+
   const sendReplyToThread = async (
     ctx: ExtensionContext,
     threadId: string,
     text: string,
+    deferred = false,
   ): Promise<{ ok: true } | { ok: false; error: string }> => {
     const thread = board.threads.get(threadId);
     if (!thread || thread.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed.` };
@@ -1817,7 +1827,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     bump();
     enqueueInput(
       ctx,
-      { message, oversight: thread.kind === "oversight", threadId, ...(row === undefined ? {} : { row }) },
+      {
+        message,
+        oversight: thread.kind === "oversight",
+        threadId,
+        text,
+        ...(deferred ? { deferred: true } : {}),
+        ...(row === undefined ? {} : { row }),
+      },
       "ViBoard: reply saved locally but could not be delivered",
     );
     return { ok: true };
@@ -2533,12 +2550,13 @@ Worker spend lands on the card named by the brief's first words: start every bri
               stream: () => feed.snapshot(),
               saveDraft: persistDraft,
               autocomplete,
-              sendReply: (id, text) => sendReplyToThread(ctx, id, text),
+              sendReply: (id, text, deferred) => sendReplyToThread(ctx, id, text, deferred),
               sendIrcSteer: (id, text) => sendIrcSteer(ctx, id, text),
               sendForm: (id, data) => sendFormToThread(ctx, id, data),
               queueCounts: () => queueCounts(queued),
               queuedRows,
-              flushQueue: () => void flushQueued(ctx, "last"),
+              recallQueued: (id, which) => recallQueued(ctx, id, which),
+              onComposerChange: () => armShimmer(ctx),
               createThread: title => createThread(ctx, title),
               createPlanThread: title => createThread(ctx, title, "plan"),
               cwd: ctx.cwd,
@@ -2720,7 +2738,6 @@ Worker spend lands on the card named by the brief's first words: start every bri
     clearCompactHold();
     // Held input belongs to the old session: it is never replayed into a branch.
     queued.length = 0;
-    lastQueued = undefined;
     waitInFlight = false;
     turnTally.reset();
     turnStartedAt = undefined;

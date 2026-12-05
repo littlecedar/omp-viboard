@@ -151,13 +151,14 @@ interface HarnessOptions {
   initialThreadId?: string;
   initialFocus?: PaneFocus;
   saveDelayMs?: number;
-  sendReply?: (id: string, text: string) => Promise<{ ok: true } | { ok: false; error: string }>;
+  sendReply?: (id: string, text: string, deferred?: boolean) => Promise<{ ok: true } | { ok: false; error: string }>;
   autocomplete?: BoardViewDeps["autocomplete"];
   sendIrcSteer?: (id: string, text: string) => { ok: true } | { ok: false; error: string };
   sendForm?: (id: string, data: Record<string, unknown>) => Promise<{ ok: true } | { ok: false; error: string }>;
   queueCounts?: () => { oversight: number; queued: number };
   queuedRows?: () => ReadonlyMap<Message, number>;
-  flushQueue?: () => void;
+  recallQueued?: (id: string, which: "newest" | "head") => string | undefined;
+  onComposerChange?: () => void;
   createThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
   createPlanThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
   stream?: () => StreamSnapshot;
@@ -190,6 +191,8 @@ interface Harness {
   results: BoardViewResult[];
   saved: Array<[string, string]>;
   sent: Array<[string, string]>;
+  /** Sends that carried `deferred: true`, in order. */
+  deferredSends: Array<[string, string]>;
   steers: Array<[string, string]>;
   sentForms: Array<[string, Record<string, unknown>]>;
   sizes: Array<{ width: number; height: number }>;
@@ -205,6 +208,7 @@ function harness(options: HarnessOptions): Harness {
   const results: BoardViewResult[] = [];
   const saved: Array<[string, string]> = [];
   const sent: Array<[string, string]> = [];
+  const deferredSends: Array<[string, string]> = [];
   const steers: Array<[string, string]> = [];
   const sentForms: Array<[string, Record<string, unknown>]> = [];
   const sizes: Array<{ width: number; height: number }> = [];
@@ -239,9 +243,10 @@ function harness(options: HarnessOptions): Harness {
     stream: options.stream ?? (() => ({ blocks: [], active: false, updatedAt: undefined })),
     saveDraft: (id, text) => saved.push([id, text]),
     autocomplete: options.autocomplete,
-    sendReply: (id, text) => {
+    sendReply: (id, text, deferred) => {
       sent.push([id, text]);
-      return options.sendReply ? options.sendReply(id, text) : Promise.resolve({ ok: true } as const);
+      if (deferred) deferredSends.push([id, text]);
+      return options.sendReply ? options.sendReply(id, text, deferred) : Promise.resolve({ ok: true } as const);
     },
     sendIrcSteer: (id, text) => {
       steers.push([id, text]);
@@ -253,7 +258,8 @@ function harness(options: HarnessOptions): Harness {
     },
     queueCounts: options.queueCounts,
     queuedRows: options.queuedRows,
-    flushQueue: options.flushQueue,
+    recallQueued: options.recallQueued,
+    onComposerChange: options.onComposerChange,
     createThread: options.createThread,
     createPlanThread: options.createPlanThread,
     cwd: options.cwd ?? "/tmp/viboard",
@@ -295,6 +301,7 @@ function harness(options: HarnessOptions): Harness {
     results,
     saved,
     sent,
+    deferredSends,
     steers,
     sentForms,
     sizes,
@@ -3678,37 +3685,166 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(h.saved.at(-1)?.[1]).toContain("line 11");
   });
 
-  test("the composer hint names held input and a second Enter ships it", () => {
+  test("the composer hint asks for a recall while input is queued", () => {
     const board = createBoard();
     const id = create(board, "Fresh", 10);
-    let counts = { oversight: 0, queued: 1 };
-    let flushes = 0;
     const h = harness({
       board,
       initialThreadId: id,
       initialFocus: "input",
-      queueCounts: () => counts,
-      flushQueue: () => {
-        flushes += 1;
-        counts = { oversight: 0, queued: 0 };
-      },
+      queueCounts: () => ({ oversight: 0, queued: 1 }),
     });
-    expect(rightText(h.view.render(120))).toContain("press enter again to send your last as a nudge/steer");
-    h.view.handleInput("\r");
-    expect(flushes).toBe(1);
-    // The board never sends the held item itself: the extension's flush does.
-    expect(h.sent).toEqual([]);
-    expect(rightText(h.view.render(120))).toContain("Reply to this thread");
+    expect(rightText(h.view.render(120))).toContain("enter recalls the next queued prompt");
+    h.view.handleInput("x");
+    expect(rightText(h.view.render(120))).not.toContain("enter recalls the next queued prompt");
   });
 
-  test("an empty Enter with nothing held keeps the required-message notice", () => {
+  test("an empty Enter recalls the queue head and a second Enter re-queues it as deferred", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const recalls: Array<[string, "newest" | "head"]> = [];
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      recallQueued: (thread, which) => {
+        recalls.push([thread, which]);
+        return "next question";
+      },
+    });
+    h.view.render(120);
+    h.view.handleInput("\r");
+    expect(recalls).toEqual([[id, "head"]]);
+    expect(composerText(h.view.render(120))).toBe("-> next question");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(recalls).toHaveLength(1);
+    expect(h.sent).toEqual([[id, "next question"]]);
+    expect(h.deferredSends).toEqual([[id, "next question"]]);
+  });
+
+  test("an empty Enter with nothing queued stays silent", () => {
     const board = createBoard();
     const id = create(board, "Fresh", 10);
     const h = harness({ board, initialThreadId: id, initialFocus: "input" });
     h.view.render(120);
     h.view.handleInput("\r");
     expect(h.sent).toEqual([]);
-    expect(plain(h.view.render(120).join("\n"))).toContain("message is required");
+    expect(plain(h.view.render(120).join("\n"))).not.toContain("message is required");
+  });
+
+  test("ctrl+up recalls the newest queued prompt only over an empty composer", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const recalls: Array<[string, "newest" | "head"]> = [];
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      recallQueued: (thread, which) => {
+        recalls.push([thread, which]);
+        return "queued prompt";
+      },
+    });
+    h.view.render(120);
+    h.view.handleInput("typed");
+    h.view.handleInput("\x1b[1;5A");
+    expect(recalls).toEqual([]);
+    expect(composerText(h.view.render(120))).toBe("typed");
+    // Emptying the field lets the key reach the queue.
+    for (let step = 0; step < 5; step += 1) h.view.handleInput("\x7f");
+    h.view.handleInput("\x1b[1;5A");
+    expect(recalls).toEqual([[id, "newest"]]);
+    expect(composerText(h.view.render(120))).toBe("-> queued prompt");
+  });
+
+  test("Enter splits a mixed composer into one reply and deferred prompts in line order", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const h = harness({ board, initialThreadId: id, initialFocus: "input", saveDelayMs: 0 });
+    h.view.render(120);
+    h.view.handleInput("intro");
+    h.view.handleInput("\x1b[13;2u");
+    h.view.handleInput("-> first");
+    h.view.handleInput("\x1b[13;2u");
+    h.view.handleInput("-> second");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(h.sent).toEqual([
+      [id, "intro"],
+      [id, "first"],
+      [id, "second"],
+    ]);
+    expect(h.deferredSends).toEqual([
+      [id, "first"],
+      [id, "second"],
+    ]);
+    expect(h.saved.at(-1)).toEqual([id, ""]);
+  });
+
+  test("a bare marker refuses the composer and keeps its text", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const h = harness({ board, initialThreadId: id, initialFocus: "input", saveDelayMs: 0 });
+    h.view.render(120);
+    h.view.handleInput("intro");
+    h.view.handleInput("\x1b[13;2u");
+    h.view.handleInput("->");
+    h.view.handleInput("\r");
+    expect(h.sent).toEqual([]);
+    expect(rightText(h.view.render(120))).toContain("needs a prompt after the marker");
+    // The whole buffer stays in the composer, marker line included.
+    expect(h.saved.at(-1)).toEqual([id, "intro\n->"]);
+  });
+
+  test("deferred prompt markers shimmer, and the caret's own marker cells stay the painter's", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const themed = fakeTheme({ style: (_tokens, text) => `«${text}»` });
+    let changes = 0;
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      theme: themed,
+      onComposerChange: () => {
+        changes += 1;
+      },
+    });
+    h.view.render(120);
+    h.view.handleInput("-> one");
+    h.view.handleInput("\x1b[13;2u");
+    h.view.handleInput("-> two");
+    // Home puts the caret on the second marker's first cell: that row stays the painter's.
+    h.view.handleInput("\x1b[H");
+    const rows = rightText(h.view.render(120))
+      .split("\n")
+      .filter(row => plain(row).includes("->"));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain("«");
+    expect(rows[1]).not.toContain("«");
+    expect(h.view.composerShimmer()).toBe(true);
+    expect(changes).toBeGreaterThan(0);
+  });
+
+  test("reduced motion paints deferred markers statically and arms no shimmer clock", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const themed = fakeTheme({ style: (_tokens, text) => `«${text}»` });
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      theme: themed,
+      shimmer: () => undefined,
+    });
+    h.view.render(120);
+    h.view.handleInput("-> one");
+    const row = rightText(h.view.render(120))
+      .split("\n")
+      .find(line => plain(line).includes("-> one"))!;
+    expect(row).not.toContain("«");
+    expect(h.view.composerShimmer()).toBe(false);
   });
 
   test("the Stream strip carries the live rate and the Input strip keeps the context reading", () => {
