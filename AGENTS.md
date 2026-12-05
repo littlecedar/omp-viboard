@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. Verified against HEAD `1b73dab` on 2026-12-05;
+Agent-facing guide to the `omp-viboard` repository. Verified at `f136ea2` on 2026-12-05;
 the gate `bun run check` is green (932 pass / 0 fail / 8,541 expect() calls across 15 files, Bun 1.4.5).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public Forgejo
-  repository), AGPL-3.0-only, version `0.31.2`.
+  repository), AGPL-3.0-only, version `0.31.3`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 15 `bun:test` files plus one
@@ -489,7 +489,7 @@ git tag -a "v$v" -m "ViBoard $v"
 git push origin "v$v"
 ```
 
-- Current state: `main` at `0.31.2`; newest tag `v0.30.4` (annotated, two commits back). The
+- Current state: `main` at `0.31.3`; newest tag `v0.30.4` (annotated, on an earlier commit). The
   README's install example pins `#v0.30.4` while main's README documents 0.31.x features; docs
   describe `main`, and tag installs lag.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
