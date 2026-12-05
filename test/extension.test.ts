@@ -461,11 +461,11 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
 /** Open the board on the existing threads and hand back the deps the view was built with. */
 async function openBoard(
   options: FakeCtxOptions & { seed?: (pi: FakePi, fake: FakeCtx) => Promise<void> } = {},
-): Promise<{ pi: FakePi; fake: FakeCtx; deps: BoardViewDeps; close: () => Promise<void> }> {
+): Promise<{ pi: FakePi; fake: FakeCtx; deps: BoardViewDeps; view: BoardView; close: () => Promise<void> }> {
   const release = Promise.withResolvers<undefined>();
   let deps: BoardViewDeps | undefined;
   const { seed, ...rest } = options;
-  const { pi, fake, command } = setup({
+  const { pi, fake, command, viewRef } = setup({
     ...rest,
     boardDeps: value => {
       deps = value;
@@ -476,10 +476,13 @@ async function openBoard(
   const opening = command.handler("", fake.ctx);
   for (let step = 0; step < 40; step += 1) await Promise.resolve();
   if (deps === undefined) throw new Error("the board deps were not captured");
+  const view = viewRef.view;
+  if (view === undefined) throw new Error("the board view was not captured");
   return {
     pi,
     fake,
     deps,
+    view,
     close: async () => {
       release.resolve(undefined);
       await opening;
@@ -1405,6 +1408,21 @@ describe("command", () => {
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drain();
       expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nnot yet"]);
+      await close();
+    });
+
+    test("a recalled queued prompt ships as an ordinary reply instead of re-queueing", async () => {
+      const { pi, deps, view, close } = await openBoard({ seed: seedTopic });
+      // A deferred prompt waits while the director is idle: nothing will flush it on its own.
+      expect(await deps.sendReply("t1", "later", true)).toEqual({ ok: true });
+      expect(pi.sent).toHaveLength(0);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      view.render(120);
+      // Enter focuses Input, the next Enter recalls the queue head, the last one submits it.
+      for (let press = 0; press < 3; press += 1) view.handleInput("\r");
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nlater"]);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
       await close();
     });
 

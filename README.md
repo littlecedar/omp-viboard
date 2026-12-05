@@ -27,8 +27,9 @@ It installs from the public repository with no local checkout. Restart omp, ente
 
 The director opens topic threads as it needs them. Type in Input and press `Enter` to reply. Your
 message is queued while the director works and delivered at its next `vibe_wait` or when the turn
-ends. `Enter` on an empty composer recalls the next queued prompt for that thread into Input as
-`-> text`, and `Ctrl+Up` recalls the newest one; the recalled row leaves Conversation.
+ends. `Enter` on an empty composer recalls the next queued prompt for that thread into Input, and
+`Ctrl+Up` recalls the newest one; the recalled row leaves Conversation and the next `Enter` sends it
+as an ordinary reply.
 
 Close the board with `Esc`; run `/viboard` again to reopen it. Outside the board, run
 `/viboard <topic>` to open a topic thread or `/viboard plan <topic>` to open a planning thread.
@@ -95,9 +96,10 @@ propose and choose **Save and stop**, or ask it to abandon the plan. An unanswer
   nothing. Deferred prompts always queue, even while the director is idle, and ship at the next
   delivery point.
 - Pressing `Enter` on an empty composer recalls the next queued prompt for the selected thread (the
-  first item carrying composer text) into Input as `-> text`; `Ctrl+Up` recalls the newest one. The
-  recalled row leaves Conversation. The placeholder `enter recalls the next queued prompt` shows
-  while input is queued and the composer is empty.
+  first item carrying composer text) into Input; `Ctrl+Up` recalls the newest one. The recalled row
+  leaves Conversation and the composer holds its text plain, so the next `Enter` sends it as an
+  ordinary reply (queued again only if the director is working). The placeholder
+  `enter recalls the next queued prompt` shows while input is queued and the composer is empty.
 - A queued reply on a thread with an unanswered form waits until that form is answered or the thread
   is closed. A queued form answer goes to the front of the queue, ahead of other held replies.
 - Form answers ask the director to respond in that thread. The Stream is live activity; Conversation
@@ -162,7 +164,8 @@ closes a plan without implementing it.
 | `Esc` | Leave a form, then Input, then close the board |
 
 When queued prompts exist, `Enter` on an empty composer recalls the next one for the selected thread
-into Input as `-> text`, and `Ctrl+Up` recalls the newest. Typing a letter while Threads has focus
+into Input, and `Ctrl+Up` recalls the newest. The recalled text is plain, so submitting it replies
+through the ordinary path. Typing a letter while Threads has focus
 moves directly to Input. The composer supports undo (`Ctrl+Z`),
 selection, word deletion, yank, and up/down history. `@file` and `/command` suggestions appear above
 the composer; use arrows, `Tab`, or `Enter` to accept, and `Esc` to dismiss. A paste over 1,000

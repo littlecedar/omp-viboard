@@ -1589,7 +1589,7 @@ export class BoardView {
       if (key.id === "ctrl+up" && this.#editor.text() === "") {
         const recalled = this.#selected === undefined ? undefined : this.#deps.recallQueued?.(this.#selected, "newest");
         if (recalled !== undefined) {
-          this.#editor.replaceDraft(`${QUEUE_MARKER} ${recalled}`);
+          this.#editor.replaceDraft(recalled);
           this.#deps.host.requestRender();
           return true;
         }
@@ -1836,7 +1836,7 @@ export class BoardView {
     if (threadId === undefined || this.#busy) return;
     if (text === "") {
       const recalled = this.#deps.recallQueued?.(threadId, "head");
-      if (recalled !== undefined) this.#editor.replaceDraft(`${QUEUE_MARKER} ${recalled}`);
+      if (recalled !== undefined) this.#editor.replaceDraft(recalled);
       return;
     }
     // A mirror steer has no queue to defer into: the whole buffer is the note.

@@ -3699,7 +3699,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(rightText(h.view.render(120))).not.toContain("enter recalls the next queued prompt");
   });
 
-  test("an empty Enter recalls the queue head and a second Enter re-queues it as deferred", async () => {
+  test("an empty Enter recalls the queue head and a second Enter replies with it plainly", async () => {
     const board = createBoard();
     const id = create(board, "Fresh", 10);
     const recalls: Array<[string, "newest" | "head"]> = [];
@@ -3715,12 +3715,13 @@ test("the input pane leads with context then the large prompt pip; the stream st
     h.view.render(120);
     h.view.handleInput("\r");
     expect(recalls).toEqual([[id, "head"]]);
-    expect(composerText(h.view.render(120))).toBe("-> next question");
+    expect(composerText(h.view.render(120))).toBe("next question");
     h.view.handleInput("\r");
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
     expect(recalls).toHaveLength(1);
     expect(h.sent).toEqual([[id, "next question"]]);
-    expect(h.deferredSends).toEqual([[id, "next question"]]);
+    // Plain text: the ordinary reply path, never a deferred re-queue.
+    expect(h.deferredSends).toEqual([]);
   });
 
   test("an empty Enter with nothing queued stays silent", () => {
@@ -3733,7 +3734,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(plain(h.view.render(120).join("\n"))).not.toContain("message is required");
   });
 
-  test("ctrl+up recalls the newest queued prompt only over an empty composer", () => {
+  test("ctrl+up recalls the newest queued prompt plainly over an empty composer", async () => {
     const board = createBoard();
     const id = create(board, "Fresh", 10);
     const recalls: Array<[string, "newest" | "head"]> = [];
@@ -3755,7 +3756,11 @@ test("the input pane leads with context then the large prompt pip; the stream st
     for (let step = 0; step < 5; step += 1) h.view.handleInput("\x7f");
     h.view.handleInput("\x1b[1;5A");
     expect(recalls).toEqual([[id, "newest"]]);
-    expect(composerText(h.view.render(120))).toBe("-> queued prompt");
+    expect(composerText(h.view.render(120))).toBe("queued prompt");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(h.sent).toEqual([[id, "queued prompt"]]);
+    expect(h.deferredSends).toEqual([]);
   });
 
   test("Enter splits a mixed composer into one reply and deferred prompts in line order", async () => {
