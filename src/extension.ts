@@ -544,6 +544,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let feed = new StreamFeed();
   const toolBlocks = new Map<string, number>();
   let openView: BoardView | undefined;
+  /** Runtime-only read state: each board thread's message count at the operator's last look. */
+  const seen = new Map<string, number>();
   let lastConversationSize: { width: number; height: number } | undefined;
   let lastSelectedId: string | undefined;
   let lastFocus: PaneFocus = "threads";
@@ -2682,6 +2684,10 @@ Worker spend lands on the card named by the brief's first words: start every bri
               revision: () => revision(),
               shimmer: () => shimmerMode,
               board: () => board,
+              seenCounts: () => seen,
+              markSeen: (id, count) => {
+                seen.set(id, count);
+              },
               threadCost: id => cardCost(id, ctx),
               requestUpdate,
               compact: async () => {
@@ -2874,6 +2880,8 @@ Worker spend lands on the card named by the brief's first words: start every bri
     if (ctx.agent.kind !== "main") return;
     board = rebuildBoard(ctx.sessionManager.getBranch());
     drafts = rebuildDrafts(ctx.sessionManager.getBranch());
+    // Read state belongs to the old branch's threads; the new branch baselines on its first render.
+    seen.clear();
     feed.clear();
     toolBlocks.clear();
     // Worker sessions never survive a resume, so their mirrors go with the old session.

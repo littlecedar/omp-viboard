@@ -1035,6 +1035,46 @@ describe("command", () => {
     expect(focus).toBe("threads");
   });
 
+  test("a post that lands while the board is closed chromes the card on reopen", async () => {
+    const accent = "\x1b[38;5;33m";
+    const muted = "\x1b[38;5;240m";
+    const colors = {
+      ...testTheme(),
+      has: () => true,
+      hex: () => "#303030",
+      fg: (color: string, text: string) =>
+        `\x1b[38;5;${color === "accent" ? 33 : color === "muted" ? 240 : 250}m${text}\x1b[39m`,
+    } as Theme;
+    setCurrentTheme(colors as never);
+    let reopened = "";
+    let selected = "";
+    const { pi, tool, fake, command } = setup({
+      settings: async () => ({ threadSort: "created" }),
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          return { kind: "close" };
+        },
+        async ({ view }) => {
+          reopened = view.render(120).join("\n");
+          view.handleInput("\x1b[B");
+          selected = view.render(120).join("\n");
+          return { kind: "close" };
+        },
+      ],
+    });
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    await tool.execute("2", { action: "open", title: "Two", text: "second" }, undefined, undefined, fake.ctx);
+    await command.handler("", fake.ctx);
+    // The director posts with no board mounted; the row must survive the reopen as unread.
+    await tool.execute("3", { action: "post", thread: "t2", text: "news while closed" }, undefined, undefined, fake.ctx);
+    await command.handler("", fake.ctx);
+    const chromed = reopened.split("\n").find(line => line.includes("[t2]"))!;
+    expect(chromed).toContain(`${accent}[t2]\x1b[39m`);
+    const read = selected.split("\n").find(line => line.includes("[t2]"))!;
+    expect(read).toContain(`${muted}[t2]\x1b[39m`);
+  });
+
   test("empty args with no threads creates the General thread without prompting", async () => {
     let selected: string | undefined;
     let text = "";

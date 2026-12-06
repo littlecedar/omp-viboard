@@ -184,6 +184,8 @@ interface HarnessOptions {
   omitThreadSort?: boolean;
   cwd?: string;
   theme?: Theme;
+  /** The extension-owned read record; absent gives this view its own map, baselined on first render. */
+  seen?: Map<string, number>;
   markdown?: (text: string, width: number, theme: Theme, textStyle?: string) => readonly string[];
   themeEpoch?: () => number;
 }
@@ -221,6 +223,7 @@ function harness(options: HarnessOptions): Harness {
   /** A theme swapped through `deps.theme` counts as a switch for the render caches. */
   let epoch = 0;
   let lastTheme = options.theme ?? identityTheme;
+  const seen = options.seen ?? new Map<string, number>();
   const terminal = { rows: options.rows ?? 40, columns: 120 };
   const host: BoardViewHost = {
     terminal,
@@ -234,6 +237,10 @@ function harness(options: HarnessOptions): Harness {
     board: () => {
       boardCalls += 1;
       return options.board;
+    },
+    seenCounts: () => seen,
+    markSeen: (id, count) => {
+      seen.set(id, count);
     },
     ircThreads: options.ircThreads,
     ircStream: options.ircStream,
@@ -6160,6 +6167,131 @@ describe("card labels", () => {
     expect(irc.title).toBe(title);
     // A board thread's subject is never capped.
     expect(threadTitleParts(thread("topic", "t1", title)).subject).toBe(title);
+  });
+});
+
+describe("unread cards", () => {
+  const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
+  const muted = `\x1b[38;5;${FRAME_COLORS.muted!}m`;
+  const cardRow = (lines: readonly string[], token: string): string => {
+    const row = lines.find(line => plain(line).includes(token));
+    expect(row).toBeDefined();
+    return row!;
+  };
+
+  test("a director post chromes the id token until the card is selected", () => {
+    const board = createBoard();
+    const one = open(board, "One", "first", 10);
+    const two = open(board, "Two", "second", 11);
+    const h = harness({ board, theme: frameTheme, initialThreadId: one });
+    expect(cardRow(h.view.render(120), "[t2]")).toContain(`${muted}[t2]\x1b[39m`);
+    post(board, two, "news from the director", 20);
+    expect(cardRow(h.view.render(120), "[t2]")).toContain(`${accent}[t2]\x1b[39m`);
+    expect(cardRow(h.view.render(120), "[t1]")).toContain(`${muted}[t1]\x1b[39m`);
+    // Runtime state, not a one-frame flicker: the next frame draws the same chrome.
+    expect(cardRow(h.view.render(120), "[t2]")).toContain(`${accent}[t2]\x1b[39m`);
+    h.view.handleInput("\x1b[B");
+    expect(h.view.selectedThreadId).toBe(two);
+    expect(cardRow(h.view.render(120), "[t2]")).toContain(`${muted}[t2]\x1b[39m`);
+    post(board, two, "while the operator watches", 30);
+    expect(cardRow(h.view.render(120), "[t2]")).toContain(`${muted}[t2]\x1b[39m`);
+  });
+
+  test("an operator-only append never flags a card", () => {
+    const board = createBoard();
+    const one = open(board, "One", "first", 10);
+    const two = open(board, "Two", "second", 11);
+    const h = harness({ board, theme: frameTheme, initialThreadId: one });
+    h.view.render(120);
+    applyEvent(board, buildReplyEvent(two, "operator words", 20));
+    expect(cardRow(h.view.render(120), "[t2]")).toContain(`${muted}[t2]\x1b[39m`);
+  });
+
+  test("an advisor row or a notice row is news", () => {
+    const board = createBoard();
+    const one = open(board, "One", "first", 10);
+    const two = open(board, "Two", "second", 11);
+    const three = open(board, "Three", "third", 12);
+    const h = harness({ board, theme: frameTheme, initialThreadId: one });
+    h.view.render(120);
+    applyEvent(board, buildAdvisorEvent(two, "Concern", 20));
+    applyEvent(board, buildPostEvent(three, "compacted", undefined, 21, COMPACTION_LABEL, "compaction"));
+    const lines = h.view.render(120);
+    expect(cardRow(lines, "[t2]")).toContain(`${accent}[t2]\x1b[39m`);
+    // A notice rides its author: the director's compaction row still marks the card.
+    expect(cardRow(lines, "[t3]")).toContain(`${accent}[t3]\x1b[39m`);
+  });
+
+  test("the initial board and a card first drawn later open read", () => {
+    const board = createBoard();
+    open(board, "One", "first", 10);
+    const h = harness({ board, theme: frameTheme });
+    expect(cardRow(h.view.render(120), "[t1]")).toContain(`${muted}[t1]\x1b[39m`);
+    const late = create(board, "Late", 20);
+    expect(cardRow(h.view.render(120), `[${late}]`)).toContain(`${muted}[${late}]\x1b[39m`);
+  });
+
+  test("an IRC mirror never chromes even after a director row", () => {
+    const board = createBoard();
+    const one = open(board, "One", "first", 10);
+    const mirror: Thread = {
+      id: "0-Explore",
+      title: "Explore #1",
+      status: "open",
+      createdAt: 20,
+      messages: [{ author: "director", text: "Audit", at: 20 }],
+      kind: "irc",
+      agentId: "0-Explore",
+      agentName: "Explore",
+    };
+    const h = harness({ board, ircThreads: () => [mirror], theme: frameTheme, initialThreadId: one });
+    h.view.render(120);
+    mirror.messages.push({ author: "director", text: "still working", at: 30 });
+    expect(cardRow(h.view.render(120), "[0-Explore]")).toContain(`${muted}[0-Explore]\x1b[39m`);
+  });
+
+  test("a record that predates the mount flags rows that arrived since", () => {
+    const board = createBoard();
+    const one = open(board, "One", "first", 10);
+    const two = open(board, "Two", "second", 11);
+    post(board, two, "landed while the board was closed", 20);
+    // The extension's map outlives the view: this mount sees the old counts.
+    const h = harness({ board, theme: frameTheme, initialThreadId: one, seen: new Map([[one, 1], [two, 1]]) });
+    expect(cardRow(h.view.render(120), "[t2]")).toContain(`${accent}[t2]\x1b[39m`);
+    expect(cardRow(h.view.render(120), "[t1]")).toContain(`${muted}[t1]\x1b[39m`);
+  });
+
+  test("the unread paint changes no glyph or cell and the id survives truncation", () => {
+    const item: Thread = {
+      id: "t1",
+      title: "Auth",
+      status: "open",
+      createdAt: 10,
+      messages: [{ author: "operator", text: "Auth", at: 10 }],
+      kind: "topic",
+    };
+    const read = cardLines(item, false, 40, frameTheme.fg, 30, "", "", undefined, undefined, frameTheme)[0]!;
+    const unread = cardLines(
+      item,
+      false,
+      40,
+      frameTheme.fg,
+      30,
+      "",
+      "",
+      undefined,
+      undefined,
+      frameTheme,
+      true,
+      true,
+    )[0]!;
+    expect(plain(unread)).toBe(plain(read));
+    expect(unread).toContain(`${accent}[t1]\x1b[39m`);
+    for (const width of [40, 26, 20]) {
+      const row = cardLines(item, false, width, frameTheme.fg, 30, "", "", undefined, undefined, frameTheme, true, true)[0]!;
+      expect(plain(row)).toContain("[t1]");
+      expect(visibleWidth(row)).toBe(width);
+    }
   });
 });
 

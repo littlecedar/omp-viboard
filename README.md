@@ -81,9 +81,11 @@ the same command. For a linked development checkout instead:
 ![ViBoard at 120 columns: thread cards show a working oversight thread, a plan in review, a topic with a reply countdown and spend, and a running IRC worker; the top border carries the counts, sort, subagent badge, directory, branch and session name, the Stream strip carries the model, thinking level, advisor icon and live token rate, the Input strip carries the context gauge and held-input counts, and the bottom row carries the key hints above a plain border](assets/board.png)
 
 The four panes are Threads, Stream, Conversation, and Input. Thread cards show their type, status,
-and spend; a thread with an armed reply deadline shows its countdown. The top border shows open and
-waiting counts, sort order, working directory, git branch, and session name. The Stream strip shows
-the model and live token rate; the Input strip shows context usage.
+and spend; a thread with an armed reply deadline shows its countdown. A card carrying unread
+director or advisor rows paints its `[t#]` in the accent until you select it; IRC cards never flag.
+The top border shows open and waiting counts, sort order, working directory, git branch, and
+session name. The Stream strip shows the model and live token rate; the Input strip shows context
+usage.
 
 ![The same board with an ask form open in the Input pane: a radio group with an Other row, a select, a text field and a textarea, with the active field highlighted](assets/form.png)
 

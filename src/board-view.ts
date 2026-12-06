@@ -151,6 +151,10 @@ export interface BoardViewDeps {
   /** Initial thread order; `ctrl-s` flips it for this board session. */
   threadSort?: ThreadSort;
   drafts(): ReadonlyMap<string, string>;
+  /** Runtime-only read state owned by the extension, so a reopened board keeps it: seen message counts. */
+  seenCounts?: () => ReadonlyMap<string, number>;
+  /** Record a thread as read at `count` messages. */
+  markSeen?: (threadId: string, count: number) => void;
   stream(): StreamSnapshot;
   saveDraft(threadId: string, text: string): void;
   /** Host autocomplete for the composer; absent disables the suggestion popup. */
@@ -450,7 +454,8 @@ function statusRowLine(
  * left after the whole segments and the stamp, ellipsizes to one visible character, then vanishes.
  * When even the fixed prefix plus stamp cannot fit, whole segments drop in order: the countdown, the
  * spend, the flavor, the session name, the type token, then the id. The right-aligned stamp always
- * survives, so the card never renders a partial segment or glyph.
+ * survives, so the card never renders a partial segment or glyph. An unread card only repaints its
+ * `[t#]` token with the accent; its glyphs and cells stay identical.
  */
 export function cardLines(
   thread: Thread,
@@ -464,6 +469,7 @@ export function cardLines(
   paintLive?: (text: string) => string,
   theme?: Theme,
   focused = true,
+  unread = false,
 ): string[] {
   const safeWidth = Math.max(1, width);
   const time = stamp(thread.messages.at(-1)?.at ?? thread.createdAt, now);
@@ -508,7 +514,7 @@ export function cardLines(
   const gap = safeWidth - visibleWidth(head) - timeWidth;
   const styled = [
     style(paint, markerText),
-    ...(idPart === "" ? [] : [style("muted", idPart)]),
+    ...(idPart === "" ? [] : [style(unread ? "accent" : "muted", idPart)]),
     ...(waitPart === "" ? [] : [style("muted", waitPart)]),
     ...(spendPart === "" ? [] : [spendPaint(theme, style, spendPart)]),
     ...(typePart === "" ? [] : [style(threadKindColor(thread), typePart)]),
@@ -1453,6 +1459,7 @@ export class BoardView {
     this.#statusCache = undefined;
     this.#streamCache = undefined;
     this.#resolveSelection();
+    this.#syncRead(this.#threads());
     this.#syncForm();
     this.#applyLayout();
     this.#paint.setTheme(this.#deps.theme);
@@ -1765,6 +1772,9 @@ export class BoardView {
       if (requestRender) this.#deps.host.requestRender();
       return;
     }
+    // A selection is a look: the card is read from here on; only rows arriving later can mark it.
+    const target = id === undefined ? undefined : this.#threads().find(thread => thread.id === id);
+    if (target !== undefined) this.#deps.markSeen?.(target.id, target.messages.length);
     this.#flushDraft();
     this.#selected = id;
     this.#threadsCache = undefined;
@@ -1778,6 +1788,30 @@ export class BoardView {
     this.#pendingScroll = "bottom";
     this.#revealSelection();
     if (requestRender) this.#deps.host.requestRender();
+  }
+
+  /**
+   * A thread with no record opens read (first mount, or a card that appeared later); the selected
+   * card is read for as long as it is on screen. The record lives in the extension, so reopening
+   * the board still flags what arrived while it was closed. Mirrors stay out of the record.
+   */
+  #syncRead(threads: readonly Thread[]): void {
+    const mark = this.#deps.markSeen;
+    if (mark === undefined) return;
+    const seen = this.#deps.seenCounts?.();
+    for (const thread of threads) {
+      if (thread.kind !== "irc" && seen?.get(thread.id) === undefined) mark(thread.id, thread.messages.length);
+    }
+    const selected = threads.find(thread => thread.id === this.#selected);
+    if (selected !== undefined) mark(selected.id, selected.messages.length);
+  }
+
+  /** News from a side that speaks: a director or advisor row past the last look; operator rows wait. */
+  #unread(thread: Thread, seen: ReadonlyMap<string, number> | undefined): boolean {
+    if (thread.kind === "irc" || thread.id === this.#selected) return false;
+    const count = seen?.get(thread.id);
+    if (count === undefined || thread.messages.length <= count) return false;
+    return thread.messages.slice(count).some(message => message.author !== "operator");
   }
 
   #revealSelection(): void {
@@ -2391,6 +2425,7 @@ export class BoardView {
     const lines: string[] = [];
     const now = Date.now();
     const threadsFocus = this.focused && this.#focus === "threads";
+    const seen = this.#deps.seenCounts?.();
     for (const thread of this.#threads()) {
       const delay = this.#deps.updateCountdown?.(thread.id);
       const countdown = typeof delay === "number" && Number.isFinite(delay) ? nextUpdateLabel(delay) : "";
@@ -2414,6 +2449,7 @@ export class BoardView {
           text => this.#workingText(text),
           this.#deps.theme,
           threadsFocus,
+          this.#unread(thread, seen),
         ),
       );
       lines.push("");
