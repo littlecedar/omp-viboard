@@ -5,10 +5,12 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-WorkingDirectory=%h/src/omp-viboard
-ExecStart=%h/src/omp-viboard/tools/host-refresh.sh
+WorkingDirectory=%h/.local/share/omp-viboard-automation
+ExecStartPre=/usr/bin/git -C %h/.local/share/omp-viboard-automation fetch --quiet --prune origin main
+ExecStartPre=/usr/bin/git -C %h/.local/share/omp-viboard-automation reset --hard --quiet origin/main
+ExecStart=%h/.local/share/omp-viboard-automation/tools/host-refresh.sh
 Environment=HOME=%h
-Environment=PATH=%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=GIT_TERMINAL_PROMPT=0
 TimeoutStartSec=1800
 Nice=10

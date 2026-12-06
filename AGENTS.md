@@ -471,7 +471,8 @@ this host: it replaces the symlink with a package copy.
   only on a throwaway worktree of `origin/main`. A red gate is a human decision and the pins stay at
   the last green version.
 - A systemd user timer (`tools/systemd/omp-viboard-host-refresh.{service,timer}`) runs the script
-  hourly; a no-op exits 0 before any worktree is created.
+  hourly from a clean machine checkout at `~/.local/share/omp-viboard-automation`; a no-op exits 0
+  before any worktree is created.
 
 ## Testing & QA
 
@@ -544,7 +545,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.36.2`; newest tag `v0.36.2` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.36.3`; newest tag `v0.36.2` (annotated). The marketplace catalog pins
   `v0.36.2`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
