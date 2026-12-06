@@ -3511,10 +3511,12 @@ test("row 0 puts path in the right segment after muted counts", () => {
 
   test("the frame counts open threads awaiting the operator at 120, 85 and 47", () => {
     const board = createBoard();
-    open(board, "First", "one", 10);
-    open(board, "Second", "two", 20);
+    open(board, "First", "one?", 10);
+    open(board, "Second", "two?", 20);
+    // A director closing statement waits on the agent, so it never inflates the count.
+    open(board, "Third", "done.", 25);
     const mirror: Thread = {
-      id: "t3",
+      id: "t9",
       title: "IRC Explore task Audit",
       status: "open",
       createdAt: 30,
@@ -3532,12 +3534,12 @@ test("row 0 puts path in the right segment after muted counts", () => {
         expect(lines.join("\n")).not.toContain("irc");
       }
       const wide = plain(h.view.render(120)[0]!);
-      expect(wide).toContain("ViBoard > 2 open > 2 await > sort created");
+      expect(wide).toContain("ViBoard > 3 open > 2 await > sort created");
       const mid = plain(h.view.render(85)[0]!);
-      expect(mid).toContain("ViBoard > 2 open > 2 await");
+      expect(mid).toContain("ViBoard > 3 open > 2 await");
       expect(mid).not.toContain("sort");
       const narrow = plain(h.view.render(47)[0]!);
-      expect(narrow).toContain("ViBoard > 2 open");
+      expect(narrow).toContain("ViBoard > 3 open");
       expect(narrow).not.toContain("await");
       expect(narrow).not.toContain("sort");
     }
@@ -4403,7 +4405,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
 
   test("keyboard past the fold brings the whole last card into view, trailing blank included", () => {
     const board = createBoard();
-    for (let index = 1; index <= 14; index += 1) open(board, `T${index}`, `body ${index}`, 1_000 + index);
+    for (let index = 1; index <= 14; index += 1) open(board, `T${index}`, `body ${index}?`, 1_000 + index);
     const h = harness({ board });
     h.view.render(120);
     for (let step = 1; step < 14; step += 1) h.view.handleInput("\x1b[B");
@@ -5036,8 +5038,8 @@ test("the input pane leads with context then the large prompt pip; the stream st
 
   test("a click on a card's status row selects that card", () => {
     const board = createBoard();
-    open(board, "One", "first", 10);
-    open(board, "Two", "second", 20);
+    open(board, "One", "first?", 10);
+    open(board, "Two", "second?", 20);
     const h = harness({ board });
     const lines = h.view.render(120);
     const title = lines.findIndex(line => plain(line).includes("[t2] TOPIC Two"));
@@ -6374,12 +6376,15 @@ describe("card status row", () => {
 
   test("a topic card names the side it waits on, and an open form blocks the director", () => {
     expect(threadStatus(thread("topic"), undefined)).toEqual({ text: "waiting for you", live: false });
-    // A freshly opened topic has only the operator's opening row, so the operator moves first.
+    // A director closing statement asks nothing, so the card waits on the agent.
+    const closing = thread("topic", { messages: [{ author: "director", text: "Done.", at: 10 }] });
+    expect(threadStatus(closing, undefined)).toEqual({ text: "waiting for agent", live: false });
+    // A freshly created topic has only the operator's opening row, so the agent moves first.
     const fresh = createBoard();
     const freshId = create(fresh, "Auth", 10);
-    expect(threadStatus(fresh.threads.get(freshId)!, undefined)).toEqual({ text: "waiting for you", live: false });
-    applyEvent(fresh, buildReplyEvent(freshId, "answer", 20));
     expect(threadStatus(fresh.threads.get(freshId)!, undefined)).toEqual({ text: "waiting for agent", live: false });
+    applyEvent(fresh, buildPostEvent(freshId, "Which?", undefined, 20));
+    expect(threadStatus(fresh.threads.get(freshId)!, undefined)).toEqual({ text: "waiting for you", live: false });
     // A form opened after the operator reply still blocks the director on the operator.
     const formBoard = createBoard();
     const id = open(formBoard, "Ask", "Which?", 10, FORM_HTML);
@@ -6403,6 +6408,8 @@ describe("card status row", () => {
     expect(threadStatus(answered, undefined)).toEqual({ text: "waiting for agent", live: false });
     const asked = thread("topic", { messages: [{ author: "director", text: "Which?", at: 10 }, notice] });
     expect(threadStatus(asked, undefined)).toEqual({ text: "waiting for you", live: false });
+    const closed = thread("topic", { messages: [{ author: "director", text: "Done.", at: 10 }, notice] });
+    expect(threadStatus(closed, undefined)).toEqual({ text: "waiting for agent", live: false });
   });
 
   test("the card grows a fourth content row after the two summary rows", () => {
@@ -6513,8 +6520,8 @@ describe("selected card gutter", () => {
 
   test("the selected card carries a bar on its four content rows and a blank spacer", () => {
     const board = createBoard();
-    open(board, "One", "first", 10);
-    open(board, "Two", "second", 11);
+    open(board, "One", "first?", 10);
+    open(board, "Two", "second?", 11);
     const lines = harness({ board }).view.render(120);
     const rows = leftText(lines).split("\n");
     const at = rows.findIndex(row => row.includes("[t1]"));
@@ -6759,7 +6766,7 @@ describe("irc threads", () => {
 
   test("the card carries the IRC tag and an empty thread reads as starting", () => {
     const board = createBoard();
-    open(board, "One", "first", 1_000);
+    open(board, "One", "first?", 1_000);
     const irc = [ircThread()];
     const h = harness({
       board,

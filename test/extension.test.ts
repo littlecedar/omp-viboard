@@ -2265,7 +2265,7 @@ describe("command", () => {
       subagents: () => 3,
       actions: [
         async ({ view }) => {
-          // A fresh topic adds `1 await`; only a wide frame fits the whole status run and badge.
+          // A fresh topic adds no await; only a wide frame fits the whole status run and badge.
           text = view.render(200).join("\n");
           return { kind: "close" };
         },
@@ -5633,8 +5633,8 @@ expect(selected).toBe("t2");
       let after = "";
       let widgets = 0;
       fake.actions.push(async ({ view }) => {
-        // A director-last thread keeps one await on the frame; the mirror must never add another.
-        await tool.execute("seed", { action: "post", thread: "t1", text: "Database chosen." }, undefined, undefined, fake.ctx);
+        // A director question keeps one await on the frame; the mirror must never add another.
+        await tool.execute("seed", { action: "post", thread: "t1", text: "Which database?", html: "<form><input name=db></form>" }, undefined, undefined, fake.ctx);
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         bus.send({ type: "agent_end", yielded: true });
         before = view.render(120).join("\n");
@@ -5664,7 +5664,7 @@ expect(selected).toBe("t2");
       await pi.handlers.get("session_start")!({}, fake.ctx);
       let after = "";
       fake.actions.push(async ({ view }) => {
-        await tool.execute("seed", { action: "post", thread: "t1", text: "Database chosen." }, undefined, undefined, fake.ctx);
+        await tool.execute("seed", { action: "post", thread: "t1", text: "Which database?", html: "<form><input name=db></form>" }, undefined, undefined, fake.ctx);
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         bus.send({ type: "agent_end", yielded: true });
         expect(fake.timers.size).toBe(0);
@@ -5714,7 +5714,7 @@ expect(selected).toBe("t2");
         let kept = "";
         let gone = "";
         fake.actions.push(async ({ view }) => {
-          await tool.execute("seed", { action: "post", thread: "t1", text: "Database chosen." }, undefined, undefined, fake.ctx);
+          await tool.execute("seed", { action: "post", thread: "t1", text: "Which database?", html: "<form><input name=db></form>" }, undefined, undefined, fake.ctx);
           pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
           bus.send({ type: "agent_end", yielded: true });
           // Past the window while the roster says running: the live card stays.

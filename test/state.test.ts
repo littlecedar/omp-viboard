@@ -284,9 +284,9 @@ describe("events", () => {
     const thread = state.threads.get("t1")!;
     expect(lastMessage(thread)!.author).toBe("advisor");
     expect(authorLabel(lastMessage(thread)!.author)).toBe("Advisor");
-    // The director's post still owns the move, so the card keeps waiting for the operator.
+    // The director's post asks nothing, so the advisor row leaves the thread waiting on the agent.
     expect(lastReplyMessage(thread).text).toBe("On it.");
-    expect(threadStatus(thread, undefined).text).toBe("waiting for you");
+    expect(threadStatus(thread, undefined).text).toBe("waiting for agent");
     expect(formatReadThread(thread)).toContain("[4] Advisor: **Nit** · Name it");
   });
 
@@ -1359,6 +1359,14 @@ describe("await heuristics", () => {
     expect(awaitsOperator(thread("plan", { planStage: "drafting" }))).toBe(false);
     expect(awaitsOperator(thread("plan", { planStage: "approved" }))).toBe(false);
     expect(awaitsOperator(thread("topic"))).toBe(true);
+    // A director closing statement asks nothing, so the agent moves next.
+    const closed = thread("topic", { messages: [{ author: "director", text: "Done — auth is wired.", at: 10 }] });
+    expect(awaitsOperator(closed)).toBe(false);
+    // Only the last prose line decides: a mid-message question followed by more report waits on the agent.
+    const report = thread("topic", {
+      messages: [{ author: "director", text: "Which database?\nAlso done.", at: 10 }],
+    });
+    expect(awaitsOperator(report)).toBe(false);
     const answered = thread("topic", {
       messages: [
         { author: "operator", text: "Auth", at: 10 },
@@ -1368,23 +1376,23 @@ describe("await heuristics", () => {
     expect(awaitsOperator(answered)).toBe(false);
   });
 
-  test("a freshly created topic waits on the operator until it writes", () => {
+  test("a freshly created topic waits on the agent until the director asks", () => {
     const state = createBoard();
     applyEvent(state, buildCreateEvent(state, "Auth", 10));
     const created = state.threads.get("t1")!;
-    expect(awaitsOperator(created)).toBe(true);
+    expect(awaitsOperator(created)).toBe(false);
     applyEvent(state, buildReplyEvent("t1", "answer", 20));
     expect(awaitsOperator(created)).toBe(false);
     applyEvent(state, buildPostEvent("t1", "Which?", undefined, 30));
     expect(awaitsOperator(created)).toBe(true);
-    // A compaction notice over the opening still leaves the operator's first real message owed.
+    // A compaction notice over the opening leaves the operator's opening row as the last real message.
     const fresh = thread("topic", {
       messages: [
         { author: "operator", text: "Auth", at: 10 },
         { author: "director", text: "compacted", at: 20, label: COMPACTION_LABEL },
       ],
     });
-    expect(awaitsOperator(fresh)).toBe(true);
+    expect(awaitsOperator(fresh)).toBe(false);
   });
 
   test("an open form on a topic waits on the operator", () => {
