@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Refresh ViBoard's four @oh-my-pi dev pins to the newest upstream omp release,
-# gate in a throwaway worktree of origin/main, then release the next patch.
+# Refresh ViBoard's four @oh-my-pi dev pins to the newest upstream omp release
+# in a throwaway worktree of origin/main. The default run rehearses: resolve,
+# pin, gate, apply the release edits, gate the edited tree, print the diff and
+# stop. --release, passed only by the systemd unit, commits, tags and pushes.
 set -euo pipefail
 
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-DRY_RUN=0
+RELEASE=0
 case "${1:-}" in
-  --dry-run) DRY_RUN=1 ;;
+  --release) RELEASE=1 ;;
+  --dry-run) ;;
   "") ;;
-  *) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--release|--dry-run]" >&2; exit 2 ;;
 esac
 
 log() { printf '%s host-refresh: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
@@ -156,25 +159,30 @@ changed=$(git -C "$wt" diff --name-only | sort | tr '\n' ' ')
 [ "$changed" = ".omp-plugin/marketplace.json AGENTS.md README.md bun.lock package.json " ] \
   || die "unexpected changed files: $changed"
 
-# h. Dry run stops here.
-if [ "$DRY_RUN" = 1 ]; then
-  log "dry run: proposed release v$next (omp $npm_v)"
+# h. Gate the edited tree: the tag must point at a gate-verified release tree,
+# and the marketplace test reads the rewritten package/catalog pair.
+( cd "$wt" && bun run check ) \
+  || die "final gate failed in the edited worktree; nothing pushed"
+
+# i. Rehearse by default; only --release publishes.
+if [ "$RELEASE" = 0 ]; then
+  log "rehearsal: proposed release v$next (omp $npm_v)"
   git -C "$wt" --no-pager diff --stat
   git -C "$wt" --no-pager diff
-  log "dry run: nothing committed, tagged or pushed"
+  log "rehearsal: nothing committed, tagged or pushed; rerun with --release to publish"
   exit 0
 fi
 
-# i. Commit, tag, guards, push tag first then main.
+# j. Commit, tag, guards, push tag first then main.
 git -C "$wt" add package.json bun.lock README.md AGENTS.md .omp-plugin/marketplace.json
 git -C "$wt" commit --quiet -F - <<EOF
 Refresh the host pins to omp $npm_v and release $next
 
 Pins come from npm's latest dist-tag for @oh-my-pi/pi-coding-agent,
-cross-checked with the GitHub release. The gate ran green in this
-throwaway worktree of origin/main: tsc --noEmit and the full bun test
-suite. The catalog, README fallback tag and AGENTS release anchors
-advance to $next.
+cross-checked with the GitHub release. Both gates ran green in this
+throwaway worktree of origin/main, before and after the release edits:
+tsc --noEmit and the full bun test suite. The catalog, README fallback
+tag and AGENTS release anchors advance to $next.
 EOF
 git -C "$wt" tag -a "v$next" -m "ViBoard $next"
 
@@ -198,5 +206,5 @@ for i in 1 2 3; do
 done
 [ "$pushed" = 1 ] || die "main push failed after the tag push; tag v$next is published"
 
-# j. Cleanup runs from the EXIT trap.
+# k. Cleanup runs from the EXIT trap.
 log "released v$next (omp $npm_v) at $(git -C "$wt" rev-parse HEAD)"

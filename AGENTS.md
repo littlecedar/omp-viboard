@@ -328,7 +328,7 @@ bun run typecheck                # tsc --noEmit over src + test
 bun test                         # whole suite
 bun test test/state.test.ts      # one module
 bun test -t "manifest defaults"  # one test name (--test-name-pattern also works)
-bun run refresh-host             # re-pin the four host packages to the newest upstream omp
+bun run refresh-host             # rehearse the pin refresh; the timer passes --release
 ```
 
 Run against a live omp:
@@ -351,8 +351,10 @@ omp plugin config set omp-viboard promptNudgeGap 2   # or /settings -> Plugins -
 - `bun run refresh-host` runs `tools/host-refresh.sh`, the only pin path: it resolves the newest
   upstream omp release from npm's `latest` dist-tag, cross-checks the GitHub `releases/latest` tag,
   then pins and gates in a throwaway worktree of `origin/main`, never the live checkout. It no-ops
-  when all four pins already match; `--dry-run` stops before the commit and push. A red gate leaves
-  the pins at the last green version for a human.
+  when all four pins already match. Without arguments (or with `--dry-run`) it rehearses: it applies
+  the version/catalog/README/AGENTS edits, gates the edited tree again, prints the diff, and stops
+  before the commit, tag and push. Only `--release`, which the systemd unit passes, publishes. A red
+  gate leaves the pins at the last green version for a human.
 - A direct git install stays on the ref it recorded: `omp plugin upgrade` re-installs that ref and
   cannot advance it; install the new tag instead. A marketplace install advances with
   `omp plugin marketplace update viboard` then `omp plugin upgrade omp-viboard`, followed by an omp
@@ -468,11 +470,13 @@ this host: it replaces the symlink with a package copy.
   line, never the pin source.
 - `tools/host-refresh.sh` is the only pin path. It edits only `package.json`, `bun.lock`,
   `.omp-plugin/marketplace.json`, the README fallback tag, and the two AGENTS state lines, and works
-  only on a throwaway worktree of `origin/main`. A red gate is a human decision and the pins stay at
-  the last green version.
+  only on a throwaway worktree of `origin/main`. It gates before the edits and again on the edited
+  release tree, so a tag always points at a gate-verified tree. A red gate is a human decision and
+  the pins stay at the last green version.
 - A systemd user timer (`tools/systemd/omp-viboard-host-refresh.{service,timer}`) runs the script
-  hourly from a clean machine checkout at `~/.local/share/omp-viboard-automation`; a no-op exits 0
-  before any worktree is created.
+  hourly with `--release` from a clean machine checkout at `~/.local/share/omp-viboard-automation`;
+  a no-op exits 0 before any worktree is created. The manual alias and a bare script run rehearse:
+  they gate the fully edited tree, print the diff, and never commit, tag or push.
 
 ## Testing & QA
 
@@ -545,7 +549,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.36.3`; newest tag `v0.36.2` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.36.4`; newest tag `v0.36.2` (annotated). The marketplace catalog pins
   `v0.36.2`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

@@ -8,7 +8,7 @@ Type=oneshot
 WorkingDirectory=%h/.local/share/omp-viboard-automation
 ExecStartPre=/usr/bin/git -C %h/.local/share/omp-viboard-automation fetch --quiet --prune origin main
 ExecStartPre=/usr/bin/git -C %h/.local/share/omp-viboard-automation reset --hard --quiet origin/main
-ExecStart=%h/.local/share/omp-viboard-automation/tools/host-refresh.sh
+ExecStart=%h/.local/share/omp-viboard-automation/tools/host-refresh.sh --release
 Environment=HOME=%h
 Environment=PATH=%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=GIT_TERMINAL_PROMPT=0
