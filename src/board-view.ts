@@ -405,12 +405,14 @@ function spendPaint(theme: Theme | undefined, style: StyleFn, text: string): str
 }
 
 /**
- * The card's fourth row: a live director/worker activity line (shimmered) or a static word
- * (`idle`, a plan stage, the side a thread waits on).
+ * The card's fourth row: a live activity line (shimmered) or a static word. A row waiting on the
+ * operator also carries `highlight`: it paints in the theme's warning token instead of the row's
+ * own selected/muted paint.
  */
 export interface ThreadStatus {
   text: string;
   live: boolean;
+  highlight?: true;
 }
 
 /**
@@ -424,12 +426,14 @@ export function threadStatus(thread: Thread, activity: string | undefined): Thre
   }
   if (thread.kind === "plan") {
     const stage = thread.planStage ?? "drafting";
-    const text = stage === "review" ? "waiting for you" : stage === "approved" ? "approved" : "drafting plan";
-    return { text, live: false };
+    if (stage === "review") return { text: "waiting for you", live: false, highlight: true };
+    if (stage === "approved") return { text: "approved", live: false };
+    // Drafting is running activity: the director is still writing the plan.
+    return { text: "drafting plan", live: true };
   }
   // The frame's await count reads the same predicate, so card and count cannot disagree.
-  const waiting = awaitsOperator(thread) ? "waiting for you" : "waiting for agent";
-  return { text: waiting, live: false };
+  if (awaitsOperator(thread)) return { text: "waiting for you", live: false, highlight: true };
+  return { text: "waiting for agent", live: false };
 }
 
 /** One status row: the card's fixed four-cell hanging indent, clipped to the card, never wrapped. */
@@ -442,7 +446,10 @@ function statusRowLine(
   staticPaint: ThemeColor = "muted",
 ): string {
   const text = truncateToWidth(collapse(status.text), Math.max(1, width - 4));
-  const painted = status.live && paintLive !== undefined ? paintLive(text) : style(staticPaint, text);
+  const painted =
+    status.live && paintLive !== undefined
+      ? paintLive(text)
+      : style(status.highlight === true ? "warning" : staticPaint, text);
   return truncateToWidth(`${gutter ?? " "}   ${painted}`, Math.max(1, width));
 }
 
@@ -1405,6 +1412,11 @@ export class BoardView {
     this.#drag = undefined;
     this.#scrollDrag = undefined;
     this.#node.dispose();
+  }
+
+  /** Whether a displayed plan card is still drafting: its `drafting plan` row needs the shimmer clock. */
+  draftingPlanVisible(): boolean {
+    return this.#threads().some(thread => thread.kind === "plan" && (thread.planStage ?? "drafting") === "drafting");
   }
 
   /** Whether a deferred prompt in the composer needs the shimmer clock: mode defined and a `->` line. */

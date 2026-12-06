@@ -47,6 +47,7 @@ import {
   REVIEW_REQUEST,
   REVIEW_ROW,
   activeFormMessage,
+  buildProposeEvent,
   formatReplyMessage,
   rebuildBoard,
   type Thread,
@@ -2411,6 +2412,38 @@ describe("command", () => {
     // The tick repaints the open board, and the moment the turn ends the timer is gone.
     expect(renders).toBeGreaterThan(0);
     expect(timerCounts!.after).toBe(timerCounts!.base);
+  });
+
+  test("a drafting plan keeps the shimmer clock ticking until it leaves drafting", async () => {
+    vi.useFakeTimers();
+    try {
+      const seedDraftingPlan = async (pi: FakePi, fake: FakeCtx): Promise<void> => {
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "create", id: "t1", title: "Auth", plan: { path: "local://auth-plan.md" }, at: 1 },
+        });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      };
+      const { pi, fake, view, close } = await openBoard({ seed: seedDraftingPlan });
+      expect(plain(view.render(120).join("\n"))).toContain("drafting plan");
+      const before = fake.renders;
+      vi.advanceTimersByTime(200);
+      expect(fake.renders).toBeGreaterThan(before);
+      // The plan moves to review: the row stops being live and the clock stops repainting.
+      pi.entries.push({
+        customType: EVENT_TYPE,
+        data: buildProposeEvent("t1", "local://auth-plan.md", "Plan body", planChoiceHtml(), 5),
+      });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      expect(plain(view.render(120).join("\n"))).toContain("waiting for you");
+      const settled = fake.renders;
+      // No repeating tick remains: at most the one farewell paint the tick design allows.
+      vi.advanceTimersByTime(1_000);
+      expect(fake.renders - settled).toBeLessThanOrEqual(1);
+      await close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("the working text shows the host's streamed tool intent while a turn streams", async () => {

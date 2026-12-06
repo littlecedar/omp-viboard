@@ -1605,6 +1605,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (shimmerMode === undefined) return false;
     // Deferred prompts in the composer shimmer their markers on the same clock.
     if (openView.composerShimmer()) return true;
+    // A plan card still drafting shimmers its `drafting plan` row while the board is open.
+    if (openView.draftingPlanVisible()) return true;
     // The compaction overlay's scan and delete sweep are time-derived: these ticks are their clock.
     if (compactRun?.initiator === "board" && compactRun.phase === "running") return true;
     if (compactDeleteActive(compactRun, Date.now())) return true;

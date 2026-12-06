@@ -1129,7 +1129,7 @@ describe("board view", () => {
     applyEvent(board, buildPromoteEvent(id, "local://auth-refresh-plan.md", 40));
     const thread = board.threads.get(id)!;
     expect(threadKindLabel(thread)).toBe("PLAN");
-    expect(threadStatus(thread, "Working…")).toEqual({ text: "drafting plan", live: false });
+    expect(threadStatus(thread, "Working…")).toEqual({ text: "drafting plan", live: true });
     const lines = harness({ board, initialThreadId: id, initialFocus: "threads" }).view.render(120);
     expect(leftText(lines)).toContain("PLAN");
     expect(rightText(lines)).toContain("second step");
@@ -2472,6 +2472,48 @@ test("row 0 puts path in the right segment after muted counts", () => {
     // Hints keep their full-width run while a card shows activity.
     expect(footerText(live)).toContain("↑/↓ select");
     expect(footerText(live)).toContain("tab pane");
+  });
+
+  test("a drafting plan shimmers its row while a review row paints warning and approved stays muted", () => {
+    vi.useFakeTimers();
+    try {
+      const board = createBoard();
+      applyEvent(board, buildCreateEvent(board, "Draft", 10, { path: "local://draft-plan.md" }));
+      applyEvent(board, buildCreateEvent(board, "Review", 20, { path: "local://review-plan.md" }));
+      applyEvent(board, buildProposeEvent("t2", "local://review-plan.md", "Plan body", planChoiceHtml(), 30));
+      applyEvent(board, buildCreateEvent(board, "Approved", 40, { path: "local://approved-plan.md" }));
+      applyEvent(board, buildProposeEvent("t3", "local://approved-plan.md", "Plan body", planChoiceHtml(), 50));
+      applyEvent(board, buildReplyEvent("t3", "go", 60, { decision: "execute" }));
+      const paint = (tokens: string | undefined, text: string) =>
+        `\x1b[38;5;${
+          tokens?.includes("warning") ? "202" : tokens?.includes("accent") ? "33" : tokens?.includes("text") ? "250" : "244"
+        }m${text}\x1b[39m`;
+      const statusTheme = fakeTheme({ style: paint, fg: paint });
+      // The review card is selected: the highlight overrides its selected `text` row paint.
+      const h = harness({ board, theme: statusTheme, initialThreadId: "t2" });
+      const frames = (word: string): string[] => {
+        const rows: string[] = [];
+        for (let tick = 0; tick < 12; tick += 1) {
+          const row = h.view.render(120).find(line => plain(line).includes(word));
+          expect(row).toBeDefined();
+          rows.push(row!);
+          vi.advanceTimersByTime(100);
+        }
+        return rows;
+      };
+      const drafting = frames("drafting plan");
+      expect(new Set(drafting).size).toBeGreaterThan(1);
+      expect(drafting.join("")).not.toContain("\x1b[38;5;202m");
+      // A wait paints warning whether the card is selected or not.
+      const waiting = frames("waiting for you")[0]!;
+      expect(waiting).toContain("\x1b[38;5;202m");
+      // An approved plan is a static muted row: the same paint at every tick.
+      const approved = frames("approved");
+      expect(new Set(approved).size).toBe(1);
+      expect(approved[0]!).toContain("\x1b[38;5;244m");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("the bottom border runs unbroken under each pane's scrollbar", () => {
@@ -3878,9 +3920,10 @@ test("the input pane leads with context then the large prompt pip; the stream st
     h.view.handleInput("-> two");
     // Home puts the caret on the second marker's first cell: that row stays the painter's.
     h.view.handleInput("\x1b[H");
+    // Match the prompt words, not `->`: a shimmer tier boundary can wrap the marker cells apart.
     const rows = rightText(h.view.render(120))
       .split("\n")
-      .filter(row => plain(row).includes("->"));
+      .filter(row => plain(row).includes(" one") || plain(row).includes(" two"));
     expect(rows).toHaveLength(2);
     expect(rows[0]).toContain("«");
     expect(rows[1]).not.toContain("«");
@@ -6493,21 +6536,21 @@ describe("card status row", () => {
     expect(threadStatus(thread("irc"), "running read")).toEqual({ text: "running read", live: true });
     expect(threadStatus(thread("plan", { planStage: "drafting" }), undefined)).toEqual({
       text: "drafting plan",
-      live: false,
+      live: true,
     });
-    expect(threadStatus(thread("plan"), undefined)).toEqual({ text: "waiting for you", live: false });
+    expect(threadStatus(thread("plan"), undefined)).toEqual({ text: "waiting for you", live: false, highlight: true });
     expect(threadStatus(thread("plan", { planStage: "approved" }), undefined)).toEqual({
       text: "approved",
       live: false,
     });
     // A plan card never carries activity, even while the director streams.
-    expect(threadStatus(thread("plan"), "Working…")).toEqual({ text: "waiting for you", live: false });
+    expect(threadStatus(thread("plan"), "Working…")).toEqual({ text: "waiting for you", live: false, highlight: true });
     // Collapse keeps a host intent on one row.
     expect(threadStatus(thread("irc"), "  running \n read  ").text).toBe("running read");
   });
 
   test("a topic card names the side it waits on, and an open form blocks the director", () => {
-    expect(threadStatus(thread("topic"), undefined)).toEqual({ text: "waiting for you", live: false });
+    expect(threadStatus(thread("topic"), undefined)).toEqual({ text: "waiting for you", live: false, highlight: true });
     // A director closing statement asks nothing, so the card waits on the agent.
     const closing = thread("topic", { messages: [{ author: "director", text: "Done.", at: 10 }] });
     expect(threadStatus(closing, undefined)).toEqual({ text: "waiting for agent", live: false });
@@ -6516,11 +6559,19 @@ describe("card status row", () => {
     const freshId = create(fresh, "Auth", 10);
     expect(threadStatus(fresh.threads.get(freshId)!, undefined)).toEqual({ text: "waiting for agent", live: false });
     applyEvent(fresh, buildPostEvent(freshId, "Which?", undefined, 20));
-    expect(threadStatus(fresh.threads.get(freshId)!, undefined)).toEqual({ text: "waiting for you", live: false });
+    expect(threadStatus(fresh.threads.get(freshId)!, undefined)).toEqual({
+      text: "waiting for you",
+      live: false,
+      highlight: true,
+    });
     // A form opened after the operator reply still blocks the director on the operator.
     const formBoard = createBoard();
     const id = open(formBoard, "Ask", "Which?", 10, FORM_HTML);
-    expect(threadStatus(formBoard.threads.get(id)!, undefined)).toEqual({ text: "waiting for you", live: false });
+    expect(threadStatus(formBoard.threads.get(id)!, undefined)).toEqual({
+      text: "waiting for you",
+      live: false,
+      highlight: true,
+    });
   });
 
   test("a compaction notice on top never speaks for a side", () => {
@@ -6539,7 +6590,7 @@ describe("card status row", () => {
     });
     expect(threadStatus(answered, undefined)).toEqual({ text: "waiting for agent", live: false });
     const asked = thread("topic", { messages: [{ author: "director", text: "Which?", at: 10 }, notice] });
-    expect(threadStatus(asked, undefined)).toEqual({ text: "waiting for you", live: false });
+    expect(threadStatus(asked, undefined)).toEqual({ text: "waiting for you", live: false, highlight: true });
     const closed = thread("topic", { messages: [{ author: "director", text: "Done.", at: 10 }, notice] });
     expect(threadStatus(closed, undefined)).toEqual({ text: "waiting for agent", live: false });
   });
@@ -6552,7 +6603,7 @@ describe("card status row", () => {
     expect(plain(four[3]!)).toBe("    waiting for you");
   });
 
-  test("a live row goes through the caller's paint and a static row stays muted", () => {
+  test("a live row goes through the caller's paint while a wait keeps the warning paint", () => {
     const live = cardLines(
       thread("irc"),
       false,
@@ -6577,8 +6628,8 @@ describe("card status row", () => {
     )[3]!;
     expect(still).not.toContain("<live>");
     expect(still).toContain("waiting for you");
-    // Static words wear the muted token; the paint callback is live rows only.
-    expect(still).toContain(`\x1b[38;5;${FRAME_COLORS.muted!}m`);
+    // A row waiting on the operator wears warning; the paint callback is live rows only.
+    expect(still).toContain(`\x1b[38;5;${FRAME_COLORS.warning!}m`);
   });
 
   test("the status row clips at the card width, never wrapping, at 85 and 120", () => {
@@ -6694,7 +6745,7 @@ describe("selected card gutter", () => {
     expect(row).not.toContain("\x1b[");
   });
 
-  test("the selected live row keeps its shimmer while static words lift", () => {
+  test("the selected live row keeps its shimmer while a wait keeps the warning paint", () => {
     const irc: Thread = { ...topic, kind: "irc", agentId: "0-Explore", agentName: "Explore" };
     const live = cardLines(
       irc,
@@ -6709,10 +6760,11 @@ describe("selected card gutter", () => {
     )[3]!;
     expect(live).toContain("▌");
     expect(live).toContain("<live>running read</live>");
+    const warning = `\x1b[38;5;${FRAME_COLORS.warning!}m`;
     const selectedStill = cardLines(topic, true, 40, frameTheme.fg, 30, "", "", threadStatus(topic, undefined))[3]!;
-    expect(selectedStill).toContain(`${text}waiting for you\x1b[39m`);
+    expect(selectedStill).toContain(`${warning}waiting for you\x1b[39m`);
     const plainStill = cardLines(topic, false, 40, frameTheme.fg, 30, "", "", threadStatus(topic, undefined))[3]!;
-    expect(plainStill).toContain(`${muted}waiting for you\x1b[39m`);
+    expect(plainStill).toContain(`${warning}waiting for you\x1b[39m`);
     expect(plainStill).not.toContain("▌");
   });
 

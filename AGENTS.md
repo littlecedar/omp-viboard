@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (975 pass / 0
-fail / 8,777 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-06).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (977 pass / 0
+fail / 8,822 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-06).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public Forgejo
-  repository), AGPL-3.0-only, version `0.36.0`.
+  repository), AGPL-3.0-only, version `0.36.5`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
@@ -238,9 +238,11 @@ flowchart LR
   last look paints its `[t#]` token in `accent`; the counts are session-runtime and survive a board
   reopen, while read, selected, and IRC cards keep it `muted`. An IRC subject caps at 32 visible
   characters.
-- Status rows: oversight/IRC activity (`idle` fallback), plan stage (`drafting plan` /
-  `waiting for you` / `approved`), topic `waiting for you` only when the director's last prose
-  line asks the operator something, else `waiting for agent` (an open form always waits).
+- Status rows: oversight/IRC activity (`idle` fallback) and a plan still `drafting plan` shimmer
+  while live and paint static when the shimmer mode is off; plan `waiting for you` (review) and
+  topic `waiting for you` paint `warning` whether selected or not; plan `approved` and topic
+  `waiting for agent` keep the normal selected/muted paint. A topic says `waiting for you` only
+  when the director's last prose line asks the operator something (an open form always waits).
 - Stream strip: form marker (`● ask form` / `● plan review`), model with the compact effort glyph,
   advisor icon when configured, thinking-level word, preset extras, and the live `t/s` segment at
   the right edge. Cost is never drawn. Input strip: the context reading (host gauge ladder) and the
@@ -262,9 +264,10 @@ flowchart LR
   thinking, and tool blocks. A tool call is one dim row (`▸ name detail`) with a ` · 3 lines` or
   ` · ✗ exit 1` result tail. The pane keeps earlier turns; only the live rate and turn summary
   restart per turn.
-- Timers: one contained 66 ms shimmer tick while any activity row is live; one 1 s countdown tick
-  while a deadline or parked mirror counts down; the IRC expiry clock; compaction holds. The
-  draft-save debounce is the one plain `setTimeout`, owned and cancelled by `BoardView`.
+- Timers: one contained 66 ms shimmer tick while any activity row or a drafting plan card is live;
+  one 1 s countdown tick while a deadline or parked mirror counts down; the IRC expiry clock;
+  compaction holds. The draft-save debounce is the one plain `setTimeout`, owned and cancelled by
+  `BoardView`.
 - Compaction overlay: while a board-run compaction covers Input (past a 150 ms reveal), the host
   `/context` map is painted (ten categories, largest-remainder allocation, 3-cell/120 ms scan, 700 ms
   delete sweep, committed before -> after line). Keys, paste, and Input clicks are swallowed except
@@ -484,8 +487,8 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-06 with Bun 1.4.5: **975 pass / 0 fail / 8,777 expect() calls across 16
-  files** (2.6 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-06 with Bun 1.4.5: **977 pass / 0 fail / 8,822 expect() calls across 16
+  files** (2.7 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -549,7 +552,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.36.4`; newest tag `v0.36.2` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.36.5`; newest tag `v0.36.2` (annotated). The marketplace catalog pins
   `v0.36.2`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
