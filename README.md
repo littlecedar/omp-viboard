@@ -57,7 +57,7 @@ new tag (`omp plugin install <url>#vX.Y.Z`) or switch to the marketplace.
 
 For unattended upgrades, run `omp config set marketplace.autoUpdate auto`: omp refreshes catalogs
 older than 24 hours at startup and installs newer catalog versions. The default `notify` mode in omp
-19.4.5 only writes a debug log line, so it is not a visible notice.
+only writes a debug log line, so it is not a visible notice.
 
 If you already installed the tag directly, remove it first (`omp plugin uninstall omp-viboard`); a
 marketplace install refuses a runtime name another install still owns. To remove ViBoard later, use

@@ -1,0 +1,16 @@
+[Unit]
+Description=Refresh ViBoard host pins to the newest omp release and release
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/src/omp-viboard
+ExecStart=%h/src/omp-viboard/tools/host-refresh.sh
+Environment=HOME=%h
+Environment=PATH=%h/.bun/bin:/usr/local/bin:/usr/bin:/bin
+Environment=GIT_TERMINAL_PROMPT=0
+TimeoutStartSec=1800
+Nice=10
+IOSchedulingClass=idle
+SyslogIdentifier=omp-viboard-host-refresh

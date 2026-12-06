@@ -328,7 +328,7 @@ bun run typecheck                # tsc --noEmit over src + test
 bun test                         # whole suite
 bun test test/state.test.ts      # one module
 bun test -t "manifest defaults"  # one test name (--test-name-pattern also works)
-bun run refresh-host             # re-pin the four host packages to the running omp
+bun run refresh-host             # re-pin the four host packages to the newest upstream omp
 ```
 
 Run against a live omp:
@@ -348,9 +348,11 @@ omp plugin uninstall omp-viboard
 omp plugin config set omp-viboard promptNudgeGap 2   # or /settings -> Plugins -> omp-viboard
 ```
 
-- `bun run refresh-host` strips every `*/node_modules/.bin:` segment from PATH before reading
-  `omp --version`, because `bun run` would otherwise resolve the dev-dependency `omp` shim, then runs
-  `bun add -d --exact` for all four `@oh-my-pi/*` packages. Move all four together.
+- `bun run refresh-host` runs `tools/host-refresh.sh`, the only pin path: it resolves the newest
+  upstream omp release from npm's `latest` dist-tag, cross-checks the GitHub `releases/latest` tag,
+  then pins and gates in a throwaway worktree of `origin/main`, never the live checkout. It no-ops
+  when all four pins already match; `--dry-run` stops before the commit and push. A red gate leaves
+  the pins at the last green version for a human.
 - A direct git install stays on the ref it recorded: `omp plugin upgrade` re-installs that ref and
   cannot advance it; install the new tag instead. A marketplace install advances with
   `omp plugin marketplace update viboard` then `omp plugin upgrade omp-viboard`, followed by an omp
@@ -444,8 +446,8 @@ this host: it replaces the symlink with a package copy.
 - No runtime dependencies, no peer dependencies, no `engines`, no `packageManager`, and no npm
   lockfile. Dev dependencies: four exact `@oh-my-pi/*` pins plus `@types/bun ^1.3.0` and
   `typescript ^5.9.0`.
-- Current pin state: all four host packages pinned `19.4.3`; the installed host is `omp/19.4.4`, so a
-  `refresh-host` is due. Pins are exact, never caret ranges.
+- Current pin state: all four host packages pinned `19.4.3` (newest upstream omp); the
+  installed host is `omp/19.4.6` (cross-check only). Pins are exact, never caret ranges.
 - No build/bundle/emit; `omp.extensions` points at `./src/extension.ts`. Never add a `dist/` pipeline
   without changing the manifest.
 - No CI, no lint/format config, no coverage config, no `bunfig.toml`, no preload, no snapshots.
@@ -457,6 +459,19 @@ this host: it replaces the symlink with a package copy.
   single Forgejo remote. Never publish to npm.
 - The extension loads TypeScript source directly, so a compile error or a missing bundled export
   fails at `omp` startup, not at install time.
+
+### Host Refresh Automation
+
+- The four `@oh-my-pi/*` dev pins always track the newest upstream omp release. The target is npm's
+  `latest` for `@oh-my-pi/pi-coding-agent`, cross-checked against GitHub `can1357/oh-my-pi`'s
+  `releases/latest`. The locally installed `omp --version` is a cross-check written into the pin
+  line, never the pin source.
+- `tools/host-refresh.sh` is the only pin path. It edits only `package.json`, `bun.lock`,
+  `.omp-plugin/marketplace.json`, the README fallback tag, and the two AGENTS state lines, and works
+  only on a throwaway worktree of `origin/main`. A red gate is a human decision and the pins stay at
+  the last green version.
+- A systemd user timer (`tools/systemd/omp-viboard-host-refresh.{service,timer}`) runs the script
+  hourly; a no-op exits 0 before any worktree is created.
 
 ## Testing & QA
 
@@ -529,7 +544,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.36.0`; newest tag `v0.34.1` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.36.1`; newest tag `v0.34.1` (annotated). The marketplace catalog pins
   `v0.34.1`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
