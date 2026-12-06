@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public Forgejo
-  repository), AGPL-3.0-only, version `0.31.4`.
+  repository), AGPL-3.0-only, version `0.32.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 15 `bun:test` files plus one
@@ -96,17 +96,23 @@ flowchart LR
   `enqueueInput`. While the main agent has a turn open and no wait is in flight, the item is held in
   the runtime `queued` array: a form answer unshifts to the front, an oversight item joins behind
   earlier oversight items, everything else is FIFO. Held items carry the thread id, the conversation
-  row, `queuedAt`, and (for composer replies) the recall `text` and `deferred` flag.
+  row, `queuedAt`, and (for composer replies) the `text` and `deferred` flag that recall and ship
+  eligibility read.
 - A held queue flushes in order through plain `sendUserMessage` at a `vibe_wait`/`wait`
   `tool_execution_start`, and at `agent_start`/`agent_end` as turn-boundary backstops, skipping items
   whose thread still shows an active form. Input sent while a wait is already running goes at once; a
   deferred (`->`) prompt always queues.
 - Deferred prompts: a composer line whose first two characters are `->` is split off and queued after
-  the ordinary reply; a bare marker refuses the whole buffer. `Enter` on an empty composer recalls the
-  selected thread's queue head; `ctrl+up` recalls the newest. Both load the composer as plain text, so
-  the next `Enter` replies through the ordinary path (immediate when idle or at a wait, else held for
-  the next yield) instead of re-queueing as deferred. Both append a replay-safe `recall` event that
-  removes that row.
+  the ordinary reply; a bare marker refuses the whole buffer. `Enter` on an empty composer ships the
+  selected thread's oldest non-deferred queued prompt as a nudge/steer through plain
+  `sendUserMessage`; its row stays in Conversation and only the `queued for:` age goes away. A
+  deferred (`->`) prompt never ships this way. `ctrl+up` is the only recall: it takes the newest
+  queued prompt back into the composer as plain text, so the next `Enter` replies through the
+  ordinary path (immediate when idle or at a wait, else held for the next yield) instead of
+  re-queueing as deferred. A recall appends a replay-safe `recall` event that removes that row.
+- The composer placeholder names what the selected thread's queue offers: `enter sends the next
+  queued prompt` while it holds a non-deferred prompt, `ctrl+up recalls the next queued prompt` when
+  only deferred ones remain.
 - The queue is runtime-only: `reload` clears it, nothing persists it, and a failed delivery warns
   after the local row already exists.
 
@@ -489,7 +495,7 @@ git tag -a "v$v" -m "ViBoard $v"
 git push origin "v$v"
 ```
 
-- Current state: `main` at `0.31.4`; newest tag `v0.31.4` (annotated). The README's install
+- Current state: `main` at `0.32.0`; newest tag `v0.31.4` (annotated). The README's install
   example pins the newest tag; docs describe `main`, which may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
   bodies are prose wrapped at <=72 columns. Include the version bump in the same commit.

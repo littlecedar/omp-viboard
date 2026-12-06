@@ -157,7 +157,9 @@ interface HarnessOptions {
   sendForm?: (id: string, data: Record<string, unknown>) => Promise<{ ok: true } | { ok: false; error: string }>;
   queueCounts?: () => { oversight: number; queued: number };
   queuedRows?: () => ReadonlyMap<Message, number>;
-  recallQueued?: (id: string, which: "newest" | "head") => string | undefined;
+  recallQueued?: (id: string) => string | undefined;
+  shipQueued?: (id: string) => Promise<{ ok: true } | { ok: false; error: string } | undefined>;
+  queueHint?: (id: string) => "ship" | "recall" | undefined;
   onComposerChange?: () => void;
   createThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
   createPlanThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
@@ -259,6 +261,8 @@ function harness(options: HarnessOptions): Harness {
     queueCounts: options.queueCounts,
     queuedRows: options.queuedRows,
     recallQueued: options.recallQueued,
+    shipQueued: options.shipQueued,
+    queueHint: options.queueHint,
     onComposerChange: options.onComposerChange,
     createThread: options.createThread,
     createPlanThread: options.createPlanThread,
@@ -3685,43 +3689,55 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(h.saved.at(-1)?.[1]).toContain("line 11");
   });
 
-  test("the composer hint asks for a recall while input is queued", () => {
+  test("the composer hint follows what the selected thread's queue offers", () => {
     const board = createBoard();
     const id = create(board, "Fresh", 10);
-    const h = harness({
-      board,
-      initialThreadId: id,
-      initialFocus: "input",
-      queueCounts: () => ({ oversight: 0, queued: 1 }),
-    });
-    expect(rightText(h.view.render(120))).toContain("enter recalls the next queued prompt");
+    const rendered = (queueHint: (thread: string) => "ship" | "recall" | undefined): string =>
+      rightText(harness({ board, initialThreadId: id, initialFocus: "input", queueHint }).view.render(120));
+    expect(rendered(() => "ship")).toContain("enter sends the next queued prompt");
+    expect(rendered(() => "recall")).toContain("ctrl+up recalls the next queued prompt");
+    expect(rendered(() => undefined)).toContain("Reply to this thread");
+    const h = harness({ board, initialThreadId: id, initialFocus: "input", queueHint: () => "ship" });
     h.view.handleInput("x");
-    expect(rightText(h.view.render(120))).not.toContain("enter recalls the next queued prompt");
+    expect(rightText(h.view.render(120))).not.toContain("enter sends the next queued prompt");
   });
 
-  test("an empty Enter recalls the queue head and a second Enter replies with it plainly", async () => {
+  test("an empty Enter ships the queue head and leaves the composer empty", async () => {
     const board = createBoard();
     const id = create(board, "Fresh", 10);
-    const recalls: Array<[string, "newest" | "head"]> = [];
+    const shipped: string[] = [];
     const h = harness({
       board,
       initialThreadId: id,
       initialFocus: "input",
-      recallQueued: (thread, which) => {
-        recalls.push([thread, which]);
-        return "next question";
+      shipQueued: thread => {
+        shipped.push(thread);
+        return Promise.resolve({ ok: true } as const);
       },
     });
     h.view.render(120);
     h.view.handleInput("\r");
-    expect(recalls).toEqual([[id, "head"]]);
-    expect(composerText(h.view.render(120))).toBe("next question");
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(shipped).toEqual([id]);
+    // The field is empty: the fallback placeholder is drawn, nothing was loaded.
+    expect(composerText(h.view.render(120))).toBe("Reply to this thread");
+    expect(h.sent).toEqual([]);
+  });
+
+  test("a failed ship shows at the thread tail and leaves the composer empty", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      shipQueued: () => Promise.resolve({ ok: false, error: "ViBoard: queued prompt could not be delivered (boom)." }),
+    });
+    h.view.render(120);
     h.view.handleInput("\r");
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
-    expect(recalls).toHaveLength(1);
-    expect(h.sent).toEqual([[id, "next question"]]);
-    // Plain text: the ordinary reply path, never a deferred re-queue.
-    expect(h.deferredSends).toEqual([]);
+    expect(plain(h.view.render(120).join("\n"))).toContain("could not be delivered (boom)");
+    expect(composerText(h.view.render(120))).toBe("Reply to this thread");
   });
 
   test("an empty Enter with nothing queued stays silent", () => {
@@ -3737,13 +3753,13 @@ test("the input pane leads with context then the large prompt pip; the stream st
   test("ctrl+up recalls the newest queued prompt plainly over an empty composer", async () => {
     const board = createBoard();
     const id = create(board, "Fresh", 10);
-    const recalls: Array<[string, "newest" | "head"]> = [];
+    const recalls: string[] = [];
     const h = harness({
       board,
       initialThreadId: id,
       initialFocus: "input",
-      recallQueued: (thread, which) => {
-        recalls.push([thread, which]);
+      recallQueued: thread => {
+        recalls.push(thread);
         return "queued prompt";
       },
     });
@@ -3755,7 +3771,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     // Emptying the field lets the key reach the queue.
     for (let step = 0; step < 5; step += 1) h.view.handleInput("\x7f");
     h.view.handleInput("\x1b[1;5A");
-    expect(recalls).toEqual([[id, "newest"]]);
+    expect(recalls).toEqual([id]);
     expect(composerText(h.view.render(120))).toBe("queued prompt");
     h.view.handleInput("\r");
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();

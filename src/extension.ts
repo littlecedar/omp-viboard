@@ -1783,10 +1783,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
   };
 
-  /** Take one queued item back into the composer: its thread's newest, or the head in delivery order. */
-  const recallQueued = (ctx: ExtensionContext, threadId: string, which: "newest" | "head"): string | undefined => {
-    const items = queued.filter(item => item.threadId === threadId && item.text !== undefined);
-    const item = which === "head" ? items[0] : items.at(-1);
+  /** Take the thread's newest queued prompt back into the composer. */
+  const recallQueued = (ctx: ExtensionContext, threadId: string): string | undefined => {
+    const item = queued.filter(item => item.threadId === threadId && item.text !== undefined).at(-1);
     if (item === undefined || item.row === undefined || item.text === undefined) return undefined;
     // The event names the row exactly (a review request's row text differs from its message).
     const event = buildRecallEvent(threadId, item.row.at, item.row.text, Date.now());
@@ -1800,6 +1799,38 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     bump();
     armClock(ctx);
     return item.text;
+  };
+
+  /** Ship the thread's oldest non-deferred queued prompt now; a deferred prompt is not a delivery point. */
+  const shipQueued = async (
+    ctx: ExtensionContext,
+    threadId: string,
+  ): Promise<{ ok: true } | { ok: false; error: string } | undefined> => {
+    const index = queued.findIndex(
+      item => item.threadId === threadId && item.text !== undefined && item.deferred !== true,
+    );
+    const item = queued[index];
+    if (item === undefined) return undefined;
+    // Take it out before the await: a second Enter must not pick the same item while it ships.
+    queued.splice(index, 1);
+    bump();
+    armClock(ctx);
+    try {
+      await pi.sendUserMessage(item.message);
+    } catch (error) {
+      queued.splice(index, 0, item);
+      bump();
+      armClock(ctx);
+      return { ok: false, error: `ViBoard: queued prompt could not be delivered (${messageOf(error)}).` };
+    }
+    return { ok: true };
+  };
+
+  /** What the selected thread's queue offers the empty composer: a ship, a recall, or nothing. */
+  const queueHint = (threadId: string): "ship" | "recall" | undefined => {
+    const items = queued.filter(item => item.threadId === threadId && item.text !== undefined);
+    if (items.length === 0) return undefined;
+    return items.some(item => item.deferred !== true) ? "ship" : "recall";
   };
 
   const sendReplyToThread = async (
@@ -2555,7 +2586,9 @@ Worker spend lands on the card named by the brief's first words: start every bri
               sendForm: (id, data) => sendFormToThread(ctx, id, data),
               queueCounts: () => queueCounts(queued),
               queuedRows,
-              recallQueued: (id, which) => recallQueued(ctx, id, which),
+              recallQueued: id => recallQueued(ctx, id),
+              shipQueued: id => shipQueued(ctx, id),
+              queueHint,
               onComposerChange: () => armShimmer(ctx),
               createThread: title => createThread(ctx, title),
               createPlanThread: title => createThread(ctx, title, "plan"),

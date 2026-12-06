@@ -27,9 +27,9 @@ It installs from the public repository with no local checkout. Restart omp, ente
 
 The director opens topic threads as it needs them. Type in Input and press `Enter` to reply. Your
 message is queued while the director works and delivered at its next `vibe_wait` or when the turn
-ends. `Enter` on an empty composer recalls the next queued prompt for that thread into Input, and
-`Ctrl+Up` recalls the newest one; the recalled row leaves Conversation and the next `Enter` sends it
-as an ordinary reply.
+ends. `Enter` on an empty composer sends the selected thread's oldest queued prompt at once as a
+nudge/steer; `Ctrl+Up` takes the newest one back into Input as plain text, and the next `Enter`
+sends it as an ordinary reply.
 
 Close the board with `Esc`; run `/viboard` again to reopen it. Outside the board, run
 `/viboard <topic>` to open a topic thread or `/viboard plan <topic>` to open a planning thread.
@@ -93,13 +93,15 @@ propose and choose **Save and stop**, or ask it to abandon the plan. An unanswer
 - A composer line whose first two characters are `->` is a deferred prompt. `Enter` sends the
   unmarked lines as one ordinary reply first, then queues each `->` line as its own message, in line
   order, with the marker stripped. A bare `->` line refuses the whole buffer with a notice and sends
-  nothing. Deferred prompts always queue, even while the director is idle, and ship at the next
-  delivery point.
-- Pressing `Enter` on an empty composer recalls the next queued prompt for the selected thread (the
-  first item carrying composer text) into Input; `Ctrl+Up` recalls the newest one. The recalled row
-  leaves Conversation and the composer holds its text plain, so the next `Enter` sends it as an
-  ordinary reply (queued again only if the director is working). The placeholder
-  `enter recalls the next queued prompt` shows while input is queued and the composer is empty.
+  nothing. Deferred prompts always queue, even while the director is idle, are never sent by an
+  empty-composer `Enter`, and ship at the next delivery point.
+- Pressing `Enter` on an empty composer sends the selected thread's oldest non-deferred queued
+  prompt now, through the same plain message path as a wait-time flush; the row stays in
+  Conversation and only its `queued for:` age goes away. `Ctrl+Up` takes the newest queued prompt
+  back into Input as plain text, removes its row through a replay-safe recall, and the next `Enter`
+  sends it as an ordinary reply (queued again only if the director is working). The placeholder
+  shows `enter sends the next queued prompt`, or `ctrl+up recalls the next queued prompt` when only
+  deferred prompts remain.
 - A queued reply on a thread with an unanswered form waits until that form is answered or the thread
   is closed. A queued form answer goes to the front of the queue, ahead of other held replies.
 - Form answers ask the director to respond in that thread. The Stream is live activity; Conversation
@@ -272,10 +274,11 @@ a session loads, so changes require a new session or an omp restart.
   even with tmux's own `mouse` option off; `set -g mouse on` is optional and adds tmux bindings. With
   capture enabled, shift-drag selects text. Keyboard navigation works without mouse reports.
 - **A reply seems ignored.** While the director works, replies wait for `vibe_wait` or turn end. The
-  composer says `enter recalls the next queued prompt` when input is queued; `Enter` on an empty
-  composer recalls the next queued prompt for that thread, and `Ctrl+Up` the newest. A reply on a
-  thread with an unanswered form stays held until the form is answered or the thread is closed if
-  it is queued. A reply sent
+  composer says `enter sends the next queued prompt` while the selected thread has a non-deferred
+  prompt queued, or `ctrl+up recalls the next queued prompt` when only deferred ones remain; `Enter`
+  on an empty composer sends that thread's oldest non-deferred queued prompt at once, and `Ctrl+Up`
+  recalls the newest into the composer. A reply on a thread with an unanswered form stays held until
+  the form is answered or the thread is closed if it is queued. A reply sent
   while the director is idle, or while a wait is already running, goes through immediately. The
   `waiting` count means a form is blocking the director.
 - **The director keeps getting reminders.** Increase `initialReplyDeadlineSeconds` or

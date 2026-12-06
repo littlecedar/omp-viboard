@@ -162,8 +162,12 @@ export interface BoardViewDeps {
   queueCounts?: () => { oversight: number; queued: number };
   /** Conversation rows held in the delivery queue, mapped to when they entered it. */
   queuedRows?: () => ReadonlyMap<Message, number>;
-  /** Take a queued item back into the composer: its thread's newest, or the head in delivery order. */
-  recallQueued?: (threadId: string, which: "newest" | "head") => string | undefined;
+  /** Take the thread's newest queued prompt back into the composer. */
+  recallQueued?: (threadId: string) => string | undefined;
+  /** Ship the thread's oldest non-deferred queued prompt as a nudge/steer; undefined when it has none. */
+  shipQueued?: (threadId: string) => Promise<{ ok: true } | { ok: false; error: string } | undefined>;
+  /** What the selected thread's queue offers the empty composer. */
+  queueHint?: (threadId: string) => "ship" | "recall" | undefined;
   /** A composer edit: the extension re-arms the shimmer clock while a deferred marker is shown. */
   onComposerChange?: () => void;
   createThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
@@ -1415,13 +1419,14 @@ export class BoardView {
     });
   }
 
-  /** The composer's placeholder: the recall hint while input is queued, a steer hint on a mirror, else the reply prompt. */
+  /** The composer's placeholder: what the thread's queue offers, a steer hint on a mirror, else the reply prompt. */
   #placeholder(): string {
-    return this.#queuedTotal() > 0 && this.#editor.text() === ""
-      ? "enter recalls the next queued prompt"
-      : this.#readOnly()
-        ? "Steer this worker (via the director)"
-        : "Reply to this thread";
+    if (this.#editor.text() === "") {
+      const hint = this.#selected === undefined ? undefined : this.#deps.queueHint?.(this.#selected);
+      if (hint === "ship") return "enter sends the next queued prompt";
+      if (hint === "recall") return "ctrl+up recalls the next queued prompt";
+    }
+    return this.#readOnly() ? "Steer this worker (via the director)" : "Reply to this thread";
   }
 
   /** The composer popup: label, then dim detail, the selected row in the accent token. */
@@ -1587,7 +1592,7 @@ export class BoardView {
     if (this.#focus === "input") {
       // Ctrl+Up over an empty composer recalls the newest queued prompt; otherwise it is the editor's.
       if (key.id === "ctrl+up" && this.#editor.text() === "") {
-        const recalled = this.#selected === undefined ? undefined : this.#deps.recallQueued?.(this.#selected, "newest");
+        const recalled = this.#selected === undefined ? undefined : this.#deps.recallQueued?.(this.#selected);
         if (recalled !== undefined) {
           this.#editor.replaceDraft(recalled);
           this.#deps.host.requestRender();
@@ -1731,12 +1736,6 @@ export class BoardView {
     return this.#thread()?.kind === "irc";
   }
 
-  /** Held input the composer can recall; self-heals when a wait drains the queue. */
-  #queuedTotal(): number {
-    const counts = this.#deps.queueCounts?.();
-    return counts ? counts.oversight + counts.queued : 0;
-  }
-
   #resolveSelection(): void {
     const threads = this.#threads();
     if (this.#selected !== undefined && threads.some(thread => thread.id === this.#selected)) return;
@@ -1828,15 +1827,17 @@ export class BoardView {
   }
 
   /**
-   * One Enter: an empty buffer recalls the thread's queue head, a plain reply goes through the
-   * single-message path, and `->` lines split off into deferred prompts in line order.
+   * One Enter: an empty buffer ships the thread's oldest non-deferred queued prompt as a steer, a
+   * plain reply goes through the single-message path, and `->` lines split off into deferred prompts
+   * in line order.
    */
   async #submit(text: string): Promise<void> {
     const threadId = this.#selected;
     if (threadId === undefined || this.#busy) return;
     if (text === "") {
-      const recalled = this.#deps.recallQueued?.(threadId, "head");
-      if (recalled !== undefined) this.#editor.replaceDraft(recalled);
+      const result = await this.#deps.shipQueued?.(threadId);
+      if (result !== undefined && !result.ok) this.#showNotice(result.error, threadId);
+      this.#deps.host.requestRender();
       return;
     }
     // A mirror steer has no queue to defer into: the whole buffer is the note.

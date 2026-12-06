@@ -1411,41 +1411,122 @@ describe("command", () => {
       await close();
     });
 
-    test("a recalled queued prompt ships as an ordinary reply instead of re-queueing", async () => {
-      const { pi, deps, view, close } = await openBoard({ seed: seedTopic });
-      // A deferred prompt waits while the director is idle: nothing will flush it on its own.
-      expect(await deps.sendReply("t1", "later", true)).toEqual({ ok: true });
+    test("an empty Enter ships the queued head as a steer without a recall", async () => {
+      const { pi, fake, deps, view, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t1", "later");
       expect(pi.sent).toHaveLength(0);
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
       view.render(120);
-      // Enter focuses Input, the next Enter recalls the queue head, the last one submits it.
-      for (let press = 0; press < 3; press += 1) view.handleInput("\r");
+      // Enter focuses Input, the next Enter ships the queue head.
+      view.handleInput("\r");
+      view.handleInput("\r");
       await drain();
       expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nlater"]);
+      expect(pi.sent[0]!.options).toBeUndefined();
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      const recalls = pi.entries.flatMap((_, index) => {
+        const data = stored(pi, index);
+        return data.kind === "recall" ? [data] : [];
+      });
+      expect(recalls).toHaveLength(0);
+      // The row stays; only its `queued for:` age goes away.
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+        "Storage choice",
+        "later",
+      ]);
       await close();
     });
 
-    test("head and newest recall pick different items of their own thread", async () => {
+    test("the composer hint names what the selected thread's queue offers", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedMixed });
+      expect(deps.queueHint!("t2")).toBeUndefined();
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t2", "hold", true);
+      expect(deps.queueHint!("t2")).toBe("recall");
+      // Another thread's queue never answers for this one.
+      expect(deps.queueHint!("t1")).toBeUndefined();
+      await deps.sendReply("t2", "now");
+      expect(deps.queueHint!("t2")).toBe("ship");
+      await close();
+    });
+
+    test("shipping takes the oldest non-deferred prompt and leaves deferred ones queued", async () => {
+      const { pi, fake, deps, view, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t1", "first");
+      await deps.sendReply("t1", "hold", true);
+      await deps.sendReply("t1", "second");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 3 });
+      view.render(120);
+      view.handleInput("\r");
+      view.handleInput("\r");
+      await drain();
+      view.handleInput("\r");
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual([
+        "[ViBoard thread t1] Storage choice\n\nfirst",
+        "[ViBoard thread t1] Storage choice\n\nsecond",
+      ]);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      await close();
+    });
+
+    test("a deferred prompt is never shipped by Enter but is still recallable", async () => {
+      const { pi, deps, view, close } = await openBoard({ seed: seedTopic });
+      expect(await deps.sendReply("t1", "later", true)).toEqual({ ok: true });
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      view.render(120);
+      view.handleInput("\r");
+      view.handleInput("\r");
+      await drain();
+      expect(pi.sent).toHaveLength(0);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      expect(deps.recallQueued!("t1")).toBe("later");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      const recalls = pi.entries.flatMap((_, index) => {
+        const data = stored(pi, index);
+        return data.kind === "recall" ? [data] : [];
+      });
+      expect(recalls).toHaveLength(1);
+      await close();
+    });
+
+    test("shipping and recalling stay inside the selected thread", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedMixed });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t2", "a");
+      await deps.sendReply("t2", "b");
+      // Oversight items join the front, so t2's replies sit behind this one.
+      await deps.sendReply("t1", "over");
+      expect(await deps.shipQueued!("t2")).toEqual({ ok: true });
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t2] Topic\n\na"]);
+      expect(deps.recallQueued!("t2")).toBe("b");
+      expect(deps.queueCounts!()).toEqual({ oversight: 1, queued: 0 });
+      // The shipped row stays; the recalled one leaves. t1 is untouched either way.
+      expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).toEqual(["Topic", "a"]);
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["General", "over"]);
+      await close();
+    });
+
+    test("successive recalls take the newest items of their own thread", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedMixed });
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await deps.sendReply("t2", "first");
       await deps.sendReply("t2", "second");
       // Oversight items join the front, so t2's replies sit behind this one.
       await deps.sendReply("t1", "over");
-      expect(deps.recallQueued!("t2", "head")).toBe("first");
-      expect(deps.queueCounts!()).toEqual({ oversight: 1, queued: 1 });
-      expect(deps.recallQueued!("t2", "newest")).toBe("second");
-      expect(deps.recallQueued!("t1", "head")).toBe("over");
-      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
-      // Every recall removed its row from the conversation, and only its row.
-      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["General"]);
+      expect(deps.recallQueued!("t2")).toBe("second");
+      expect(deps.recallQueued!("t2")).toBe("first");
+      expect(deps.queueCounts!()).toEqual({ oversight: 1, queued: 0 });
+      // Both recall events removed only their own rows; the other thread keeps its row.
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["General", "over"]);
       expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).toEqual(["Topic"]);
       const recalls = pi.entries.flatMap((_, index) => {
         const data = stored(pi, index);
         return data.kind === "recall" ? [data] : [];
       });
-      expect(recalls).toHaveLength(3);
+      expect(recalls).toHaveLength(2);
       await close();
     });
 
@@ -1454,10 +1535,30 @@ describe("command", () => {
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await deps.sendReply("t1", "keep me");
       pi.appendError = new Error("disk");
-      expect(deps.recallQueued!("t1", "head")).toBe("keep me");
+      expect(deps.recallQueued!("t1")).toBe("keep me");
       expect(pi.logger.warn).toContain("ViBoard: recall could not be saved; the row may return after resume.");
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
       expect(deps.queuedRows!().size).toBe(0);
+      await close();
+    });
+
+    test("a failed ship keeps the item queued in place", async () => {
+      const { pi, fake, deps, view, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t1", "keep me");
+      pi.sendError = new Error("boom");
+      view.render(120);
+      view.handleInput("\r");
+      view.handleInput("\r");
+      await drain();
+      expect(pi.sent).toHaveLength(0);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      expect(plain(view.render(120).join("\n"))).toContain("could not be delivered (boom)");
+      pi.sendError = undefined;
+      view.handleInput("\r");
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nkeep me"]);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
       await close();
     });
 
@@ -1547,7 +1648,7 @@ describe("command", () => {
       await deps.sendReply("t1", "second");
       expect(deps.queuedRows!().size).toBe(2);
       // A recall takes the newest one back into the composer.
-      expect(deps.recallQueued!("t1", "newest")).toBe("second");
+      expect(deps.recallQueued!("t1")).toBe("second");
       expect(deps.queuedRows!().size).toBe(1);
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drain();
@@ -1592,7 +1693,7 @@ describe("command", () => {
         const before = fake.renders;
         vi.advanceTimersByTime(1_000);
         expect(fake.renders).toBeGreaterThan(before);
-        expect(deps.recallQueued!("t2", "head")).toBe("held");
+        expect(await deps.shipQueued!("t2")).toEqual({ ok: true });
         await drain();
         const flushed = fake.renders;
         vi.advanceTimersByTime(1_000);
