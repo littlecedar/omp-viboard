@@ -11,14 +11,22 @@ director as ordinary user messages at a safe handoff point.
 
 ## Install and start
 
-Install the newest release tag from the public repository:
+Add the public marketplace once, then install ViBoard from it:
+
+```sh
+omp plugin marketplace add https://forgejo.littlecedar.net/littlecedar/omp-viboard.git
+omp plugin install omp-viboard@viboard
+```
+
+The marketplace is named `viboard`; `omp plugin list` shows the installed plugin as
+`omp-viboard@viboard`. To install a specific release without the marketplace, use the direct tag
+install as a fallback:
 
 ```sh
 omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git#v0.34.1
 ```
 
-Drop the `#vX.Y.Z` fragment to follow `main` instead, the development tip, which may break between
-releases.
+Drop the `#vX.Y.Z` fragment to follow `main`, the development tip, which may break between releases.
 
 It installs from the public repository with no local checkout. Restart omp, enter vibe mode with
 `/vibe` (or `/vibe <prompt>`), then open the board with
@@ -35,10 +43,25 @@ Close the board with `Esc`; run `/viboard` again to reopen it. Outside the board
 `/viboard <topic>` to open a topic thread or `/viboard plan <topic>` to open a planning thread.
 Inside the board, use `Ctrl+N` and `Ctrl+P` respectively.
 
-For a one-off development run without installing, use `omp --extension ./src/extension.ts`. To move to
-a newer release, install its tag (`omp plugin install <url>#vX.Y.Z`). `omp plugin upgrade omp-viboard`
-re-installs the ref you installed and will not advance a git install. To remove it, run
-`omp plugin uninstall omp-viboard`. For a linked development checkout instead:
+For a one-off development run without installing, use `omp --extension ./src/extension.ts`. To move a
+marketplace install to a newer release, refresh the catalog, upgrade, and restart omp:
+
+```sh
+omp plugin marketplace update viboard
+omp plugin upgrade omp-viboard
+```
+
+`omp update --plugins --check` lists what is due; it reads cached catalogs, so run
+`omp plugin marketplace update` first. A direct tag install does not advance on its own: install the
+new tag (`omp plugin install <url>#vX.Y.Z`) or switch to the marketplace.
+
+For unattended upgrades, run `omp config set marketplace.autoUpdate auto`: omp refreshes catalogs
+older than 24 hours at startup and installs newer catalog versions. The default `notify` mode in omp
+19.4.5 only writes a debug log line, so it is not a visible notice.
+
+If you already installed the tag directly, remove it first (`omp plugin uninstall omp-viboard`); a
+marketplace install refuses a runtime name another install still owns. To remove ViBoard later, use
+the same command. For a linked development checkout instead:
 `bun install && omp plugin link "$(pwd)"`.
 
 ## On this page

@@ -1,0 +1,18 @@
+{
+  "name": "viboard",
+  "owner": {
+    "name": "littlecedar"
+  },
+  "plugins": [
+    {
+      "name": "omp-viboard",
+      "source": {
+        "source": "url",
+        "url": "https://forgejo.littlecedar.net/littlecedar/omp-viboard.git",
+        "ref": "v0.34.1"
+      },
+      "version": "0.34.1",
+      "description": "Threaded, non-blocking question board with HTML forms for omp vibe mode"
+    }
+  ]
+}

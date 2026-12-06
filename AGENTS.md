@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 Agent-facing guide to the `omp-viboard` repository. Verified at `f136ea2` on 2026-12-05;
-the gate `bun run check` is green (932 pass / 0 fail / 8,541 expect() calls across 15 files, Bun 1.4.5).
+the gate `bun run check` is green (967 pass / 0 fail / 8,734 expect() calls across 16 files, Bun 1.4.5).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,10 +14,10 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public Forgejo
-  repository), AGPL-3.0-only, version `0.34.1`.
+  repository), AGPL-3.0-only, version `0.35.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
-- 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 15 `bun:test` files plus one
+- 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
   helper, about 19.8k lines.
 - User-visible branding is always `ViBoard`; identifiers stay lowercase (`viboard` tool, `/viboard`
   command, `omp-viboard` package).
@@ -330,11 +330,16 @@ bun run refresh-host             # re-pin the four host packages to the running 
 Run against a live omp:
 
 ```sh
+omp plugin marketplace add https://forgejo.littlecedar.net/littlecedar/omp-viboard.git
+omp plugin install omp-viboard@viboard      # marketplace install, restart omp
 omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git#v0.34.1  # newest tag
 omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
 git worktree add ../omp-viboard-wt <branch> && (cd ../omp-viboard-wt && bun install)
+omp plugin marketplace update viboard && omp plugin upgrade omp-viboard  # advance marketplace install
+omp update --plugins --check              # what is due (cached catalogs)
+omp config set marketplace.autoUpdate auto   # unattended upgrades at startup
 omp plugin uninstall omp-viboard
 omp plugin config set omp-viboard promptNudgeGap 2   # or /settings -> Plugins -> omp-viboard
 ```
@@ -342,8 +347,10 @@ omp plugin config set omp-viboard promptNudgeGap 2   # or /settings -> Plugins -
 - `bun run refresh-host` strips every `*/node_modules/.bin:` segment from PATH before reading
   `omp --version`, because `bun run` would otherwise resolve the dev-dependency `omp` shim, then runs
   `bun add -d --exact` for all four `@oh-my-pi/*` packages. Move all four together.
-- `omp plugin upgrade` only re-installs the recorded ref and cannot advance a git install; install
-  the new tag instead.
+- A direct git install stays on the ref it recorded: `omp plugin upgrade` re-installs that ref and
+  cannot advance it; install the new tag instead. A marketplace install advances with
+  `omp plugin marketplace update viboard` then `omp plugin upgrade omp-viboard`, followed by an omp
+  restart. `omp update --plugins --check` reads cached catalogs, so refresh the marketplace first.
 - Re-shoot README captures after any frame, card, strip, or form change:
   `PATH="$HOME/.bun/bin:$PATH" bun .omp/capture.ts` (120x40, 8.4x17 cells, Hack Nerd Font Mono,
   `rsvg-convert`). Shimmer and relative times read the wall clock, so every run rewrites all three
@@ -453,9 +460,9 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-05 at HEAD `1b73dab` with Bun 1.4.5: **932 pass / 0 fail / 8,541 expect()
-  calls across 15 files** (2.5 s test run). Publish only gate-measured numbers; static `test(` /
-  `expect(` counts differ because loops register and assert repeatedly.
+- Measured on 2026-12-06 with Bun 1.4.5: **967 pass / 0 fail / 8,734 expect() calls across 16
+  files** (2.9 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+  differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
   `helpers/tui.ts` holds shared fakes. Most `src/tui/*` modules have no direct test and are covered
@@ -498,18 +505,29 @@ this host: it replaces the symlink with a package copy.
 - `main` is the only long-lived branch and the default. A release is an annotated tag `vX.Y.Z` on
   `main` HEAD whose commit's `package.json` version is `X.Y.Z`; a pushed tag is never moved.
   Versions on main may advance between tags, so a tag can skip numbers.
-- Cut a release only when the gate is green:
+- `.omp-plugin/marketplace.json` makes this repository an omp marketplace named `viboard`. Its one
+  plugin entry installs this repository from a `url` source pinned to the newest release tag
+  (`source.ref`) and repeats that version as `plugins[0].version`; omp compares the installed
+  version with the catalog version, so both fields are the update signal. The catalog intentionally
+  lags `package.json` between releases.
+- A release commit updates `package.json` to `X.Y.Z`, the catalog to version `X.Y.Z` and ref
+  `vX.Y.Z`, the fallback tag in `README.md`, and the version/tag references in this file. Cut a
+  release only when the gate is green:
 
 ```sh
 bun run check
 v=$(jq -r .version package.json)
 test -z "$(git tag -l "v$v")" || { echo "v$v already exists"; exit 1; }
+test "$(jq -r '.plugins[0].version' .omp-plugin/marketplace.json)" = "$v"
+test "$(jq -r '.plugins[0].source.ref' .omp-plugin/marketplace.json)" = "v$v"
 git tag -a "v$v" -m "ViBoard $v"
-git push origin "v$v"
+git push origin "v$v"   # tag first: it uploads the release commit
+git push origin main
 ```
 
-- Current state: `main` at `0.34.1`; newest tag `v0.34.1` (annotated). The README's install
-  example pins the newest tag; docs describe `main`, which may run ahead between releases.
+- Current state: `main` at `0.35.0`; newest tag `v0.34.1` (annotated). The marketplace catalog pins
+  `v0.34.1`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
+  may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
   bodies are prose wrapped at <=72 columns. Include the version bump in the same commit.
 
