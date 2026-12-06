@@ -18,6 +18,7 @@ import {
   threadTitleParts,
   threadCostText,
   threadStatus,
+  threadKindLabel,
   plainSummary,
   summaryText,
   conversationLines,
@@ -27,6 +28,7 @@ import {
   buildAdvisorEvent,
   buildCreateEvent,
   buildProposeEvent,
+  buildPromoteEvent,
   buildOpenEvent,
   buildPostEvent,
   buildReplyEvent,
@@ -43,7 +45,7 @@ import {
 } from "../src/state";
 import { blendHex } from "../src/brand";
 import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "../src/composer";
-import { planChoiceHtml } from "../src/plan";
+import { PLAN_OFFER_TEXT, planChoiceHtml, planOfferHtml } from "../src/plan";
 import type { PaneLayout } from "../src/settings";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type StatusSettings } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
@@ -1096,6 +1098,35 @@ describe("board view", () => {
     expect(leftText(lines)).not.toContain("SQLite");
     expect(full).not.toContain("❯");
     expect(lines).toHaveLength(40);
+  });
+
+  test("an offer form becomes the active form in the Input pane", () => {
+    const board = createBoard();
+    const id = open(board, "Auth refresh", "plan it", 10);
+    applyEvent(board, buildPostEvent(id, PLAN_OFFER_TEXT, planOfferHtml(), 20));
+    const h = harness({ board, initialThreadId: id, initialFocus: "input" });
+    const lines = h.view.render(120);
+    // An operator already typing keeps the composer; the form waits beside it.
+    expect(h.view.focus).toBe("input");
+    const input = rightText(lines);
+    expect(input).toContain("Move it into a plan thread");
+    expect(input).toContain("Keep talking here");
+    expect(input).not.toContain("plan_offer");
+  });
+
+  test("a promoted thread renders as a PLAN card with its history", () => {
+    const board = createBoard();
+    const id = open(board, "Auth refresh", "plan it", 10);
+    applyEvent(board, buildPostEvent(id, "second step", undefined, 20));
+    applyEvent(board, buildReplyEvent(id, "operator note", 30));
+    applyEvent(board, buildPromoteEvent(id, "local://auth-refresh-plan.md", 40));
+    const thread = board.threads.get(id)!;
+    expect(threadKindLabel(thread)).toBe("PLAN");
+    expect(threadStatus(thread, "Working…")).toEqual({ text: "drafting plan", live: false });
+    const lines = harness({ board, initialThreadId: id, initialFocus: "threads" }).view.render(120);
+    expect(leftText(lines)).toContain("PLAN");
+    expect(rightText(lines)).toContain("second step");
+    expect(rightText(lines)).toContain("operator note");
   });
 
   test("ask and plan forms render inside the Input pane at 120 and 85 in both presets", () => {
@@ -4292,6 +4323,68 @@ test("the input pane leads with context then the large prompt pip; the stream st
     h.view.handleInput("\x1b[<64;81;6M");
     const after = h.view.render(120);
     expect(rightText(after)).not.toBe(conversationBefore);
+  });
+
+  /** A plan long enough that its review marker starts below the 23-row Conversation pane. */
+  const longPlan = (tag: string): string =>
+    `Plan: local://auth-plan.md\n\n${Array.from(
+      { length: 60 },
+      (_, index) => `${tag} step ${index}: change the thing`,
+    ).join("\n\n")}`;
+
+  test("a plan proposal opens the conversation at the plan's first line", () => {
+    const board = createBoard();
+    applyEvent(board, buildOpenEvent(board, "Auth refresh", "plan it", undefined, 10, { path: "local://auth-plan.md" }));
+    const h = harness({ board, initialThreadId: "t1" });
+    h.view.render(120);
+    // The proposal lands while its plan thread is the selected one.
+    applyEvent(board, buildProposeEvent("t1", "local://auth-plan.md", longPlan("FIRST"), planChoiceHtml(), 20));
+    const rows = rightText(h.view.render(120)).split("\n");
+    expect(rows[0]).toContain("Director");
+    expect(rows[1]).toContain("Plan: local://auth-plan.md");
+    // The review marker sits 100+ rows below, so the pane really did move to the plan's top.
+    expect(rows.join("\n")).not.toContain("[form]");
+  });
+
+  test("a plan in review opens at its tail and switching threads never re-anchors", () => {
+    const board = createBoard();
+    applyEvent(board, buildOpenEvent(board, "Auth refresh", "plan it", undefined, 10, { path: "local://auth-plan.md" }));
+    const topic = open(board, "Topic", "hello", 11);
+    const h = harness({ board, initialThreadId: topic });
+    h.view.render(120);
+    // This proposal lands on a thread that is not selected: the open conversation is untouched.
+    applyEvent(board, buildProposeEvent("t1", "local://auth-plan.md", longPlan("PLAN"), planChoiceHtml(), 20));
+    expect(rightText(h.view.render(120))).toContain("hello");
+    // Selecting the review later baselines at its newest row, not at the plan header.
+    clickText(h.view, "Auth refresh");
+    let rows = rightText(h.view.render(120)).split("\n");
+    expect(rows[0]).not.toContain("Director");
+    expect(rows.join("\n")).toContain("[form]");
+    // A switch away and back re-baselines the same way.
+    clickText(h.view, "Topic");
+    h.view.render(120);
+    clickText(h.view, "Auth refresh");
+    rows = rightText(h.view.render(120)).split("\n");
+    expect(rows[0]).not.toContain("Director");
+    expect(rows.join("\n")).toContain("[form]");
+  });
+
+  test("a revised plan re-anchors and a later reply does not", () => {
+    const board = createBoard();
+    applyEvent(board, buildOpenEvent(board, "Auth refresh", "plan it", undefined, 10, { path: "local://auth-plan.md" }));
+    const h = harness({ board, initialThreadId: "t1" });
+    h.view.render(120);
+    applyEvent(board, buildProposeEvent("t1", "local://auth-plan.md", longPlan("FIRST"), planChoiceHtml(), 20));
+    expect(rightText(h.view.render(120)).split("\n")[0]).toContain("Director");
+    // A refinement round keeps the operator row above the fold and snaps to the new plan header.
+    applyEvent(board, buildReplyEvent("t1", "Add a rollback step.", 30, { decision: "refine" }));
+    applyEvent(board, buildProposeEvent("t1", "local://auth-plan.md", longPlan("SECOND"), planChoiceHtml(), 40));
+    const rows = rightText(h.view.render(120)).split("\n");
+    expect(rows[0]).toContain("Director");
+    expect(rows[1]).toContain("Plan: local://auth-plan.md");
+    // A later reply appends below; it must not snap the pane back to the plan header.
+    applyEvent(board, buildReplyEvent("t1", "looks good", 50));
+    expect(rightText(h.view.render(120)).split("\n")[0]).not.toContain("Director");
   });
 
   test("keyboard selection past the fold scrolls the thread list and keeps the selected card visible", () => {

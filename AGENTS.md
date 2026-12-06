@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public Forgejo
-  repository), AGPL-3.0-only, version `0.32.0`.
+  repository), AGPL-3.0-only, version `0.34.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 15 `bun:test` files plus one
@@ -67,7 +67,7 @@ flowchart LR
 
 - Session entries are `{type:"custom", customType:"omp-viboard", data:<BoardEvent>}` with
   `EVENT_VERSION = 1`. Events: `create`, `open`, `post`, `reply`, `advisor`, `close`, `propose`,
-  `split`, `recall`, `cost`. Drafts are a second family (`omp-viboard-draft`).
+  `promote`, `split`, `recall`, `cost`. Drafts are a second family (`omp-viboard-draft`).
 - `applyEvent` is the only mutator, used both live and on replay. `rebuildBoard(entries)` replays
   matching entries, then promotes the newest open thread titled `Oversight` and retitles a legacy
   `Oversight` thread to `General`.
@@ -83,7 +83,9 @@ flowchart LR
   oversight thread; oversight never closes (`error: "permanent"`); a plan closes only at `approved`
   (a replayed close on an undecided plan is ignored; the tool returns `error: "undecided"`); split
   requires a plan parent, unique child ids, and 2..6 parts; a review-form reply moves the stage
-  (`refine` -> drafting, otherwise approved).
+  (`refine` -> drafting, otherwise approved); `promote` requires an open topic with no plan path and
+  a valid, unused plan URL, then keeps id and messages while setting kind/plan path/drafting. An
+  older build skips the unknown kind and replays a promoted thread as a topic.
 - Tool path: validate -> `pi.appendEntry` -> `applyEvent` -> `afterBoardChange` (widget refresh,
   deadlines, bump). An append throw leaves state untouched and returns `error: "append failed"`.
   Reply and form-answer paths apply even when the append throws (warning only), so a delivered answer
@@ -171,10 +173,21 @@ flowchart LR
 
 - `plan` opens a plan thread; a `good` vibe worker drafts the plan read-only, briefed with
   `[ViBoard plan <id> <slug>]`.
+- The board offers a plan card itself when a topic outgrows a topic: at `agent_end`, with the board
+  open, a topic with >= 10 conversational rows, >= 4 operator rows (notices and the opening title
+  excluded), no active form, and never offered or grown 6 messages since its last `plan_offer` form
+  gets one `post` carrying `PLAN_OFFER_TEXT` and a `move`/`keep` form, with no director turn. JUDGE
+  `askPlanCandidate` (6 s, probability >= 0.6, undefined without a `judge` role) may veto; a judge
+  failure leaves the heuristic standing. `move` appends one `promote` event (slug from the title,
+  numeric suffix on collision) and stores the operator row as `formatPromoteReply`, so the plan
+  prompt and gate take over on the next turn; `keep` is an ordinary reply. While the offer form is
+  open the thread's queued replies are held and its deadlines stay off, like any other form.
 - `propose` writes `local://<slug>-plan.md` from its `text` (or posts the existing file), refuses
   while any form is unanswered (`error: "form open"`), then either splits the plan or posts the
   review form (Execute / Compact then execute / Refine / Save and stop). Approval never closes the
-  card; `save` closes it.
+  card; `save` closes it. A review landing while its plan thread is selected opens Conversation at
+  the plan's first row; a fresh open, resume or switch baselines at the newest row, and only a new
+  proposal re-anchors — later replies follow the existing tail-distance rule.
 - Split: JUDGE `askPlanSplit` (8 s, confidence >= 0.6, undefined without a `judge` role) -> one side
   turn (`tools:false`, purpose `viboard-plan-split`, 20 s) -> `parsePlanParts` 2..6 -> unique slugs
   against every `planPath` -> one `split` event. Any failure falls back to the single review and
@@ -495,7 +508,7 @@ git tag -a "v$v" -m "ViBoard $v"
 git push origin "v$v"
 ```
 
-- Current state: `main` at `0.32.0`; newest tag `v0.31.4` (annotated). The README's install
+- Current state: `main` at `0.34.0`; newest tag `v0.31.4` (annotated). The README's install
   example pins the newest tag; docs describe `main`, which may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
   bodies are prose wrapped at <=72 columns. Include the version bump in the same commit.
@@ -531,6 +544,10 @@ Facts an operator or support reader relies on; they have no better home.
 - `propose` without `text` posts the existing plan file; it refuses while a form is open
   (`error: "form open"`). Its review offers Execute, Compact then execute, Refine, and Save and stop;
   `save` closes the thread.
+- A plan offer is the board's own form on a grown topic: `move` promotes that same thread into a
+  plan (id, history, drafts and queue intact), `keep` leaves it a topic. While the offer form is
+  open the thread's replies stay queued and its deadline is suppressed, like any other form; an
+  older build replays a promoted thread as a topic.
 - Plan-mode read-only behavior and the pre-propose gate are prompt-enforced, not host-enforced, and
   scoped to the worker drafting the plan.
 - While a plan review is open the hints read `ctrl-f plan review` and hide `ctrl-r review & close`.

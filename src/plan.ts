@@ -3,7 +3,11 @@ import {
   MAX_PLAN_PARTS,
   MAX_SLUG,
   MAX_TITLE,
+  activeFormMessage,
+  authorLabel,
   conversationHint,
+  formHtml,
+  messageText,
   sanitizeText,
   type ConversationSize,
   type PlanDecision,
@@ -212,3 +216,102 @@ export function planStageNote(thread: Thread | undefined): string | undefined {
       return `Plan stage: drafting — not proposed yet; ${PLAN_GATE_SENTENCE}.`;
   }
 }
+
+/**
+ * The board's own plan offer: a topic that has grown into planning-sized work is offered a plan
+ * thread. The plugin posts this form, not the director, so the offer costs no turn; the offer and
+ * its answer rows are the only durable record either way.
+ */
+export const PLAN_OFFER_MIN_MESSAGES = 10;
+export const PLAN_OFFER_MIN_OPERATOR = 4;
+/** Messages that must arrive after an offer before the same thread may be offered again. */
+export const PLAN_OFFER_REGROWTH = 6;
+export const PLAN_OFFER_TRANSCRIPT_MAX = 8_000;
+/** The form control whose presence marks an offer, for the answer path and for re-offer detection. */
+export const PLAN_OFFER_FIELD = "plan_offer";
+const PLAN_OFFER_TRANSCRIPT_ROW_MAX = 700;
+
+export const PLAN_OFFER_TEXT =
+  "This conversation has grown into a planning job. Move it into a plan thread? The history comes with it, and the plan needs your decision before anything is implemented.";
+
+export type PlanOfferChoice = "move" | "keep";
+
+/** One radio group; `keep` is preselected so Enter on the form never moves a conversation by accident. */
+export function planOfferHtml(): string {
+  return `<form>
+  <p>Move this conversation into a plan thread?</p>
+  <label><input type="radio" name="${PLAN_OFFER_FIELD}" value="move"> Move it into a plan thread</label>
+  <label><input type="radio" name="${PLAN_OFFER_FIELD}" value="keep" checked> Keep talking here</label>
+</form>`;
+}
+
+/** Whether this form HTML is a plan offer, i.e. it names the offer field. */
+export function isPlanOfferForm(html: string | undefined): boolean {
+  return html !== undefined && new RegExp(`\\bname\\s*=\\s*["']?${PLAN_OFFER_FIELD}\\b`, "i").test(html);
+}
+
+/** The answer this form accepts; anything else is a refusal the caller reports without state change. */
+export function planOfferChoice(data: Record<string, unknown>): PlanOfferChoice | undefined {
+  const value = data[PLAN_OFFER_FIELD];
+  return value === "move" || value === "keep" ? value : undefined;
+}
+
+/** Index of the newest offer form row, or -1 when this thread was never offered. */
+function lastPlanOfferIndex(thread: Thread): number {
+  for (let index = thread.messages.length - 1; index >= 0; index -= 1) {
+    if (isPlanOfferForm(formHtml(thread.messages[index]!))) return index;
+  }
+  return -1;
+}
+
+/**
+ * Whether a thread is worth offering a plan: an open topic with no active form, enough conversation
+ * rows and operator messages, and either never offered or grown past the regrowth window. Pure, so
+ * the heuristic stays testable and costs nothing when no candidate exists.
+ */
+export function planOfferCandidate(thread: Thread): boolean {
+  if (thread.status !== "open" || thread.kind !== "topic") return false;
+  if (activeFormMessage(thread) !== undefined) return false;
+  const conversational = thread.messages.filter(message => message.notice === undefined);
+  if (conversational.length < PLAN_OFFER_MIN_MESSAGES) return false;
+  // A `create` topic opens on its title row: a label, not something the operator said.
+  const openingIsTitle = thread.messages[0]?.author === "operator";
+  let operators = 0;
+  thread.messages.forEach((message, index) => {
+    if (message.author !== "operator" || message.notice !== undefined) return;
+    if (index === 0 && openingIsTitle) return;
+    operators += 1;
+  });
+  if (operators < PLAN_OFFER_MIN_OPERATOR) return false;
+  const offered = lastPlanOfferIndex(thread);
+  return offered < 0 || thread.messages.length - 1 - offered >= PLAN_OFFER_REGROWTH;
+}
+
+/** A bounded newest-first slice of the conversation for the judge, oldest first in the reply. */
+export function planOfferTranscript(thread: Thread): string {
+  const rows: string[] = [];
+  let budget = PLAN_OFFER_TRANSCRIPT_MAX;
+  for (let index = thread.messages.length - 1; index >= 0 && budget > 0; index -= 1) {
+    const message = thread.messages[index]!;
+    if (message.notice !== undefined || message.author === "advisor") continue;
+    const body = messageText(message).replace(/\s+/g, " ").trim();
+    const form = formHtml(message) === undefined ? "" : " [form]";
+    const row = `${authorLabel(message.author)}:${body === "" ? "" : ` ${body}`}${form}`;
+    if (rows.length > 0) {
+      budget -= 1; // the joined newline is part of the bound
+      if (budget <= 0) break;
+    }
+    const capped =
+      row.length > PLAN_OFFER_TRANSCRIPT_ROW_MAX ? `${row.slice(0, PLAN_OFFER_TRANSCRIPT_ROW_MAX)}…` : row;
+    const kept = capped.length > budget ? `${capped.slice(0, Math.max(0, budget - 1))}…` : capped;
+    budget -= kept.length;
+    rows.push(kept);
+  }
+  return rows.reverse().join("\n");
+}
+
+/** The delivered directive after an accepted offer; the row the operator's answer stores is this text. */
+export function formatPromoteReply(threadId: string, planPath: string): string {
+  return `Plan file: ${planPath}\n\nThe operator moved this conversation into a plan thread. Draft the plan from this conversation — use \`viboard\` \`read\` on thread ${threadId} if you need the transcript. Ask remaining preference questions as forms in this thread, then call \`viboard\` \`propose\` with the plan markdown in \`text\`. Do not implement the plan before the operator approves it; a pending review is never approval.`;
+}
+

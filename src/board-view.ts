@@ -936,6 +936,8 @@ export class BoardView {
   #conversationHeight = 1;
   #conversationSize: ConversationSize | undefined;
   #pendingScroll: "bottom" | number | undefined;
+  /** Latest plan-review message shown on the selected thread; a newer one opens at its first row. */
+  #planSeen: { threadId: string; index: number } | undefined;
   #conversationCache: { key: string; epoch: number; lines: string[] } | undefined;
   /** Rendered Markdown bodies by `width | epoch | textStyle | text`; content-keyed, so it never goes stale. */
   #markdownCache = new Map<string, readonly string[]>();
@@ -1767,6 +1769,8 @@ export class BoardView {
     this.#selected = id;
     this.#threadsCache = undefined;
     this.#conversationCache = undefined;
+    // A switch only baselines: a proposal seen later on this thread still opens at its first row.
+    this.#planSeen = undefined;
     this.#notice = undefined;
     this.#autoFocusForm = false;
     this.#loadText(id === undefined ? "" : (this.#deps.drafts().get(id) ?? ""));
@@ -2495,6 +2499,37 @@ export class BoardView {
     return ["", noticeRow(notice.text, width, this.#style, glyph, rule, "error")];
   }
 
+  /**
+   * The Conversation row of a plan review that just landed while its thread was on screen.
+   * A fresh view baselines on its first render, and `#select` re-baselines on every switch, so
+   * only a new `choice:"plan"` message — set by `propose` alone — moves the view.
+   */
+  #planAnchor(thread: Thread | undefined, width: number, bodyRows: number): number | undefined {
+    if (!thread || thread.kind !== "plan") return undefined;
+    let index = -1;
+    for (let at = thread.messages.length - 1; at >= 0; at -= 1) {
+      const message = thread.messages[at]!;
+      if (message.author === "director" && message.choice === "plan") {
+        index = at;
+        break;
+      }
+    }
+    const seen = this.#planSeen;
+    this.#planSeen = { threadId: thread.id, index };
+    if (seen?.threadId !== thread.id || seen.index >= index) return undefined;
+    // Rows concatenate per message, so the tail's own row count gives the message's first row.
+    const rows = conversationLines(
+      { ...thread, messages: thread.messages.slice(index) },
+      width,
+      this.#style,
+      (text, textStyle) => this.#markdownRows(text, textStyle, Math.max(1, width - 3)),
+      Date.now(),
+      this.#deps.theme,
+      this.#deps.queuedRows?.(),
+    );
+    return Math.max(0, bodyRows - rows.length);
+  }
+
   #renderConversation(width: number, height: number): readonly string[] {
     // The always-on scrollbar owns the pane's last column; the Markdown body spans the rest minus its
     // 2-space indent and one blank cell before the bar.
@@ -2503,14 +2538,16 @@ export class BoardView {
     this.#setConversationSize(Math.max(1, contentWidth - 3), Math.max(1, height));
     const thread = this.#thread();
     this.#conversationView.setHeight(height);
+    let anchor: number | undefined;
     if (!thread) {
       const empty = this.#style("muted", " no open threads");
       this.#conversationView.setLines([empty, ...this.#noticeLines(contentWidth)]);
     } else {
       const body = this.#conversationContent(contentWidth, thread);
+      anchor = this.#planAnchor(thread, contentWidth, body.length);
       this.#conversationView.setLines([...body, ...this.#noticeLines(contentWidth)]);
     }
-    const pending = this.#pendingScroll;
+    const pending = anchor ?? this.#pendingScroll;
     this.#pendingScroll = undefined;
     if (pending === "bottom") this.#conversationView.scrollToBottom();
     else if (pending !== undefined) this.#conversationView.setScrollOffset(pending);

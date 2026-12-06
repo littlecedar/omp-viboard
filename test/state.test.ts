@@ -26,6 +26,7 @@ import {
   buildOpenEvent,
   buildPostEvent,
   buildProposeEvent,
+  buildPromoteEvent,
   buildRecallEvent,
   buildReplyEvent,
   buildSplitEvent,
@@ -1079,6 +1080,85 @@ describe("plan threads", () => {
     open(state, "One", "first", 10);
     expect(applyEvent(state, buildProposeEvent("t1", planPath, "Plan", `<form><input name="a"></form>`, 20))).toBe(false);
     expect(state.threads.get("t1")!.planStage).toBeUndefined();
+  });
+
+  test("promote parses a valid plan path and rejects malformed ones", () => {
+    const valid: BoardEvent = { v: 1, kind: "promote", id: "t1", plan: { path: planPath }, at: 5 };
+    expect(parseEvent(valid)).toEqual(valid);
+    const bad = [
+      { ...valid, plan: undefined },
+      { ...valid, plan: {} },
+      { ...valid, plan: { path: "local://auth.md" } },
+      { ...valid, plan: { path: `local://${"x".repeat(MAX_SLUG + 1)}-plan.md` } },
+      { ...valid, plan: { path: 7 } },
+      { ...valid, id: "x1" },
+      { ...valid, at: Number.NaN },
+      { ...valid, v: 2 },
+    ];
+    for (const value of bad) expect(parseEvent(value)).toBeUndefined();
+  });
+
+  test("promote turns an open topic into a drafting plan with the same messages", () => {
+    const state = createBoard();
+    open(state, "Auth refresh", "plan it", 10);
+    applyEvent(state, buildPostEvent("t1", "second", undefined, 20));
+    applyEvent(state, buildReplyEvent("t1", "third", 30, { a: "x" }));
+    const before = state.threads.get("t1")!.messages.map(message => ({ ...message }));
+    const event = buildPromoteEvent("t1", planPath, 40);
+    expect(event).toEqual({ v: 1, kind: "promote", id: "t1", plan: { path: planPath }, at: 40 });
+    expect(applyEvent(state, event)).toBe(true);
+    const thread = state.threads.get("t1")!;
+    expect(thread.kind).toBe("plan");
+    expect(thread.planPath).toBe(planPath);
+    expect(thread.planStage).toBe("drafting");
+    expect(thread.status).toBe("open");
+    expect(thread.createdAt).toBe(10);
+    expect(thread.messages).toEqual(before);
+    expect(state.seq).toBe(1);
+  });
+
+  test("promote refuses a plan, an oversight thread, a closed thread, and one already carrying a plan path", () => {
+    const plan = createBoard();
+    applyEvent(plan, buildOpenEvent(plan, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
+    expect(applyEvent(plan, buildPromoteEvent("t1", "local://other-plan.md", 20))).toBe(false);
+    expect(plan.threads.get("t1")!.planPath).toBe(planPath);
+
+    const pinned = createBoard();
+    applyEvent(pinned, buildCreateEvent(pinned, "General", 10, undefined, true));
+    expect(applyEvent(pinned, buildPromoteEvent("t1", planPath, 20))).toBe(false);
+
+    const closed = createBoard();
+    open(closed, "One", "first", 10);
+    applyEvent(closed, buildCloseEvent("t1", 20));
+    expect(applyEvent(closed, buildPromoteEvent("t1", planPath, 30))).toBe(false);
+    expect(closed.threads.get("t1")!.status).toBe("closed");
+  });
+
+  test("promote refuses a path another thread already uses and allocates no new id", () => {
+    const state = createBoard();
+    applyEvent(state, buildOpenEvent(state, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
+    open(state, "Topic", "first", 11);
+    expect(applyEvent(state, buildPromoteEvent("t2", planPath, 20))).toBe(false);
+    expect(state.threads.get("t2")!.kind).toBe("topic");
+    expect(state.seq).toBe(2);
+    // A free path lands on the same topic with its id unchanged.
+    expect(applyEvent(state, buildPromoteEvent("t2", "local://topic-plan.md", 30))).toBe(true);
+    expect(state.threads.get("t2")!.id).toBe("t2");
+    expect(state.seq).toBe(2);
+  });
+
+  test("a replayed promote applies once and a second copy is ignored", () => {
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 }),
+      entry({ v: 1, kind: "reply", id: "t1", text: "second", at: 20 }),
+      entry({ v: 1, kind: "promote", id: "t1", plan: { path: planPath }, at: 30 }),
+      entry({ v: 1, kind: "promote", id: "t1", plan: { path: planPath }, at: 40 }),
+    ]);
+    const thread = rebuilt.threads.get("t1")!;
+    expect(thread.kind).toBe("plan");
+    expect(thread.planPath).toBe(planPath);
+    expect(thread.planStage).toBe("drafting");
+    expect(thread.messages.map(message => message.text)).toEqual(["first", "second"]);
   });
 
   test("a split closes the parent and opens one drafting plan child per part", () => {

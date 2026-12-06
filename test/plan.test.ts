@@ -5,20 +5,40 @@ import {
   PLAN_GATE_MARKER,
   PLAN_GATE_SENTENCE,
   PLAN_GATE_WORKER_SENTENCE,
+  PLAN_OFFER_MIN_MESSAGES,
+  PLAN_OFFER_MIN_OPERATOR,
+  PLAN_OFFER_REGROWTH,
+  PLAN_OFFER_TEXT,
+  PLAN_OFFER_TRANSCRIPT_MAX,
   PLAN_PROMPT_MARKER,
   formatDecisionReply,
   formatPlanPrompt,
+  formatPromoteReply,
   formatSplitResult,
+  isPlanOfferForm,
   matchPlanMarker,
   parsePlanParts,
   planChoiceHtml,
   planGate,
+  planOfferCandidate,
+  planOfferChoice,
+  planOfferHtml,
+  planOfferTranscript,
   planSlug,
   planSplitPrompt,
   planStageNote,
   planSubagentPrompt,
 } from "../src/plan";
-import { MAX_HTML, MAX_PLAN_PARTS, MAX_TITLE, normalizeHtml, PLAN_DECISIONS, type SplitPart, type Thread } from "../src/state";
+import {
+  MAX_HTML,
+  MAX_PLAN_PARTS,
+  MAX_TITLE,
+  normalizeHtml,
+  PLAN_DECISIONS,
+  type Message,
+  type SplitPart,
+  type Thread,
+} from "../src/state";
 
 function planThread(id: string, stage: "drafting" | "review" | "approved"): Thread {
   return {
@@ -188,6 +208,128 @@ describe("markers and prompts", () => {
     expect(planStageNote(legacy as Thread)).toContain("Plan stage: drafting");
     expect(planStageNote({ ...planThread("t1", "drafting"), kind: "topic" })).toBeUndefined();
     expect(planStageNote(undefined)).toBeUndefined();
+  });
+});
+
+/** A topic built straight from message fixtures: the offer heuristic is pure over this shape. */
+function topicThread(messages: Message[]): Thread {
+  return { id: "t1", title: "Auth refresh", status: "open", createdAt: 1, messages, kind: "topic" };
+}
+
+function said(author: "director" | "operator", text: string, at: number): Message {
+  return { author, text, at };
+}
+
+describe("plan offer", () => {
+  test("the offer form is one plan_offer radio group with keep preselected and validates", () => {
+    const html = planOfferHtml();
+    expect(html).toBe(`<form>
+  <p>Move this conversation into a plan thread?</p>
+  <label><input type="radio" name="plan_offer" value="move"> Move it into a plan thread</label>
+  <label><input type="radio" name="plan_offer" value="keep" checked> Keep talking here</label>
+</form>`);
+    expect(normalizeHtml(html).ok).toBe(true);
+    expect(html.length).toBeLessThan(MAX_HTML);
+    expect(isPlanOfferForm(html)).toBe(true);
+    expect(isPlanOfferForm(planChoiceHtml())).toBe(false);
+    expect(isPlanOfferForm(undefined)).toBe(false);
+    expect(planOfferChoice({ plan_offer: "move" })).toBe("move");
+    expect(planOfferChoice({ plan_offer: "keep" })).toBe("keep");
+    for (const value of ["", "yes", 3, undefined]) expect(planOfferChoice({ plan_offer: value })).toBeUndefined();
+    expect(PLAN_OFFER_TEXT).toContain("Move it into a plan thread?");
+    expect(PLAN_OFFER_TEXT).toContain("before anything is implemented");
+  });
+
+  test("the offer heuristic starts at ten messages and four operator messages", () => {
+    const rows = (...authors: Array<"d" | "o">): Thread =>
+      topicThread(authors.map((author, at) => said(author === "o" ? "operator" : "director", `row ${at}`, at)));
+    // 5 operator rows over 9 conversational rows: the total is one short.
+    expect(planOfferCandidate(rows("d", "o", "d", "o", "d", "o", "d", "o", "d"))).toBe(false);
+    expect(planOfferCandidate(rows("d", "o", "d", "o", "d", "o", "d", "o", "d", "o"))).toBe(true);
+    // 10 rows but only 3 operator messages: one operator short.
+    expect(planOfferCandidate(rows("d", "o", "d", "d", "o", "d", "d", "o", "d", "d"))).toBe(false);
+    expect(planOfferCandidate(rows("d", "o", "d", "d", "o", "d", "d", "o", "d", "o"))).toBe(true);
+    // Only topics are offered, and only while open.
+    expect(planOfferCandidate(planThread("t1", "drafting"))).toBe(false);
+    expect(planOfferCandidate({ ...rows("d", "o", "d", "o", "d", "o", "d", "o", "d", "o"), status: "closed" })).toBe(false);
+  });
+
+  test("notice rows and the opening title do not count as operator messages", () => {
+    const title = said("operator", "Auth refresh", 0);
+    const notices: Message[] = [
+      { author: "operator", text: "status update requested", at: 11, notice: "update" },
+      { author: "director", text: "compacted", at: 12, notice: "compaction" },
+    ];
+    const threeOperators = topicThread([
+      title,
+      said("operator", "a", 1),
+      said("operator", "b", 2),
+      said("operator", "c", 3),
+      ...Array.from({ length: 6 }, (_, at) => said("director", `d${at}`, 4 + at)),
+      ...notices,
+    ]);
+    // 10 conversational rows, but only three operator rows beyond the opening title.
+    expect(planOfferCandidate(threeOperators)).toBe(false);
+    const fourOperators = topicThread([
+      title,
+      said("operator", "a", 1),
+      said("operator", "b", 2),
+      said("operator", "c", 3),
+      said("operator", "d", 4),
+      ...Array.from({ length: 5 }, (_, at) => said("director", `d${at}`, 5 + at)),
+      ...notices,
+    ]);
+    expect(planOfferCandidate(fourOperators)).toBe(true);
+  });
+
+  test("an active form suppresses the offer and the thread regrows six messages after the last offer", () => {
+    const offer: Message = { author: "director", text: PLAN_OFFER_TEXT, at: 100, html: planOfferHtml() };
+    const answer: Message = { author: "operator", text: "User answers:\n{}", at: 101, data: { plan_offer: "keep" } };
+    const rows = (count: number): Message[] =>
+      Array.from({ length: count }, (_, at) =>
+        said(at % 3 === 0 ? "operator" : "director", `row ${at}`, 200 + at),
+      );
+    // An answer after the form deactivates it; without one the thread waits on the operator.
+    expect(planOfferCandidate(topicThread([...rows(10), offer]))).toBe(false);
+    // Five messages after the offer (the answer plus four) are still inside the window.
+    expect(planOfferCandidate(topicThread([...rows(10), offer, answer, ...rows(PLAN_OFFER_REGROWTH - 2)]))).toBe(
+      false,
+    );
+    expect(planOfferCandidate(topicThread([...rows(10), offer, answer, ...rows(PLAN_OFFER_REGROWTH - 1)]))).toBe(true);
+    expect(PLAN_OFFER_MIN_MESSAGES).toBe(10);
+    expect(PLAN_OFFER_MIN_OPERATOR).toBe(4);
+  });
+
+  test("the offer transcript is bounded, newest first, and labels form rows", () => {
+    const thread = topicThread([
+      said("director", "first", 1),
+      said("operator", "x".repeat(2_000), 2),
+      { author: "director", text: "compacted", at: 3, notice: "compaction" },
+      { author: "advisor", text: "advice", at: 4 },
+      { author: "director", text: PLAN_OFFER_TEXT, at: 5, html: planOfferHtml() },
+      said("operator", "newest", 6),
+    ]);
+    const transcript = planOfferTranscript(thread);
+    expect(transcript.endsWith("Operator: newest")).toBe(true);
+    expect(transcript).toContain("[form]");
+    expect(transcript).not.toContain("compacted");
+    expect(transcript).not.toContain("advice");
+    for (const row of transcript.split("\n")) expect(row.length).toBeLessThanOrEqual(701);
+    // A long history keeps only the newest slice inside the budget.
+    const many = Array.from({ length: 400 }, (_, at) => said("director", `row ${at} ${"y".repeat(200)}`, at));
+    const bounded = planOfferTranscript(topicThread(many));
+    expect(bounded.length).toBeLessThanOrEqual(PLAN_OFFER_TRANSCRIPT_MAX);
+    expect(bounded).toContain("row 399");
+    expect(bounded).not.toContain("row 0 y");
+  });
+
+  test("the promote directive names the file, propose, and the approval bar", () => {
+    const text = formatPromoteReply("t1", "local://auth-refresh-plan.md");
+    expect(text.startsWith("Plan file: local://auth-refresh-plan.md\n\n")).toBe(true);
+    expect(text).toContain("moved this conversation into a plan thread");
+    expect(text).toContain("`viboard` `read` on thread t1");
+    expect(text).toContain("`viboard` `propose`");
+    expect(text).toContain("a pending review is never approval");
   });
 });
 

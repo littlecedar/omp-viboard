@@ -41,8 +41,26 @@ import type { CompactMap, CompactRun } from "../src/compaction";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type BoardUsage } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
 import type { IrcSession } from "../src/irc";
-import { DRAFT_TYPE, EVENT_TYPE, REVIEW_REQUEST, REVIEW_ROW, formatReplyMessage, rebuildBoard, type Thread } from "../src/state";
-import { PLAN_GATE_MARKER, PLAN_PROMPT_MARKER, formatDecisionReply, planChoiceHtml } from "../src/plan";
+import {
+  DRAFT_TYPE,
+  EVENT_TYPE,
+  REVIEW_REQUEST,
+  REVIEW_ROW,
+  activeFormMessage,
+  formatReplyMessage,
+  rebuildBoard,
+  type Thread,
+} from "../src/state";
+import {
+  PLAN_GATE_MARKER,
+  PLAN_OFFER_TEXT,
+  PLAN_PROMPT_MARKER,
+  formatDecisionReply,
+  formatPromoteReply,
+  isPlanOfferForm,
+  planChoiceHtml,
+  planOfferHtml,
+} from "../src/plan";
 
 /** Widget lines carry the brand gradient SGR on the heading; assertions read the text. */
 function plain(text: string): string {
@@ -276,6 +294,7 @@ interface FakeCtxOptions {
   agents?: string[];
   awaitJudge?: (ctx: ExtensionContext, prose: string) => Promise<number | undefined>;
   planJudge?: (plan: string, title: string) => Promise<boolean | undefined>;
+  planCandidateJudge?: (title: string, transcript: string) => Promise<boolean | undefined>;
   ircSession?: (id: string) => IrcSession | null;
   boardDeps?: (deps: BoardViewDeps) => void;
   compact?: () => Promise<void>;
@@ -516,6 +535,7 @@ function setup(options: FakeCtxOptions = {}) {
     agents: async () => options.agents ?? [],
     awaitJudge: options.awaitJudge,
     planJudge: options.planJudge,
+    planCandidateJudge: options.planCandidateJudge,
     ircSession: options.ircSession,
     boardDeps: options.boardDeps,
     boardView: view => {
@@ -7063,10 +7083,316 @@ describe("planning threads", () => {
   });
 });
 
+/** Ten conversational rows with four operator replies: exactly the offer heuristic's band. */
+function longTopic(): unknown[] {
+  const events: unknown[] = [{ v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "first", at: 10 }];
+  let at = 20;
+  for (let index = 0; index < 5; index += 1) {
+    events.push({ v: 1, kind: "post", id: "t1", text: `step ${index}`, at: at++ });
+    if (index < 4) events.push({ v: 1, kind: "reply", id: "t1", text: `answer ${index}`, at: at++ });
+  }
+  return events;
+}
+
+function offerPosts(pi: FakePi): StoredEvent[] {
+  return pi.entries
+    .map(entry => entry.data)
+    .filter(
+      (data): data is StoredEvent =>
+        typeof data === "object" &&
+        data !== null &&
+        (data as StoredEvent).kind === "post" &&
+        isPlanOfferForm((data as StoredEvent).html),
+    );
+}
+
+/** The offer's judge and append run after `agent_end` returns; a few microtasks settle them. */
+async function drainOffer(): Promise<void> {
+  for (let step = 0; step < 20; step += 1) await Promise.resolve();
+}
+
+async function boardWith(events: unknown[], options: FakeCtxOptions = {}) {
+  return await openBoard({
+    ...options,
+    seed: async (pi, fake) => {
+      await seed(pi, fake, events);
+    },
+  });
+}
+
+describe("plan offer", () => {
+  test("agent_end posts one plan offer on a thread past the band", async () => {
+    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => true });
+    try {
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      const posted = offerPosts(pi);
+      expect(posted).toHaveLength(1);
+      expect(posted[0]).toMatchObject({ kind: "post", id: "t1", text: PLAN_OFFER_TEXT, html: planOfferHtml() });
+      const thread = deps.board().threads.get("t1")!;
+      expect(thread.kind).toBe("topic");
+      expect(activeFormMessage(thread)?.text).toBe(PLAN_OFFER_TEXT);
+      // The offer is the active form, so a second end adds nothing.
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      expect(offerPosts(pi)).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
+  test("an offer form holds the thread's replies and its countdown", async () => {
+    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => true });
+    try {
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      expect(offerPosts(pi)).toHaveLength(1);
+      // A turn is open, so the operator's next reply is held; the offer's form keeps it held.
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendReply("t1", "held while the offer is open")).toEqual({ ok: true });
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      expect(deps.updateCountdown!("t1")).toBeUndefined();
+      expect(pi.sent.some(entry => entry.text.includes("held while the offer is open"))).toBe(false);
+      // Answering keeps it a topic; the next turn boundary ships the held reply.
+      expect(await deps.sendForm("t1", { plan_offer: "keep" })).toEqual({ ok: true });
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      expect(pi.sent.some(entry => entry.text.includes("held while the offer is open"))).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  test("no offer below ten messages or four operator messages", async () => {
+    const events = [
+      { v: 1, kind: "open", id: "t1", title: "Short", text: "first", at: 10 },
+      ...Array.from({ length: 5 }, (_, index) => ({ v: 1, kind: "post", id: "t1", text: `d${index}`, at: 20 + index })),
+      ...Array.from({ length: 3 }, (_, index) => ({ v: 1, kind: "reply", id: "t1", text: `o${index}`, at: 30 + index })),
+      { v: 1, kind: "open", id: "t2", title: "Few operators", text: "first", at: 40 },
+      ...Array.from({ length: 7 }, (_, index) => ({ v: 1, kind: "post", id: "t2", text: `d${index}`, at: 50 + index })),
+      ...Array.from({ length: 2 }, (_, index) => ({ v: 1, kind: "reply", id: "t2", text: `o${index}`, at: 60 + index })),
+    ];
+    const { pi, fake, close } = await boardWith(events, { planCandidateJudge: async () => true });
+    try {
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      expect(offerPosts(pi)).toHaveLength(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test("no second offer until the thread has grown six messages", async () => {
+    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => true });
+    try {
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      expect(offerPosts(pi)).toHaveLength(1);
+      // The answer row deactivates the form and counts as growth one.
+      expect(await deps.sendForm("t1", { plan_offer: "keep" })).toEqual({ ok: true });
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      expect(offerPosts(pi)).toHaveLength(1);
+      for (let index = 0; index < 4; index += 1) {
+        expect(await deps.sendReply("t1", `more ${index}`)).toEqual({ ok: true });
+      }
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      expect(offerPosts(pi)).toHaveLength(1);
+      expect(await deps.sendReply("t1", "sixth")).toEqual({ ok: true });
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      expect(offerPosts(pi)).toHaveLength(2);
+    } finally {
+      await close();
+    }
+  });
+
+  test("an active form or a closed board skips the offer", async () => {
+    const withForm = [
+      ...longTopic(),
+      { v: 1, kind: "post", id: "t1", text: "Pick one", html: '<form><input name="pick"></form>', at: 100 },
+    ];
+    const open = await boardWith(withForm, { planCandidateJudge: async () => true });
+    try {
+      await open.pi.handlers.get("agent_end")!({}, open.fake.ctx);
+      await drainOffer();
+      expect(offerPosts(open.pi)).toHaveLength(0);
+    } finally {
+      await open.close();
+    }
+    // No board overlay: the offer is a board interaction, so nothing is posted.
+    const { pi, fake } = setup({ planCandidateJudge: async () => true });
+    await seed(pi, fake, longTopic());
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await drainOffer();
+    expect(offerPosts(pi)).toHaveLength(0);
+  });
+
+  test("without a judge role the heuristic alone offers", async () => {
+    const { pi, fake, close } = await boardWith(longTopic(), { planCandidateJudge: async () => undefined });
+    try {
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      expect(offerPosts(pi)).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a judge vote at or above 0.6 posts the offer and a failure falls back to the heuristic", async () => {
+    const seen: Array<[string, string]> = [];
+    const vetoed = await boardWith(longTopic(), {
+      planCandidateJudge: async (title, transcript) => {
+        seen.push([title, transcript]);
+        return false;
+      },
+    });
+    try {
+      await vetoed.pi.handlers.get("agent_end")!({}, vetoed.fake.ctx);
+      await drainOffer();
+      expect(offerPosts(vetoed.pi)).toHaveLength(0);
+    } finally {
+      await vetoed.close();
+    }
+    // The seam receives the title and a bounded transcript of the conversation's own rows.
+    expect(seen).toHaveLength(1);
+    expect(seen[0]![0]).toBe("Auth refresh");
+    expect(seen[0]![1]).toContain("Operator: answer 3");
+    expect(seen[0]![1].length).toBeLessThanOrEqual(8_000);
+    const failed = await boardWith(longTopic(), {
+      planCandidateJudge: async () => {
+        throw new Error("judge down");
+      },
+    });
+    try {
+      await failed.pi.handlers.get("agent_end")!({}, failed.fake.ctx);
+      await drainOffer();
+      expect(offerPosts(failed.pi)).toHaveLength(1);
+    } finally {
+      await failed.close();
+    }
+  });
+
+  test("a stale judge answer past a new message appends nothing", async () => {
+    const gate = Promise.withResolvers<boolean | undefined>();
+    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => gate.promise });
+    try {
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      // New conversation arrives before the vote: the snapshot no longer matches.
+      expect(await deps.sendReply("t1", "late message")).toEqual({ ok: true });
+      gate.resolve(true);
+      await drainOffer();
+      expect(offerPosts(pi)).toHaveLength(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test("accepting the offer promotes the thread and delivers the draft directive", async () => {
+    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => true });
+    try {
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      expect(offerPosts(pi)).toHaveLength(1);
+      const before = deps.board().threads.get("t1")!.messages.length;
+      expect(await deps.sendForm("t1", { plan_offer: "move" })).toEqual({ ok: true });
+      const thread = deps.board().threads.get("t1")!;
+      expect(thread.kind).toBe("plan");
+      expect(thread.planPath).toBe(PLAN_PATH);
+      expect(thread.planStage).toBe("drafting");
+      expect(thread.messages).toHaveLength(before + 1);
+      expect(activeFormMessage(thread)).toBeUndefined();
+      const stored = pi.entries.map(entry => entry.data) as StoredEvent[];
+      expect(stored.find(data => data.kind === "promote")).toMatchObject({
+        kind: "promote",
+        id: "t1",
+        plan: { path: PLAN_PATH },
+      });
+      expect(stored.at(-1)).toMatchObject({
+        kind: "reply",
+        id: "t1",
+        text: formatPromoteReply("t1", PLAN_PATH),
+        data: { plan_offer: "move" },
+      });
+      // The directive is the delivered message; the plan prompt/gate take over on the next turn.
+      expect(pi.sent.at(-1)!.text).toContain("[ViBoard thread t1]");
+      expect(pi.sent.at(-1)!.text).toContain(PLAN_PATH);
+      expect(pi.sent.at(-1)!.text).toContain("propose");
+      expect(stored.some(data => data.kind === "close")).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  test("keep leaves the thread a topic and stores an ordinary reply", async () => {
+    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => true });
+    try {
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      expect(await deps.sendForm("t1", { plan_offer: "keep" })).toEqual({ ok: true });
+      const thread = deps.board().threads.get("t1")!;
+      expect(thread.kind).toBe("topic");
+      expect(thread.planPath).toBeUndefined();
+      expect(thread.planStage).toBeUndefined();
+      const stored = pi.entries.map(entry => entry.data) as StoredEvent[];
+      expect(stored.some(data => data.kind === "promote")).toBe(false);
+      expect(stored.at(-1)).toMatchObject({ kind: "reply", id: "t1", data: { plan_offer: "keep" } });
+      expect(stored.at(-1)!.text?.startsWith("User answers:")).toBe(true);
+      expect(pi.sent.at(-1)!.text).toContain("User answers:");
+    } finally {
+      await close();
+    }
+  });
+
+  test("an unknown offer answer errors without appending or promoting", async () => {
+    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => true });
+    try {
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      const before = pi.entries.length;
+      expect(await deps.sendForm("t1", { plan_offer: "maybe" })).toEqual({
+        ok: false,
+        error: "ViBoard: pick move or keep.",
+      });
+      expect(pi.entries).toHaveLength(before);
+      const thread = deps.board().threads.get("t1")!;
+      expect(thread.kind).toBe("topic");
+      expect(activeFormMessage(thread)?.text).toBe(PLAN_OFFER_TEXT);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a plan slug collision gains a suffix and the promotion lands", async () => {
+    const events = [
+      ...longTopic(),
+      {
+        v: 1,
+        kind: "open",
+        id: "t2",
+        title: "Existing plan",
+        text: "plan it",
+        at: 200,
+        plan: { path: PLAN_PATH },
+      },
+    ];
+    const { pi, fake, deps, close } = await boardWith(events, { planCandidateJudge: async () => true });
+    try {
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drainOffer();
+      expect(offerPosts(pi)).toHaveLength(1);
+      expect(await deps.sendForm("t1", { plan_offer: "move" })).toEqual({ ok: true });
+      expect(deps.board().threads.get("t1")!.planPath).toBe("local://Auth-refresh-2-plan.md");
+    } finally {
+      await close();
+    }
+  });
+});
+
 const DRAFTING_PLAN = [
   { v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } },
 ];
-
 function gateBlocks(result: unknown): string[] {
   const prompt = (result as { systemPrompt?: string[] } | undefined)?.systemPrompt ?? [];
   return prompt.filter(block => block.includes(PLAN_GATE_MARKER));

@@ -17,16 +17,30 @@ import { normalizePlanTitle, planFileUrlForSlug } from "@oh-my-pi/pi-coding-agen
 import { readPlanFile } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { invalidate, readFile } from "@oh-my-pi/pi-coding-agent/capability/fs";
-import { askAwaitJudge, askPlanSplit, borrowMouseCaptureFor, readAgentNames, readCompactionMap } from "./host";
 import {
+  askAwaitJudge,
+  askPlanCandidate,
+  askPlanSplit,
+  borrowMouseCaptureFor,
+  readAgentNames,
+  readCompactionMap,
+} from "./host";
+import {
+  PLAN_OFFER_TEXT,
   PLAN_PROMPT_MARKER,
   formatDecisionReply,
   formatPlanPrompt,
+  formatPromoteReply,
   formatSplitResult,
+  isPlanOfferForm,
   matchPlanMarker,
   parsePlanParts,
   planChoiceHtml,
   planGate,
+  planOfferCandidate,
+  planOfferChoice,
+  planOfferHtml,
+  planOfferTranscript,
   planSplitPrompt,
   planStageNote,
   planSubagentPrompt,
@@ -77,6 +91,7 @@ import {
   buildOpenEvent,
   buildPostEvent,
   buildProposeEvent,
+  buildPromoteEvent,
   buildRecallEvent,
   buildReplyEvent,
   buildSplitEvent,
@@ -94,6 +109,7 @@ import {
   formatReadThread,
   formatReplyMessage,
   formatWidgetLines,
+  formHtml,
   isPlanDecision,
   lastReplyMessage,
   nearDuplicate,
@@ -495,6 +511,8 @@ export interface ViboardExtensionOptions {
   awaitJudge?: (ctx: ExtensionContext, prose: string) => Promise<number | undefined>;
   /** JUDGE-role vote on whether a proposed plan is decomposed; default calls `askPlanSplit`. */
   planJudge?: (plan: string, title: string) => Promise<boolean | undefined>;
+  /** JUDGE-role vote on whether a topic has outgrown a topic thread; default calls `askPlanCandidate`. */
+  planCandidateJudge?: (title: string, transcript: string) => Promise<boolean | undefined>;
   /** Live subagent session for an IRC thread; default resolves the registry handle. */
   ircSession?: (id: string) => IrcSession | null;
   /** Observes the dependency object handed to the board view (a test seam, like `settings`). */
@@ -550,6 +568,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let turnUsedBoard = false;
   /** One warn per judge failure streak; reset by the next call that resolves. */
   let judgeFailureLogged = false;
+  /** One plan-offer judgement at a time; at most one offer per `agent_end`. */
+  let planOfferInFlight = false;
   // The agents option seam stays (a future host may expose `task` again); no prompt names them.
   let planAgents: string[] = [];
   let lastVibe: boolean | undefined;
@@ -1338,6 +1358,36 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
   };
 
+  /**
+   * A free plan file for a promoted thread: the title's own slug, then a numeric suffix until the
+   * URL no thread carries. Any title is accepted — a separator or an over-long name is sanitized
+   * here rather than refused, because the offer already came from the operator.
+   */
+  const offerPlanPath = (thread: Thread): Validation => {
+    let base: string;
+    try {
+      base = normalizePlanTitle(thread.title).title.replace(/-plan$/i, "");
+    } catch {
+      base = "";
+    }
+    if (base === "") {
+      base = thread.title
+        .replace(/[^A-Za-z0-9_-]/g, "")
+        .replace(/-{2,}/g, "-")
+        .replace(/^[-_]+|[-_]+$/g, "");
+    }
+    base = base.slice(0, MAX_SLUG).replace(/-+$/, "") || "plan";
+    const used = new Set<string>();
+    for (const item of board.threads.values()) if (item.planPath !== undefined) used.add(item.planPath);
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const suffix = attempt === 0 ? "" : `-${attempt + 1}`;
+      const stem = `${base.slice(0, MAX_SLUG - suffix.length).replace(/-+$/, "") || "plan"}${suffix}`;
+      const path = planFileUrlForSlug(stem);
+      if (!used.has(path)) return { ok: true, text: path };
+    }
+    return { ok: false, error: "ViBoard: could not find a free plan file name; pick keep or rename the thread." };
+  };
+
   const usableSize = (size: { width: number; height: number } | undefined) =>
     size && Number.isFinite(size.width) && Number.isFinite(size.height) && size.width >= 1 && size.height >= 1
       ? size
@@ -1473,6 +1523,56 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     if (!appended) return;
     afterBoardChange(ctx);
+  };
+
+  /**
+   * Offer a plan thread to a topic that has outgrown a topic. Runs fire-and-forget from `agent_end`,
+   * posts the form itself so the offer costs the director no turn, and treats a judge failure as no
+   * vote: the heuristic stands when there is no judge role or the call fails. The offer row plus its
+   * answer row are the only record; a stale vote is dropped by the thread identity and message count.
+   */
+  const considerPlanOffer = async (ctx: ExtensionContext): Promise<void> => {
+    if (planOfferInFlight) return;
+    if (ctx.agent.kind !== "main" || !ctx.hasUI || ctx.mode !== "tui") return;
+    if (!vibeActive(ctx) || openView === undefined) return;
+    const candidate = orderedOpenThreads(board).find(thread => planOfferCandidate(thread));
+    if (candidate === undefined) return;
+    planOfferInFlight = true;
+    const target = candidate;
+    const snapshot = { id: candidate.id, count: candidate.messages.length };
+    try {
+      const transcript = planOfferTranscript(candidate);
+      const judge = options.planCandidateJudge;
+      let verdict: boolean | undefined;
+      try {
+        verdict = judge
+          ? await judge(candidate.title, transcript)
+          : await askPlanCandidate(ctx, candidate.title, transcript);
+      } catch (error) {
+        // A judge failure is no vote; the heuristic alone decides, like the await nudge.
+        pi.logger.warn(`ViBoard: could not judge whether ${snapshot.id} should be offered a plan: ${messageOf(error)}`);
+        verdict = undefined;
+      }
+      if (verdict === false) return;
+      const thread = board.threads.get(snapshot.id);
+      if (thread !== target) return;
+      if (thread.status !== "open" || thread.kind !== "topic") return;
+      if (thread.messages.length !== snapshot.count) return;
+      if (!planOfferCandidate(thread)) return;
+      const event = buildPostEvent(thread.id, PLAN_OFFER_TEXT, planOfferHtml(), Date.now());
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not post the plan offer on ${thread.id}: ${messageOf(error)}`);
+        return;
+      }
+      applyEvent(board, event);
+      afterBoardChange(ctx);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not finish the plan offer on ${snapshot.id}: ${messageOf(error)}`);
+    } finally {
+      planOfferInFlight = false;
+    }
   };
 
   // IRC mirrors expire in the background: a quiet board must still drop a yielded worker's card.
@@ -1904,6 +2004,28 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (!active) return { ok: false, error: "ViBoard: this thread has no active form." };
     const data = sanitizeFormData(incoming);
     if (Object.keys(data).length === 0) return { ok: false, error: "ViBoard: form has no named answers; thread kept open." };
+    // The board's own plan offer: `move` promotes this thread in place, before the answer is stored.
+    const isOffer = isPlanOfferForm(formHtml(active));
+    const offer = isOffer ? planOfferChoice(data) : undefined;
+    if (isOffer && offer === undefined) return { ok: false, error: "ViBoard: pick move or keep." };
+    let promotedPath: string | undefined;
+    if (offer === "move") {
+      const path = offerPlanPath(thread);
+      if (!path.ok) return { ok: false, error: path.error };
+      const event = buildPromoteEvent(threadId, path.text, Date.now());
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+      } catch (error) {
+        return {
+          ok: false,
+          error: `ViBoard: could not promote the thread (${messageOf(error)}); it is still a topic.`,
+        };
+      }
+      if (!applyEvent(board, event)) {
+        return { ok: false, error: "ViBoard: could not promote the thread; it is still a topic." };
+      }
+      promotedPath = path.text;
+    }
     const isChoice = active.choice === "plan";
     const decision = isChoice ? String(data.decision ?? "").trim() : "";
     if (isChoice && !isPlanDecision(decision)) {
@@ -1916,7 +2038,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const normalized = normalizeMessage(
       isChoice && thread.planPath
         ? formatDecisionReply(threadId, thread.planPath, decision as PlanDecision, feedback)
-        : formatFormAnswer(data),
+        : promotedPath !== undefined
+          ? formatPromoteReply(threadId, promotedPath)
+          : formatFormAnswer(data),
     );
     if (!normalized.ok) return { ok: false, error: normalized.error };
     const latest = board.threads.get(threadId);
@@ -2965,6 +3089,8 @@ Worker spend lands on the card named by the brief's first words: start every bri
     turnTally.reset();
     turnOutputTokens = undefined;
     mirrorTurnProse(ctx, turnStart, prose);
+    // A topic that has grown into planning-sized work is offered a plan card by the board itself.
+    void considerPlanOffer(ctx);
     // The next prompt may remind a turn that asked in prose without touching the board.
     if (main && vibeActive(ctx) && prose.length > 0) {
       const turn = (endedTurn = { prose: prose.at(-1)!, usedBoard: turnUsedBoard });

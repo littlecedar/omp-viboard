@@ -126,6 +126,15 @@ export interface ProposeEvent {
   at: number;
 }
 
+/** A topic promoted in place: same id and history, now drafting a plan at `plan.path`. */
+export interface PromoteEvent {
+  v: 1;
+  kind: "promote";
+  id: string;
+  plan: PlanMeta;
+  at: number;
+}
+
 /** One recalled queued row: the conversation message it removes, named by its stamp and text. */
 export interface RecallEvent {
   v: 1;
@@ -184,6 +193,7 @@ export type BoardEvent =
   | AdvisorEvent
   | CloseEvent
   | ProposeEvent
+  | PromoteEvent
   | SplitEvent
   | RecallEvent
   | CostEvent;
@@ -351,6 +361,11 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       if (!value.html.includes("<form")) return undefined;
       return { v: EVENT_VERSION, kind: "propose", id, path: value.path, text: value.text, html: value.html, at };
     }
+    case "promote": {
+      const plan = optionalPlan(value.plan);
+      if (plan === false || plan === undefined) return undefined;
+      return { v: EVENT_VERSION, kind: "promote", id, plan, at };
+    }
     case "split": {
       const parts = splitParts(value.parts, id);
       if (parts === undefined) return undefined;
@@ -436,6 +451,16 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       });
     }
     state.seq = Math.max(state.seq, ...event.parts.map(part => Number(part.id.slice(1))));
+    return true;
+  }
+  // A topic promotes in place: same id, history and queue; only the plan contract changes. The
+  // branch must run before the tail fallthrough, which closes a thread for any unhandled kind.
+  if (event.kind === "promote") {
+    if (thread.kind !== "topic" || thread.planPath !== undefined) return false;
+    for (const item of state.threads.values()) if (item.planPath === event.plan.path) return false;
+    thread.kind = "plan";
+    thread.planPath = event.plan.path;
+    thread.planStage = "drafting";
     return true;
   }
   // The Oversight thread is permanent: a forged or replayed close cannot remove it.
@@ -561,6 +586,10 @@ export function buildOpenEvent(
 
 export function buildProposeEvent(id: string, path: string, text: string, html: string, now: number): ProposeEvent {
   return { v: EVENT_VERSION, kind: "propose", id, path, text, html, at: now };
+}
+
+export function buildPromoteEvent(id: string, path: string, now: number): PromoteEvent {
+  return { v: EVENT_VERSION, kind: "promote", id, plan: { path }, at: now };
 }
 
 export function buildSplitEvent(parentId: string, parts: readonly SplitPart[], now: number): SplitEvent {

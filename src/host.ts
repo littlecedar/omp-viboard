@@ -96,6 +96,42 @@ export async function askPlanSplit(ctx: ExtensionContext, plan: string, title: s
   }
 }
 
+const PLAN_CANDIDATE_TIMEOUT_MS = 6_000;
+
+/** The bar for moving a conversation: workstreams worth a plan the operator approves first. */
+const PLAN_CANDIDATE_CRITERIA = {
+  true: "The conversation has become multi-step or design-heavy work that is worth planning and approving before anything is implemented.",
+  false: "The conversation is ordinary discussion, a single question, or work small enough to do without a plan.",
+} as const;
+
+/** Whether a conversation has outgrown a topic; undefined without a judge or on any failure. */
+export async function askPlanCandidate(
+  ctx: ExtensionContext,
+  title: string,
+  transcript: string,
+): Promise<boolean | undefined> {
+  try {
+    const settings = findScopedSettings(ctx.cwd) ?? (await Settings.loadReadOnly({ cwd: ctx.cwd }));
+    if (!judgeConfigured(settings)) return undefined;
+    const judge = judgeFor(ctx, settings, "viboard-plan-candidate");
+    const questions = {
+      verdict: {
+        type: "noul",
+        instructions:
+          "Would this conversation be better served by a plan the operator approves before implementation?",
+        criteria: PLAN_CANDIDATE_CRITERIA,
+      },
+    } as const;
+    const { answers } = await judge.judge(
+      { state: { title, transcript: transcript.slice(0, 8_000) }, questions },
+      { signal: AbortSignal.timeout(PLAN_CANDIDATE_TIMEOUT_MS) },
+    );
+    return answers.verdict.noul >= 0.6;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The `tui.mouse` handle's surface; production always passes the host's own `cfgTuiMouse`. */
 export interface MouseCaptureSetting {
   get(settings: Settings): boolean;

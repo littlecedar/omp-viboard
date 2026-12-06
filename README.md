@@ -82,7 +82,14 @@ An undecided plan is not approval: while drafting or awaiting review, the direct
 start or steer implementation workers for it. A marked worker that edits or writes before approval
 adds a notice to the plan thread. Undecided plans cannot be closed directly; ask the director to
 propose and choose **Save and stop**, or ask it to abandon the plan. An unanswered form also blocks
-`propose`, so a review form cannot replace the question awaiting your answer.
+`propose`, so a review form cannot replace the question awaiting your answer. A plan that arrives
+while its thread is open and selected moves Conversation to the top of the plan; opening, resuming or
+switching to a review starts at its newest row, and later replies never jump it back to the top.
+
+The board also offers a plan when a topic outgrows a topic: a `move` / `keep` form appears in the
+thread, and **Move it into a plan thread** keeps its id, history, drafts and queue while it starts
+drafting; **Keep talking here** leaves it a topic. While that offer is open the thread's replies
+wait, like any unanswered form.
 
 ### Replies, forms, and the queue
 
@@ -136,6 +143,7 @@ as a temporary notice in that thread.
 | Request a review | `Ctrl+R`; the director decides whether to close the thread |
 | Compact the session | `Ctrl+K` in the board; the bottom row shows `compacting…` and the Input pane shows the context map until it settles |
 | Start a plan | `Ctrl+P` or `/viboard plan <topic>` |
+| Move a growing conversation into a plan | Accept the board's plan offer form in that thread |
 | Decide on a plan | Submit the `Plan review` form; refine with feedback, execute, compact then execute, or save and stop |
 | Steer a worker | Select its `IRC` card, type in Input, and press `Enter`; the note goes through the director |
 | Change thread order | Focus Threads and press `Ctrl+S` to switch between `activity` and `created` |

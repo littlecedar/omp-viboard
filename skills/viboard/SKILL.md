@@ -93,7 +93,10 @@ the previous form is already answered and will not come back.
 
 ## Plan threads
 
-When the operator asks for a plan, open a planning thread with the `plan` action. The worker
+When the operator asks for a plan, open a planning thread with the `plan` action. A topic may also
+arrive as a plan on its own: the board offers the thread a `move` / `keep` form, and when the
+operator moves it the thread keeps its history and the answer arrives as a directive telling you to
+draft the plan from that conversation and `propose` it. The worker
 drafting the plan is read-only and answers only about the plan; the rest of the work continues
 normally, but nothing in the plan is implemented before the operator approves it, and that
 worker is never steered into unrelated work — a plan worker steered elsewhere comes back with
