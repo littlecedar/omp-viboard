@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public Forgejo
-  repository), AGPL-3.0-only, version `0.34.0`.
+  repository), AGPL-3.0-only, version `0.34.1`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 15 `bun:test` files plus one
@@ -330,7 +330,7 @@ bun run refresh-host             # re-pin the four host packages to the running 
 Run against a live omp:
 
 ```sh
-omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git#v0.31.4  # newest tag
+omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git#v0.34.1  # newest tag
 omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -508,7 +508,7 @@ git tag -a "v$v" -m "ViBoard $v"
 git push origin "v$v"
 ```
 
-- Current state: `main` at `0.34.0`; newest tag `v0.31.4` (annotated). The README's install
+- Current state: `main` at `0.34.1`; newest tag `v0.34.1` (annotated). The README's install
   example pins the newest tag; docs describe `main`, which may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
   bodies are prose wrapped at <=72 columns. Include the version bump in the same commit.
