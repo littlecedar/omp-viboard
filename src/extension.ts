@@ -101,8 +101,6 @@ import {
   formatAdvisorNotes,
   formatCloseResult,
   formatFormAnswer,
-  formatFormNotes,
-  type FormNote,
   formatList,
   formatOpenResult,
   formatPlanOpenResult,
@@ -2004,7 +2002,6 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     ctx: ExtensionContext,
     threadId: string,
     incoming: Record<string, unknown>,
-    notes?: readonly FormNote[],
   ): Promise<{ ok: true } | { ok: false; error: string }> => {
     const thread = board.threads.get(threadId);
     if (!thread || thread.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed.` };
@@ -2043,13 +2040,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (decision === "refine" && feedback === "") {
       return { ok: false, error: "ViBoard: refine needs feedback; add a note or pick another option." };
     }
-    const reply =
+    const normalized = normalizeMessage(
       isChoice && thread.planPath
-        ? `${formatDecisionReply(threadId, thread.planPath, decision as PlanDecision, feedback)}${formatFormNotes(notes)}`
+        ? formatDecisionReply(threadId, thread.planPath, decision as PlanDecision, feedback)
         : promotedPath !== undefined
-          ? `${formatPromoteReply(threadId, promotedPath)}${formatFormNotes(notes)}`
-          : formatFormAnswer(data, notes);
-    const normalized = normalizeMessage(reply);
+          ? formatPromoteReply(threadId, promotedPath)
+          : formatFormAnswer(data),
+    );
     if (!normalized.ok) return { ok: false, error: normalized.error };
     const latest = board.threads.get(threadId);
     if (!latest || latest.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed.` };
@@ -2719,7 +2716,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
               autocomplete,
               sendReply: (id, text, deferred) => sendReplyToThread(ctx, id, text, deferred),
               sendIrcSteer: (id, text) => sendIrcSteer(ctx, id, text),
-              sendForm: (id, data, notes) => sendFormToThread(ctx, id, data, notes),
+              sendForm: (id, data) => sendFormToThread(ctx, id, data),
               queueCounts: () => queueCounts(queued),
               queuedRows,
               recallQueued: id => recallQueued(ctx, id),

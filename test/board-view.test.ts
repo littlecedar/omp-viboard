@@ -79,7 +79,6 @@ const FRAME_COLORS: Record<string, number> = {
   statusLineSubagents: 141,
   statusLineSep: 244,
   borderMuted: 238,
-  border: 245,
   dim: 244,
   warning: 202,
   success: 42,
@@ -544,10 +543,9 @@ function lastBarRows(cells: readonly string[]): number[] {
   return rows;
 }
 
-/** The visible form takes the keys through Input focus; Tab moves between its own fields. */
 function tabToForm(view: BoardView): void {
-  for (let step = 0; step < 4 && view.focus !== "form" && view.focus !== "input"; step += 1) view.handleInput("\t");
-  expect(["form", "input"]).toContain(view.focus);
+  for (let step = 0; step < 4 && view.focus !== "form"; step += 1) view.handleInput("\t");
+  expect(view.focus).toBe("form");
 }
 
 describe("board view", () => {
@@ -762,7 +760,7 @@ describe("board view", () => {
       const id = open(board, "Pick", "Pick one", 10, FORM_HTML);
       const lines = harness({ board, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(width);
       const divider = dividerColumn(lines);
-      const row = plain(lines[rightRow(lines, "╭─ Ask")]!);
+      const row = plain(lines[rightRow(lines, "╭─ Form")]!);
       // Left edge: one blank pane cell, then the panel's corner.
       expect(row[divider + 1]).toBe(" ");
       expect(row[divider + 2]).toBe("╭");
@@ -1105,7 +1103,7 @@ describe("board view", () => {
     expect(input).toContain("Postgres");
     expect(leftText(lines)).toContain("live stream answer");
     expect(leftText(lines)).not.toContain("SQLite");
-    expect(full).not.toContain("Reply to this thread");
+    expect(full).not.toContain("❯");
     expect(lines).toHaveLength(40);
   });
 
@@ -1149,9 +1147,9 @@ describe("board view", () => {
     const ascii = fakeTheme({ symbols: new ThemeSymbols({ preset: "ascii" }) });
     const status = () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" });
     for (const theme of [frameTheme, ascii]) {
-      for (const [board, id, short, marker, title] of [
-        [topic, topicId, "Which database?", "SQLite", " Ask "],
-        [plan, planId, "Execute the plan now", "Execute", "Plan review"],
+      for (const [board, id, short, marker] of [
+        [topic, topicId, "Which database?", "SQLite"],
+        [plan, planId, "Execute the plan now", "Execute"],
       ] as const) {
         for (const width of [120, 85]) {
           const lines = harness({
@@ -1169,11 +1167,11 @@ describe("board view", () => {
           const divider = dividerColumn(lines);
           const row = rightRow(lines, short);
           const boundary = conversationBoundary(lines);
-          expect(row, `${title} ${width} rows=${rightText(lines).split("\n").length}`).toBeGreaterThan(0);
+          expect(row).toBeGreaterThan(0);
           expect(boundary).toBeGreaterThan(0);
           // The form starts below the Conversation/Input strip and stays inside the pane.
           expect(row).toBeGreaterThan(boundary);
-          expect(rightRow(lines, title)).toBeGreaterThan(boundary);
+          expect(rightRow(lines, "answered")).toBeGreaterThan(boundary);
           expect(plain(lines[row]!).slice(divider + 1, -1)).toContain(short);
           expect(leftText(lines)).not.toContain(marker);
           expect(leftText(lines)).toContain("stream stays visible");
@@ -1269,14 +1267,14 @@ describe("board view", () => {
     clickText(h.view, "Long");
     const first = h.view.render(120);
     expect(conversationBoundary(first)).toBe(before);
-    expect(rightRow(first, "Ask")).toBeGreaterThan(before);
-    const top = rightRow(first, "╭─ Ask");
+    expect(rightRow(first, "Form")).toBeGreaterThan(before);
+    const top = rightRow(first, "╭─ Form");
     expect(rightRow(first, "╰")).toBeLessThan(first.length - 1);
     tabToForm(h.view);
     for (let step = 0; step < 6; step += 1) h.view.handleInput("\t");
     const second = h.view.render(120);
     expect(conversationBoundary(second)).toBe(before);
-    expect(rightRow(second, "╭─ Ask")).toBe(top);
+    expect(rightRow(second, "╭─ Form")).toBe(top);
     expect(rightRow(second, "╰")).toBeLessThan(second.length - 1);
   });
 
@@ -1309,7 +1307,7 @@ describe("board view", () => {
       const lines = h.view.render(120);
       expect(conversationBoundary(lines)).toBe(before);
       // The form's title is the Input pane's first body row; its rows follow, then the pane pads.
-      expect(rightRow(lines, "╭─ Ask")).toBe(stripRows(lines)[0]! + 2);
+      expect(rightRow(lines, "answered")).toBe(stripRows(lines)[0]! + 2);
       expect(rightText(lines)).toContain(marker);
     }
   });
@@ -1341,7 +1339,7 @@ describe("board view", () => {
     }
   });
 
-  test("a long form question, option, and select wrap inside the card at 85 and 120", () => {
+  test("a long form question, option and select wrap inside their blocks at 85 and 120", () => {
     const question =
       "Which deployment strategy should the release candidate follow when the primary cluster is drained for a maintenance window and every shard needs a deliberate restart order?";
     const option =
@@ -1361,13 +1359,13 @@ describe("board view", () => {
       const lines = harness({ board, rows: 140, initialThreadId: id, initialFocus: "input" }).view.render(width);
       const divider = dividerColumn(lines);
       const rows = inner(lines).map(line => plain(line).slice(divider + 1, -1));
-      const top = rows.findIndex(row => row.includes("╭─ Ask"));
+      const top = rows.findIndex(row => row.includes("╭─ Form"));
       const border = rows[top]!.lastIndexOf("╮");
       const bottom = rows.findIndex((row, at) => at > top && row[border] === "╯");
       expect(top).toBeGreaterThan(0);
       expect(bottom).toBeGreaterThan(top);
       const form = rows.slice(top, bottom + 1);
-      // Every card row fills the pane and its right border stays in one column.
+      // Every form row fills the pane and its right border stays in one column.
       for (const row of form) {
         expect(visibleWidth(row), `width=${width} |${row}|`).toBe(rows[0]!.length);
         expect(row[border], `width=${width} |${row}|`).toMatch(/^[╮│╯]$/);
@@ -1376,17 +1374,27 @@ describe("board view", () => {
         .map(row => row.replace(/[│╭╮╰╯─]/g, " "))
         .join(" ")
         .replace(/\s+/g, " ");
-      // Every word survives the wrap; a long select value is cut with an ellipsis.
+      // The question outgrows the edge, so it moves inside a plain-edged block with every word.
       expect(body).toContain(question);
-      expect(body).toContain(option);
-      expect(body).toContain("Gradual canary");
+      expect(form.some(row => /╭─+╮/.test(row))).toBe(true);
+      // An option's continuation sits under its label, after the marker.
+      const optionRow = form.findIndex(row => row.includes("Roll the whole fleet"));
+      const optionLabel = form[optionRow]!.indexOf("Roll the whole fleet");
+      expect(form[optionRow]![optionLabel - 2]).toBe("○");
+      expect(form[optionRow + 1]![optionLabel]).not.toBe(" ");
+      expect(form[optionRow + 1]!.slice(0, optionLabel).trim()).toBe("│ │");
+      // A select's continuation lines up under its label, not under the arrow.
+      const selectRow = form.findIndex(row => row.includes("▸ Gradual canary"));
+      const selectLabel = form[selectRow]!.indexOf("Gradual canary");
+      expect(form[selectRow]![selectLabel - 2]).toBe("▸");
+      expect(form[selectRow + 1]![selectLabel]).not.toBe(" ");
+      expect(form[selectRow + 1]!.slice(0, selectLabel).trim()).toBe("│ │");
     }
-    // A short question is the open field's label, painted in the card.
+    // A question that fits stays on the block's top edge.
     const board = createBoard();
     const id = open(board, "Short", "Which?", 10, FORM_HTML);
     const lines = harness({ board, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(120);
-    expect(rightText(lines)).toContain("Which database?");
-    expect(rightText(lines)).toContain("Deployment");
+    expect(rightText(lines)).toContain("╭─ Which database? ─");
   });
 
   test("a board mounted with an active form draws it inside the Input pane on the first frame", () => {
@@ -1398,7 +1406,7 @@ describe("board view", () => {
     const formLines = harness({ board, status, initialThreadId: topic, initialFocus: "input" }).view.render(120);
     const boundary = conversationBoundary(formLines);
     expect(boundary).toBe(conversationBoundary(plainLines));
-    expect(rightRow(formLines, "Ask")).toBeGreaterThan(boundary);
+    expect(rightRow(formLines, "answered")).toBeGreaterThan(boundary);
     expect(rightText(formLines)).toContain("Which database?");
   });
 
@@ -1459,8 +1467,7 @@ describe("board view", () => {
     h.view.handleInput("\r");
     await Promise.resolve();
     await Promise.resolve();
-    // The refused submit rebuilds the model and keeps the form on screen.
-    expect(["form", "input"]).toContain(h.view.focus);
+    expect(h.view.focus).toBe("form");
     expect(h.sentForms).toEqual([[t1, { db: "postgres" }]]);
     const failed = h.view.render(120);
     expect(failed.join("\n")).toContain("boom");
@@ -1472,49 +1479,6 @@ describe("board view", () => {
     expect(h.sentForms[1]).toEqual([t1, { db: "postgres" }]);
     expect(h.view.focus).toBe("input");
     expect(h.results).toHaveLength(0);
-  });
-
-  test("a submit while busy leaves the form usable and the next submit reaches sendForm", async () => {
-    const board = createBoard();
-    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
-    const gate = Promise.withResolvers<{ ok: true }>();
-    const h = harness({
-      board,
-      rows: 63,
-      initialThreadId: t1,
-      initialFocus: "input",
-      sendReply: () => gate.promise,
-    });
-    h.view.render(120);
-    // Leave the form and start a reply whose send is held pending: #progress (and #busy) is up.
-    h.view.handleInput("\x1b");
-    for (const char of "status") h.view.handleInput(char);
-    h.view.handleInput("\r");
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(h.sent).toHaveLength(1);
-    // Re-cue the form while the reply is in flight, pick an answer, and submit into the busy guard.
-    h.view.handleInput("\x06");
-    expect(h.view.focus).toBe("form");
-    h.view.handleInput("\x1b[B");
-    h.view.handleInput("\r");
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(h.sentForms).toHaveLength(0);
-    const held = h.view.render(120).join("\n");
-    expect(held).toContain("◉ Postgres");
-    expect(held).toContain("Submit");
-    // Release the pending reply: the form keeps the answer and the next submit reaches sendForm.
-    gate.resolve({ ok: true });
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(h.view.render(120).join("\n")).toContain("◉ Postgres");
-    h.view.handleInput("\r");
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(h.sentForms).toEqual([[t1, { db: "postgres" }]]);
-    expect(h.view.focus).toBe("input");
   });
 
   test("a thread without a form keeps the text input", () => {
@@ -1629,7 +1593,7 @@ describe("board view", () => {
     expect(rightText(lines)).toContain("Postgres");
     expect(leftText(lines)).not.toContain("Postgres");
     expect(full).not.toContain("<form>");
-    expect(full).not.toContain("Reply to this thread");
+    expect(full).not.toContain("❯");
     expect(leftText(lines)).toContain("[form]");
   });
 
@@ -1808,17 +1772,17 @@ describe("board view", () => {
       '<label><input type="radio" name="pick" value="c"> Charlie</label>',
       "</form>",
     ].join("");
-    // A disabled option is not drawn in the open group, so it has no row to click.
+    // A click on the disabled row decides nothing: Submit sends no answer at all.
     const first = createBoard();
     const disabled = open(first, "One", "Which?", 10, html);
     const off = harness({ board: first, rows: 63, initialThreadId: disabled, initialFocus: "threads" });
     off.view.render(120);
-    expect(rightText(off.view.render(120))).not.toContain("Bravo");
+    clickText(off.view, "Bravo");
     clickText(off.view, "Submit");
     await Promise.resolve();
     await Promise.resolve();
     expect(off.sentForms).toEqual([["t1", {}]]);
-    // The row after Alpha picks Charlie, the option it is drawn for.
+    // A click on the row below it picks that option, not the one the count drifted to.
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, html);
     const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "threads" });
@@ -1845,11 +1809,9 @@ describe("board view", () => {
     tabToForm(h.view);
     h.view.handleInput("\t");
     clickText(h.view, "keep me");
-    // The focused field's caret sits at the end of its text: the next key lands there.
+    // The focused field's caret is the editor painter's own bar at the end of its text.
     const row = h.view.render(120).find(line => plain(line).includes("keep me"))!;
-    expect(row).toBeDefined();
-    h.view.handleInput("q");
-    expect(plain(h.view.render(120).join("\n"))).toContain("qkeep me");
+    expect(row).toContain("▏");
   });
 
   test("typing while a form is active appends the form note and keeps the form", () => {
@@ -1858,13 +1820,13 @@ describe("board view", () => {
     const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
     h.view.render(120);
     // The Input pane draws the form, so typing edits the form, not the hidden composer.
-    h.view.handleInput("prefer sqlite");
+    h.view.handleInput("use sqlite instead");
     expect(h.sent).toEqual([]);
     // Escape hands the pane back to the composer; a prose reply then carries the form note.
     h.view.handleInput("\x1b");
-    h.view.handleInput("prefer sqlite");
+    h.view.handleInput("use sqlite instead");
     h.view.handleInput("\r");
-    expect(h.sent).toEqual([[t1, formatFormInput("prefer sqlite")]]);
+    expect(h.sent).toEqual([[t1, formatFormInput("use sqlite instead")]]);
     // Leaving the form hands the Input pane back to the composer.
     expect(rightText(h.view.render(120))).toContain("❯");
   });
@@ -5873,10 +5835,10 @@ test("the input pane leads with context then the large prompt pip; the stream st
     h.view.handleInput("\x1b[B");
     h.view.handleInput("\x1b[B");
     expect(plain(h.view.render(120).join("\n"))).toContain("Other");
+    const caret = h.view.render(120).find(line => plain(line).includes("▏"))!;
+    expect(caret).toBeDefined();
     h.view.handleInput("x");
-    const shown = plain(h.view.render(120).join("\n"));
-    expect(shown).toContain("◉ Other");
-    expect(shown).toContain("x");
+    expect(plain(h.view.render(120).join("\n"))).toContain("x");
   });
 
   test("submitting compact hides the review form on the same frame and restores it on failure", async () => {
@@ -7726,8 +7688,8 @@ test("ask and plan forms walk inside the Input pane at the operator's sizes", ()
   applyEvent(plan, buildProposeEvent(planOpen.id, "local://auth-plan.md", "body", planChoiceHtml(), 20));
   const status = () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" });
   const cases = [
-    ["topic", topic, topicId, " Ask ", ["Which database?", "SQLite", "Postgres", "Other"]],
-    ["plan", plan, planOpen.id, "Plan review", ["Execute the plan now", "Compact context, then execute", "Refine the plan", "Save the plan and stop", "Other", "Feedback for refine"]],
+    ["topic", topic, topicId, "answered", ["Which database?", "SQLite", "Postgres", "Other"]],
+    ["plan", plan, planOpen.id, "answered", ["Execute the plan now", "Compact context, then execute", "Refine the plan", "Save the plan and stop", "Other", "Feedback for refine"]],
   ] as const;
   for (const [name, board, id, title, controls] of cases) {
     for (const [width, rows] of [[85, 27], [120, 40]] as const) {
@@ -7808,7 +7770,7 @@ describe("form panel", () => {
     const before = h.renders();
     h.view.handleInput("a");
     h.view.handleInput("b");
-    // The board repaints after the form takes each key: both are drawn, none reached the composer.
+    // The edit repaints through the form's onChange: both keys are drawn, none reached the composer.
     expect(h.renders()).toBeGreaterThan(before);
     const shown = plain(h.view.render(120).join("\n"));
     expect(shown).toContain("ab");
@@ -7842,12 +7804,10 @@ describe("form panel", () => {
       "One",
       "Notes?",
       10,
-      '<form><label>Notes <input type="text" name="notes" value="prefilled"></label>' +
-        '<label><input type="radio" name="store" value="redis"> Redis</label></form>',
+      '<form><label>Notes <input type="text" name="notes" value="prefilled"></label></form>',
     );
     const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input" });
-    expect(plain(h.view.render(120).join("\n"))).toContain("1 of 2 answered");
-    expect(plain(h.view.render(120).join("\n"))).toContain("prefilled");
+    expect(plain(h.view.render(120).join("\n"))).toContain("1 of 1 answered");
   });
 
   test("the automatic Other row takes two keystrokes through the board", () => {
@@ -7923,17 +7883,18 @@ describe("form panel", () => {
     expect(h.sentForms).toEqual([["t1", {}]]);
   });
 
-  test("picking a radio option after typing Other keeps the draft text but picks the option", async () => {
+  test("picking a radio option after typing Other clears the typed answer", async () => {
     const h = formHarness(FORM_HTML);
     toOther(h);
     for (const char of "manual") h.view.handleInput(char);
-    // Up out of the editor, up to SQLite, and Space picks it without advancing.
+    // Up out of the editor, then up to SQLite, and Enter picks it.
     h.view.handleInput("\x1b[A");
     h.view.handleInput("\x1b[A");
-    h.view.handleInput(" ");
+    h.view.handleInput("\r");
     const shown = rightText(h.view.render(120));
     expect(shown).toContain("◉ SQLite");
     expect(shown).toContain("○ Other");
+    expect(shown).not.toContain("manual");
     h.view.handleInput("\r");
     await Promise.resolve();
     await Promise.resolve();
@@ -7945,7 +7906,7 @@ describe("form panel", () => {
     h.view.handleInput(" ");
     toOther(h);
     for (const char of "manual") h.view.handleInput(char);
-    const checked = "☑";
+    const checked = h.deps.theme.symbols.symbol("checkbox.checked");
     expect(rightText(h.view.render(120))).toContain(`${checked} Other`);
     h.view.handleInput("\r");
     await Promise.resolve();
@@ -7957,7 +7918,7 @@ describe("form panel", () => {
     const h = formHarness(CHECKBOX_FORM);
     toOther(h);
     for (const char of "manual") h.view.handleInput(char);
-    const checked = "☑";
+    const checked = h.deps.theme.symbols.symbol("checkbox.checked");
     expect(rightText(h.view.render(120))).toContain(`${checked} Other`);
     for (let step = 0; step < 6; step += 1) h.view.handleInput("\x7f");
     expect(rightText(h.view.render(120))).toContain("☐ Other");
@@ -8036,7 +7997,7 @@ describe("form panel", () => {
     release();
   });
 
-  test("the form is the host ask card framed in the Input pane", () => {
+  test("the form is a framed panel on the host's tool surface", () => {
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, FORM_HTML);
     const surface = fakeTheme({
@@ -8046,23 +8007,23 @@ describe("form panel", () => {
     const lines = h.view.render(120);
     const divider = dividerColumn(lines);
     const right = lines.map(line => plain(line).slice(divider + 1, -1));
-    const top = right.findIndex(row => row.includes("╭─ Ask"));
-    const bottom = right.findIndex((row, at) => at > top && row.includes("╰"));
+    const top = right.findIndex(row => row.includes("╭─ Form"));
+    const bottom = right.findIndex(row => row.startsWith(" ╰"));
     expect(top).toBeGreaterThan(0);
     expect(bottom).toBeGreaterThan(top);
-    // The card starts one cell in from the divider and ends one cell before the frame.
+    // The panel starts one cell in from the divider and ends one cell before the frame.
     expect(right[top]!.indexOf("╭")).toBe(1);
     expect(right[top]!.at(-2)).toBe("╮");
     expect(right[top]!.at(-1)).toBe(" ");
-    // The card wraps the open question, its controls and the Submit row.
-    expect(right.slice(top, bottom).some(row => row.includes("Which database?"))).toBe(true);
-    expect(right.slice(top, bottom).some(row => row.includes("SQLite"))).toBe(true);
+    // The panel wraps the whole form: the title edge, a framed block per field, the Submit row.
+    expect(right[top]).toContain("answered");
+    expect(right.slice(top, bottom).some(row => row.includes("╭─ Which database?"))).toBe(true);
     expect(right.slice(top, bottom).some(row => row.includes("Submit"))).toBe(true);
-    // The host card paints no tool-block background.
-    for (let row = top; row <= bottom; row += 1) expect(lines[row]).not.toContain("\x1b[48;5;236m");
+    // Every panel row carries the surface background across the pane.
+    for (let row = top; row <= bottom; row += 1) expect(lines[row]).toContain("\x1b[48;5;236m");
   });
 
-  test("the card keeps its own chrome paints", () => {
+  test("the form panel and its active block keep their own chrome paints", () => {
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, FORM_HTML);
     const h = harness({
@@ -8075,28 +8036,40 @@ describe("form panel", () => {
     const lines = h.view.render(120);
     const divider = dividerColumn(lines);
     const right = lines.map(line => plain(line).slice(divider + 1, -1));
-    const top = right.findIndex(row => row.includes(" Ask "));
-    const bottom = right.findIndex((row, at) => at > top && row.includes("╰"));
+    const top = right.findIndex(row => row.includes("Form ·"));
+    const bottom = right.findIndex((row, at) => at > top && row.startsWith(" ╰"));
     expect(top).toBeGreaterThan(0);
     expect(bottom).toBeGreaterThan(top);
-    const border = `\x1b[38;5;${FRAME_COLORS.border!}m`;
+    const muted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
     const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
     const cell = (row: number, col: number): string => sgrAt(lines[row]!, divider + 1 + col);
-    // The card edge is one border chrome, corners and verticals included.
+    // The panel edge is one borderMuted chrome, corners and verticals included.
     for (let row = top; row <= bottom; row += 1) {
-      expect(cell(row, 1)).toBe(border);
-      expect(cell(row, right[row]!.length - 2)).toBe(border);
+      expect(cell(row, 1)).toBe(muted);
+      expect(cell(row, right[row]!.length - 2)).toBe(muted);
     }
     for (const row of [top, bottom]) {
       for (let col = 2; col < right[row]!.length - 1; col += 1) {
-        if (right[row]![col] === "─") expect(cell(row, col)).toBe(border);
+        if (right[row]![col] === "─") expect(cell(row, col)).toBe(muted);
       }
     }
-    // The open field's focus pointer wears accent.
-    const pointerRow = right.findIndex(row => row.includes("❯"));
-    expect(pointerRow).toBeGreaterThan(top);
-    expect(cell(pointerRow, right[pointerRow]!.indexOf("❯"))).toBe(accent);
-    // No cell inside the card falls back to the terminal's default foreground.
+    // The cursor's field block wears accent on its corners, rules and verticals.
+    const fieldRow = right.findIndex(row => row.includes("Which database?"));
+    expect(fieldRow).toBeGreaterThan(top);
+    const blockLeft = right[fieldRow]!.indexOf("╭");
+    const blockRight = right[fieldRow]!.lastIndexOf("╮");
+    expect(blockLeft).toBeGreaterThan(0);
+    expect(blockRight).toBeGreaterThan(blockLeft);
+    expect(cell(fieldRow, blockLeft)).toBe(accent);
+    expect(cell(fieldRow, blockRight)).toBe(accent);
+    for (let col = blockLeft + 1; col < blockRight; col += 1) {
+      if (right[fieldRow]![col] === "─") expect(cell(fieldRow, col)).toBe(accent);
+    }
+    expect(right[fieldRow + 1]![blockLeft]).toBe("│");
+    expect(right[fieldRow + 1]![blockRight]).toBe("│");
+    expect(cell(fieldRow + 1, blockLeft)).toBe(accent);
+    expect(cell(fieldRow + 1, blockRight)).toBe(accent);
+    // No cell inside the panel falls back to the terminal's default foreground.
     for (let row = top; row <= bottom; row += 1) {
       for (let col = 0; col < right[row]!.length; col += 1) {
         if (right[row]![col] !== " ") expect(cell(row, col)).not.toBe("");
@@ -8104,7 +8077,7 @@ describe("form panel", () => {
     }
   });
 
-  test("frame.focus off keeps the card's paints while the outer border ramps", () => {
+  test("frame.focus off keeps the form's paints while the outer border ramps", () => {
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, FORM_HTML);
     const h = harness({
@@ -8118,23 +8091,26 @@ describe("form panel", () => {
     const lines = h.view.render(120);
     const divider = dividerColumn(lines);
     const right = lines.map(line => plain(line).slice(divider + 1, -1));
-    const top = right.findIndex(row => row.includes(" Ask "));
-    const bottom = right.findIndex((row, at) => at > top && row.includes("╰"));
+    const top = right.findIndex(row => row.includes("Form ·"));
+    const bottom = right.findIndex((row, at) => at > top && row.startsWith(" ╰"));
     expect(top).toBeGreaterThan(0);
     expect(bottom).toBeGreaterThan(top);
-    const border = `\x1b[38;5;${FRAME_COLORS.border!}m`;
+    const muted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
     const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
     // The unmasked frame pass still ramps along its own rules and verticals.
     const ramp = /^\x1b\[38;2;[\d;]+m$/;
     expect(sgrAt(lines[0]!, 1)).toMatch(ramp);
     expect(sgrAt(lines[1]!, 0)).toMatch(ramp);
     expect(sgrAt(lines.at(-1)!, 1)).toMatch(ramp);
-    // The card keeps its own tokens under the whole-frame pass.
-    expect(sgrAt(lines[top]!, divider + 2)).toBe(border);
-    expect(sgrAt(lines[top]!, divider + right[top]!.length - 1)).toBe(border);
-    const pointerRow = right.findIndex(row => row.includes("❯"));
-    expect(pointerRow).toBeGreaterThan(top);
-    expect(sgrAt(lines[pointerRow]!, divider + 1 + right[pointerRow]!.indexOf("❯"))).toBe(accent);
+    // The form keeps its own tokens under the whole-frame pass.
+    expect(sgrAt(lines[top]!, divider + 2)).toBe(muted);
+    expect(sgrAt(lines[top]!, divider + right[top]!.length - 1)).toBe(muted);
+    const fieldRow = right.findIndex(row => row.includes("Which database?"));
+    expect(fieldRow).toBeGreaterThan(top);
+    const blockLeft = right[fieldRow]!.indexOf("╭");
+    const blockRight = right[fieldRow]!.lastIndexOf("╮");
+    expect(sgrAt(lines[fieldRow]!, divider + 1 + blockLeft)).toBe(accent);
+    expect(sgrAt(lines[fieldRow]!, divider + 1 + blockRight)).toBe(accent);
     for (let row = top; row <= bottom; row += 1) {
       for (let col = 0; col < right[row]!.length; col += 1) {
         if (right[row]![col] !== " ") expect(sgrAt(lines[row]!, divider + 1 + col)).not.toBe("");
@@ -8149,9 +8125,9 @@ describe("form panel", () => {
     "</form>",
   ].join("");
 
-  /** The option a select's value row shows between `‹` and `›`. */
+  /** The option a select's one drawn row shows after its `▸`. */
   const picker = (view: BoardView): string => {
-    const match = /‹ ([^›\n]*?) ›/.exec(rightText(view.render(120)));
+    const match = /▸ ([^│\n]*)/.exec(rightText(view.render(120)));
     expect(match).not.toBeNull();
     return match![1]!.trim();
   };
@@ -8165,7 +8141,7 @@ describe("form panel", () => {
     return h;
   };
 
-  test("a select starts on its preselected option and steps through options to both ends", () => {
+  test("a select starts on its preselected option and steps through every option, wrapping both ways", () => {
     const h = selectHarness();
     expect(picker(h.view)).toBe("beta");
     const seen: string[] = [];
@@ -8173,21 +8149,18 @@ describe("form panel", () => {
       h.view.handleInput("\x1b[C");
       seen.push(picker(h.view));
     }
-    // The host's dropdown clamps at the ends instead of wrapping.
-    expect(seen).toEqual(["gamma", "gamma", "gamma"]);
-    h.view.handleInput("\x1b[D");
-    expect(picker(h.view)).toBe("beta");
+    expect(seen).toEqual(["gamma", "alpha", "beta"]);
     h.view.handleInput("\x1b[D");
     expect(picker(h.view)).toBe("alpha");
     h.view.handleInput("\x1b[D");
-    expect(picker(h.view)).toBe("alpha");
+    expect(picker(h.view)).toBe("gamma");
   });
 
   test("enter on a select keeps the chosen value and moves on to the next field", async () => {
     const h = selectHarness();
     h.view.handleInput("\x1b[C");
     h.view.handleInput("\x1b[C");
-    expect(picker(h.view)).toBe("gamma");
+    expect(picker(h.view)).toBe("alpha");
     h.view.handleInput("\r");
     // The cursor left the select: typing lands in the next field's editor, and the value stands.
     h.view.handleInput("x");
@@ -8196,57 +8169,13 @@ describe("form panel", () => {
     h.view.handleInput("\r");
     await Promise.resolve();
     await Promise.resolve();
-    expect(h.sentForms).toEqual([["t1", { choice: "gamma", notes: "x" }]]);
+    expect(h.sentForms).toEqual([["t1", { choice: "alpha", notes: "x" }]]);
   });
 
-  test("clicking the picker's frame neither submits nor folds", () => {
-    const h = selectHarness();
-    h.view.handleInput(" ");
-    const lines = h.view.render(120);
-    const gamma = lines.findIndex(line => plain(line).includes("gamma"));
-    expect(gamma).toBeGreaterThan(0);
-    const divider = dividerColumn(lines);
-    // The bottom edge sits one row under the last option.
-    h.view.handleInput(`\x1b[<0;${divider + 4};${gamma + 2}M`);
-    const shown = rightText(h.view.render(120));
-    expect(h.sentForms).toEqual([]);
-    expect(shown).toContain("‹ beta ›");
-    expect(shown).toContain("gamma");
-    expect(h.view.focus).toBe("form");
-  });
-
-  test("clicking a disabled picker option leaves the picker open and chooses nothing", async () => {
-    const h = formHarness(
-      '<form><label>Pick <select name="choice"><option value="a">alpha</option>' +
-        '<option value="b" disabled>beta</option><option value="c" selected>gamma</option></select></label>' +
-        '<label>Notes <input type="text" name="notes"></label></form>',
-    );
-    h.view.handleInput(" ");
-    const lines = h.view.render(120);
-    const beta = lines.findIndex(line => plain(line).includes("beta"));
-    expect(beta).toBeGreaterThan(0);
-    const divider = dividerColumn(lines);
-    h.view.handleInput(`\x1b[<0;${divider + 6};${beta + 1}M`);
-    const shown = rightText(h.view.render(120));
-    expect(shown).toContain("‹ gamma ›");
-    expect(shown).toContain("alpha");
-    h.view.handleInput("\x1b");
-    h.view.handleInput("\t");
-    h.view.handleInput("\t");
-    h.view.handleInput("\r");
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(h.sentForms).toEqual([["t1", { choice: "c", notes: "" }]]);
-  });
-
-  test("space opens the select picker; escape closes it and enter advances", async () => {
+  test("space on a select also keeps the value and moves on", async () => {
     const h = selectHarness();
     expect(picker(h.view)).toBe("beta");
     h.view.handleInput(" ");
-    expect(rightText(h.view.render(120))).toContain("alpha");
-    h.view.handleInput("\x1b");
-    expect(rightText(h.view.render(120))).not.toContain("│   alpha");
-    h.view.handleInput("\r");
     h.view.handleInput("y");
     h.view.handleInput("\t");
     h.view.handleInput("\r");
@@ -8255,41 +8184,17 @@ describe("form panel", () => {
     expect(h.sentForms).toEqual([["t1", { choice: "beta", notes: "y" }]]);
   });
 
-  test("ctrl+enter submits only while the form holds the keys", async () => {
-    const board = createBoard();
-    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
-    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "threads" });
-    h.view.render(120);
-    // A click on the thread card takes the keys to Threads while the form stays up.
-    const lines = h.view.render(120);
-    const card = lines.findIndex(line => plain(line).includes("[t1]"));
-    expect(card).toBeGreaterThan(0);
-    h.view.handleInput(`\x1b[<0;4;${card + 1}M`);
-    expect(h.view.focus).toBe("threads");
-    h.view.handleInput("\x1b[13;5u");
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(h.sentForms).toEqual([]);
-    h.view.handleInput("\r");
-    // With a form up, Enter lands on the form rather than the composer.
-    expect(["form", "input"]).toContain(h.view.focus);
-    h.view.handleInput("\x1b[13;5u");
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(h.sentForms).toEqual([["t1", {}]]);
-  });
-
   const TALL_FORM = ["<form>"]
     .concat(Array.from({ length: 10 }, (_, at) => `<label>Field ${at + 1} <input type="text" name="f${at + 1}"></label>`))
     .concat("</form>")
     .join("");
 
-  /** The card's top and bottom edge rows and the whole right column, as the board draws them. */
+  /** The panel's top and bottom edge rows and the whole right column, as the board draws them. */
   const panel = (h: Harness): { top: string; bottom: string; rows: string[] } => {
     const rows = rightText(h.view.render(120)).split("\n");
-    const top = rows.findIndex(row => row.includes(" Ask "));
+    const top = rows.findIndex(row => row.includes("Form ·"));
     expect(top).toBeGreaterThanOrEqual(0);
-    const bottom = rows.findIndex((row, at) => at > top && row.includes("╰"));
+    const bottom = rows.findIndex((row, at) => at > top && row.startsWith(" ╰"));
     expect(bottom).toBeGreaterThan(top);
     return { top: rows[top]!, bottom: rows[bottom]!, rows };
   };
@@ -8298,7 +8203,7 @@ describe("form panel", () => {
   const wheel = (h: Harness, direction: "up" | "down", row?: number): void => {
     const lines = h.view.render(120);
     const divider = dividerColumn(lines);
-    const at = row ?? rightRow(lines, " Ask ") + 3;
+    const at = row ?? rightRow(lines, "answered") + 3;
     h.view.handleInput(`\x1b[<${direction === "down" ? 65 : 64};${divider + 4};${at + 1}M`);
   };
 
@@ -8310,63 +8215,43 @@ describe("form panel", () => {
     return h;
   };
 
-  test("a card taller than the pane clips at its height and the wheel changes nothing", () => {
-    // The host card has no wheel handler (`src/ui/forms`: no "wheel"): a column past its height
-    // clips with a scroll bar and only keys re-anchor it. Its scroll room around the open field
-    // (`painted.above/below`, styles/forms/html-form.ts:875-880) is 0 at the top of this form.
+  test("the wheel scrolls an open form's body with the frame and the cursor staying put", () => {
     const h = tallHarness();
     const before = panel(h);
-    const text = before.rows.join("\n");
-    expect(text).toContain("❯ Field 1 ");
-    expect(text).not.toContain("Submit");
+    expect(before.rows.join("\n")).toContain("Field 1 ");
     for (let step = 0; step < 5; step += 1) wheel(h, "down");
-    expect(panel(h)).toEqual(before);
+    const down = panel(h);
+    expect(down.rows.join("\n")).not.toContain("Field 1 ");
+    expect(down.rows.join("\n")).toContain("Field 5 ");
+    // The panel's own edges never move: only the body between them scrolls.
+    expect(down.top).toBe(before.top);
+    expect(down.bottom).toBe(before.bottom);
     for (let step = 0; step < 5; step += 1) wheel(h, "up");
-    expect(panel(h)).toEqual(before);
+    expect(panel(h).rows.join("\n")).toContain("Field 1 ");
   });
 
-  test("the wheel clamps at both ends of the host card", () => {
+  test("the wheel clamps at both ends of the form body", () => {
     const h = tallHarness();
-    const before = panel(h);
     for (let step = 0; step < 40; step += 1) wheel(h, "down");
-    expect(panel(h)).toEqual(before);
-    for (let step = 0; step < 40; step += 1) wheel(h, "up");
-    expect(panel(h)).toEqual(before);
-  });
-
-  test("the wheel shows earlier rows on wheel-up and later rows on wheel-down", () => {
-    // A long textarea overflows the pane, so the caret anchors the card mid-column with scroll room above.
-    const longText = ["<form><label>Body <textarea name=\"body\">"]
-      .concat(Array.from({ length: 30 }, (_, at) => `L${String(at + 1).padStart(2, "0")}`))
-      .concat("</textarea></label></form>")
-      .join("\n");
-    const board = createBoard();
-    const t1 = open(board, "One", "Fill", 10, longText);
-    const h = harness({ board, rows: 30, initialThreadId: t1, initialFocus: "input" });
-    h.view.render(120);
-    for (let step = 0; step < 20; step += 1) h.view.handleInput("\x1b[B");
-    const firstLine = (): number => {
-      const match = /L(\d\d)/.exec(rightText(h.view.render(120)));
-      expect(match).not.toBeNull();
-      return Number(match![1]);
-    };
-    const anchored = firstLine();
-    expect(anchored).toBeGreaterThan(1);
-    wheel(h, "up");
-    const up = firstLine();
-    expect(up).toBeLessThan(anchored);
+    const end = panel(h);
+    expect(end.rows.join("\n")).toContain("Field 10 ");
     wheel(h, "down");
-    expect(firstLine()).toBe(anchored);
+    expect(panel(h)).toEqual(end);
+    for (let step = 0; step < 40; step += 1) wheel(h, "up");
+    const start = panel(h);
+    expect(start.rows.join("\n")).toContain("Field 1 ");
+    wheel(h, "up");
+    expect(panel(h)).toEqual(start);
   });
 
-  test("a wheel leaves the caret alone, and the next keystroke lands in the open field", () => {
+  test("a wheel leaves the form's cursor alone, and the next keystroke re-anchors on it", () => {
     const h = tallHarness();
     for (let step = 0; step < 5; step += 1) wheel(h, "down");
+    expect(panel(h).rows.join("\n")).not.toContain("Field 1 ");
     h.view.handleInput("z");
     const after = panel(h);
-    // The card never moved: Field 1 is still the open field and holds the typed letter.
-    expect(after.rows.join("\n")).toContain("❯ Field 1 ");
-    expect(after.rows.join("\n")).toContain("z");
+    // The caret row is back at the top of the body, holding the letter typed into the first field.
+    expect(after.rows[after.rows.indexOf(after.top) + 1]).toContain("z");
   });
 
   test("a wheel over the Input pane with no form visible changes nothing", () => {
@@ -8378,7 +8263,7 @@ describe("form panel", () => {
     expect(h.view.render(120)).toEqual(before);
   });
 
-  test("PageDown opens the next question at the top of the card instead of snapping back", () => {
+  test("PageDown scrolls the form body instead of snapping back on the next render", () => {
     // A radio row first: a text editor would eat the page key as its own caret movement.
     const radioFirst = ["<form><fieldset><legend>Pick</legend>"]
       .concat(['<label><input type="radio" name="r" value="a"> A</label>', "</fieldset>"])
@@ -8389,16 +8274,11 @@ describe("form panel", () => {
     const t1 = open(board, "One", "Fill", 10, radioFirst);
     const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
     h.view.render(120);
-    expect(panel(h).rows.join("\n")).toContain("❯ ○ A");
-    // The host jumps question groups (`model.ts:811-815`) and the painter re-anchors on the group.
+    expect(panel(h).rows.join("\n")).toContain("Field 1 ");
     h.view.handleInput("\x1b[6~");
-    const paged = panel(h).rows.join("\n");
-    expect(paged).toContain("❯ Field 1 ");
-    expect(paged).not.toContain("❯ ○ A");
+    expect(panel(h).rows.join("\n")).not.toContain("Field 1 ");
     // A second frame with no key keeps the page where it was put.
-    expect(panel(h).rows.join("\n")).toEqual(paged);
-    h.view.handleInput("\x1b[6~");
-    expect(panel(h).rows.join("\n")).toContain("❯ Field 2 ");
+    expect(panel(h).rows.join("\n")).not.toContain("Field 1 ");
   });
 });
 

@@ -708,10 +708,6 @@ describe("ordering and formats", () => {
     expect(formatFormAnswer({ store: "redis", keep: true })).toBe(
       'User answers:\n{\n  "store": "redis",\n  "keep": true\n}',
     );
-    expect(formatFormAnswer({ store: "redis" }, [])).toBe('User answers:\n{\n  "store": "redis"\n}');
-    expect(formatFormAnswer({ store: "redis" }, [{ question: "Pick", option: "Redis", text: "we know it" }])).toBe(
-      'User answers:\n{\n  "store": "redis"\n}\n\nNotes:\n- Pick: Redis — we know it',
-    );
   });
 
   test("result strings are exact", () => {

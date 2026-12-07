@@ -48,7 +48,6 @@ import {
   REVIEW_ROW,
   activeFormMessage,
   buildProposeEvent,
-  formatFormNotes,
   formatReplyMessage,
   rebuildBoard,
   type Thread,
@@ -7237,24 +7236,14 @@ describe("planning threads", () => {
       view.handleInput("\x1b[B"); // Execute -> Compact
       view.handleInput("\x1b[B"); // Compact -> Refine
       view.handleInput("\r");
-      // Back on the Refine option, leave an option note; it must ride with the decision.
-      view.handleInput("\x1b[Z");
-      view.handleInput("n");
-      for (const char of "because the freeze starts Friday") view.handleInput(char);
-      view.handleInput("\r");
-      view.handleInput("\r");
       for (const char of "Add a rollback step.") view.handleInput(char);
-      // One Tab reaches Submit; a Tab on Submit releases the keys to the composer (host grammar).
+      view.handleInput("\t");
       view.handleInput("\t");
       view.handleInput("\r");
       for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
       return undefined;
     });
     await command.handler("", fake.ctx);
-    const reply = stored(pi, 2);
-    expect(reply).toMatchObject({ kind: "reply" });
-    expect(JSON.stringify(reply)).toContain("because the freeze starts Friday");
-    expect(JSON.stringify(reply)).toContain("Notes:");
     const result = (await pi.handlers.get("before_agent_start")!(
       { prompt: "next", systemPrompt: [] },
       fake.ctx,
@@ -7558,12 +7547,7 @@ describe("plan offer", () => {
       await drainOffer();
       expect(offerPosts(pi)).toHaveLength(1);
       const before = deps.board().threads.get("t1")!.messages.length;
-      const note = {
-        question: "Move this conversation into a plan thread?",
-        option: "Move it into a plan thread",
-        text: "The scope outgrew one thread",
-      };
-      expect(await deps.sendForm("t1", { plan_offer: "move" }, [note])).toEqual({ ok: true });
+      expect(await deps.sendForm("t1", { plan_offer: "move" })).toEqual({ ok: true });
       const thread = deps.board().threads.get("t1")!;
       expect(thread.kind).toBe("plan");
       expect(thread.planPath).toBe(PLAN_PATH);
@@ -7579,13 +7563,9 @@ describe("plan offer", () => {
       expect(stored.at(-1)).toMatchObject({
         kind: "reply",
         id: "t1",
-        text: `${formatPromoteReply("t1", PLAN_PATH)}${formatFormNotes([note])}`,
+        text: formatPromoteReply("t1", PLAN_PATH),
         data: { plan_offer: "move" },
       });
-      // The operator's note rides with the promotion, exactly once.
-      const promoted = stored.at(-1)!.text ?? "";
-      expect(promoted).toContain(`Notes:\n- ${note.question}: ${note.option} — ${note.text}`);
-      expect(promoted.split("Notes:").length).toBe(2);
       // The directive is the delivered message; the plan prompt/gate take over on the next turn.
       expect(pi.sent.at(-1)!.text).toContain("[ViBoard thread t1]");
       expect(pi.sent.at(-1)!.text).toContain(PLAN_PATH);
@@ -7601,9 +7581,7 @@ describe("plan offer", () => {
     try {
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drainOffer();
-      expect(await deps.sendForm("t1", { plan_offer: "keep" }, [
-        { question: "Move this conversation into a plan thread?", option: "Keep talking here", text: "Not yet" },
-      ])).toEqual({ ok: true });
+      expect(await deps.sendForm("t1", { plan_offer: "keep" })).toEqual({ ok: true });
       const thread = deps.board().threads.get("t1")!;
       expect(thread.kind).toBe("topic");
       expect(thread.planPath).toBeUndefined();
@@ -7612,9 +7590,6 @@ describe("plan offer", () => {
       expect(stored.some(data => data.kind === "promote")).toBe(false);
       expect(stored.at(-1)).toMatchObject({ kind: "reply", id: "t1", data: { plan_offer: "keep" } });
       expect(stored.at(-1)!.text?.startsWith("User answers:")).toBe(true);
-      // `keep` is an ordinary answer: the note is appended once, not twice.
-      expect(stored.at(-1)!.text).toContain("Notes:\n- Move this conversation into a plan thread?: Keep talking here — Not yet");
-      expect(stored.at(-1)!.text!.split("Notes:").length).toBe(2);
       expect(pi.sent.at(-1)!.text).toContain("User answers:");
     } finally {
       await close();
