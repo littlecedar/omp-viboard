@@ -87,11 +87,13 @@ The top border shows open and waiting counts, sort order, working directory, git
 session name. The Stream strip shows the model and live token rate; the Input strip shows context
 usage.
 
-![The same board with an ask form open in the Input pane: a radio group with an Other row, a select, a text field and a textarea, with the active field highlighted](assets/form.png)
+![The same board with an ask form open in the Input pane: the host's ask card showing the open question's radio group with an Other row, the folded answers below, and the Submit row](assets/form.png)
 
-Forms appear in the Input pane, with each field in its own frame and the active field highlighted.
-Use `Tab` to move between fields, `Enter` or `Space` to choose or keep an answer, and `Ctrl+Enter`
-to submit. `Esc` leaves the form.
+Forms appear in the Input pane as the host's ask card: the open question's controls, the other
+questions folded to their answers, and Submit. `Up`/`Down` move through rows and fields, `Space`
+picks a radio or opens a select's list, `Enter` chooses and advances, `Tab`/`Shift+Tab` move between
+fields, `PgUp`/`PgDn` jump between questions, and `Ctrl+Enter` submits. A card taller than the pane
+clips with a scroll bar and follows the open field as you move. `Esc` leaves the form.
 
 ## How it works
 
@@ -144,7 +146,8 @@ wait, like any unanswered form.
 - Deadline reminders and `Ctrl+U` status requests are asides. They do not cut into a tool step.
 
 A thread's latest active form is shown when that thread is selected. Forms support radio and
-checkbox groups, selects, text inputs, and textareas. A plan review form offers **Execute**,
+checkbox groups, selects, text inputs, and textareas; an option can carry a note (`n`) that rides
+with the answer. A plan review form offers **Execute**,
 **Compact then execute**, **Refine**, and **Save and stop**. A compact decision is recorded before
 compaction starts; the Input pane shows the context map while it runs, shimmers the categories the
 summarizer is rewriting, then erases the dropped cells before showing the real before → after
@@ -189,9 +192,10 @@ closes a plan without implementing it.
 | `Ctrl+K` | Compact the session |
 | `Ctrl+N` / `Ctrl+P` | Create a topic thread / planning thread |
 | `Ctrl+S` | Toggle `created` / `activity` order (Threads pane) |
-| `Up` / `Down` (`k` / `j`) | Select threads, scroll Conversation, or move through form fields |
-| `PgUp` / `PgDn` | Page the focused pane |
+| `Up` / `Down` (`k` / `j`) | Select threads, scroll Conversation, or move through form rows |
+| `PgUp` / `PgDn` | Page the focused pane, or jump between form questions |
 | `Home` / `End` | Jump to the start or end of the focused pane |
+| `Space` | Pick a radio or checkbox, or open a select's list, in a form |
 | `Enter` | Focus Input; send from Input (empty: recall the next queued prompt); choose or advance in a form |
 | `Ctrl+Up` | Recall the newest queued prompt (Input, empty composer) |
 | `Shift+Enter` | Insert a newline in Input |

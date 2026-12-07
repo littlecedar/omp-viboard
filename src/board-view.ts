@@ -1,4 +1,4 @@
-import { createRoot, type KeyEvent, type PasteEvent, type UiNode } from "@oh-my-pi/pi-tui";
+import { type KeyEvent, type PasteEvent, type UiNode } from "@oh-my-pi/pi-tui";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { shimmerText, type ShimmerMode } from "@oh-my-pi/pi-tui/text/shimmer";
 import { FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
@@ -8,7 +8,7 @@ import type { HtmlFormData } from "@oh-my-pi/pi-coding-agent/tools/html-form/dat
 import { sessionAccentSgr } from "./tui/accent";
 import { boardNode } from "./tui/board-node";
 import { EditorModel, type AutocompleteView, type ComposerAutocomplete } from "./tui/editor";
-import { BoardForm } from "./tui/form";
+import { BoardForm, type AskNote } from "./tui/form";
 import { billingSummary, formatTokenCount } from "./tui/format";
 import { type BoardMouseEvent, decodeInput, type MouseEvent, toBoardMouse } from "./tui/keys";
 import { ColumnSplit, type LayoutChild, RowStack } from "./tui/layout";
@@ -161,7 +161,11 @@ export interface BoardViewDeps {
   autocomplete?: ComposerAutocomplete;
   sendReply(threadId: string, text: string, deferred?: boolean): Promise<{ ok: true } | { ok: false; error: string }>;
   sendIrcSteer?(threadId: string, text: string): { ok: true } | { ok: false; error: string };
-  sendForm(threadId: string, data: Record<string, unknown>): Promise<{ ok: true } | { ok: false; error: string }>;
+  sendForm(
+    threadId: string,
+    data: Record<string, unknown>,
+    notes?: readonly AskNote[],
+  ): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Held operator input: oversight items and every other item, disjoint counts. */
   queueCounts?: () => { oversight: number; queued: number };
   /** Conversation rows held in the delivery queue, mapped to when they entered it. */
@@ -960,8 +964,6 @@ export class BoardView {
   /** The Stream snapshot for this frame; the pane and the live focus gate read the same copy. */
   #streamCache: StreamSnapshot | undefined;
   #form: BoardForm | undefined;
-  /** Disposer of the detached owner that keeps the form's nodes alive across paints. */
-  #formRoot: (() => void) | undefined;
   #formThreadId: string | undefined;
   #formMessage: Message | undefined;
   #formVisible = false;
@@ -1485,14 +1487,13 @@ export class BoardView {
     this.#form?.setCaret(formFocused);
     this.#editor.setCaret(this.focused && this.#focus === "input" && !formVisible && this.#titlePrompt === false);
     this.#titleEditor.setCaret(this.focused && this.#titlePrompt !== false);
-    const formEditor = formFocused ? this.#form?.activeEditor() : undefined;
     const inputEditor =
       this.#titlePrompt !== false
         ? this.#titleEditor.node
         : this.#focus === "input" && !formVisible
           ? this.#editor.node
           : undefined;
-    this.#paint.setFocus(this.focused ? (formEditor ?? inputEditor ?? null) : null);
+    this.#paint.setFocus(this.focused ? (inputEditor ?? null) : null);
     this.#root.setHeight(Math.max(2, Math.floor(this.#deps.host.terminal.rows)));
     const safeWidth = Math.max(1, width);
     this.#lastWidth = safeWidth;
@@ -1567,6 +1568,15 @@ export class BoardView {
       this.#deps.done({ kind: "close" });
       return true;
     }
+    if (key.id === "ctrl+enter") {
+      const form = this.#formVisible ? this.#form : undefined;
+      // Only the focused form takes it; with Threads focused the board keeps the key.
+      if (form !== undefined && (this.#focus === "form" || this.#focus === "input")) {
+        form.submit();
+        this.#deps.host.requestRender();
+        return true;
+      }
+    }
     if (key.id === "ctrl+f") {
       this.#cueForm();
       return true;
@@ -1594,8 +1604,9 @@ export class BoardView {
     const visibleForm = this.#formVisible ? this.#form : undefined;
     const formFocused = visibleForm !== undefined && (this.#focus === "form" || this.#focus === "input");
     if (key.id === "tab" || key.id === "shift+tab") {
-      if (this.#focus === "form") {
-        this.#form?.handleKey(key);
+      const visible = this.#formVisible ? this.#form : undefined;
+      if (visible && (this.#focus === "form" || this.#focus === "input")) {
+        visible.handleKey(key);
         this.#deps.host.requestRender();
         return true;
       }
@@ -2060,16 +2071,9 @@ export class BoardView {
     if (this.#focus === "form") this.#focus = "input";
   }
 
-  /**
-   * Retire the form's nodes and the detached owner that keeps them alive. A form is built
-   * during a paint, so its editor nodes must not be owned by that paint: the paint's cleanup
-   * would dispose them, freezing their props (the textarea stopped painting, and the field
-   * widget's stale snapshot got the next edit rejected).
-   */
+  /** Retire the form and its model; nothing outlives the paint that built it. */
   #releaseForm(): void {
     this.#form?.dispose();
-    this.#formRoot?.();
-    this.#formRoot = undefined;
     this.#form = undefined;
   }
 
@@ -2096,21 +2100,24 @@ export class BoardView {
     }
     let form: BoardForm;
     try {
-      // Detached owner: the form lives until `#releaseForm`, not until this paint reruns.
-      form = createRoot(dispose => {
-        this.#formRoot = dispose;
-        return new BoardForm(parseHtmlForm(html), {
-          title: message.choice === "plan" ? "Plan review" : "Form",
-          theme: this.#deps.theme,
-          onChange: () => this.#deps.host.requestRender(),
-          onSubmit: data => {
-            void this.#submitForm(data);
-          },
-          onCancel: () => {
-            this.#leaveForm();
-            this.#deps.host.requestRender();
-          },
-        });
+      form = new BoardForm(parseHtmlForm(html), {
+        title: message.choice === "plan" ? "Plan review" : undefined,
+        theme: this.#deps.theme,
+        onSubmit: (data, notes) => {
+          void this.#submitForm(data, notes);
+        },
+        onCancel: () => {
+          this.#leaveForm();
+          this.#deps.host.requestRender();
+        },
+        onReleaseKeys: () => {
+          this.#leaveForm();
+          this.#deps.host.requestRender();
+        },
+        onClaimKeys: () => {
+          this.#focus = "form";
+          this.#deps.host.requestRender();
+        },
       });
     } catch {
       this.#dropForm();
@@ -2130,9 +2137,15 @@ export class BoardView {
     this.#autoFocusForm = false;
   }
 
-  async #submitForm(data: HtmlFormData): Promise<void> {
+  async #submitForm(data: HtmlFormData, notes?: readonly AskNote[]): Promise<void> {
     const threadId = this.#formThreadId;
-    if (threadId === undefined || this.#busy) return;
+    const form = this.#form;
+    if (threadId === undefined || this.#busy) {
+      // Submit already ended the host model; rebuild it so the visible form stays usable.
+      if (this.#form === form) form?.restore();
+      this.#deps.host.requestRender();
+      return;
+    }
     const refocusForm = this.#focus === "form";
     // A plan review's compact decision waits on the host's compaction: the extension's run covers
     // the pane. Every other submit keeps its own sending marker.
@@ -2142,14 +2155,16 @@ export class BoardView {
     if (refocusForm) this.#focus = "input";
     this.#deps.host.requestRender();
     try {
-      const result = await this.#deps.sendForm(threadId, data);
+      const result = await this.#deps.sendForm(threadId, data, notes);
       if (result.ok) {
         this.#leaveForm();
         // This thread's next form is this turn's answer; focus it when it lands.
         this.#autoFocusForm = true;
         this.#notice = undefined;
       } else {
-        // Keep the form usable: the same answers come back with the error.
+        // Keep the form usable: the same answers come back with the error. Submit ended the
+        // host model, so rebuild it before showing it again — unless a newer form replaced this one.
+        if (this.#form === form) form?.restore();
         this.#formVisible = this.#form !== undefined;
         if (refocusForm && this.#form !== undefined) this.#focus = "form";
         this.#showNotice(result.error, threadId);

@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (981 pass / 0
-fail / 8,853 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-06).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1068 pass / 0
+fail / 8,897 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-07).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public Forgejo
-  repository), AGPL-3.0-only, version `0.36.6`.
+  repository), AGPL-3.0-only, version `0.37.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
@@ -44,8 +44,9 @@ flowchart LR
 
 - `src/state.ts` imports nothing: pure domain (events, validation, replay, ordering, form/queue/await
   helpers).
-- `src/tui/*` never imports a top-level module: `tui/form.ts` -> `{text, editor, theme}`,
-  `tui/layout.ts` -> `{text, keys}`, `tui/viewport.ts` -> `text`.
+- `src/tui/*` never imports a top-level module: `tui/form.ts` -> `{ask-card, text, theme}`,
+  `tui/ask-card.ts` -> host painters/styles, `tui/layout.ts` -> `{text, keys}`,
+  `tui/viewport.ts` -> `text`.
 - `src/board-view.ts` is the composition root for pi-tui nodes/painters/widgets. It imports `tui/*` plus
   `{state, composer, settings, style, brand, status, stream, compaction}` and host
   `tools/html-form/{parse,data}`. Only `src/tui/*` builds pi-tui nodes, painters, or widgets.
@@ -256,8 +257,13 @@ flowchart LR
   on `borderMuted` rule cells, accent junctions with a fade (`glow.cells` horizontally,
   `ceil(cells/2)` vertically), `frame.focus` `live|always|off`. Scrollbars use a dark-theme neutral
   pair and fall back to host glyphs on light or unclassifiable themes.
-- Forms render in the Input pane as a framed panel over the host's `parseHtmlForm` AST; the pane
-  split never moves. The composer is `EditorModel` over the host `<editor>` node (undo, kills,
+- Forms render in the Input pane as the host's ask card (`src/tui/ask-card.ts`, a vendored
+  `paintHtmlForm`): one box titled `Ask · N of M answered` (or `Plan review`) holding the open
+  question's controls and the rest folded to their answers, with a scroll bar when the column is
+  taller than the pane. The card has no free wheel scroll (the wheel moves only within the host's
+  `painted.above/below` room): it clips at the pane height and keys re-anchor it on the open
+  field/group, as the host does. The pane split never moves.
+  The composer is `EditorModel` over the host `<editor>` node (undo, kills,
   history, autocomplete). Pointer reports arrive through the `viboard` canvas node; the board borrows
   `tui.mouse` for its lifetime and clears it on close.
 - `StreamFeed` is an in-memory tail (24 blocks, 8,000 chars per block, 24,000 total) of text,
@@ -312,8 +318,8 @@ mode, vibe not active. The board belongs to the top-level session only.
 |Path|Purpose|
 |---|---|
 |`src/`|Extension source loaded directly by omp; 13 modules, no build step|
-|`src/tui/`|Board rendering primitives over the host's reactive TUI: `text`, `theme`, `keys`, `format` (vendored), `accent` (vendored), `markdown`, `layout`, `viewport`, `editor`, `form`, `board-node`|
-|`test/`|`bun:test` suite: one file per top-level module, plus `markdown` (tui), `skill`, and `helpers/tui.ts`|
+|`src/tui/`|Board rendering primitives over the host's reactive TUI: `text`, `theme`, `keys`, `format` (vendored), `accent` (vendored), `markdown`, `layout`, `viewport`, `editor`, `ask-card` (vendored), `form`, `board-node`|
+|`test/`|`bun:test` suite: one file per top-level module, plus `markdown` and `form` (tui), `skill`, and `helpers/tui.ts`|
 |`test/helpers/`|`fakeTheme`, `plainMarkdown`, `hostMarkdown` shared board-test fakes|
 |`skills/viboard/`|Agent-facing skill shipped with the plugin; discovered from the package's `skills/` children|
 |`assets/`|README captures: `board.png`, `form.png`, `compact.png`; also tracked but unreferenced `frame-focus.png`|
@@ -401,11 +407,14 @@ this host: it replaces the symlink with a package copy.
 - Settings defaults live in three places (manifest, `DEFAULT_KNOBS`, README); style defaults only in
   `DEFAULT_STYLE_SETTINGS`. User-visible copy and geometry are contracts pinned by tests: update
   `test/*.test.ts` and `README.md` in the same change.
-- Vendored host helpers (`src/tui/accent.ts`, `src/tui/format.ts`, `wrapBeside` and `boxRows` in
-  `src/tui/form.ts`, the composer autocomplete contract) carry provenance headers and must be
+- Vendored host helpers (`src/tui/accent.ts`, `src/tui/format.ts`, `src/tui/ask-card.ts` (the host's
+  `paintHtmlForm`), the composer autocomplete
+  contract) carry provenance headers and must be
   re-checked on every `refresh-host`. Never depend on host-private structure without one named place,
   a comment, and a test that fails when the host changes; verify an export in the running omp's
-  bundled surface, not just the package source.
+  bundled surface, not just the package source. `test/form.test.ts` paints the host's own
+  `HtmlFormDialog` and asserts the card's rows and viewport match it; the hit map is asserted
+  against those drawn rows.
 - Host packages are pinned exactly to the version the running omp bundles; deep unversioned subpaths
   mean all four move together. `@oh-my-pi/pi-agent-core` is host-provided only and never imported.
   Source may use `node:` builtins (`composer.ts` uses `node:fs`/`node:path`), but no Bun APIs.
@@ -436,7 +445,8 @@ this host: it replaces the symlink with a package copy.
 |`src/tui/layout.ts`|`RowStack` (fixed/grow row budgets) and `ColumnSplit` (divider, measure)|
 |`src/tui/viewport.ts`|`Viewport`: clip, scrollbar geometry, reveal ranges|
 |`src/tui/editor.ts`|`EditorModel`: host `<editor>` node + field widget, undo, history, chip, autocomplete|
-|`src/tui/form.ts`|`BoardForm`: host `parseHtmlForm` AST drawn as rows, cursor, per-field editors, submit|
+|`src/tui/ask-card.ts`|Vendored host ask-card painter (`paintHtmlForm`, 19.4.6) plus the row hit map: folds, dropdown overlay, viewport, scroll bar|
+|`src/tui/form.ts`|`BoardForm`: `HtmlFormModel` card driven from the board (keys, mouse hits, submit, restore)|
 |`src/tui/board-node.ts`|`viboard`-role canvas node: painter, one whole-board hit, pointer sink|
 |`package.json`|Manifest: `omp.extensions`, 15 settings knobs, scripts, exact dev pins, `files`|
 |`tsconfig.json`|Typecheck only: ES2022, `module: "Preserve"`, `moduleResolution: "bundler"`, `noEmit`, `strict`, `isolatedModules`, `types: ["bun"]`, `include: ["src","test"]`|
@@ -489,13 +499,14 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-06 with Bun 1.4.5: **981 pass / 0 fail / 8,853 expect() calls across 16
+- Measured on 2026-12-07 with Bun 1.4.5: **1068 pass / 0 fail / 8,897 expect() calls across 17
   files** (2.6 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
-  `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
-  `helpers/tui.ts` holds shared fakes. Most `src/tui/*` modules have no direct test and are covered
-  indirectly through `board-view.test.ts`.
+  `markdown.test.ts` covers `src/tui/markdown.ts`; `form.test.ts` covers `src/tui/ask-card.ts` and
+  `src/tui/form.ts` (a row/viewport oracle against the host's own `HtmlFormDialog`, plus hit-map and
+  key-grammar tests); `board-view.test.ts` covers the board's form wiring (focus, clicks, submit
+  refusal, wheel); `skill.test.ts` covers the shipped skill; `helpers/tui.ts` holds shared fakes.
 - Board tests drive the real `BoardView` headlessly: fake `BoardViewDeps` with a mutable terminal
   (40x120 default), `fakeTheme()`/`hostMarkdown`, `view.render(width)`, and `view.handleInput()`.
   Frame scrapers assume row 0 is the border and read the divider from the `┬` on row 0, falling back
@@ -515,11 +526,12 @@ this host: it replaces the symlink with a package copy.
 - Contracts pinned by tests (do not break): the widget line, `formatList`/`formatReadThread`/
   `formatFormAnswer` strings, `Director`/`Operator`/`Advisor` labels and gradient hexes, the card
   title template and drop ladder, strip segments and budget drop order, notice rows, form semantics
-  (`Other` row, select wrap, paging, panel chrome), deadline gates, IRC titles/steering, plan split,
+  (`Other` row, clamped dropdown, group paging, host card chrome and viewport), deadline gates, IRC
+  titles/steering, plan split,
   frame chrome/junctions/footer hints, prompt markers, `QUESTION_FORM_ERROR`/`error: "form required"`,
   `error: "undecided"`, manifest parity, and skill packaging.
 - Known gaps with no direct assertions: `stamp`; `session_tree`; `loadRawSettings`;
-  `readComposerSettings`; direct tests of `src/tui/{board-node,editor,form,format,keys,layout,text,
+  `readComposerSettings`; direct tests of `src/tui/{board-node,editor,format,keys,layout,text,
   theme,viewport}.ts` (indirect only; `accent` is covered directly by `brand.test.ts`); unused helper
   exports `fakeHost`/`paintEnv`/`key`/`paste`. Extension-level flows are pinned at 40x120 even though
   board tests vary size.
@@ -554,7 +566,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.36.6`; newest tag `v0.36.2` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.37.0`; newest tag `v0.36.2` (annotated). The marketplace catalog pins
   `v0.36.2`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

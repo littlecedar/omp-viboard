@@ -1109,8 +1109,21 @@ export function formatReplyMessage(thread: Thread, text: string): string {
   return `[ViBoard thread ${thread.id}] ${thread.title}\n\n${text}`;
 }
 
-export function formatFormAnswer(data: Record<string, unknown>): string {
-  return `User answers:\n${JSON.stringify(data, null, 2)}`;
+/** One note the operator left on an option of a form answer. */
+export interface FormNote {
+  question: string;
+  option: string;
+  text: string;
+}
+
+/** The operator's option notes as a reply suffix; empty when there are none. */
+export function formatFormNotes(notes?: readonly FormNote[]): string {
+  if (!notes || notes.length === 0) return "";
+  return `\n\nNotes:\n${notes.map(note => `- ${note.question}: ${note.option} — ${note.text}`).join("\n")}`;
+}
+
+export function formatFormAnswer(data: Record<string, unknown>, notes?: readonly FormNote[]): string {
+  return `User answers:\n${JSON.stringify(data, null, 2)}${formatFormNotes(notes)}`;
 }
 
 export interface ConversationSize {
