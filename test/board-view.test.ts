@@ -2191,21 +2191,22 @@ describe("board view", () => {
     expect(footerText(h.view.render(120))).not.toContain("compacting…");
   });
 
-  test("a host auto-compaction marks the footer and never covers Input", () => {
+  test("a host auto-compaction paints the overlay like a board run", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
-    // Past the reveal: a host run must still leave the composer in place.
+    // Past the reveal: a long host run covers Input exactly like a board run.
     let run: CompactRun | undefined = {
       initiator: "host",
       phase: "running",
       startedAt: Date.now() - 500,
+      map: compactMapFixture(),
     };
     const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
     const host = h.view.render(120);
     expect(footerText(host)).toContain("compacting…");
-    expect(rightText(host)).toContain("Reply to this thread");
-    expect(rightText(host)).not.toContain("Compacting context");
-    // A failed host run never paints its error over the composer either.
+    expect(rightText(host)).toContain("Compacting context");
+    expect(rightText(host)).not.toContain("Reply to this thread");
+    // A failed host run paints its error over Input, then the composer returns.
     run = {
       initiator: "host",
       phase: "failed",
@@ -2215,10 +2216,35 @@ describe("board view", () => {
     };
     const failed = h.view.render(120);
     expect(footerText(failed)).not.toContain("compacting…");
-    expect(rightText(failed)).toContain("Reply to this thread");
-    expect(rightText(failed)).not.toContain("compaction failed");
+    expect(rightText(failed)).toContain("compaction failed");
+    expect(rightText(failed)).not.toContain("Reply to this thread");
     run = undefined;
     expect(footerText(h.view.render(120))).not.toContain("compacting…");
+  });
+
+  test("escape while the overlay covers Input never cancels the hidden form", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, FORM_HTML);
+    let run: CompactRun | undefined;
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+    h.view.render(120);
+    tabToForm(h.view);
+    // SQLite, Postgres, then the automatic Other row and its editor: answer before the run starts.
+    h.view.handleInput("\x1b[B");
+    h.view.handleInput("\x1b[B");
+    h.view.handleInput("needle");
+    expect(rightText(h.view.render(120))).toContain("needle");
+    // The overlay now covers Input; escape must reach neither the form's cancel nor the board.
+    run = { initiator: "host", phase: "running", startedAt: Date.now() - 500, map: compactMapFixture() };
+    expect(rightText(h.view.render(120))).toContain("Compacting context");
+    h.view.handleInput("\x1b");
+    expect(h.view.focus).toBe("threads");
+    expect(rightText(h.view.render(120))).toContain("Compacting context");
+    // The hold clears: the form is still open with the operator's answer intact.
+    run = undefined;
+    const restored = h.view.render(120);
+    expect(rightText(restored)).toContain("Which database?");
+    expect(rightText(restored)).toContain("needle");
   });
 
   test("an empty composer recalls history and down restores it", async () => {

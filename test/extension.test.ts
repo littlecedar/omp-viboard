@@ -1883,7 +1883,7 @@ describe("command", () => {
     }
   });
 
-  test("session.compacting marks the summarized categories only for a board run", async () => {
+  test("session.compacting marks the summarized categories on the active run", async () => {
     const release = Promise.withResolvers<void>();
     let deps: BoardViewDeps | undefined;
     let summarizing: readonly string[] | undefined;
@@ -2072,46 +2072,224 @@ describe("command", () => {
     }
   });
 
-  test("host auto-compaction marks the footer and never covers Input", async () => {
+  test("a host announcement during the board's map await keeps its own run", async () => {
+    let deps: BoardViewDeps | undefined;
+    let compacts = 0;
+    const map = Promise.withResolvers<CompactMap | undefined>();
+    const screens: Record<string, string | number | undefined> = {};
+    const { pi, fake, command } = setup({
+      compactMap: () => map.promise,
+      compact: async () => {
+        compacts += 1;
+      },
+      boardDeps: value => {
+        deps = value;
+      },
+      actions: [
+        async () => {
+          // The board's start is past its guards and awaiting the snapshot.
+          const pending = deps!.compact!();
+          for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+          pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "context-full" }, fake.ctx);
+          screens.hostRun = deps?.compactRun?.()?.initiator;
+          map.resolve(undefined);
+          await pending;
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          screens.after = deps?.compactRun?.()?.initiator;
+          screens.compacts = compacts;
+          return undefined;
+        },
+      ],
+    });
+    await command.handler("Fresh topic", fake.ctx);
+    expect(screens.hostRun).toBe("host");
+    // The post-await guard bails on the host run: no board run overwrote it and no compact ran.
+    expect(screens.after).toBe("host");
+    expect(screens.compacts).toBe(0);
+    expect(fake.notes).toEqual([]);
+  });
+
+  test("host auto-compaction paints the overlay and settles on the committed counts", async () => {
     vi.useFakeTimers();
     try {
       let deps: BoardViewDeps | undefined;
-      const screens: Record<string, string> = {};
+      const screens: Record<string, string | number | undefined> = {};
+      const compactEvent = {
+        type: "session_compact",
+        compactionEntry: { type: "compaction", summary: "s", firstKeptEntryId: "x", tokensBefore: 100_000, tokensAfter: 20_000 },
+        fromExtension: false,
+      };
       const { pi, fake, command } = setup({
+        compactMap: () => ({
+          window: 1_000_000,
+          used: 150_000,
+          free: 700_000,
+          buffer: 150_000,
+          segments: [{ id: "system-prompt", label: "System Prompt", tokens: 150_000 }],
+        }),
         boardDeps: value => {
           deps = value;
         },
         actions: [
           async ({ view }) => {
             view.render(120);
-            pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "compact" }, fake.ctx);
-            // Cross the reveal: a long host run must still leave the composer in place.
+            pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "context-full" }, fake.ctx);
+            for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+            // Cross the reveal: the host run owns Input like a board run, on the same 66 ms clock.
+            const beforeTicks = fake.renders;
             vi.advanceTimersByTime(200);
+            screens.animated = fake.renders - beforeTicks;
             const start = view.render(120);
             screens.start = plain(start.join("\n"));
-            // The wrapped footer block: the marker rides its first row, hints follow below.
             screens.startFooter = plain(start.slice(1).join("\n"));
-            pi.handlers.get("auto_compaction_end")!({ action: "compact", result: {} }, fake.ctx);
-            screens.endFooter = plain(view.render(120).slice(1).join("\n"));
-            pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "compact" }, fake.ctx);
-            pi.handlers.get("auto_compaction_end")!({ action: "compact", aborted: true, errorMessage: "boom" }, fake.ctx);
+            screens.map = deps?.compactRun?.()?.map?.used;
+            pi.handlers.get("session_compact")!(compactEvent, fake.ctx);
+            pi.handlers.get("auto_compaction_end")!({ action: "context-full", result: { tokensBefore: 100_000 } }, fake.ctx);
+            screens.settledPhase = deps?.compactRun?.()?.phase ?? "";
+            // The committed pair sweeps the dropped cells out, then the result line takes over.
+            vi.advanceTimersByTime(800);
+            const result = view.render(120);
+            screens.result = plain(result.join("\n"));
+            screens.resultFooter = plain(result.slice(1).join("\n"));
+            vi.advanceTimersByTime(700);
+            screens.cleared = deps?.compactRun?.() === undefined ? "yes" : "no";
+            // Aborted: nothing ran, so no panel may claim it did.
+            pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "context-full" }, fake.ctx);
+            pi.handlers.get("auto_compaction_end")!({ action: "context-full", aborted: true }, fake.ctx);
+            screens.aborted = deps?.compactRun?.() === undefined ? "yes" : "no";
+            // A failed run paints its error, then clears after the failed hold.
+            pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "context-full" }, fake.ctx);
+            pi.handlers.get("auto_compaction_end")!({ action: "context-full", aborted: false, errorMessage: "boom" }, fake.ctx);
             screens.failedPhase = deps?.compactRun?.()?.phase ?? "";
             screens.failed = plain(view.render(120).join("\n"));
             vi.advanceTimersByTime(2_500);
-            screens.cleared = deps?.compactRun?.() === undefined ? "yes" : "no";
+            screens.failedCleared = deps?.compactRun?.() === undefined ? "yes" : "no";
             return undefined;
           },
         ],
       });
       await command.handler("Fresh topic", fake.ctx);
+      expect(screens.animated).toBeGreaterThan(0);
       expect(screens.startFooter).toContain("compacting…");
-      expect(screens.start).toContain("Reply to this thread");
-      expect(screens.start).not.toContain("Compacting context");
-      expect(screens.endFooter).not.toContain("compacting…");
-      expect(screens.failedPhase).toBe("failed");
-      expect(screens.failed).toContain("Reply to this thread");
-      expect(screens.failed).not.toContain("compaction failed");
+      expect(screens.start).toContain("Compacting context");
+      expect(screens.start).toContain("System Prompt");
+      expect(screens.start).not.toContain("Reply to this thread");
+      expect(screens.map).toBe(150_000);
+      expect(screens.settledPhase).toBe("done");
+      expect(screens.result).toContain("compacted · 100k → 20k tokens");
+      expect(screens.resultFooter).not.toContain("compacting…");
       expect(screens.cleared).toBe("yes");
+      expect(screens.aborted).toBe("yes");
+      expect(screens.failedPhase).toBe("failed");
+      expect(screens.failed).toContain("compaction failed");
+      expect(screens.failed).not.toContain("Reply to this thread");
+      expect(screens.failedCleared).toBe("yes");
+      expect(fake.notes).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("host aborts, skips and late throws never paint a failure", async () => {
+    vi.useFakeTimers();
+    try {
+      let deps: BoardViewDeps | undefined;
+      const screens: Record<string, string | undefined> = {};
+      const compactEvent = {
+        type: "session_compact",
+        compactionEntry: { type: "compaction", summary: "s", firstKeptEntryId: "x", tokensBefore: 100_000, tokensAfter: 20_000 },
+        fromExtension: false,
+      };
+      const start = (): void => {
+        pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "context-full" }, fake.ctx);
+      };
+      const { pi, fake, command } = setup({
+        compactMap: () => undefined,
+        boardDeps: value => {
+          deps = value;
+        },
+        actions: [
+          async ({ view }) => {
+            view.render(120);
+            // An abort carries a message from the host; it must clear without a panel or a hold.
+            start();
+            vi.advanceTimersByTime(200);
+            pi.handlers.get("auto_compaction_end")!(
+              { action: "context-full", result: undefined, aborted: true, willRetry: false, errorMessage: "Compaction cancelled" },
+              fake.ctx,
+            );
+            screens.aborted = deps?.compactRun?.() === undefined ? "yes" : "no";
+            screens.abortedScreen = plain(view.render(120).join("\n"));
+            // A benign skip carries one too ("would not reduce context").
+            start();
+            vi.advanceTimersByTime(200);
+            pi.handlers.get("auto_compaction_end")!(
+              {
+                action: "context-full",
+                result: undefined,
+                aborted: false,
+                skipped: true,
+                willRetry: false,
+                errorMessage: "Auto-compaction would not reduce context.",
+              },
+              fake.ctx,
+            );
+            screens.skipped = deps?.compactRun?.() === undefined ? "yes" : "no";
+            screens.skippedScreen = plain(view.render(120).join("\n"));
+            // A throw after the append landed still settles on the committed pair.
+            start();
+            vi.advanceTimersByTime(200);
+            pi.handlers.get("session_compact")!(compactEvent, fake.ctx);
+            pi.handlers.get("auto_compaction_end")!(
+              { action: "context-full", result: undefined, aborted: false, willRetry: false, errorMessage: "session_compact hook threw" },
+              fake.ctx,
+            );
+            screens.lateThrowPhase = deps?.compactRun?.()?.phase ?? "";
+            screens.lateThrow = plain(view.render(120).join("\n"));
+            vi.advanceTimersByTime(1_500);
+            screens.lateThrowCleared = deps?.compactRun?.() === undefined ? "yes" : "no";
+            return undefined;
+          },
+        ],
+      });
+      await command.handler("Fresh topic", fake.ctx);
+      expect(screens.aborted).toBe("yes");
+      expect(screens.abortedScreen).toContain("Reply to this thread");
+      expect(screens.abortedScreen).not.toContain("compaction failed");
+      expect(screens.skipped).toBe("yes");
+      expect(screens.skippedScreen).toContain("Reply to this thread");
+      expect(screens.skippedScreen).not.toContain("compaction failed");
+      expect(screens.lateThrowPhase).toBe("done");
+      expect(screens.lateThrow).toContain("compacted · 100k → 20k tokens");
+      expect(screens.lateThrowCleared).toBe("yes");
+      expect(fake.notes).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a closed board never loads the context map for a host auto-compaction", async () => {
+    vi.useFakeTimers();
+    try {
+      let mapCalls = 0;
+      const { pi, fake } = setup({
+        compactMap: () => {
+          mapCalls += 1;
+          return undefined;
+        },
+      });
+      pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "context-full" }, fake.ctx);
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      expect(mapCalls).toBe(0);
+      vi.advanceTimersByTime(200);
+      pi.handlers.get("auto_compaction_end")!({ action: "context-full", result: {} }, fake.ctx);
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      expect(mapCalls).toBe(0);
+      // The run still settles through the shared hold timer even with nothing to paint it.
+      expect(fake.timers.size).toBe(1);
+      vi.advanceTimersByTime(1_500);
+      expect(fake.timers.size).toBe(0);
+      expect(fake.notes).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

@@ -11,7 +11,6 @@ import {
   compactMapFromView,
   compactMapGeometry,
   compactRunBusy,
-  compactRunCovering,
   compactRunVisible,
   compactScanCell,
   compactSummarizeCategories,
@@ -117,17 +116,15 @@ describe("run visibility", () => {
   test("a running run waits out the reveal; settled phases paint at once", () => {
     expect(compactRunVisible(run(), 1_000 + COMPACT_REVEAL_MS - 1)).toBe(false);
     expect(compactRunVisible(run(), 1_000 + COMPACT_REVEAL_MS)).toBe(true);
+    // A host auto-compaction paints on the same clock: only the reveal gates the panel.
+    expect(compactRunVisible(run({ initiator: "host" }), 1_000 + COMPACT_REVEAL_MS)).toBe(true);
     for (const phase of ["settling", "done", "failed"] as const) {
       expect(compactRunVisible(run({ phase }), 1_000)).toBe(true);
     }
     expect(compactRunVisible(undefined, 1_000)).toBe(false);
   });
 
-  test("only a board run covers Input, and only running or settling is busy", () => {
-    expect(compactRunCovering(run(), 2_000)).toBe(true);
-    expect(compactRunCovering(run({ phase: "done" }), 1_000)).toBe(true);
-    expect(compactRunCovering(run({ initiator: "host" }), 2_000)).toBe(false);
-    expect(compactRunCovering(run({ initiator: "host", phase: "failed" }), 2_000)).toBe(false);
+  test("only running or settling is busy", () => {
     expect(compactRunBusy(run())).toBe(true);
     expect(compactRunBusy(run({ phase: "settling" }))).toBe(true);
     expect(compactRunBusy(run({ phase: "done" }))).toBe(false);

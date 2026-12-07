@@ -35,7 +35,7 @@ import {
   compactMapCells,
   compactMapGeometry,
   compactRunBusy,
-  compactRunCovering,
+  compactRunVisible,
   compactScanCell,
   formatCompactResult,
   type CompactRun,
@@ -1546,6 +1546,13 @@ export class BoardView {
     }
     if (key.id === "escape") {
       const form = this.#formVisible ? this.#form : undefined;
+      // The overlay covers Input: escape must not reach the hidden form (it would cancel the
+      // operator's answers) and must not close the board; it only leaves focus until the run clears.
+      if (this.#compactionCovering()) {
+        this.#focus = "threads";
+        this.#deps.host.requestRender();
+        return true;
+      }
       if (form && (this.#focus === "form" || this.#focus === "input")) {
         form.handleKey(key);
         this.#deps.host.requestRender();
@@ -2158,17 +2165,17 @@ export class BoardView {
     return this.#deps.compactRun?.();
   }
 
-  /** Whether an overlay (board run past the reveal) hides the composer and swallows input. */
+  /** Whether an overlay (any run past the reveal) hides the composer and swallows input. */
   #compactionCovering(): boolean {
-    return compactRunCovering(this.#compactionRun(), Date.now());
+    return compactRunVisible(this.#compactionRun(), Date.now());
   }
 
   /** The Input pane's compaction overlay, or undefined while the composer keeps the pane. */
   #renderCompactOverlay(width: number, height: number): readonly string[] | undefined {
     const run = this.#compactionRun();
     const now = Date.now();
-    // Same predicate as the input gates: a host auto-compaction never covers the composer.
-    if (run === undefined || !compactRunCovering(run, now)) return undefined;
+    // The same predicate as the input gates: a host auto-compaction covers Input too.
+    if (run === undefined || !compactRunVisible(run, now)) return undefined;
     const safeWidth = Math.max(1, width);
     const rows = Math.max(0, Math.floor(height));
     if (rows === 0) return [];

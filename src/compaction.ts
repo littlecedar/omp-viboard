@@ -182,11 +182,6 @@ export function compactRunBusy(run: CompactRun | undefined): boolean {
   return run?.phase === "running" || run?.phase === "settling";
 }
 
-/** Only a board-initiated run covers Input; a host auto-compaction keeps the composer. */
-export function compactRunCovering(run: CompactRun | undefined, now: number): boolean {
-  return run?.initiator === "board" && compactRunVisible(run, now);
-}
-
 /** Flat index of the scan band's first cell at `now`; time only, never telemetry. */
 export function compactScanCell(now: number, startedAt: number, count: number): number {
   if (count <= 0) return 0;

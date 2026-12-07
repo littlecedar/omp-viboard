@@ -1608,7 +1608,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     // A plan card still drafting shimmers its `drafting plan` row while the board is open.
     if (openView.draftingPlanVisible()) return true;
     // The compaction overlay's scan and delete sweep are time-derived: these ticks are their clock.
-    if (compactRun?.initiator === "board" && compactRun.phase === "running") return true;
+    if (compactRun?.phase === "running") return true;
     if (compactDeleteActive(compactRun, Date.now())) return true;
     // The same oracle `statusFacts` reads, applied to the session's own line only: a missed run-end
     // leaves `feed.active` set while the host reports idle. Mirrors below are unaffected.
@@ -1646,7 +1646,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     (openView !== undefined && queued.length > 0) ||
     (openView !== undefined &&
       deadlineWaits(deadlineConfig).some(wait => Number.isFinite(Math.min(wait.state.nextAt, wait.state.hardAt)))) ||
-    (openView !== undefined && compactRun?.initiator === "board" && compactRun.phase === "running" && shimmerMode === undefined) ||
+    (openView !== undefined && compactRun?.phase === "running" && shimmerMode === undefined) ||
     (ircIdleMs > 0 && ircParked());
   /** Whether the armed timer is the 1s countdown tick rather than the idle-window sample. */
   let clockTicking = false;
@@ -1715,7 +1715,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       compactStarting = false;
     }
     const active = compactRun;
-    if (active !== undefined && active.initiator === "board") return undefined;
+    // Any run that appeared during the await wins: the host may have announced its own compaction.
+    if (active !== undefined) return undefined;
     const run: CompactRun = {
       initiator: "board",
       phase: "running",
@@ -1731,10 +1732,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
 
   /**
-   * Settle a board run. A run that finishes in under the reveal never paints the panel (a failure
-   * always shows); a settled one holds its result, then clears through its own contained timer.
+   * Settle a run (board or host). A run that finishes in under the reveal never paints the panel
+   * (a failure always shows); a settled one holds its result, then clears through its own timer.
    */
-  const finishBoardCompaction = (
+  const finishCompaction = (
     ctx: ExtensionContext,
     run: CompactRun | undefined,
     phase: CompactPhase,
@@ -1767,10 +1768,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     bump();
   };
 
-  /** The committed entry's authoritative counts land on the active board run. */
+  /** The committed entry's authoritative counts land on the active run (board or host). */
   const noteCompactCommit = (before: unknown, after: unknown): void => {
     const run = compactRun;
-    if (run?.initiator !== "board" || run.phase === "done" || run.phase === "failed") return;
+    if (run === undefined || run.phase === "done" || run.phase === "failed") return;
     if (typeof before === "number" && Number.isFinite(before) && before > 0) run.beforeTokens = before;
     if (typeof after === "number" && Number.isFinite(after)) {
       run.afterTokens = after;
@@ -2083,9 +2084,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       if (planCompactRun !== undefined) {
         try {
           await compactFor(ctx);
-          finishBoardCompaction(ctx, planCompactRun, "settling");
+          finishCompaction(ctx, planCompactRun, "settling");
         } catch (error) {
-          finishBoardCompaction(ctx, planCompactRun, "failed", messageOf(error));
+          finishCompaction(ctx, planCompactRun, "failed", messageOf(error));
           ctx.ui.notify(`ViBoard: compaction failed (${messageOf(error)}); the plan runs with the current context.`, "warning");
         }
       }
@@ -2096,7 +2097,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       "ViBoard: form answer saved locally but could not be delivered",
     );
     // Only a settled compaction shows its result; a failed one keeps its error line until its hold.
-    if (planCompactRun?.phase === "settling") finishBoardCompaction(ctx, planCompactRun, "done");
+    if (planCompactRun?.phase === "settling") finishCompaction(ctx, planCompactRun, "done");
     return { ok: true };
   };
 
@@ -2697,9 +2698,9 @@ Worker spend lands on the card named by the brief's first words: start every bri
                 if (run === undefined) return;
                 try {
                   await compactFor(ctx);
-                  finishBoardCompaction(ctx, run, "done");
+                  finishCompaction(ctx, run, "done");
                 } catch (error) {
-                  finishBoardCompaction(ctx, run, "failed", messageOf(error));
+                  finishCompaction(ctx, run, "failed", messageOf(error));
                   ctx.ui.notify(`ViBoard: compaction failed (${messageOf(error)}).`, "warning");
                 }
               },
@@ -3139,40 +3140,63 @@ Worker spend lands on the card named by the brief's first words: start every bri
   pi.on("session.compacting", (event, ctx) => {
     if (ctx.agent.kind !== "main") return;
     const run = compactRun;
-    if (run?.initiator !== "board" || run.phase !== "running") return;
+    if (run === undefined || run.phase !== "running") return;
     run.summarizing = compactSummarizeCategories(event.messages);
   });
-  // A host auto-compaction is observable but never covers Input: the footer word only, because the
-  // operator may be typing mid-turn. The committed notice rows still land from `session_compact`.
+  // A host auto-compaction covers Input like a board run: the host queues input while it rewrites
+  // context. The `/context` map loads off the hook so the host's own compaction is not delayed,
+  // and only for an open board: a closed board must not pay a whole-history tokenize it cannot paint.
   pi.on("auto_compaction_start", (_event, ctx) => {
+    // Never skipped while a board start awaits its map: creating the run is what makes that start
+    // bail on any-run, because `ctx.compact()` does not consult the host's auto controller.
     if (ctx.agent.kind !== "main" || compactRun?.initiator === "board") return;
     clearCompactHold();
-    compactRun = { initiator: "host", phase: "running", startedAt: Date.now() };
+    const run: CompactRun = { initiator: "host", phase: "running", startedAt: Date.now() };
+    compactRun = run;
     bump();
+    armClock(ctx);
+    if (openView === undefined) return;
+    void (async () => {
+      let map: CompactMap | undefined;
+      try {
+        map = await (options.compactMap?.() ?? readCompactionMap(MAIN_AGENT_ID));
+      } catch {
+        map = undefined;
+      }
+      // A closed board paints nothing; a commit that already landed owns the counts; a settled run
+      // owns the pane. Drop the snapshot in any of those cases.
+      if (openView === undefined) return;
+      if (compactRun !== run || run.phase !== "running" || run.beforeTokens !== undefined) return;
+      if (map === undefined) return;
+      run.map = map;
+      run.beforeTokens = map.used;
+      bump();
+    })();
   });
   pi.on("auto_compaction_end", (event, ctx) => {
     if (ctx.agent.kind !== "main") return;
     const run = compactRun?.initiator === "host" ? compactRun : undefined;
     if (run === undefined) return;
     const error = typeof event.errorMessage === "string" ? event.errorMessage.trim() : "";
-    const failed = error !== "" && event.result === undefined;
+    // A message alone is not failure: the host words its aborts, skips, and a late throw after the
+    // commit as errors too. Only an uncommitted, unaborted, unskipped end has nothing real to show.
+    const failed =
+      error !== "" &&
+      event.result === undefined &&
+      event.aborted !== true &&
+      event.skipped !== true &&
+      run.afterTokens === undefined;
     if (failed) {
-      run.phase = "failed";
-      run.finishedAt = Date.now();
-      run.error = error;
-      bump();
-      compactHold = {
-        timer: ctx.setTimeout(() => {
-          compactHold = undefined;
-          if (compactRun === run) compactRun = undefined;
-          bump();
-        }, COMPACT_FAILED_HOLD_MS),
-        ctx,
-      };
+      finishCompaction(ctx, run, "failed", error);
       return;
     }
-    compactRun = undefined;
-    bump();
+    // Aborted or skipped with nothing committed: no panel may claim a compaction happened.
+    if (event.result === undefined && run.afterTokens === undefined) {
+      if (compactRun === run) compactRun = undefined;
+      bump();
+      return;
+    }
+    finishCompaction(ctx, run, "done");
   });
   pi.on("mode_changed", async (_event, ctx) => {
     await syncTool(ctx);
