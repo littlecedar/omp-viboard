@@ -554,7 +554,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.37.1`; newest tag `v0.36.2` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.37.2`; newest tag `v0.36.2` (annotated). The marketplace catalog pins
   `v0.36.2`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

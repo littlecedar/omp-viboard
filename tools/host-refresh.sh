@@ -155,7 +155,8 @@ grep -q "^- Current state: \`main\` at \`$next\`; newest tag \`v$next\`" "$wt/AG
 grep -q "^  \`v$next\`; the README's" "$wt/AGENTS.md" \
   || die "AGENTS catalog pin did not update"
 
-changed=$(git -C "$wt" diff --name-only | sort | tr '\n' ' ')
+# C locale: the literal below is C-ordered; the service's en_US locale sorts differently.
+changed=$(git -C "$wt" diff --name-only | LC_ALL=C sort | tr '\n' ' ')
 [ "$changed" = ".omp-plugin/marketplace.json AGENTS.md README.md bun.lock package.json " ] \
   || die "unexpected changed files: $changed"
 
