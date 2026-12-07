@@ -13,8 +13,8 @@ the director as a plain user message at a safe handoff point. The board is a ful
 (Threads, Stream, Conversation, Input) with topic, plan, IRC-mirror, and permanent oversight threads,
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
-- Package `omp-viboard`: `private: true` (never published to npm; installed from the public Forgejo
-  repository), AGPL-3.0-only, version `0.37.4`.
+- Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
+  mirror), AGPL-3.0-only, version `0.37.5`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
@@ -339,10 +339,10 @@ bun run refresh-host             # rehearse the pin refresh; the timer passes --
 Run against a live omp:
 
 ```sh
-omp plugin marketplace add https://forgejo.littlecedar.net/littlecedar/omp-viboard.git
+omp plugin marketplace add https://github.com/littlecedar/viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git#v0.34.1  # newest tag
-omp plugin install https://forgejo.littlecedar.net/littlecedar/omp-viboard.git#main    # dev tip
+omp plugin install https://github.com/littlecedar/viboard.git#v0.34.1  # newest tag
+omp plugin install https://github.com/littlecedar/viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
 git worktree add ../omp-viboard-wt <branch> && (cd ../omp-viboard-wt && bun install)
@@ -554,7 +554,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.37.4`; newest tag `v0.37.3` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.37.5`; newest tag `v0.37.3` (annotated). The marketplace catalog pins
   `v0.37.3`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

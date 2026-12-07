@@ -8,7 +8,7 @@
       "name": "omp-viboard",
       "source": {
         "source": "url",
-        "url": "https://forgejo.littlecedar.net/littlecedar/omp-viboard.git",
+        "url": "https://github.com/littlecedar/viboard.git",
         "ref": "v0.37.3"
       },
       "version": "0.37.3",

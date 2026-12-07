@@ -1,13 +1,13 @@
 {
   "name": "omp-viboard",
-  "version": "0.37.4",
+  "version": "0.37.5",
   "description": "Threaded, non-blocking question board with HTML forms for omp vibe mode",
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
   "repository": {
     "type": "git",
-    "url": "https://forgejo.littlecedar.net/littlecedar/omp-viboard.git"
+    "url": "https://github.com/littlecedar/viboard.git"
   },
   "files": ["src", "skills", "README.md", "LICENSE"],
   "scripts": {
