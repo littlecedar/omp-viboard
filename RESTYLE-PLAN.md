@@ -4,7 +4,7 @@ Untracked on purpose. Delete or commit as the operator prefers.
 
 ## Where the repo stands
 
-- `main` = `432dd62`, version `0.37.3`, tag `v0.37.3`, working tree clean, four
+- `main` at version `0.37.4` (plan commit `f8cfb49`), tag `v0.37.3`, clean tree, four
   `@oh-my-pi/*` dev pins at **19.4.8**, gate green at 981 pass / 0 fail / 8,853
   expects / 16 files.
 - History that matters:
@@ -73,14 +73,13 @@ lines in `src/tui/form.ts` (637 → ≈730)**, **1 line in `src/board-view.ts`**
 | section titles / span styling | `theme.style("strong", …)`, map `FormSpan.style` → `mdCode` |
 | tables/mermaid (optional, +35) | `pi-tui/text/markdown/{table,mermaid}` |
 
-**Verify before coding:** the style study claims `term/painters/picker` exports
-`boxTop`/`boxRow`/`boxBottom`/`scrollbar`. The file read shown so far exposes
-`pickerTerm`, `pickerEntries`, `pickerNavIds`, `pickerPage`, `paintPickerList`,
-`paintPickerFooter`, `boxedSheet`, `paintPickerSheet`, `definePickerLook` — the
-frame helpers may be in the folded ranges (≈ lines 163–291) or may not exist under
-those names. Read `node_modules/@oh-my-pi/pi-tui/src/term/painters/picker.ts` fully
-before relying on them; if absent, the box is ~15 lines of local drawing (the panel
-already has `wrapBeside` and box helpers).
+**Frame helpers exist (verified against 19.4.8):**
+`node_modules/@oh-my-pi/pi-tui/src/term/painters/picker.ts:170-210` exports
+`scrollbar(theme, total, start, visible, height?)` (thumb accent, track muted),
+`boxTop(theme, width, title?)` (border, title strong-accent, cut to fit),
+`boxRow(theme, width, content)` (content padded/cut to `width - 4`),
+`boxRule(theme, width)`, and `boxBottom(theme, width)` — all `border`-styled.
+Use them directly; no local box fallback.
 
 ### Cannot be reproduced (feature gaps, not look gaps)
 
@@ -143,8 +142,8 @@ Click tests `:1650-1791` survive as long as every row keeps its `FormHit`.
 
 ## Suggested first actions next session
 
-1. Read this file, `src/tui/form.ts` (637 lines), `test/board-view.test.ts` form
-   areas, and the full `picker.ts` to settle the frame-helper question.
+1. Read this file, `src/tui/form.ts` (637 lines) and `test/board-view.test.ts` form
+   areas; the picker frame helpers are confirmed above and need no further checking.
 2. Ask the operator the two open choices: border tone, and whether to include the
    optional table/mermaid/media pass.
 3. Implement steps 1–7, gate, real-load test, re-shoot capture, publish as `0.38.0`.
