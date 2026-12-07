@@ -341,7 +341,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/viboard.git#v0.34.1  # newest tag
+omp plugin install https://github.com/littlecedar/viboard.git#v0.37.5  # newest tag
 omp plugin install https://github.com/littlecedar/viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -554,8 +554,8 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.37.5`; newest tag `v0.37.3` (annotated). The marketplace catalog pins
-  `v0.37.3`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
+- Current state: `main` at `0.37.5`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
+  `v0.37.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
   bodies are prose wrapped at <=72 columns. Include the version bump in the same commit.
