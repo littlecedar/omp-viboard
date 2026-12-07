@@ -9,9 +9,9 @@
       "source": {
         "source": "url",
         "url": "https://forgejo.littlecedar.net/littlecedar/omp-viboard.git",
-        "ref": "v0.36.2"
+        "ref": "v0.37.3"
       },
-      "version": "0.36.2",
+      "version": "0.37.3",
       "description": "Threaded, non-blocking question board with HTML forms for omp vibe mode"
     }
   ]
