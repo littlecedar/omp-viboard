@@ -110,18 +110,20 @@ export function allocateCompactSegments(weights: readonly CompactSegment[], used
 }
 
 /**
- * The map's grid: 16 columns need 32 pane cells (one glyph plus one breathing cell each); the
- * wide layout also separates cells with a space. Undefined below 20 cells, where the bands stand in.
+ * The map's grid fills the pane it is painted into: the wide layout separates cells with a space, so
+ * `n` cells take `2n - 1` pane cells and `columns = floor((width + 1) / 2)`; the narrow layout drops
+ * the gap and takes one column per pane cell. Undefined below 20 cells, where the bands stand in.
  */
 export function compactMapGeometry(
   width: number,
   height: number,
 ): { columns: number; rows: number; gap: string } | undefined {
   if (width < 20 || height < 1) return undefined;
+  const wide = width >= 72;
   return {
-    columns: Math.max(1, Math.min(16, Math.floor(width / 2))),
+    columns: Math.max(1, wide ? Math.floor((width + 1) / 2) : Math.floor(width)),
     rows: Math.max(1, Math.min(16, Math.floor(height))),
-    gap: width >= 72 ? " " : "",
+    gap: wide ? " " : "",
   };
 }
 

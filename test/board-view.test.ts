@@ -6187,6 +6187,54 @@ test("the input pane leads with context then the large prompt pip; the stream st
     }
   });
 
+  test("every painted map row fills the Input pane at any board width", () => {
+    const names = [
+      "System",
+      "Instruction",
+      "Skills",
+      "Tools",
+      "Custom",
+      "User",
+      "Assistant",
+      "Thinking",
+      "Calls",
+      "Output",
+      "Buffer",
+      "Free",
+    ];
+    for (const width of [40, 60, 80, 120, 160, 200]) {
+      const board = createBoard();
+      const t1 = open(board, "One", "first", 10);
+      const run: CompactRun = {
+        initiator: "board",
+        phase: "running",
+        startedAt: Date.now() - 500,
+        map: compactCategoryMap(),
+      };
+      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+      const lines = h.view.render(width);
+      const right = visibleWidth(lines[0]!) - dividerColumn(lines) - 2;
+      // The Input pane's body sits one gutter cell off each frame edge.
+      const body = right - 2;
+      const rows = overlayRows(lines);
+      const firstLegend = rows.findIndex((row, at) => at > 0 && names.some(name => row.includes(name)));
+      expect(firstLegend).toBeGreaterThan(0);
+      const mapRows = rows.slice(1, firstLegend).filter(row => row.trim() !== "");
+      expect(mapRows.length).toBeGreaterThan(0);
+      for (const row of mapRows) {
+        const lead = row.length - row.trimStart().length;
+        const painted = visibleWidth(row.trim());
+        // One glyph per column (plus one gap cell on the wide layout): only the parity cell stays free.
+        expect(lead).toBeGreaterThanOrEqual(1);
+        expect(lead).toBeLessThanOrEqual(2);
+        expect(painted).toBeGreaterThanOrEqual(body - 1);
+        expect(painted).toBeLessThanOrEqual(body);
+        expect(lead + painted).toBeGreaterThanOrEqual(body);
+        expect(lead + painted).toBeLessThanOrEqual(body + 1);
+      }
+    }
+  });
+
   test("the header label gradients on hex themes and falls back to plain accent", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);

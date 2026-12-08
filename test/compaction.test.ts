@@ -101,14 +101,25 @@ describe("compact map", () => {
 });
 
 describe("map geometry", () => {
-  test("120 and 85 cells both take the 16-column cap", () => {
-    expect(compactMapGeometry(120, 20)).toEqual({ columns: 16, rows: 16, gap: " " });
-    expect(compactMapGeometry(85, 20)).toEqual({ columns: 16, rows: 16, gap: " " });
+  test("the grid spreads across the pane instead of capping at 16 columns", () => {
+    expect(compactMapGeometry(120, 20)).toEqual({ columns: 60, rows: 16, gap: " " });
+    expect(compactMapGeometry(85, 20)).toEqual({ columns: 43, rows: 16, gap: " " });
+    expect(compactMapGeometry(72, 20)).toEqual({ columns: 36, rows: 16, gap: " " });
   });
 
-  test("a narrow pane takes fewer columns and no gap", () => {
-    expect(compactMapGeometry(30, 5)).toEqual({ columns: 15, rows: 5, gap: "" });
+  test("a narrow pane takes one column per cell and no gap", () => {
+    expect(compactMapGeometry(71, 5)).toEqual({ columns: 71, rows: 5, gap: "" });
+    expect(compactMapGeometry(30, 5)).toEqual({ columns: 30, rows: 5, gap: "" });
     expect(compactMapGeometry(19, 5)).toBeUndefined();
+  });
+
+  test("the painted row spans the pane at every width, off by at most the parity cell", () => {
+    for (let width = 20; width <= 200; width += 1) {
+      const geometry = compactMapGeometry(width, 8)!;
+      const painted = geometry.columns + (geometry.columns - 1) * geometry.gap.length;
+      expect(painted).toBeGreaterThanOrEqual(width - 1);
+      expect(painted).toBeLessThanOrEqual(width);
+    }
   });
 
   test("rows clamp to the available height", () => {

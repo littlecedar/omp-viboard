@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (991 pass / 0
-fail / 9,021 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-07).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (993 pass / 0
+fail / 9,529 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-08).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  mirror), AGPL-3.0-only, version `0.38.1`.
+  mirror), AGPL-3.0-only, version `0.39.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
@@ -270,9 +270,12 @@ flowchart LR
   `BoardView`.
 - Compaction overlay: while a compaction covers Input (past a 150 ms reveal), the host `/context`
   map is painted on the terminal background — no panel tint, foreground colors only (the form
-  panel's own surface is separate) — with ten categories, largest-remainder allocation, a
-  3-cell/120 ms scan, a comet tail behind it (off during the erase), and a 700 ms delete sweep
-  whose edge fades behind a strong leading cell. The category key wraps whole entries across rows:
+  panel's own surface is separate) — with ten categories, largest-remainder allocation, and a grid
+  that fills the Input pane's body width (one glyph column per two body cells with a space gap on
+  wide panes, one per body cell without it on narrow ones; only a parity cell is left free, and the
+  rows stay capped at 16 so the map never crowds out the header or key). It runs a 3-cell/120 ms
+  scan, a comet tail behind it (off during the erase), and a 700 ms delete sweep whose edge fades
+  behind a strong leading cell. The category key wraps whole entries across rows:
   full labels + counts, short labels + counts, short names, then `+N more`. A running map cascades
   categories in one 36 ms step at a time; the gradient header walks the committed total down during
   the erase, and the before -> after line pulses while it lands. Board runs and the host's own
@@ -559,7 +562,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.38.1`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.39.0`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
   `v0.37.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

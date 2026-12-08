@@ -2250,6 +2250,8 @@ export class BoardView {
       }
     }
     const shimmer = this.#deps.shimmer?.();
+    // A wide pane makes the grid hundreds of cells; membership stays O(1) per cell.
+    const summarized = new Set(summarizedCells);
     const shimmerBand =
       summarizedCells.length === 0
         ? -1
@@ -2273,7 +2275,7 @@ export class BoardView {
         const leading = sweep !== undefined && index === sweep.leading;
         const scanning =
           sweep === undefined && (index - scan + cells.length) % cells.length < COMPACT_SCAN_CELLS;
-        const summarized = summarizedCells.includes(index);
+        const isSummarized = summarized.has(index);
         const band = shimmer !== undefined && summarizedCells[shimmerBand] === index;
         // The comet trails behind the band only; the sweep's `-1` sentinel never reaches the helper.
         const glow = sweep === undefined ? compactScanGlow(index, scan, cells.length, phase) : 0;
@@ -2289,7 +2291,7 @@ export class BoardView {
             ? " "
             : leading
               ? this.#deps.theme.style(`strong ${color}`, glyph)
-              : summarized
+              : isSummarized
                 ? band
                   ? shimmerText(glyph, now, shimmer, shimmerTiers(this.#deps.theme))
                   : this.#deps.theme.style(`strong ${color}`, glyph)
