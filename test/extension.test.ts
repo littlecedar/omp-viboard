@@ -37,7 +37,7 @@ import viboardExtension, {
 } from "../src/extension";
 import { summaryText, type BoardView, type BoardViewDeps, type BoardViewResult } from "../src/board-view";
 import { DEFAULT_COMPOSER_SETTINGS } from "../src/composer";
-import type { CompactMap, CompactRun } from "../src/compaction";
+import { COMPACT_DELETE_MS, COMPACT_LANDING_MS, type CompactMap, type CompactRun } from "../src/compaction";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type BoardUsage } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
 import type { IrcSession } from "../src/irc";
@@ -1878,6 +1878,72 @@ describe("command", () => {
       expect(fake.notes).toEqual([]);
       vi.advanceTimersByTime(1_500);
       expect(deps?.compactRun?.()).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a landed run keeps the 66 ms clock through its landing pulse", async () => {
+    vi.useFakeTimers();
+    try {
+      const release = Promise.withResolvers<void>();
+      let deps: BoardViewDeps | undefined;
+      const screens: Record<string, number> = {};
+      const scheduled: Array<{ ms: number; at: number }> = [];
+      const compactEvent = {
+        type: "session_compact",
+        compactionEntry: { type: "compaction", summary: "s", firstKeptEntryId: "x", tokensBefore: 5_000, tokensAfter: 2_000 },
+        fromExtension: false,
+      };
+      const { pi, fake, command } = setup({
+        compactMap: () => ({
+          window: 10_000,
+          used: 5_000,
+          free: 4_000,
+          buffer: 1_000,
+          segments: [{ id: "system-prompt", label: "System Prompt", tokens: 5_000 }],
+        }),
+        compact: () => release.promise,
+        boardDeps: value => {
+          deps = value;
+        },
+        actions: [
+          async ({ view }) => {
+            view.render(120);
+            view.handleInput("\x0b");
+            for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+            const commitAt = Date.now();
+            pi.handlers.get("session_compact")!(compactEvent, fake.ctx);
+            vi.advanceTimersByTime(200);
+            release.resolve();
+            for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+            const rendersBefore = fake.renders;
+            // The sweep lands at commitAt + 700; 200 ms into the pulse only it animates the board.
+            vi.advanceTimersByTime(COMPACT_DELETE_MS - 200 + 200);
+            screens.pulseTicks = scheduled.filter(
+              entry => entry.ms === 66 && entry.at > commitAt + COMPACT_DELETE_MS,
+            ).length;
+            screens.repaints = fake.renders - rendersBefore;
+            // Past commitAt + 1_050 no 66 ms timer is armed; the result hold still runs.
+            vi.advanceTimersByTime(COMPACT_LANDING_MS + 100);
+            screens.afterPulse = scheduled.filter(
+              entry => entry.ms === 66 && entry.at >= commitAt + COMPACT_DELETE_MS + COMPACT_LANDING_MS,
+            ).length;
+            return undefined;
+          },
+        ],
+      });
+      const schedule = fake.ctx.setTimeout;
+      fake.ctx.setTimeout = ((callback: (...args: unknown[]) => void, ms?: number) => {
+        scheduled.push({ ms: ms ?? 0, at: Date.now() });
+        return schedule(callback, ms);
+      }) as typeof fake.ctx.setTimeout;
+      await command.handler("Fresh topic", fake.ctx);
+      expect(deps?.compactRun?.()?.phase).toBe("done");
+      expect(screens.pulseTicks).toBeGreaterThan(0);
+      expect(screens.repaints).toBeGreaterThan(0);
+      expect(screens.afterPulse).toBe(0);
+      expect(fake.notes).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

@@ -1,18 +1,23 @@
 import { describe, expect, test } from "bun:test";
 import {
   COMPACT_DELETE_MS,
+  COMPACT_LANDING_MS,
+  COMPACT_PRESENTATION,
   COMPACT_REVEAL_MS,
+  COMPACT_SHORT_LABEL,
   allocateCompactSegments,
   compactDeleteActive,
   compactDeleteCells,
   compactDeleteProgress,
   compactDeleteState,
+  compactLandingPulse,
   compactMapCells,
   compactMapFromView,
   compactMapGeometry,
   compactRunBusy,
   compactRunVisible,
   compactScanCell,
+  compactScanGlow,
   compactSummarizeCategories,
   formatCompactResult,
   type CompactMap,
@@ -138,6 +143,74 @@ describe("run visibility", () => {
     expect(compactScanCell(1_199, 0, 10)).toBe(9);
     expect(compactScanCell(1_200, 0, 10)).toBe(0);
     expect(compactScanCell(500, 0, 0)).toBe(0);
+  });
+});
+
+describe("scan glow", () => {
+  test("trails the band, wraps, and dims with the phase", () => {
+    // Head 20: the band is 20..22, so the tail starts at 19 and never lights ahead of it.
+    expect(compactScanGlow(19, 20, 64, 0)).toBeCloseTo(1);
+    const beam = compactScanGlow(18, 20, 64, 0);
+    expect(beam).toBeGreaterThan(0);
+    expect(beam).toBeLessThan(1);
+    expect(compactScanGlow(22, 20, 64, 0)).toBe(0);
+    expect(compactScanGlow(21, 20, 64, 0)).toBe(0);
+    expect(compactScanGlow(23, 20, 64, 0)).toBe(0);
+    // Wrapping: head 1 (lead 3), index 0 is 3 behind the lead; 62 is five behind.
+    expect(compactScanGlow(0, 1, 64, 0)).toBeCloseTo(1);
+    expect(compactScanGlow(62, 1, 64, 0)).toBeGreaterThan(0);
+    // The half-count guard keeps ahead cells from wrapping into a tail on the 10-cell grid.
+    expect(compactScanGlow(7, 4, 10, 0)).toBe(0);
+    expect(compactScanGlow(3, 4, 10, 0)).toBeCloseTo(1);
+    // The phase slides the tail between steps: the same cell dims by one step later.
+    expect(compactScanGlow(19, 20, 64, 1)).toBeLessThan(compactScanGlow(19, 20, 64, 0));
+    // The tail ends six cells behind the band.
+    expect(compactScanGlow(13, 20, 64, 0)).toBe(0);
+    expect(compactScanGlow(12, 20, 64, 0)).toBe(0);
+    expect(compactScanGlow(0, 0, 0, 0)).toBe(0);
+  });
+});
+
+describe("landing pulse", () => {
+  const map: CompactMap = {
+    window: 10_000,
+    used: 5_000,
+    free: 4_000,
+    buffer: 1_000,
+    segments: [{ id: "system-prompt", label: "System Prompt", tokens: 5_000 }],
+  };
+  const landed = (overrides: Partial<CompactRun> = {}): CompactRun =>
+    run({
+      phase: "done",
+      map,
+      beforeTokens: 5_000,
+      afterTokens: 2_000,
+      deleteStartedAt: 1_000,
+      ...overrides,
+    });
+
+  test("runs for COMPACT_LANDING_MS after the sweep lands", () => {
+    const start = 1_000 + COMPACT_DELETE_MS;
+    expect(compactLandingPulse(landed(), start)).toBe(true);
+    expect(compactLandingPulse(landed(), start + COMPACT_LANDING_MS - 1)).toBe(true);
+    expect(compactLandingPulse(landed(), start + COMPACT_LANDING_MS)).toBe(false);
+    expect(compactLandingPulse(landed(), start - 1)).toBe(false);
+    expect(compactLandingPulse(landed({ phase: "settling" }), start + 10)).toBe(true);
+    expect(compactLandingPulse(landed({ phase: "failed" }), start + 10)).toBe(false);
+    expect(compactLandingPulse(run({ phase: "done", beforeTokens: 5_000, afterTokens: 2_000 }), start)).toBe(false);
+    expect(compactLandingPulse(landed({ afterTokens: undefined }), start)).toBe(false);
+    expect(compactLandingPulse(landed({ afterTokens: 5_000 }), start)).toBe(false);
+    expect(compactLandingPulse(undefined, start)).toBe(false);
+  });
+});
+
+describe("short labels", () => {
+  test("covers every presentation id", () => {
+    expect(Object.keys(COMPACT_SHORT_LABEL).sort()).toEqual(Object.keys(COMPACT_PRESENTATION).sort());
+    for (const label of Object.values(COMPACT_SHORT_LABEL)) {
+      expect(typeof label).toBe("string");
+      expect(label.length).toBeGreaterThan(0);
+    }
   });
 });
 

@@ -146,6 +146,28 @@ function compactMapFixture(): CompactMap {
   };
 }
 
+/** All ten host categories plus the buffer and free rows, for the wrapped key's tiers. */
+function compactCategoryMap(): CompactMap {
+  return {
+    window: 100_000,
+    used: 55_000,
+    free: 30_000,
+    buffer: 15_000,
+    segments: [
+      { id: "system-prompt", label: "System Prompt", tokens: 6_000 },
+      { id: "instruction-files", label: "Instruction Files", tokens: 2_000 },
+      { id: "skills", label: "Skills", tokens: 1_000 },
+      { id: "built-in-tools", label: "Built-in Tools", tokens: 4_000 },
+      { id: "custom-tools", label: "Custom Tools", tokens: 1_500 },
+      { id: "user-messages", label: "User / Developer Messages", tokens: 8_000 },
+      { id: "assistant-messages", label: "Assistant Messages", tokens: 20_000 },
+      { id: "assistant-thinking", label: "Assistant Thinking", tokens: 6_000 },
+      { id: "tool-calls", label: "Tool Calls", tokens: 2_500 },
+      { id: "tool-output", label: "Tool Output", tokens: 4_000 },
+    ],
+  };
+}
+
 interface HarnessOptions {
   board: BoardState;
   rows?: number;
@@ -458,6 +480,13 @@ function rightText(lines: readonly string[]): string {
   return inner(lines)
     .map(line => plain(line).slice(divider + 1, -1))
     .join("\n");
+}
+
+/** The compaction overlay's rows in the right pane, header first (found by its label). */
+function overlayRows(lines: readonly string[]): string[] {
+  const rows = rightText(lines).split("\n");
+  const start = rows.findIndex(row => row.includes("Compacting"));
+  return start < 0 ? [] : rows.slice(start);
 }
 
 function leftText(lines: readonly string[]): string {
@@ -5912,7 +5941,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
   });
 
   test("the compaction overlay never moves the panes", () => {
-    for (const width of [85, 120]) {
+    for (const width of [40, 60, 80, 85, 120]) {
       const board = createBoard();
       const t1 = open(board, "One", "first", 10);
       let run: CompactRun | undefined;
@@ -6054,6 +6083,250 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(bands).toContain("Compacting context");
     expect(bands).toContain("⛁");
     expect(bands).not.toContain("System Prompt");
+  });
+
+  test("the compaction overlay never paints a background, only foreground", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const backgrounds: string[] = [];
+    const theme = fakeTheme({
+      bg: (color, text) => {
+        backgrounds.push(color);
+        return `\x1b[48;5;236m${text}\x1b[49m`;
+      },
+    });
+    let run: CompactRun | undefined;
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run, theme });
+    const now = Date.now();
+    const states: CompactRun[] = [
+      { initiator: "board", phase: "running", startedAt: now - 500, map: compactCategoryMap() },
+      { initiator: "board", phase: "running", startedAt: now - 500 },
+      {
+        initiator: "board",
+        phase: "settling",
+        startedAt: now - 5_000,
+        finishedAt: now,
+        deleteStartedAt: now - 350,
+        map: compactMapFixture(),
+        beforeTokens: 5_000,
+        afterTokens: 2_000,
+      },
+      {
+        initiator: "board",
+        phase: "done",
+        startedAt: now - 5_000,
+        finishedAt: now - COMPACT_DELETE_MS - 500,
+        map: compactMapFixture(),
+        beforeTokens: 5_000,
+        afterTokens: 2_000,
+      },
+      { initiator: "board", phase: "failed", startedAt: now - 500, finishedAt: now, error: "boom" },
+    ];
+    for (const state of states) {
+      run = state;
+      expect(h.view.render(120).join("\n")).not.toContain("\x1b[48;");
+    }
+    expect(backgrounds).toEqual([]);
+  });
+
+  test("the category key wraps whole entries and leaves the map its rows", () => {
+    const names = [
+      "System",
+      "Instruction",
+      "Skills",
+      "Tools",
+      "Custom",
+      "User",
+      "Assistant",
+      "Thinking",
+      "Calls",
+      "Output",
+      "Buffer",
+      "Free",
+    ];
+    const tiers: Record<number, "full" | "short" | "names"> = { 120: "full", 80: "short", 60: "short", 40: "names" };
+    // The plan's 40-row table: 120/80/60/40 → key 5/5/7/8 rows, map 4/4/2/1 rows.
+    const geometry: Record<number, readonly [key: number, map: number]> = {
+      120: [5, 4],
+      80: [5, 4],
+      60: [7, 2],
+      40: [8, 1],
+    };
+    for (const width of [120, 80, 60, 40]) {
+      const board = createBoard();
+      const t1 = open(board, "One", "first", 10);
+      const run: CompactRun = {
+        initiator: "board",
+        phase: "running",
+        startedAt: Date.now() - 500,
+        map: compactCategoryMap(),
+      };
+      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+      const lines = h.view.render(width);
+      expect(lines.every(line => visibleWidth(line) === width)).toBe(true);
+      const rows = overlayRows(lines);
+      const firstLegend = rows.findIndex((row, at) => at > 0 && names.some(name => row.includes(name)));
+      expect(firstLegend).toBeGreaterThan(0);
+      expect(rows.slice(1, firstLegend).length).toBeGreaterThan(0);
+      const key = rows.slice(firstLegend).join("\n");
+      const expected = geometry[width]!;
+      const keyRows = rows.slice(firstLegend).filter(row => names.some(name => row.includes(name))).length;
+      expect(keyRows).toBe(expected[0]);
+      expect(firstLegend - 1).toBe(expected[1]);
+      // Every entry stays a whole word: nothing is cut mid-label.
+      for (const name of names) expect(key).toMatch(new RegExp(`(^|[^A-Za-z])${name}([^A-Za-z]|$)`));
+      if (tiers[width] === "full") {
+        expect(key).toContain("System Prompt");
+        expect(key).toContain("Assistant Messages");
+      } else {
+        expect(key).not.toContain("System Prompt");
+        expect(key).not.toContain("Assistant Messages");
+      }
+      if (tiers[width] === "names") expect(key).not.toMatch(/\d+k/);
+      else expect(key).toMatch(/\d+k/);
+    }
+  });
+
+  test("the header label gradients on hex themes and falls back to plain accent", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const run: CompactRun = {
+      initiator: "board",
+      phase: "running",
+      startedAt: Date.now() - 500,
+      map: compactMapFixture(),
+    };
+    const gradient = fakeTheme({
+      has: () => true,
+      hex: color => (color === "accent" ? "#febc38" : color === "border" ? "#30a6d3" : "#e5e5e7"),
+      depth: "truecolor",
+    });
+    const painted = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run, theme: gradient });
+    const header = painted.view.render(120).find(line => plain(line).includes("Compacting context"))!;
+    const colors = new Set(labelSgrs(header, "Compacting context").filter(sgr => sgr !== ""));
+    expect(colors.size).toBeGreaterThan(1);
+    expect([...colors].every(sgr => sgr.includes("38;2;"))).toBe(true);
+    // The default theme cannot resolve hex, so the label keeps the plain accent text.
+    const fallback = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+    const fallbackHeader = fallback.view.render(120).find(line => plain(line).includes("Compacting context"))!;
+    expect(plain(fallbackHeader)).toContain(" Compacting context");
+    expect(labelSgrs(fallbackHeader, "Compacting context").every(sgr => sgr === "")).toBe(true);
+  });
+
+  test("a running map cascades its categories in before the scan reaches them", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      let run: CompactRun = {
+        initiator: "board",
+        phase: "running",
+        startedAt: now - 500,
+        map: compactCategoryMap(),
+      };
+      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+      const mapRows = (): string[] => {
+        const rows = overlayRows(h.view.render(120));
+        const legend = rows.findIndex((row, at) => at > 0 && /System|Assistant|Buffer|Free/.test(row));
+        return rows.slice(1, legend);
+      };
+      run = { ...run, startedAt: now - 160 };
+      const early = mapRows();
+      expect(early.length).toBeGreaterThan(1);
+      expect(early[0]!.trim()).not.toBe("");
+      expect(early.at(-1)!.trim()).toBe("");
+      run = { ...run, startedAt: now - 500 };
+      expect(mapRows().every(row => row.trim() !== "")).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("the header walks the committed count down while the erase runs", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      let run: CompactRun = {
+        initiator: "board",
+        phase: "settling",
+        startedAt: now - 5_000,
+        finishedAt: now,
+        deleteStartedAt: now - 350,
+        map: compactMapFixture(),
+        beforeTokens: 5_000,
+        afterTokens: 2_000,
+      };
+      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+      expect(rightText(h.view.render(120))).toContain("3.5k of 10k");
+      // At 99% the header has reached the committed after count.
+      run = { ...run, deleteStartedAt: now - COMPACT_DELETE_MS * 0.99 };
+      expect(rightText(h.view.render(120))).toContain("2k of 10k");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("the result title pulses for its landing window and then settles", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const styled: Array<{ tokens: string | undefined; text: string }> = [];
+      const theme = fakeTheme({
+        style: (tokens, text) => {
+          styled.push({ tokens, text });
+          return text;
+        },
+      });
+      const title = "compacted · 5k → 2k tokens";
+      const pulsing = (): boolean =>
+        styled.some(
+          entry =>
+            entry.text.length >= 4 &&
+            title.includes(entry.text) &&
+            (entry.tokens === "muted" || entry.tokens === "text" || entry.tokens === "accent"),
+        );
+      let run: CompactRun = {
+        initiator: "board",
+        phase: "done",
+        startedAt: now - 5_000,
+        finishedAt: now - COMPACT_DELETE_MS - 100,
+        deleteStartedAt: now - COMPACT_DELETE_MS - 100,
+        map: compactMapFixture(),
+        beforeTokens: 5_000,
+        afterTokens: 2_000,
+      };
+      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run, theme });
+      expect(rightText(h.view.render(120))).toContain(title);
+      expect(pulsing()).toBe(true);
+      styled.length = 0;
+      run = {
+        ...run,
+        finishedAt: now - COMPACT_DELETE_MS - 500,
+        deleteStartedAt: now - COMPACT_DELETE_MS - 500,
+      };
+      expect(rightText(h.view.render(120))).toContain(title);
+      expect(pulsing()).toBe(false);
+      // Reduced motion paints the static title even inside the landing window.
+      styled.length = 0;
+      const reduced = harness({
+        board,
+        initialThreadId: t1,
+        initialFocus: "input",
+        compactRun: () => run,
+        theme,
+        shimmer: () => undefined,
+      });
+      run = { ...run, finishedAt: now - COMPACT_DELETE_MS - 100, deleteStartedAt: now - COMPACT_DELETE_MS - 100 };
+      expect(rightText(reduced.view.render(120))).toContain(title);
+      expect(pulsing()).toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test("ctrl-s flips the thread order and the frame tracks it", () => {

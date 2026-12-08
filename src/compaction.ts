@@ -47,8 +47,14 @@ export const COMPACT_FAILED_HOLD_MS = 2_500;
 /** The scan highlight is modelled time only: a 3-cell band stepping every 120 ms. */
 export const COMPACT_SCAN_STEP_MS = 120;
 export const COMPACT_SCAN_CELLS = 3;
+/** Glow cells trailing the scan band, fading out behind it. */
+export const COMPACT_SCAN_TAIL = 6;
 /** The dropped-cell sweep is modelled time only: the committed removal erases over this long. */
 export const COMPACT_DELETE_MS = 700;
+/** Each category's cells appear one step apart when a running map has no summary window yet. */
+export const COMPACT_CASCADE_STEP_MS = 36;
+/** The result title shimmers this long after the delete sweep lands. */
+export const COMPACT_LANDING_MS = 350;
 
 /**
  * Category colors and map glyph keys, copied from the host `/context` viewer
@@ -68,6 +74,22 @@ export const COMPACT_PRESENTATION: Record<string, { color: string; symbol: strin
   "tool-output": { color: "muted", symbol: "context.messages" },
   buffer: { color: "warning", symbol: "context.buffer" },
   free: { color: "dim", symbol: "context.free" },
+};
+
+/** Key-sized labels for the wrapped legend; unknown ids fall back to the map's own label. */
+export const COMPACT_SHORT_LABEL: Record<string, string> = {
+  "system-prompt": "System",
+  "instruction-files": "Instruction",
+  skills: "Skills",
+  "built-in-tools": "Tools",
+  "custom-tools": "Custom",
+  "user-messages": "User",
+  "assistant-messages": "Assistant",
+  "assistant-thinking": "Thinking",
+  "tool-calls": "Calls",
+  "tool-output": "Output",
+  buffer: "Buffer",
+  free: "Free",
 };
 
 /** Largest-remainder split of `used` by category weights; zero weights are dropped. */
@@ -188,6 +210,16 @@ export function compactScanCell(now: number, startedAt: number, count: number): 
   return Math.max(0, Math.floor((now - startedAt) / COMPACT_SCAN_STEP_MS)) % count;
 }
 
+/** Glow 0..1 trailing the 3-cell scan band; `head` is its first cell, `phase` 0..1 slides the tail between steps. */
+export function compactScanGlow(index: number, head: number, count: number, phase: number): number {
+  if (count <= 0) return 0;
+  const lead = head + COMPACT_SCAN_CELLS - 1;
+  const dBack = (((lead - index) % count) + count) % count;
+  if (dBack < COMPACT_SCAN_CELLS || dBack > count / 2) return 0; // band, or actually ahead
+  const behind = dBack - COMPACT_SCAN_CELLS + phase;
+  return behind >= COMPACT_SCAN_TAIL ? 0 : 0.5 * (1 + Math.cos((Math.PI * behind) / COMPACT_SCAN_TAIL));
+}
+
 /**
  * Delete-sweep progress 0..1 for a settled run with a committed `before → after` pair and a map;
  * undefined while the pair is absent or the run is not settling/done. Time only.
@@ -209,6 +241,24 @@ export function compactDeleteProgress(run: CompactRun | undefined, now: number):
 export function compactDeleteActive(run: CompactRun | undefined, now: number): boolean {
   const progress = compactDeleteProgress(run, now);
   return progress !== undefined && progress < 1;
+}
+
+/**
+ * Whether a settled run's result title is still celebrating the landing: a settling/done run with a
+ * committed pair and map, inside COMPACT_LANDING_MS of the delete sweep's end. Time only.
+ */
+export function compactLandingPulse(run: CompactRun | undefined, now: number): boolean {
+  if (run === undefined || run.map === undefined) return false;
+  if (run.phase !== "settling" && run.phase !== "done") return false;
+  const before = run.beforeTokens;
+  const after = run.afterTokens;
+  if (before === undefined || after === undefined) return false;
+  if (!Number.isFinite(before) || !Number.isFinite(after) || before <= 0 || after < 0 || before <= after) {
+    return false;
+  }
+  const landed = (run.deleteStartedAt ?? run.finishedAt ?? run.startedAt) + COMPACT_DELETE_MS;
+  const at = now - landed;
+  return at >= 0 && at < COMPACT_LANDING_MS;
 }
 
 /**

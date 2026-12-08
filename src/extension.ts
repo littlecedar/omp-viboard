@@ -146,6 +146,7 @@ import {
   COMPACT_FAILED_HOLD_MS,
   COMPACT_REVEAL_MS,
   compactDeleteActive,
+  compactLandingPulse,
   compactSummarizeCategories,
   type CompactMap,
   type CompactPhase,
@@ -1610,6 +1611,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     // The compaction overlay's scan and delete sweep are time-derived: these ticks are their clock.
     if (compactRun?.phase === "running") return true;
     if (compactDeleteActive(compactRun, Date.now())) return true;
+    // The landing pulse is now-derived too; the same 66 ms ticks carry it, no extra timer.
+    if (compactLandingPulse(compactRun, Date.now())) return true;
     // The same oracle `statusFacts` reads, applied to the session's own line only: a missed run-end
     // leaves `feed.active` set while the host reports idle. Mirrors below are unaffected.
     if (feed.active && !idleHost(shimmerCtx)) return true;

@@ -27,16 +27,20 @@ import {
 import { shimmerTiers, themeHex, type ThemeColor } from "./tui/theme";
 import { Viewport } from "./tui/viewport";
 import {
+  COMPACT_CASCADE_STEP_MS,
   COMPACT_PRESENTATION,
   COMPACT_SCAN_CELLS,
   COMPACT_SCAN_STEP_MS,
+  COMPACT_SHORT_LABEL,
   compactDeleteProgress,
   compactDeleteState,
+  compactLandingPulse,
   compactMapCells,
   compactMapGeometry,
   compactRunBusy,
   compactRunVisible,
   compactScanCell,
+  compactScanGlow,
   formatCompactResult,
   type CompactRun,
 } from "./compaction";
@@ -2187,24 +2191,37 @@ export class BoardView {
     if (run.phase === "running" || deleting) {
       lines = [this.#compactHeader(run, safeWidth, now)];
       if (rows >= 2) {
-        const gridHeight = Math.max(0, rows - 2);
+        const legend = this.#compactLegendRows(run, safeWidth, rows);
+        const gridHeight = Math.max(0, rows - 1 - legend.length);
         if (gridHeight > 0) lines.push(...this.#compactMapRows(run, safeWidth, gridHeight, now));
-        lines.push(this.#compactLegendRow(run, safeWidth));
+        lines.push(...legend);
       }
     } else {
-      lines = this.#compactResultRows(run, safeWidth, rows);
+      lines = this.#compactResultRows(run, safeWidth, rows, now);
     }
     while (lines.length < rows) lines.push("");
-    return lines.slice(0, rows).map(line => this.#compactSurface(line, safeWidth));
+    return lines.slice(0, rows);
   }
 
   #compactHeader(run: CompactRun, width: number, now: number): string {
     const map = run.map;
-    const label = this.#style("accent", "Compacting context");
-    const numbers =
+    const label =
+      gradientWord(this.#deps.theme, "Compacting context", "accent", "border") ??
+      this.#style("accent", "Compacting context");
+    // While the erase runs the header count walks the committed pair down to `after`.
+    const progress = compactDeleteProgress(run, now);
+    const before = run.beforeTokens;
+    const after = run.afterTokens;
+    const used =
       map === undefined
+        ? undefined
+        : progress !== undefined && progress < 1 && before !== undefined && after !== undefined
+          ? Math.round(before + (after - before) * progress)
+          : map.used;
+    const numbers =
+      map === undefined || used === undefined
         ? ""
-        : this.#style("dim", ` · ${formatTokenCount(map.used)} of ${formatTokenCount(map.window)}`);
+        : this.#style("dim", ` · ${formatTokenCount(used)} of ${formatTokenCount(map.window)}`);
     const left = ` ${label}${numbers}`;
     const right = this.#style("dim", `${queuedAge(now - run.startedAt)} `);
     const room = width - visibleWidth(left) - visibleWidth(right);
@@ -2217,11 +2234,12 @@ export class BoardView {
     if (map === undefined || geometry === undefined) return this.#compactBandRows(width, height);
     const cells = compactMapCells(map, geometry.columns, geometry.rows);
     // A settled run's committed removal erases the tail of the used run; the leading cell flashes
-    // strong while the rest of the span is already gone. Reduced motion paints the plain map.
+    // strong while the rest of the span fades behind it. Reduced motion paints the plain map.
     const removal =
       this.#deps.shimmer?.() === undefined ? undefined : compactDeleteState(run, cells.length, now);
     const sweep = removal !== undefined && removal.gone < removal.span ? removal : undefined;
     const scan = sweep === undefined ? compactScanCell(now, run.startedAt, cells.length) : -1;
+    const phase = ((now - run.startedAt) % COMPACT_SCAN_STEP_MS) / COMPACT_SCAN_STEP_MS;
     // While the host summarizes, the cells of the categories the real summarize set maps to carry a
     // strong base and one moving host-shimmer band; the phase is real, the map span is the model.
     const summarize = run.phase === "running" ? run.summarizing : undefined;
@@ -2236,6 +2254,13 @@ export class BoardView {
       summarizedCells.length === 0
         ? -1
         : Math.floor((now - run.startedAt) / COMPACT_SCAN_STEP_MS) % summarizedCells.length;
+    // A running map reveals one category at a time; hidden cells stay blank even under the scan band.
+    const cascade = run.phase === "running" && shimmer !== undefined && sweep === undefined;
+    const order = new Map<string, number>();
+    if (cascade) {
+      for (const segment of map.segments) if (!order.has(segment.id)) order.set(segment.id, order.size);
+      for (const id of ["buffer", "free"]) if (!order.has(id)) order.set(id, order.size);
+    }
     const grid: string[] = [];
     for (let row = 0; row < geometry.rows; row += 1) {
       const painted: string[] = [];
@@ -2250,8 +2275,17 @@ export class BoardView {
           sweep === undefined && (index - scan + cells.length) % cells.length < COMPACT_SCAN_CELLS;
         const summarized = summarizedCells.includes(index);
         const band = shimmer !== undefined && summarizedCells[shimmerBand] === index;
+        // The comet trails behind the band only; the sweep's `-1` sentinel never reaches the helper.
+        const glow = sweep === undefined ? compactScanGlow(index, scan, cells.length, phase) : 0;
+        const hidden =
+          cascade && now < run.startedAt + COMPACT_CASCADE_STEP_MS * (order.get(cell.id) ?? order.size);
+        // Cells behind the leading erase cell fade out: one or two normal, the rest faint.
+        const edge =
+          sweep !== undefined && index >= sweep.from && index <= sweep.leading
+            ? sweep.leading - index
+            : undefined;
         painted.push(
-          gone
+          hidden || gone
             ? " "
             : leading
               ? this.#deps.theme.style(`strong ${color}`, glyph)
@@ -2261,9 +2295,17 @@ export class BoardView {
                   : this.#deps.theme.style(`strong ${color}`, glyph)
                 : scanning
                   ? this.#deps.theme.style(`strong ${color}`, glyph)
-                  : cell.full
-                    ? this.#style(color, glyph)
-                    : this.#deps.theme.style(`faint ${color}`, glyph),
+                  : edge !== undefined
+                    ? edge <= 2
+                      ? this.#style(color, glyph)
+                      : this.#deps.theme.style(`faint ${color}`, glyph)
+                    : glow > 0.45
+                      ? this.#style(color, glyph)
+                      : glow > 0
+                        ? this.#deps.theme.style(`faint ${color}`, glyph)
+                        : cell.full
+                          ? this.#style(color, glyph)
+                          : this.#deps.theme.style(`faint ${color}`, glyph),
         );
       }
       const line = painted.join(geometry.gap);
@@ -2313,25 +2355,79 @@ export class BoardView {
     return bar;
   }
 
-  #compactLegendRow(run: CompactRun, width: number): string {
+  /**
+   * The category key, packed whole-entry by whole-entry into up to `rows - 1` rows (the header owns
+   * row 0). Four tiers: full labels + counts, short labels + counts, short labels, then short labels
+   * with one `+N more` row; the map keeps at least its own minimum when the full key fits.
+   */
+  #compactLegendRows(run: CompactRun, width: number, rows: number): string[] {
     const map = run.map;
-    if (map === undefined) return "";
+    if (map === undefined) return [];
     const segments = [
       ...map.segments,
       { id: "buffer", label: "Auto-Compact Buffer", tokens: map.buffer },
       { id: "free", label: "Free Space", tokens: map.free },
-    ];
-    const parts: string[] = [];
-    for (const segment of segments) {
-      if (!(segment.tokens > 0)) continue;
-      const glyph = this.#compactSymbol(segment.id);
-      const name = `${glyph} ${segment.label}`;
-      parts.push(
-        `${this.#style(this.#compactColor(segment.id), name)} ${this.#style("dim", formatTokenCount(segment.tokens))}`,
-      );
+    ].filter(segment => segment.tokens > 0);
+    if (segments.length === 0) return [];
+    const full = segments.map(
+      segment =>
+        `${this.#style(this.#compactColor(segment.id), `${this.#compactSymbol(segment.id)} ${segment.label}`)} ${this.#style("dim", formatTokenCount(segment.tokens))}`,
+    );
+    const short = segments.map(
+      segment =>
+        `${this.#style(this.#compactColor(segment.id), `${this.#compactSymbol(segment.id)} ${COMPACT_SHORT_LABEL[segment.id] ?? segment.label}`)} ${this.#style("dim", formatTokenCount(segment.tokens))}`,
+    );
+    const names = segments.map(
+      segment =>
+        this.#style(
+          this.#compactColor(segment.id),
+          `${this.#compactSymbol(segment.id)} ${COMPACT_SHORT_LABEL[segment.id] ?? segment.label}`,
+        ),
+    );
+    const budget = Math.max(0, rows - 1);
+    const minMap = Math.min(4, Math.max(0, rows - 2));
+    const fullRows = this.#compactLegendPack(full, width);
+    if (fullRows.length <= budget - minMap) return fullRows;
+    const shortRows = this.#compactLegendPack(short, width);
+    if (shortRows.length <= budget) return shortRows;
+    const nameRows = this.#compactLegendPack(names, width);
+    if (nameRows.length <= budget) return nameRows;
+    const keep = Math.max(0, budget - 1);
+    return [
+      ...this.#compactLegendPack(names.slice(0, keep), width),
+      ` ${this.#style("dim", `+${segments.length - keep} more`)}`,
+    ].slice(0, Math.max(1, budget));
+  }
+
+  /** Greedy whole-entry packing with one leading space and a dim ` · ` between entries. */
+  #compactLegendPack(entries: readonly string[], width: number): string[] {
+    const separator = this.#style("dim", " · ");
+    const separatorWidth = visibleWidth(separator);
+    const rows: string[] = [];
+    let row = "";
+    let rowWidth = 0;
+    for (const entry of entries) {
+      const entryWidth = visibleWidth(entry);
+      if (row !== "" && 1 + rowWidth + separatorWidth + entryWidth <= width) {
+        row += `${separator}${entry}`;
+        rowWidth += separatorWidth + entryWidth;
+        continue;
+      }
+      if (row !== "") {
+        rows.push(` ${row}`);
+        row = "";
+        rowWidth = 0;
+      }
+      if (1 + entryWidth <= width) {
+        row = entry;
+        rowWidth = entryWidth;
+        continue;
+      }
+      // Only an unknown, longer-than-the-pane label reaches here: split it rather than drop it.
+      for (const piece of wrapTextWithAnsi(entry, Math.max(1, width - 1))) rows.push(` ${piece}`);
     }
-    if (parts.length === 0) return "";
-    return truncateToWidth(` ${parts.join(this.#style("dim", " · "))}`, width, Ellipsis.Omit);
+    if (row !== "") rows.push(` ${row}`);
+    return rows;
   }
 
   #compactSymbol(id: string): string {
@@ -2345,29 +2441,25 @@ export class BoardView {
     return this.#deps.theme.has(color) ? color : "muted";
   }
 
-  #compactResultRows(run: CompactRun, width: number, height: number): string[] {
-    const title =
-      run.phase === "failed"
-        ? this.#style("error", "compaction failed")
-        : this.#style("accent", formatCompactResult(run));
+  #compactResultRows(run: CompactRun, width: number, height: number, now: number): string[] {
+    const shimmer = this.#deps.shimmer?.();
+    const pulse = shimmer !== undefined && compactLandingPulse(run, now);
+    const text = run.phase === "failed" ? "compaction failed" : formatCompactResult(run);
+    const title = pulse
+      ? shimmerText(text, now, shimmer, shimmerTiers(this.#deps.theme))
+      : run.phase === "failed"
+        ? this.#style("error", text)
+        : this.#style("accent", text);
     const detail =
       run.phase === "settling" ? "finishing…" : run.phase === "failed" ? (run.error ?? "").split("\n")[0]! : "";
-    const content = [title, ...(detail === "" ? [] : [this.#style("dim", detail)])].map(text => {
-      const clipped = truncateToWidth(text, width, Ellipsis.Omit);
+    const content = [title, ...(detail === "" ? [] : [this.#style("dim", detail)])].map(line => {
+      const clipped = truncateToWidth(line, width, Ellipsis.Omit);
       return `${" ".repeat(Math.max(0, Math.floor((width - visibleWidth(clipped)) / 2)))}${clipped}`;
     });
     const lines = Array.from({ length: Math.max(0, Math.floor((height - content.length) / 2)) }, () => "");
     lines.push(...content);
     while (lines.length < height) lines.push("");
     return lines;
-  }
-
-  #compactSurface(line: string, width: number): string {
-    const clipped = truncateToWidth(line, width, Ellipsis.Omit);
-    return this.#deps.theme.bg(
-      "toolPendingBg",
-      `${clipped}${" ".repeat(Math.max(0, width - visibleWidth(clipped)))}`,
-    );
   }
 
   #move(delta: number): void {

@@ -146,11 +146,13 @@ wait, like any unanswered form.
 A thread's latest active form is shown when that thread is selected. Forms support radio and
 checkbox groups, selects, text inputs, and textareas. A plan review form offers **Execute**,
 **Compact then execute**, **Refine**, and **Save and stop**. A compact decision is recorded before
-compaction starts; the Input pane shows the context map while it runs, shimmers the categories the
-summarizer is rewriting, then erases the dropped cells before showing the real before → after
-counts when it settles.
+compaction starts; the Input pane shows the context map on the terminal background while it runs,
+wraps the category key across rows, shimmers the categories the summarizer is rewriting, then
+erases the dropped cells with a fading edge and a countdown header before showing the real
+before → after counts when it settles. All of the motion is foreground only: the panel never paints
+a background of its own.
 
-![A board compaction mid-sweep: the Input pane shows the context map with the committed 620k → 300k removal partly erased from the tail of the used run, a strong leading cell, the category legend, and the compacting marker on the bottom row](assets/compact.png)
+![A board compaction mid-sweep: the Input pane shows the context map and the wrapped category legend on the terminal background, with the committed 620k → 300k removal partly erased from the tail of the used run and a strong leading cell, and the compacting marker on the bottom row](assets/compact.png)
 
 The director's prose appears in `Oversight` as each assistant message finishes. Advisor notes appear
 there too, or in the relevant `IRC` card for a worker. Advisor and system notice rows do not count as
