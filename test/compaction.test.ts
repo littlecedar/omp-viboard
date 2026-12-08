@@ -313,6 +313,22 @@ describe("running clear sweep", () => {
     expect(compactClearedMap(sweeping({ phase: "done" }), mid)).toEqual(map);
   });
 
+  test("a late summarize set starts the schedule from its arrival", () => {
+    const late = sweeping({ mapAt: 1_100, summarizingAt: 6_000 });
+    // The set landed long after the base: no step is overdue on arrival.
+    expect(compactClearedMap(late, 6_000)).toEqual(map);
+    expect(compactClearedMap(late, 6_000 + COMPACT_CLEAR_DELAY_MS - 1)).toEqual(map);
+    const half = compactClearedMap(late, 6_000 + COMPACT_CLEAR_DELAY_MS + 100)!;
+    expect(half.segments.find(segment => segment.id === "user-messages")!.tokens).toBe(1_187.5);
+  });
+
+  test("a map arriving after the set gates the schedule on the map", () => {
+    const late = sweeping({ summarizingAt: 1_100, mapAt: 2_000 });
+    expect(compactClearedMap(late, 2_000 + COMPACT_CLEAR_DELAY_MS - 1)).toEqual(map);
+    const half = compactClearedMap(late, 2_000 + COMPACT_CLEAR_DELAY_MS + 100)!;
+    expect(half.segments.find(segment => segment.id === "user-messages")!.tokens).toBe(1_187.5);
+  });
+
   test("clears items in order and hands their tokens to free", () => {
     const at = (elapsed: number): CompactMap => compactClearedMap(sweeping(), 1_000 + elapsed)!;
     // Before the first window nothing has moved.

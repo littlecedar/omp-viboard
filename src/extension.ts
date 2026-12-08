@@ -3148,6 +3148,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     const run = compactRun;
     if (run === undefined || run.phase !== "running") return;
     run.summarizing = compactSummarizeCategories(event.messages);
+    run.summarizingAt = Date.now();
   });
   // A host auto-compaction covers Input like a board run: the host queues input while it rewrites
   // context. The `/context` map loads off the hook so the host's own compaction is not delayed,

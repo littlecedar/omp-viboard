@@ -34,6 +34,8 @@ export interface CompactRun {
   deleteStartedAt?: number;
   /** Categories the host's real summarize set maps to, set from `session.compacting`; cleared at commit. */
   summarizing?: readonly string[];
+  /** When the summarize set arrived; the clear schedule starts no earlier than this. */
+  summarizingAt?: number;
   /** Tokens the running clear sweep had removed when the commit landed; the settled sweep starts there. */
   clearedTokens?: number;
   /** When the snapshot landed on the run (a host run loads it async); the clear schedule waits for it. */
@@ -262,12 +264,14 @@ function clipMap(map: CompactMap, used: number): CompactMap {
 function clearedMap(map: CompactMap, run: CompactRun, now: number): CompactMap {
   const steps = clearSteps(run);
   if (steps.length === 0) return map;
+  // The schedule starts once both the snapshot and the summarize set are in hand.
+  const base = Math.max(run.mapAt ?? run.startedAt, run.summarizingAt ?? 0);
   const byId = new Map(steps.map(step => [step.id, step]));
   let removed = 0;
   const segments: CompactSegment[] = [];
   for (const segment of map.segments) {
     const step = byId.get(segment.id);
-    const cleared = step === undefined ? 0 : segment.tokens * clearProgress(step, run.mapAt ?? run.startedAt, now);
+    const cleared = step === undefined ? 0 : segment.tokens * clearProgress(step, base, now);
     if (cleared > 0) removed += cleared;
     const tokens = segment.tokens - cleared;
     if (tokens > 0) segments.push(tokens === segment.tokens ? segment : { ...segment, tokens });
