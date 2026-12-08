@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1007 pass / 0
-fail / 9,765 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-08).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1006 pass / 0
+fail / 9,775 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-08).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -282,12 +282,14 @@ flowchart LR
   360 ms lead, and free takes the tokens up so the used run compacts left. The host exposes no
   per-item progress, so the summarize set and the map are real and the pace is the model; every
   pending clear is cut at the commit, where the snapshot's cleared total starts the delete sweep
-  from the arrangement the run reached (the committed before -> after stays the landing truth).
-  The gradient header walks the committed total down during the erase, and the before -> after line
-  pulses for 1,000 ms while it lands. Nothing paints past the landing — the committed row in every
-  open thread already carries the result — and a run with no map or no committed pair ends at its
-  own finish. `compactDismissAt` is the single deadline and `compactRunPainted` gates the board, so
-  the overlay is gone the moment the run retires. A failed run holds 2,500 ms.
+  from the arrangement the run reached (the committed before -> after is the landing truth).
+  The gradient header walks the committed total down during the erase and stays on the committed
+  after through the landing. The final map is clipped to the committed after, holds for 1,000 ms
+  past the sweep, then the overlay is gone: no result text is painted, because the committed row in
+  every open thread already carries the result. A run with no map paints the bands until its own
+  finish, and a failed run keeps its error card for 2,500 ms. `compactDismissAt` is the single
+  deadline and `compactRunPainted` gates the board, so the overlay is gone the moment the run
+  retires.
   Board runs and the host's own auto-compaction both cover; the
   auto-compaction starts with no map and paints the bands until the snapshot load lands. Keys,
   paste, and Input clicks are swallowed except `escape`. A failed host-module load degrades to
@@ -507,7 +509,7 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-08 with Bun 1.4.5: **1007 pass / 0 fail / 9,765 expect() calls across 16
+- Measured on 2026-12-08 with Bun 1.4.5: **1006 pass / 0 fail / 9,775 expect() calls across 16
   files** (2.8 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;

@@ -35,7 +35,7 @@ import {
   compactClearedMap,
   compactDeleteProgress,
   compactDeleteState,
-  compactLandingPulse,
+  compactLandedMap,
   compactMapCells,
   compactMapGeometry,
   compactRunBusy,
@@ -43,7 +43,6 @@ import {
   compactScanCell,
   compactScanGlow,
   compactSweptMap,
-  formatCompactResult,
   type CompactRun,
 } from "./compaction";
 import {
@@ -2187,11 +2186,11 @@ export class BoardView {
     const rows = Math.max(0, Math.floor(height));
     if (rows === 0) return [];
     let lines: string[];
-    // A settled run with a committed before → after pair keeps the map one delete sweep longer, then
-    // the result line plays its landing; reduced motion (no shimmer style) paints it statically.
-    const deleteProgress = compactDeleteProgress(run, now);
-    const deleting = deleteProgress !== undefined && deleteProgress < 1 && this.#deps.shimmer?.() !== undefined;
-    if (run.phase === "running" || deleting) {
+    // The map keeps the pane through the sweep and its landing; the committed row in every thread
+    // already carries the result, so only a failed run's error card replaces it.
+    if (run.phase === "failed") {
+      lines = this.#compactResultRows(run, safeWidth, rows);
+    } else {
       lines = [this.#compactHeader(run, safeWidth, now)];
       if (rows >= 2) {
         const legend = this.#compactLegendRows(run, safeWidth, rows);
@@ -2199,8 +2198,6 @@ export class BoardView {
         if (gridHeight > 0) lines.push(...this.#compactMapRows(run, safeWidth, gridHeight, now));
         lines.push(...legend);
       }
-    } else {
-      lines = this.#compactResultRows(run, safeWidth, rows, now);
     }
     while (lines.length < rows) lines.push("");
     return lines.slice(0, rows);
@@ -2211,14 +2208,16 @@ export class BoardView {
     const label =
       gradientWord(this.#deps.theme, "Compacting context", "accent", "border") ??
       this.#style("accent", "Compacting context");
-    // While the erase runs the header count walks the committed pair down to `after`.
+    // While the erase runs the header count walks the committed pair down to `after`; at its end the
+    // clamped progress keeps the number on `after` through the landing instead of falling back to
+    // the map's used count.
     const progress = compactDeleteProgress(run, now);
     const before = run.beforeTokens;
     const after = run.afterTokens;
     const used =
       map === undefined
         ? undefined
-        : progress !== undefined && progress < 1 && before !== undefined && after !== undefined
+        : progress !== undefined && before !== undefined && after !== undefined
           ? Math.round(before + (after - before) * progress)
           : map.used;
     const numbers =
@@ -2236,20 +2235,25 @@ export class BoardView {
     const geometry = map === undefined ? undefined : compactMapGeometry(width, height);
     if (map === undefined || geometry === undefined) return this.#compactBandRows(width, height);
     const shimmer = this.#deps.shimmer?.();
+    const progress = compactDeleteProgress(run, now);
+    const landed = progress !== undefined && progress >= 1;
     // The running clears shrink the used run cell by cell; the settled sweep starts from the
-    // arrangement they reached. Reduced motion paints the plain snapshot.
-    const paintedMap =
-      shimmer === undefined
+    // arrangement they reached, and once it lands the map is the committed after arrangement, so no
+    // removed cell pops back. Reduced motion paints the plain snapshot on the way, but its landing
+    // frame is the same.
+    const paintedMap = landed
+      ? (compactLandedMap(run) ?? map)
+      : shimmer === undefined
         ? map
         : run.phase === "running"
           ? (compactClearedMap(run, now) ?? map)
           : (compactSweptMap(run) ?? map);
     const cells = compactMapCells(paintedMap, geometry.columns, geometry.rows);
     // A settled run's committed removal erases the tail of the used run; the leading cell flashes
-    // strong while the rest of the span fades behind it. Reduced motion paints the plain map.
-    const removal = shimmer === undefined ? undefined : compactDeleteState(run, cells.length, now);
+    // strong while the rest of the span fades behind it. The landed frame has no sweep or scan left.
+    const removal = landed || shimmer === undefined ? undefined : compactDeleteState(run, cells.length, now);
     const sweep = removal !== undefined && removal.gone < removal.span ? removal : undefined;
-    const scan = sweep === undefined ? compactScanCell(now, run.startedAt, cells.length) : -1;
+    const scan = landed || removal !== undefined ? -1 : compactScanCell(now, run.startedAt, cells.length);
     const phase = ((now - run.startedAt) % COMPACT_SCAN_STEP_MS) / COMPACT_SCAN_STEP_MS;
     // While the host summarizes, the cells of the categories the real summarize set maps to carry a
     // strong base and one moving host-shimmer band; the phase is real, the map span is the model.
@@ -2284,11 +2288,12 @@ export class BoardView {
         const gone = sweep !== undefined && index > sweep.to - sweep.gone && index <= sweep.to;
         const leading = sweep !== undefined && index === sweep.leading;
         const scanning =
-          sweep === undefined && (index - scan + cells.length) % cells.length < COMPACT_SCAN_CELLS;
+          scan >= 0 && (index - scan + cells.length) % cells.length < COMPACT_SCAN_CELLS;
         const isSummarized = summarized.has(index);
         const band = shimmer !== undefined && summarizedCells[shimmerBand] === index;
-        // The comet trails behind the band only; the sweep's `-1` sentinel never reaches the helper.
-        const glow = sweep === undefined ? compactScanGlow(index, scan, cells.length, phase) : 0;
+        // The comet trails behind the band only; the `-1` sentinel (sweep or landing) never reaches
+        // the helper.
+        const glow = scan >= 0 ? compactScanGlow(index, scan, cells.length, phase) : 0;
         const hidden =
           cascade && now < run.startedAt + COMPACT_CASCADE_STEP_MS * (order.get(cell.id) ?? order.size);
         // Cells behind the leading erase cell fade out: one or two normal, the rest faint.
@@ -2453,18 +2458,13 @@ export class BoardView {
     return this.#deps.theme.has(color) ? color : "muted";
   }
 
-  #compactResultRows(run: CompactRun, width: number, height: number, now: number): string[] {
-    const shimmer = this.#deps.shimmer?.();
-    const pulse = shimmer !== undefined && compactLandingPulse(run, now);
-    const text = run.phase === "failed" ? "compaction failed" : formatCompactResult(run);
-    const title = pulse
-      ? shimmerText(text, now, shimmer, shimmerTiers(this.#deps.theme))
-      : run.phase === "failed"
-        ? this.#style("error", text)
-        : this.#style("accent", text);
-    const detail =
-      run.phase === "settling" ? "finishing…" : run.phase === "failed" ? (run.error ?? "").split("\n")[0]! : "";
-    const content = [title, ...(detail === "" ? [] : [this.#style("dim", detail)])].map(line => {
+  /** A failed run's centered error card: the one settled frame that replaces the map. */
+  #compactResultRows(run: CompactRun, width: number, height: number): string[] {
+    const error = (run.error ?? "").split("\n")[0]!;
+    const content = [
+      this.#style("error", "compaction failed"),
+      ...(error === "" ? [] : [this.#style("dim", error)]),
+    ].map(line => {
       const clipped = truncateToWidth(line, width, Ellipsis.Omit);
       return `${" ".repeat(Math.max(0, Math.floor((width - visibleWidth(clipped)) / 2)))}${clipped}`;
     });

@@ -67,7 +67,7 @@ export const COMPACT_CASCADE_STEP_MS = 36;
 export const COMPACT_CLEAR_DELAY_MS = 360;
 export const COMPACT_CLEAR_STEP_MS = 220;
 export const COMPACT_CLEAR_MS = 480;
-/** The result title shimmers this long after the delete sweep lands, then the overlay is gone. */
+/** How long the final map holds after the delete sweep lands, then the overlay is gone. */
 export const COMPACT_LANDING_MS = 1_000;
 
 /**
@@ -326,6 +326,14 @@ export function compactSweptMap(run: CompactRun | undefined): CompactMap | undef
   return start === undefined ? map : clipMap(map, start);
 }
 
+/** The settled map once the sweep lands: clipped to the committed `after`, so no removed cell pops back. */
+export function compactLandedMap(run: CompactRun | undefined): CompactMap | undefined {
+  const map = run?.map;
+  const after = run?.afterTokens;
+  if (map === undefined || after === undefined || !Number.isFinite(after) || after < 0) return undefined;
+  return clipMap(map, after);
+}
+
 /** Whether the run paints the panel: a running run waits out the reveal, settled phases always show. */
 export function compactRunVisible(run: CompactRun | undefined, now: number): boolean {
   if (run === undefined) return false;
@@ -386,32 +394,14 @@ export function compactDeleteProgress(run: CompactRun | undefined, now: number):
   return Math.min(1, Math.max(0, (now - started) / COMPACT_DELETE_MS));
 }
 
-/** Whether the delete sweep is still painting (it ends when the committed result line takes over). */
+/** Whether the delete sweep is still painting (it ends when the final map takes over). */
 export function compactDeleteActive(run: CompactRun | undefined, now: number): boolean {
   const progress = compactDeleteProgress(run, now);
   return progress !== undefined && progress < 1;
 }
 
 /**
- * Whether a settled run's result title is still celebrating the landing: a settling/done run with a
- * committed pair and map, inside COMPACT_LANDING_MS of the delete sweep's end. Time only.
- */
-export function compactLandingPulse(run: CompactRun | undefined, now: number): boolean {
-  if (run === undefined || run.map === undefined) return false;
-  if (run.phase !== "settling" && run.phase !== "done") return false;
-  const before = run.beforeTokens;
-  const after = run.afterTokens;
-  if (before === undefined || after === undefined) return false;
-  if (!Number.isFinite(before) || !Number.isFinite(after) || before <= 0 || after < 0 || before <= after) {
-    return false;
-  }
-  const landed = sweepStart(run) + COMPACT_DELETE_MS;
-  const at = now - landed;
-  return at >= 0 && at < COMPACT_LANDING_MS;
-}
-
-/**
- * When a settled run's frame retires: the delete sweep and its landing shimmer play out first, and
+ * When a settled run's frame retires: the delete sweep and the final map's hold play out first, and
  * nothing paints past the landing (the committed row already sits in the thread). A run with no
  * committed sweep lands at its own finish. Time only.
  */

@@ -1890,74 +1890,6 @@ describe("command", () => {
     }
   });
 
-  test("a landed run keeps the 66 ms clock through its landing pulse", async () => {
-    vi.useFakeTimers();
-    try {
-      const release = Promise.withResolvers<void>();
-      let deps: BoardViewDeps | undefined;
-      const screens: Record<string, number> = {};
-      const scheduled: Array<{ ms: number; at: number }> = [];
-      const compactEvent = {
-        type: "session_compact",
-        compactionEntry: { type: "compaction", summary: "s", firstKeptEntryId: "x", tokensBefore: 5_000, tokensAfter: 2_000 },
-        fromExtension: false,
-      };
-      const { pi, fake, command } = setup({
-        compactMap: () => ({
-          window: 10_000,
-          used: 5_000,
-          free: 4_000,
-          buffer: 1_000,
-          segments: [{ id: "system-prompt", label: "System Prompt", tokens: 5_000 }],
-        }),
-        compact: () => release.promise,
-        boardDeps: value => {
-          deps = value;
-        },
-        actions: [
-          async ({ view }) => {
-            view.render(120);
-            view.handleInput("\x0b");
-            for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
-            const commitAt = Date.now();
-            pi.handlers.get("session_compact")!(compactEvent, fake.ctx);
-            vi.advanceTimersByTime(200);
-            release.resolve();
-            for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
-            const rendersBefore = fake.renders;
-            // The sweep lands at commitAt + COMPACT_DELETE_MS; 200 ms into the pulse only it
-            // animates the board.
-            vi.advanceTimersByTime(COMPACT_DELETE_MS - 200 + 200);
-            screens.pulseTicks = scheduled.filter(
-              entry => entry.ms === 66 && entry.at > commitAt + COMPACT_DELETE_MS,
-            ).length;
-            screens.repaints = fake.renders - rendersBefore;
-            // Past the landing no 66 ms timer is armed and the run has retired.
-            vi.advanceTimersByTime(COMPACT_LANDING_MS + 100);
-            screens.afterPulse = scheduled.filter(
-              entry => entry.ms === 66 && entry.at >= commitAt + COMPACT_DELETE_MS + COMPACT_LANDING_MS,
-            ).length;
-            return undefined;
-          },
-        ],
-      });
-      const schedule = fake.ctx.setTimeout;
-      fake.ctx.setTimeout = ((callback: (...args: unknown[]) => void, ms?: number) => {
-        scheduled.push({ ms: ms ?? 0, at: Date.now() });
-        return schedule(callback, ms);
-      }) as typeof fake.ctx.setTimeout;
-      await command.handler("Fresh topic", fake.ctx);
-      // Past the landing the run has retired: nothing is held.
-      expect(deps?.compactRun?.()).toBeUndefined();
-      expect(screens.pulseTicks).toBeGreaterThan(0);
-      expect(screens.repaints).toBeGreaterThan(0);
-      expect(screens.afterPulse).toBe(0);
-      expect(fake.notes).toEqual([]);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   test("session.compacting marks the summarized categories on the active run", async () => {
     const release = Promise.withResolvers<void>();
     let deps: BoardViewDeps | undefined;
@@ -2221,15 +2153,15 @@ describe("command", () => {
             pi.handlers.get("session_compact")!(compactEvent, fake.ctx);
             pi.handlers.get("auto_compaction_end")!({ action: "context-full", result: { tokensBefore: 100_000 } }, fake.ctx);
             screens.settledPhase = deps?.compactRun?.()?.phase ?? "";
-            // The committed pair sweeps the dropped cells out, then the result line plays its
-            // landing and nothing is held past it.
+            // The committed pair sweeps the dropped cells out, then the final map holds through the
+            // landing with no result text and nothing held past it.
             vi.advanceTimersByTime(800);
             const sweep = view.render(120);
             screens.sweep = plain(sweep.join("\n"));
             vi.advanceTimersByTime(COMPACT_DELETE_MS - 800 + 100);
-            const result = view.render(120);
-            screens.result = plain(result.join("\n"));
-            screens.resultFooter = plain(result.slice(1).join("\n"));
+            const landed = view.render(120);
+            screens.landing = plain(landed.join("\n"));
+            screens.landingFooter = plain(landed.slice(1).join("\n"));
             vi.advanceTimersByTime(COMPACT_LANDING_MS - 100 + 1);
             screens.settledScreen = plain(view.render(120).join("\n"));
             screens.cleared = deps?.compactRun?.() === undefined ? "yes" : "no";
@@ -2258,8 +2190,14 @@ describe("command", () => {
       expect(screens.settledPhase).toBe("done");
       expect(screens.sweep).toContain("Compacting context");
       expect(screens.sweep).toContain("System Prompt");
-      expect(screens.result).toContain("compacted · 100k → 20k tokens");
-      expect(screens.resultFooter).not.toContain("compacting…");
+      expect(screens.landing).toContain("Compacting context");
+      expect(screens.landing).toContain("System Prompt");
+      // The result text stays in the thread rows; the overlay from its header down never paints it.
+      const landingLines = String(screens.landing).split("\n");
+      const overlay = landingLines.slice(landingLines.findIndex(line => line.includes("Compacting context"))).join("\n");
+      expect(overlay).toContain("System Prompt");
+      expect(overlay).not.toContain("compacted · 100k → 20k tokens");
+      expect(screens.landingFooter).not.toContain("compacting…");
       // Nothing is held past the landing: the composer is back and no card repeats the result.
       expect(screens.settledScreen).toContain("Reply to this thread");
       expect(screens.cleared).toBe("yes");

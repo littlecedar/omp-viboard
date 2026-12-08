@@ -6029,7 +6029,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(rightText(h.view.render(120))).toContain("Reply to this thread");
   });
 
-  test("the settled map erases the committed dropped cells before the result line", () => {
+  test("the settled map erases the committed dropped cells and holds the after arrangement", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     // A theme that marks the host's strong style, the sweep's leading cell.
@@ -6052,7 +6052,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(during).not.toContain("compacted · 5k → 2k tokens");
     // The leading removed cell flashes strong; the scan band is off during the sweep.
     expect((during.match(/\[/g) ?? []).length).toBe(1);
-    // Reduced motion keeps it static: the committed result shows at once.
+    // Reduced motion paints the plain snapshot at once, never the result text.
     const reduced = harness({
       board,
       initialThreadId: t1,
@@ -6061,12 +6061,42 @@ test("the input pane leads with context then the large prompt pip; the stream st
       theme,
       shimmer: () => undefined,
     });
-    expect(rightText(reduced.view.render(120))).toContain("compacted · 5k → 2k tokens");
-    // Past the sweep the result line replaces the map.
+    const reducedDuring = rightText(reduced.view.render(120));
+    expect(reducedDuring).toContain("Compacting context");
+    expect(reducedDuring).toContain("System Prompt");
+    expect(reducedDuring).not.toContain("compacted · 5k → 2k tokens");
+    // Past the sweep the map holds through the landing, clipped to the committed after so no
+    // removed cell pops back; the thread row carries the result.
     run = { ...run, finishedAt: Date.now() - COMPACT_DELETE_MS - 1 };
-    const settled = rightText(h.view.render(120));
-    expect(settled).toContain("compacted · 5k → 2k tokens");
-    expect(settled).not.toContain("Compacting context");
+    const landed = h.view.render(120);
+    const settled = rightText(landed);
+    expect(settled).toContain("Compacting context");
+    expect(settled).toContain("System Prompt");
+    expect(settled).not.toContain("compacted · 5k → 2k tokens");
+    expect(settled).toContain("2k of 10k");
+    // The landing is the post-commit arrangement: the same grid as a map already clipped to after,
+    // with no scan band left moving over it.
+    const clippedMap: CompactMap = {
+      ...compactMapFixture(),
+      used: 2_000,
+      free: 7_000,
+      segments: [
+        { id: "system-prompt", label: "System Prompt", tokens: 1_000 },
+        { id: "assistant-messages", label: "Assistant Messages", tokens: 1_000 },
+      ],
+    };
+    const reference = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      compactRun: () => ({ initiator: "board", phase: "running", startedAt: Date.now() - 1_000, map: clippedMap }),
+    });
+    expect(compactMapRows(landed).map(plain)).toEqual(compactMapRows(reference.view.render(120)).map(plain));
+    // Reduced motion lands on the same arrangement, statically.
+    const reducedLanded = reduced.view.render(120);
+    expect(rightText(reducedLanded)).toContain("Compacting context");
+    expect(rightText(reducedLanded)).not.toContain("compacted · 5k → 2k tokens");
+    expect(compactMapRows(reducedLanded).map(plain)).toEqual(compactMapRows(landed).map(plain));
   });
 
   test("the map shimmers the summarized categories while the window is live", () => {
@@ -6372,14 +6402,18 @@ test("the input pane leads with context then the large prompt pip; the stream st
       expect(stale).toBeGreaterThan(compacted);
       // Over-cleared: the map lands on the committed after and no sweep remains.
       expect(cells({ clearedTokens: 3_500 })).toBeLessThan(compacted);
-      // The committed pair still lands as the result line once the sweep window closes.
+      // The committed pair lands as the after map through the landing, never a result line.
       const done = harness({
         board,
         initialThreadId: t1,
         initialFocus: "input",
         compactRun: () => ({ ...base, clearedTokens: 2_000, deleteStartedAt: now - COMPACT_DELETE_MS - 1 }),
       });
-      expect(rightText(done.view.render(120))).toContain("compacted · 5k → 2k tokens");
+      const landing = rightText(done.view.render(120));
+      expect(landing).toContain("Compacting context");
+      expect(landing).toContain("System Prompt");
+      expect(landing).not.toContain("compacted · 5k → 2k tokens");
+      expect(usedMapCells(done.view.render(120))).toBeLessThan(compacted);
     } finally {
       clock.mockRestore();
     }
@@ -6495,32 +6529,23 @@ test("the input pane leads with context then the large prompt pip; the stream st
       // At 99% the header has reached the committed after count.
       run = { ...run, deleteStartedAt: now - COMPACT_DELETE_MS * 0.99 };
       expect(rightText(h.view.render(120))).toContain("2k of 10k");
+      // Past the sweep the clamped count stays on the committed after through the landing.
+      run = { ...run, deleteStartedAt: now - COMPACT_DELETE_MS };
+      expect(rightText(h.view.render(120))).toContain("2k of 10k");
+      run = { ...run, deleteStartedAt: now - COMPACT_DELETE_MS - 500 };
+      expect(rightText(h.view.render(120))).toContain("2k of 10k");
     } finally {
       clock.mockRestore();
     }
   });
 
-  test("the result title pulses for its landing window and then the overlay is gone", () => {
+  test("the final map holds through the landing and the overlay then retires", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     const now = 1_000_000;
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     try {
-      const styled: Array<{ tokens: string | undefined; text: string }> = [];
-      const theme = fakeTheme({
-        style: (tokens, text) => {
-          styled.push({ tokens, text });
-          return text;
-        },
-      });
       const title = "compacted · 5k → 2k tokens";
-      const pulsing = (): boolean =>
-        styled.some(
-          entry =>
-            entry.text.length >= 4 &&
-            title.includes(entry.text) &&
-            (entry.tokens === "muted" || entry.tokens === "text" || entry.tokens === "accent"),
-        );
       let run: CompactRun = {
         initiator: "board",
         phase: "done",
@@ -6531,32 +6556,31 @@ test("the input pane leads with context then the large prompt pip; the stream st
         beforeTokens: 5_000,
         afterTokens: 2_000,
       };
-      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run, theme });
-      expect(rightText(h.view.render(120))).toContain(title);
-      expect(pulsing()).toBe(true);
-      // The landing ends and nothing paints: the committed row already sits in the thread.
-      styled.length = 0;
-      run = {
-        ...run,
-        finishedAt: now - COMPACT_DELETE_MS - COMPACT_LANDING_MS,
-        deleteStartedAt: now - COMPACT_DELETE_MS - COMPACT_LANDING_MS,
-      };
-      const gone = rightText(h.view.render(120));
-      expect(gone).not.toContain(title);
-      expect(gone).toContain("Reply to this thread");
-      // Reduced motion paints the static title even inside the landing window.
-      styled.length = 0;
+      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+      const holding = rightText(h.view.render(120));
+      expect(holding).toContain("Compacting context");
+      expect(holding).toContain("System Prompt");
+      expect(holding).not.toContain(title);
+      // Reduced motion paints the same final map, statically, with no result text.
       const reduced = harness({
         board,
         initialThreadId: t1,
         initialFocus: "input",
         compactRun: () => run,
-        theme,
         shimmer: () => undefined,
       });
-      run = { ...run, finishedAt: now - COMPACT_DELETE_MS - 100, deleteStartedAt: now - COMPACT_DELETE_MS - 100 };
-      expect(rightText(reduced.view.render(120))).toContain(title);
-      expect(pulsing()).toBe(false);
+      expect(rightText(reduced.view.render(120))).toContain("Compacting context");
+      expect(rightText(reduced.view.render(120))).not.toContain(title);
+      // The composer returns only at the dismissal deadline, and the overlay then paints nothing.
+      const dismissAt = run.deleteStartedAt! + COMPACT_DELETE_MS + COMPACT_LANDING_MS;
+      clock.mockReturnValue(dismissAt - 1);
+      expect(rightText(h.view.render(120))).toContain("Compacting context");
+      expect(rightText(h.view.render(120))).not.toContain("Reply to this thread");
+      clock.mockReturnValue(dismissAt);
+      const gone = rightText(h.view.render(120));
+      expect(gone).not.toContain("Compacting context");
+      expect(gone).not.toContain(title);
+      expect(gone).toContain("Reply to this thread");
     } finally {
       clock.mockRestore();
     }

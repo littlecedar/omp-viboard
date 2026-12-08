@@ -149,11 +149,12 @@ checkbox groups, selects, text inputs, and textareas. A plan review form offers 
 compaction starts; the Input pane shows the context map on the terminal background while it runs,
 its grid filling the pane's width, wrapping the category key across rows, shimmering the categories
 the summarizer is rewriting and clearing their cells one category at a time while free space takes
-them up, then erasing the dropped cells with a fading edge and a countdown header before the real
-before → after line plays its landing and Input returns; the committed row already in every thread
-carries the result, so no finished card is held. The clears ride slight per-item delays, and the
-commit cuts any that have not played, so no synthetic motion outlives the real compaction. All of
-the motion is foreground only: the panel never paints a background of its own.
+them up, then erasing the dropped cells with a fading edge and a countdown header that stays on the
+committed after count while the final map holds for about a second and Input returns; the committed
+row already in every thread carries the result, so no result line or finished card is painted. The
+clears ride slight per-item delays, and the commit cuts any that have not played, so no synthetic
+motion outlives the real compaction. All of the motion is foreground only: the panel never paints a
+background of its own.
 
 ![A board compaction mid-run: the Input pane shows the full-width context map with the summarizer's categories clearing item by item, the used run compacted left as free space takes their tokens, the wrapped category legend below, and the compacting marker on the bottom row](assets/compact.png)
 
@@ -171,7 +172,7 @@ as a temporary notice in that thread.
 | Answer a form | Select its thread; answer in Input, then submit |
 | Request a status update | `Ctrl+U` on the selected thread |
 | Request a review | `Ctrl+R`; the director decides whether to close the thread |
-| Compact the session | `Ctrl+K` in the board; the bottom row shows `compacting…` and the Input pane shows the context map until it settles, then plays the before → after line for about a second and returns Input — the result is already a row in every thread. The host's own auto-compaction paints the same overlay |
+| Compact the session | `Ctrl+K` in the board; the bottom row shows `compacting…` and the Input pane shows the context map until it settles, then holds the final map for about a second and returns Input — the result is already a row in every thread. The host's own auto-compaction paints the same overlay |
 | Start a plan | `Ctrl+P` or `/viboard plan <topic>` |
 | Move a growing conversation into a plan | Accept the board's plan offer form in that thread |
 | Decide on a plan | Submit the `Plan review` form; refine with feedback, execute, compact then execute, or save and stop |

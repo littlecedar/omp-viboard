@@ -140,15 +140,15 @@ import {
 import { StreamFeed, toolDetail, toolSummary } from "./stream";
 import { IrcThreads, MAX_IRC_TITLE, type IrcSession } from "./irc";
 import { brandWord } from "./brand";
-import { formatTokenCount, formatTurnUsage } from "./tui/format";
+import { formatTurnUsage } from "./tui/format";
 import {
   COMPACT_FAILED_HOLD_MS,
   COMPACT_REVEAL_MS,
   compactClearedTokens,
   compactDeleteActive,
   compactDismissAt,
-  compactLandingPulse,
   compactSummarizeCategories,
+  formatCompactResult,
   type CompactMap,
   type CompactPhase,
   type CompactRun,
@@ -1508,10 +1508,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (ctx.agent.kind !== "main") return;
     if (typeof before !== "number" || !Number.isFinite(before) || before <= 0) return;
     const tokensAfter = typeof after === "number" && Number.isFinite(after) ? after : undefined;
-    const text =
-      tokensAfter === undefined
-        ? `compacted · ${formatTokenCount(before)} tokens before`
-        : `compacted · ${formatTokenCount(before)} → ${formatTokenCount(tokensAfter)} tokens`;
+    const text = formatCompactResult({ beforeTokens: before, afterTokens: tokensAfter });
     let appended = false;
     for (const thread of openThreads(board)) {
       if (thread.kind === "irc") continue;
@@ -1612,8 +1609,6 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     // The compaction overlay's scan and delete sweep are time-derived: these ticks are their clock.
     if (compactRun?.phase === "running") return true;
     if (compactDeleteActive(compactRun, Date.now())) return true;
-    // The landing pulse is now-derived too; the same 66 ms ticks carry it, no extra timer.
-    if (compactLandingPulse(compactRun, Date.now())) return true;
     // The same oracle `statusFacts` reads, applied to the session's own line only: a missed run-end
     // leaves `feed.active` set while the host reports idle. Mirrors below are unaffected.
     if (feed.active && !idleHost(shimmerCtx)) return true;

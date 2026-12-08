@@ -17,7 +17,7 @@ import {
   compactDeleteProgress,
   compactDeleteState,
   compactDismissAt,
-  compactLandingPulse,
+  compactLandedMap,
   compactMapCells,
   compactMapFromView,
   compactMapGeometry,
@@ -192,39 +192,6 @@ describe("scan glow", () => {
   });
 });
 
-describe("landing pulse", () => {
-  const map: CompactMap = {
-    window: 10_000,
-    used: 5_000,
-    free: 4_000,
-    buffer: 1_000,
-    segments: [{ id: "system-prompt", label: "System Prompt", tokens: 5_000 }],
-  };
-  const landed = (overrides: Partial<CompactRun> = {}): CompactRun =>
-    run({
-      phase: "done",
-      map,
-      beforeTokens: 5_000,
-      afterTokens: 2_000,
-      deleteStartedAt: 1_000,
-      ...overrides,
-    });
-
-  test("runs for COMPACT_LANDING_MS after the sweep lands", () => {
-    const start = 1_000 + COMPACT_DELETE_MS;
-    expect(compactLandingPulse(landed(), start)).toBe(true);
-    expect(compactLandingPulse(landed(), start + COMPACT_LANDING_MS - 1)).toBe(true);
-    expect(compactLandingPulse(landed(), start + COMPACT_LANDING_MS)).toBe(false);
-    expect(compactLandingPulse(landed(), start - 1)).toBe(false);
-    expect(compactLandingPulse(landed({ phase: "settling" }), start + 10)).toBe(true);
-    expect(compactLandingPulse(landed({ phase: "failed" }), start + 10)).toBe(false);
-    expect(compactLandingPulse(run({ phase: "done", beforeTokens: 5_000, afterTokens: 2_000 }), start)).toBe(false);
-    expect(compactLandingPulse(landed({ afterTokens: undefined }), start)).toBe(false);
-    expect(compactLandingPulse(landed({ afterTokens: 5_000 }), start)).toBe(false);
-    expect(compactLandingPulse(undefined, start)).toBe(false);
-  });
-});
-
 describe("short labels", () => {
   test("covers every presentation id", () => {
     expect(Object.keys(COMPACT_SHORT_LABEL).sort()).toEqual(Object.keys(COMPACT_PRESENTATION).sort());
@@ -294,6 +261,23 @@ describe("delete sweep", () => {
     expect(compactDeleteActive(settled(), COMPACT_DELETE_MS / 2)).toBe(true);
     expect(compactDeleteActive(settled(), COMPACT_DELETE_MS)).toBe(false);
     expect(compactDeleteState(settled(), 10, COMPACT_DELETE_MS)?.gone).toBe(3);
+  });
+
+  test("the landed map is clipped to the committed after", () => {
+    expect(compactLandedMap(settled())).toEqual({
+      window: 10_000,
+      used: 2_000,
+      free: 7_000,
+      buffer: 1_000,
+      segments: [{ id: "system-prompt", label: "System Prompt", tokens: 2_000 }],
+    });
+    // The clears the run reached change the sweep's start, never the landed arrangement.
+    expect(compactLandedMap(settled({ clearedTokens: 3_500 }))?.used).toBe(2_000);
+    expect(compactLandedMap(settled({ map: undefined }))).toBeUndefined();
+    expect(compactLandedMap(settled({ afterTokens: undefined }))).toBeUndefined();
+    // Already at or under the committed after: nothing to clip.
+    const tiny = { ...map, used: 1_000, free: 8_000 };
+    expect(compactLandedMap(settled({ map: tiny }))).toEqual(tiny);
   });
 });
 
