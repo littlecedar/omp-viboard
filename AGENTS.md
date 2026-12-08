@@ -497,7 +497,7 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-07 with Bun 1.4.5: **991 pass / 0 fail / 9,021 expect() calls across 16
+- Measured on 2026-12-08 with Bun 1.4.5: **993 pass / 0 fail / 9,529 expect() calls across 16
   files** (2.6 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
