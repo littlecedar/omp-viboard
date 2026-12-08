@@ -145,6 +145,7 @@ import {
   COMPACT_DONE_HOLD_MS,
   COMPACT_FAILED_HOLD_MS,
   COMPACT_REVEAL_MS,
+  compactClearedTokens,
   compactDeleteActive,
   compactLandingPulse,
   compactSummarizeCategories,
@@ -1781,6 +1782,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       // The map's dropped cells sweep out from the moment the committed pair lands.
       run.deleteStartedAt ??= Date.now();
     }
+    // The running clears stop where they got: the settled sweep starts from that arrangement.
+    run.clearedTokens = compactClearedTokens(run, Date.now());
     // The summarize window ends when the host commits; the delete sweep takes over the map.
     run.summarizing = undefined;
   };
@@ -3172,6 +3175,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
       if (compactRun !== run || run.phase !== "running" || run.beforeTokens !== undefined) return;
       if (map === undefined) return;
       run.map = map;
+      run.mapAt = Date.now();
       run.beforeTokens = map.used;
       bump();
     })();

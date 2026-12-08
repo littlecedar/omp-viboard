@@ -489,6 +489,56 @@ function overlayRows(lines: readonly string[]): string[] {
   return start < 0 ? [] : rows.slice(start);
 }
 
+/** Category-key short names, marking where the map block ends and the legend begins. */
+const COMPACT_KEY_NAMES = [
+  "System",
+  "Instruction",
+  "Skills",
+  "Tools",
+  "Custom",
+  "User",
+  "Assistant",
+  "Thinking",
+  "Calls",
+  "Output",
+  "Buffer",
+  "Free",
+];
+
+/** The overlay's map block: the rows between the header and the first category-key row. */
+function compactMapRows(lines: readonly string[]): string[] {
+  const rows = overlayRows(lines);
+  const legend = rows.findIndex((row, at) => at > 0 && COMPACT_KEY_NAMES.some(name => row.includes(name)));
+  return legend < 0 ? [] : rows.slice(1, legend);
+}
+
+/** Painted used-category cells (content and message glyphs) across the map block. */
+function usedMapCells(lines: readonly string[]): number {
+  return compactMapRows(lines)
+    .join("")
+    .split("")
+    .filter(ch => ch === "⛁" || ch === "⛃").length;
+}
+
+/** Every painted map row spans the Input pane's body width, off by at most the parity cell. */
+function expectMapFillsPane(lines: readonly string[]): void {
+  // The Input pane's body sits one gutter cell off each frame edge.
+  const body = visibleWidth(lines[0]!) - dividerColumn(lines) - 2 - 2;
+  const mapRows = compactMapRows(lines).filter(row => row.trim() !== "");
+  expect(mapRows.length).toBeGreaterThan(0);
+  for (const row of mapRows) {
+    const lead = row.length - row.trimStart().length;
+    const painted = visibleWidth(row.trim());
+    // One glyph per column (plus one gap cell on the wide layout): only the parity cell stays free.
+    expect(lead).toBeGreaterThanOrEqual(1);
+    expect(lead).toBeLessThanOrEqual(2);
+    expect(painted).toBeGreaterThanOrEqual(body - 1);
+    expect(painted).toBeLessThanOrEqual(body);
+    expect(lead + painted).toBeGreaterThanOrEqual(body);
+    expect(lead + painted).toBeLessThanOrEqual(body + 1);
+  }
+}
+
 function leftText(lines: readonly string[]): string {
   const divider = dividerColumn(lines);
   return inner(lines)
@@ -6100,6 +6150,13 @@ test("the input pane leads with context then the large prompt pip; the stream st
     const now = Date.now();
     const states: CompactRun[] = [
       { initiator: "board", phase: "running", startedAt: now - 500, map: compactCategoryMap() },
+      {
+        initiator: "board",
+        phase: "running",
+        startedAt: now - 900,
+        map: compactCategoryMap(),
+        summarizing: ["user-messages", "assistant-messages", "tool-output"],
+      },
       { initiator: "board", phase: "running", startedAt: now - 500 },
       {
         initiator: "board",
@@ -6110,6 +6167,17 @@ test("the input pane leads with context then the large prompt pip; the stream st
         map: compactMapFixture(),
         beforeTokens: 5_000,
         afterTokens: 2_000,
+      },
+      {
+        initiator: "board",
+        phase: "settling",
+        startedAt: now - 5_000,
+        finishedAt: now,
+        deleteStartedAt: now - 350,
+        map: compactMapFixture(),
+        beforeTokens: 5_000,
+        afterTokens: 2_000,
+        clearedTokens: 2_000,
       },
       {
         initiator: "board",
@@ -6188,20 +6256,6 @@ test("the input pane leads with context then the large prompt pip; the stream st
   });
 
   test("every painted map row fills the Input pane at any board width", () => {
-    const names = [
-      "System",
-      "Instruction",
-      "Skills",
-      "Tools",
-      "Custom",
-      "User",
-      "Assistant",
-      "Thinking",
-      "Calls",
-      "Output",
-      "Buffer",
-      "Free",
-    ];
     for (const width of [40, 60, 80, 120, 160, 200]) {
       const board = createBoard();
       const t1 = open(board, "One", "first", 10);
@@ -6212,26 +6266,122 @@ test("the input pane leads with context then the large prompt pip; the stream st
         map: compactCategoryMap(),
       };
       const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
-      const lines = h.view.render(width);
-      const right = visibleWidth(lines[0]!) - dividerColumn(lines) - 2;
-      // The Input pane's body sits one gutter cell off each frame edge.
-      const body = right - 2;
-      const rows = overlayRows(lines);
-      const firstLegend = rows.findIndex((row, at) => at > 0 && names.some(name => row.includes(name)));
-      expect(firstLegend).toBeGreaterThan(0);
-      const mapRows = rows.slice(1, firstLegend).filter(row => row.trim() !== "");
-      expect(mapRows.length).toBeGreaterThan(0);
-      for (const row of mapRows) {
-        const lead = row.length - row.trimStart().length;
-        const painted = visibleWidth(row.trim());
-        // One glyph per column (plus one gap cell on the wide layout): only the parity cell stays free.
-        expect(lead).toBeGreaterThanOrEqual(1);
-        expect(lead).toBeLessThanOrEqual(2);
-        expect(painted).toBeGreaterThanOrEqual(body - 1);
-        expect(painted).toBeLessThanOrEqual(body);
-        expect(lead + painted).toBeGreaterThanOrEqual(body);
-        expect(lead + painted).toBeLessThanOrEqual(body + 1);
+      expectMapFillsPane(h.view.render(width));
+    }
+  });
+
+  test("a running compaction clears the swept categories and re-flows the map", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      let run: CompactRun = {
+        initiator: "board",
+        phase: "running",
+        startedAt: now - 500,
+        map: compactCategoryMap(),
+        summarizing: ["user-messages", "assistant-messages", "assistant-thinking", "tool-calls", "tool-output"],
+      };
+      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+      const first = usedMapCells(h.view.render(120));
+      run = { ...run, startedAt: now - 1_000 };
+      const mid = usedMapCells(h.view.render(120));
+      run = { ...run, startedAt: now - 10_000 };
+      const cleared = usedMapCells(h.view.render(120));
+      // Items clear one after another and the remaining cells re-flow into the freed space.
+      expect(first).toBeGreaterThan(0);
+      expect(mid).toBeLessThan(first);
+      expect(cleared).toBeLessThan(mid);
+      // The header keeps the real window reading: only the map's arrangement is modelled.
+      expect(rightText(h.view.render(120))).toContain("55k of 100k");
+      expectMapFillsPane(h.view.render(120));
+      // Reduced motion holds the same snapshot at both elapsed times.
+      const reduced = harness({
+        board,
+        initialThreadId: t1,
+        initialFocus: "input",
+        compactRun: () => ({ ...run, startedAt: now - 1_000 }),
+        shimmer: () => undefined,
+      });
+      const staticMid = usedMapCells(reduced.view.render(120));
+      run = { ...run, startedAt: now - 1_000 };
+      const reducedLater = harness({
+        board,
+        initialThreadId: t1,
+        initialFocus: "input",
+        compactRun: () => ({ ...run, startedAt: now - 10_000 }),
+        shimmer: () => undefined,
+      });
+      expect(usedMapCells(reducedLater.view.render(120))).toBe(staticMid);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("a mid-clear map still fills the pane at every board width", () => {
+    const now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      for (const width of [40, 80, 120, 200]) {
+        const board = createBoard();
+        const t1 = open(board, "One", "first", 10);
+        const run: CompactRun = {
+          initiator: "board",
+          phase: "running",
+          startedAt: now - 900,
+          map: compactCategoryMap(),
+          summarizing: ["user-messages", "assistant-messages", "tool-output"],
+        };
+        const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+        expectMapFillsPane(h.view.render(width));
       }
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("the settled sweep starts from the arrangement the running clears reached", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const base: CompactRun = {
+        initiator: "board",
+        phase: "settling",
+        startedAt: now - 5_000,
+        finishedAt: now,
+        deleteStartedAt: now - 10,
+        map: compactMapFixture(),
+        beforeTokens: 5_000,
+        afterTokens: 2_000,
+      };
+      const cells = (overrides: Partial<CompactRun>): number => {
+        const h = harness({
+          board,
+          initialThreadId: t1,
+          initialFocus: "input",
+          compactRun: () => ({ ...base, ...overrides }),
+        });
+        return usedMapCells(h.view.render(120));
+      };
+      // A stale arrangement re-erases cells the run already cleared; the compacted one starts shorter.
+      const stale = cells({});
+      const compacted = cells({ clearedTokens: 2_000 });
+      expect(stale).toBeGreaterThan(compacted);
+      // Over-cleared: the map lands on the committed after and no sweep remains.
+      expect(cells({ clearedTokens: 3_500 })).toBeLessThan(compacted);
+      // The committed pair still lands as the result line once the sweep window closes.
+      const done = harness({
+        board,
+        initialThreadId: t1,
+        initialFocus: "input",
+        compactRun: () => ({ ...base, clearedTokens: 2_000, deleteStartedAt: now - COMPACT_DELETE_MS - 1 }),
+      });
+      expect(rightText(done.view.render(120))).toContain("compacted · 5k → 2k tokens");
+    } finally {
+      clock.mockRestore();
     }
   });
 

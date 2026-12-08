@@ -1,11 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import {
+  COMPACT_CLEAR_DELAY_MS,
+  COMPACT_CLEAR_MS,
+  COMPACT_CLEAR_STEP_MS,
   COMPACT_DELETE_MS,
   COMPACT_LANDING_MS,
   COMPACT_PRESENTATION,
   COMPACT_REVEAL_MS,
   COMPACT_SHORT_LABEL,
   allocateCompactSegments,
+  compactClearedMap,
+  compactClearedTokens,
+  compactClearSteps,
   compactDeleteActive,
   compactDeleteCells,
   compactDeleteProgress,
@@ -19,6 +25,8 @@ import {
   compactScanCell,
   compactScanGlow,
   compactSummarizeCategories,
+  compactSweepUsed,
+  compactSweptMap,
   formatCompactResult,
   type CompactMap,
   type CompactRun,
@@ -260,6 +268,106 @@ describe("delete sweep", () => {
     expect(compactDeleteActive(settled(), COMPACT_DELETE_MS / 2)).toBe(true);
     expect(compactDeleteActive(settled(), COMPACT_DELETE_MS)).toBe(false);
     expect(compactDeleteState(settled(), 10, COMPACT_DELETE_MS)?.gone).toBe(3);
+  });
+});
+
+describe("running clear sweep", () => {
+  const map: CompactMap = {
+    window: 10_000,
+    used: 5_000,
+    free: 4_000,
+    buffer: 1_000,
+    segments: [
+      { id: "system-prompt", label: "System Prompt", tokens: 2_000 },
+      { id: "user-messages", label: "User", tokens: 1_500 },
+      { id: "tool-output", label: "Output", tokens: 1_500 },
+    ],
+  };
+  const sweeping = (overrides: Partial<CompactRun> = {}): CompactRun =>
+    run({ map, summarizing: ["user-messages", "tool-output"], ...overrides });
+
+  test("one step per summarized category, in set order, after the cascade delay", () => {
+    const steps = compactClearSteps(sweeping());
+    expect(steps.map(step => step.id)).toEqual(["user-messages", "tool-output"]);
+    expect(steps[0]).toEqual({
+      id: "user-messages",
+      start: COMPACT_CLEAR_DELAY_MS,
+      end: COMPACT_CLEAR_DELAY_MS + COMPACT_CLEAR_MS,
+    });
+    expect(steps[1]!.start).toBe(COMPACT_CLEAR_DELAY_MS + COMPACT_CLEAR_STEP_MS);
+    // A duplicate id is one item; no summarize set or no snapshot means no schedule.
+    expect(compactClearSteps(sweeping({ summarizing: ["tool-output", "tool-output"] }))).toHaveLength(1);
+    expect(compactClearSteps(sweeping({ summarizing: [] }))).toEqual([]);
+    expect(compactClearSteps(run({ map }))).toEqual([]);
+    expect(compactClearSteps(undefined)).toEqual([]);
+  });
+
+  test("the commit cuts every pending step", () => {
+    const mid = 1_000 + COMPACT_CLEAR_DELAY_MS + COMPACT_CLEAR_MS * 3;
+    expect(compactClearSteps(sweeping({ phase: "settling" }))).toEqual([]);
+    expect(compactClearSteps(sweeping({ phase: "done" }))).toEqual([]);
+    expect(compactClearSteps(sweeping({ phase: "failed" }))).toEqual([]);
+    expect(compactClearedMap(sweeping(), mid)?.used).toBe(2_000);
+    // Settled runs paint their snapshot: nothing synthetic survives the process.
+    expect(compactClearedMap(sweeping({ phase: "settling" }), mid)).toEqual(map);
+    expect(compactClearedMap(sweeping({ phase: "done" }), mid)).toEqual(map);
+  });
+
+  test("clears items in order and hands their tokens to free", () => {
+    const at = (elapsed: number): CompactMap => compactClearedMap(sweeping(), 1_000 + elapsed)!;
+    // Before the first window nothing has moved.
+    expect(at(COMPACT_CLEAR_DELAY_MS - 1)).toEqual(map);
+    // Partway through the first item: it shrinks while the second has not started.
+    const half = at(COMPACT_CLEAR_DELAY_MS + 100);
+    expect(half.segments.find(segment => segment.id === "user-messages")!.tokens).toBe(1_187.5);
+    expect(half.segments.find(segment => segment.id === "tool-output")!.tokens).toBe(1_500);
+    expect(half.segments.find(segment => segment.id === "system-prompt")!.tokens).toBe(2_000);
+    expect(half.used).toBe(4_687.5);
+    expect(half.free).toBe(4_312.5);
+    // Both items done: only the untouched category is left and free owns the rest.
+    const done = at(COMPACT_CLEAR_DELAY_MS + COMPACT_CLEAR_STEP_MS + COMPACT_CLEAR_MS);
+    expect(done.segments.map(segment => segment.id)).toEqual(["system-prompt"]);
+    expect(done.used).toBe(2_000);
+    expect(done.free).toBe(7_000);
+    expect(done.buffer).toBe(1_000);
+  });
+
+  test("a short run snapshots the partial clear its measured duration allowed", () => {
+    // The commit can land before the schedule finishes: the snapshot is the partial arrangement.
+    const early = compactClearedTokens(sweeping(), 1_000 + COMPACT_CLEAR_DELAY_MS + COMPACT_CLEAR_MS / 4);
+    expect(early).toBeGreaterThan(0);
+    expect(early).toBeLessThan(1_500);
+    // At the first item's end the second is partway in.
+    const mixed = compactClearedTokens(sweeping(), 1_000 + COMPACT_CLEAR_DELAY_MS + COMPACT_CLEAR_MS);
+    expect(mixed).toBeCloseTo(1_500 + (1_500 * (COMPACT_CLEAR_MS - COMPACT_CLEAR_STEP_MS)) / COMPACT_CLEAR_MS, 5);
+    // The snapshot is phase-free: it is taken at the commit, whatever phase the run already holds.
+    expect(compactClearedTokens(sweeping({ phase: "settling" }), 1_000 + COMPACT_CLEAR_DELAY_MS + COMPACT_CLEAR_MS)).toBeCloseTo(mixed, 5);
+    expect(compactClearedTokens(sweeping({ summarizing: [] }), 9_999)).toBe(0);
+    expect(compactClearedTokens(undefined, 9_999)).toBe(0);
+  });
+
+  test("the settled sweep starts from the compacted arrangement", () => {
+    const committed = sweeping({
+      phase: "settling",
+      beforeTokens: 5_000,
+      afterTokens: 2_000,
+      clearedTokens: 2_000,
+    });
+    expect(compactSweepUsed(committed)).toBe(3_000);
+    const swept = compactSweptMap(committed)!;
+    expect(swept.used).toBe(3_000);
+    expect(swept.free).toBe(6_000);
+    expect(swept.segments.map(segment => segment.id)).toEqual(["system-prompt", "user-messages"]);
+    // The span is the removal the commit still drops, not the cells the run already cleared.
+    expect(compactDeleteCells(committed, 10)).toEqual({ from: 2, to: 2 });
+    expect(compactDeleteCells(committed, 10)).not.toEqual(compactDeleteCells(sweeping({ phase: "settling", beforeTokens: 5_000, afterTokens: 2_000 }), 10));
+    // An over-cleared run lands on the committed after: no sweep remains.
+    const over = { ...committed, clearedTokens: 3_500 };
+    expect(compactSweepUsed(over)).toBe(2_000);
+    expect(compactDeleteCells(over, 10)).toBeUndefined();
+    // No pair: the sweep's start is unknown and the map is the plain snapshot.
+    expect(compactSweepUsed(run({ map, clearedTokens: 2_000 }))).toBeUndefined();
+    expect(compactSweptMap(run({ map }))).toEqual(map);
   });
 });
 

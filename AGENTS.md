@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (993 pass / 0
-fail / 9,529 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-08).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1001 pass / 0
+fail / 9,691 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-08).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  mirror), AGPL-3.0-only, version `0.39.0`.
+  mirror), AGPL-3.0-only, version `0.40.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
@@ -277,11 +277,17 @@ flowchart LR
   scan, a comet tail behind it (off during the erase), and a 700 ms delete sweep whose edge fades
   behind a strong leading cell. The category key wraps whole entries across rows:
   full labels + counts, short labels + counts, short names, then `+N more`. A running map cascades
-  categories in one 36 ms step at a time; the gradient header walks the committed total down during
-  the erase, and the before -> after line pulses while it lands. Board runs and the host's own
-  auto-compaction both cover; the auto-compaction starts with no map and paints the bands until the
-  snapshot load lands. Keys, paste, and Input clicks are swallowed except `escape`. A failed
-  host-module load degrades to status bands.
+  categories in one 36 ms step at a time, then clears the categories the host's summarize set names:
+  each one loses its cells over its own 480 ms window, one item every 220 ms after the cascade's
+  360 ms lead, and free takes the tokens up so the used run compacts left. The host exposes no
+  per-item progress, so the summarize set and the map are real and the pace is the model; every
+  pending clear is cut at the commit, where the snapshot's cleared total starts the delete sweep
+  from the arrangement the run reached (the committed before -> after stays the landing truth).
+  The gradient header walks the committed total down during the erase, and the before -> after line
+  pulses while it lands. Board runs and the host's own auto-compaction both cover; the
+  auto-compaction starts with no map and paints the bands until the snapshot load lands. Keys,
+  paste, and Input clicks are swallowed except `escape`. A failed host-module load degrades to
+  status bands.
 
 ### Settings and style
 
@@ -497,8 +503,8 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-08 with Bun 1.4.5: **993 pass / 0 fail / 9,529 expect() calls across 16
-  files** (2.6 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-08 with Bun 1.4.5: **1001 pass / 0 fail / 9,691 expect() calls across 16
+  files** (2.7 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -562,7 +568,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.39.0`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.40.0`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
   `v0.37.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

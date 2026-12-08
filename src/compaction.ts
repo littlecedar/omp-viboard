@@ -34,6 +34,10 @@ export interface CompactRun {
   deleteStartedAt?: number;
   /** Categories the host's real summarize set maps to, set from `session.compacting`; cleared at commit. */
   summarizing?: readonly string[];
+  /** Tokens the running clear sweep had removed when the commit landed; the settled sweep starts there. */
+  clearedTokens?: number;
+  /** When the snapshot landed on the run (a host run loads it async); the clear schedule waits for it. */
+  mapAt?: number;
   map?: CompactMap;
   beforeTokens?: number;
   afterTokens?: number;
@@ -53,6 +57,14 @@ export const COMPACT_SCAN_TAIL = 6;
 export const COMPACT_DELETE_MS = 700;
 /** Each category's cells appear one step apart when a running map has no summary window yet. */
 export const COMPACT_CASCADE_STEP_MS = 36;
+/**
+ * The running clear sweep: each category the summarizer rewrites starts clearing one step after the
+ * previous one (the first waits out the cascade) and its cells clear over COMPACT_CLEAR_MS. The host
+ * exposes no per-item progress, so the delays are the model; every step is cut at commit.
+ */
+export const COMPACT_CLEAR_DELAY_MS = 360;
+export const COMPACT_CLEAR_STEP_MS = 220;
+export const COMPACT_CLEAR_MS = 480;
 /** The result title shimmers this long after the delete sweep lands. */
 export const COMPACT_LANDING_MS = 350;
 
@@ -195,6 +207,114 @@ export function compactMapFromView(
   };
 }
 
+/** One summarized category's clear window, measured from the run's snapshot arrival. */
+export interface CompactClearStep {
+  readonly id: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+/**
+ * The clear schedule over the summarize set: one step per category, in the set's order, each window
+ * COMPACT_CLEAR_STEP_MS after the previous one. Phase-free so the commit can snapshot it; the painted
+ * schedule (below) is running-only, which is what cuts every pending step at the commit.
+ */
+function clearSteps(run: CompactRun | undefined): CompactClearStep[] {
+  const steps: CompactClearStep[] = [];
+  const seen = new Set<string>();
+  for (const id of run?.summarizing ?? []) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const start = COMPACT_CLEAR_DELAY_MS + steps.length * COMPACT_CLEAR_STEP_MS;
+    steps.push({ id, start, end: start + COMPACT_CLEAR_MS });
+  }
+  return steps;
+}
+
+/** The schedule the running overlay paints; a settled or failed run has none. */
+export function compactClearSteps(run: CompactRun | undefined): readonly CompactClearStep[] {
+  return run?.phase === "running" ? clearSteps(run) : [];
+}
+
+/** Cleared share 0..1 of one step at `now`: 0 before its window, 1 after it. */
+function clearProgress(step: CompactClearStep, startedAt: number, now: number): number {
+  const elapsed = now - startedAt - step.start;
+  if (!(elapsed > 0)) return 0;
+  return Math.min(1, elapsed / Math.max(1, step.end - step.start));
+}
+
+/** The map clipped to `used` tokens: segments cut from the tail, free taking the difference. */
+function clipMap(map: CompactMap, used: number): CompactMap {
+  const target = Math.max(0, Math.min(map.used, used));
+  if (!(target < map.used)) return map;
+  const segments: CompactSegment[] = [];
+  let left = target;
+  for (const segment of map.segments) {
+    if (!(left > 0)) break;
+    const tokens = Math.min(Math.max(0, segment.tokens), left);
+    if (tokens > 0) segments.push(tokens === segment.tokens ? segment : { ...segment, tokens });
+    left -= tokens;
+  }
+  return { ...map, segments, used: target, free: map.free + (map.used - target) };
+}
+
+/** The map with the schedule's clears taken out at `now`; the map itself when nothing is due. */
+function clearedMap(map: CompactMap, run: CompactRun, now: number): CompactMap {
+  const steps = clearSteps(run);
+  if (steps.length === 0) return map;
+  const byId = new Map(steps.map(step => [step.id, step]));
+  let removed = 0;
+  const segments: CompactSegment[] = [];
+  for (const segment of map.segments) {
+    const step = byId.get(segment.id);
+    const cleared = step === undefined ? 0 : segment.tokens * clearProgress(step, run.mapAt ?? run.startedAt, now);
+    if (cleared > 0) removed += cleared;
+    const tokens = segment.tokens - cleared;
+    if (tokens > 0) segments.push(tokens === segment.tokens ? segment : { ...segment, tokens });
+  }
+  if (!(removed > 0)) return map;
+  return { ...map, segments, used: Math.max(0, map.used - removed), free: map.free + removed };
+}
+
+/**
+ * The running map at `now`: each summarized category loses its tokens as its step clears and the
+ * free window takes them up, so the used run shrinks and the remaining cells re-flow left. The
+ * summarize set and the map are real; the pace is the model. A settled run paints its snapshot.
+ */
+export function compactClearedMap(run: CompactRun | undefined, now: number): CompactMap | undefined {
+  const map = run?.map;
+  if (run === undefined || map === undefined) return undefined;
+  return run.phase === "running" ? clearedMap(map, run, now) : map;
+}
+
+/**
+ * Tokens the schedule had removed by `at`, whatever the phase: the commit snapshots this so the
+ * settled sweep starts from the arrangement the run reached instead of re-erasing cleared cells.
+ */
+export function compactClearedTokens(run: CompactRun | undefined, at: number): number {
+  const map = run?.map;
+  if (run === undefined || map === undefined) return 0;
+  return Math.max(0, Math.min(map.used, map.used - clearedMap(map, run, at).used));
+}
+
+/** The used tokens the settled sweep starts from: `before` minus the clears the run reached. */
+export function compactSweepUsed(run: CompactRun | undefined): number | undefined {
+  const before = run?.beforeTokens;
+  const after = run?.afterTokens;
+  if (run?.map === undefined || before === undefined || after === undefined) return undefined;
+  if (!(before > 0) || !Number.isFinite(before) || !Number.isFinite(after)) return undefined;
+  const cleared = Math.max(0, Math.min(before, run.clearedTokens ?? 0));
+  return Math.max(after, before - cleared);
+}
+
+/** The settled map: clipped to the sweep's start, so the sweep finishes the real removal. */
+export function compactSweptMap(run: CompactRun | undefined): CompactMap | undefined {
+  const map = run?.map;
+  if (map === undefined) return undefined;
+  const start = compactSweepUsed(run);
+  return start === undefined ? map : clipMap(map, start);
+}
+
 /** Whether the run paints the panel: a running run waits out the reveal, settled phases always show. */
 export function compactRunVisible(run: CompactRun | undefined, now: number): boolean {
   if (run === undefined) return false;
@@ -280,7 +400,8 @@ export function compactDeleteCells(
   if (!(map.window > 0) || !Number.isFinite(map.window)) return undefined;
   const used = Math.max(0, Math.min(map.window, map.used));
   const start = Math.max(0, Math.min(used, after));
-  const end = Math.max(start, Math.min(used, before));
+  // The running clears already removed cells: the sweep covers only what the commit still drops.
+  const end = Math.max(start, Math.min(used, compactSweepUsed(run) ?? before));
   if (end <= start) return undefined;
   const perCell = map.window / count;
   const from = Math.min(count - 1, Math.floor(start / perCell));

@@ -32,6 +32,7 @@ import {
   COMPACT_SCAN_CELLS,
   COMPACT_SCAN_STEP_MS,
   COMPACT_SHORT_LABEL,
+  compactClearedMap,
   compactDeleteProgress,
   compactDeleteState,
   compactLandingPulse,
@@ -41,6 +42,7 @@ import {
   compactRunVisible,
   compactScanCell,
   compactScanGlow,
+  compactSweptMap,
   formatCompactResult,
   type CompactRun,
 } from "./compaction";
@@ -2232,11 +2234,19 @@ export class BoardView {
     const map = run.map;
     const geometry = map === undefined ? undefined : compactMapGeometry(width, height);
     if (map === undefined || geometry === undefined) return this.#compactBandRows(width, height);
-    const cells = compactMapCells(map, geometry.columns, geometry.rows);
+    const shimmer = this.#deps.shimmer?.();
+    // The running clears shrink the used run cell by cell; the settled sweep starts from the
+    // arrangement they reached. Reduced motion paints the plain snapshot.
+    const paintedMap =
+      shimmer === undefined
+        ? map
+        : run.phase === "running"
+          ? (compactClearedMap(run, now) ?? map)
+          : (compactSweptMap(run) ?? map);
+    const cells = compactMapCells(paintedMap, geometry.columns, geometry.rows);
     // A settled run's committed removal erases the tail of the used run; the leading cell flashes
     // strong while the rest of the span fades behind it. Reduced motion paints the plain map.
-    const removal =
-      this.#deps.shimmer?.() === undefined ? undefined : compactDeleteState(run, cells.length, now);
+    const removal = shimmer === undefined ? undefined : compactDeleteState(run, cells.length, now);
     const sweep = removal !== undefined && removal.gone < removal.span ? removal : undefined;
     const scan = sweep === undefined ? compactScanCell(now, run.startedAt, cells.length) : -1;
     const phase = ((now - run.startedAt) % COMPACT_SCAN_STEP_MS) / COMPACT_SCAN_STEP_MS;
@@ -2249,7 +2259,6 @@ export class BoardView {
         if (summarize.includes(cells[index]!.id)) summarizedCells.push(index);
       }
     }
-    const shimmer = this.#deps.shimmer?.();
     // A wide pane makes the grid hundreds of cells; membership stays O(1) per cell.
     const summarized = new Set(summarizedCells);
     const shimmerBand =
@@ -2260,7 +2269,7 @@ export class BoardView {
     const cascade = run.phase === "running" && shimmer !== undefined && sweep === undefined;
     const order = new Map<string, number>();
     if (cascade) {
-      for (const segment of map.segments) if (!order.has(segment.id)) order.set(segment.id, order.size);
+      for (const segment of paintedMap.segments) if (!order.has(segment.id)) order.set(segment.id, order.size);
       for (const id of ["buffer", "free"]) if (!order.has(id)) order.set(id, order.size);
     }
     const grid: string[] = [];

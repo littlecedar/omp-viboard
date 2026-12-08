@@ -148,11 +148,13 @@ checkbox groups, selects, text inputs, and textareas. A plan review form offers 
 **Compact then execute**, **Refine**, and **Save and stop**. A compact decision is recorded before
 compaction starts; the Input pane shows the context map on the terminal background while it runs,
 its grid filling the pane's width, wrapping the category key across rows, shimmering the categories
-the summarizer is rewriting, then erasing the dropped cells with a fading edge and a countdown
-header before showing the real before → after counts when it settles. All of the motion is foreground
-only: the panel never paints a background of its own.
+the summarizer is rewriting and clearing their cells one category at a time while free space takes
+them up, then erasing the dropped cells with a fading edge and a countdown header before showing the
+real before → after counts when it settles. The clears ride slight per-item delays, and the commit
+cuts any that have not played, so no synthetic motion outlives the real compaction. All of the
+motion is foreground only: the panel never paints a background of its own.
 
-![A board compaction mid-sweep: the Input pane shows the context map and the wrapped category legend on the terminal background, with the committed 620k → 300k removal partly erased from the tail of the used run and a strong leading cell, and the compacting marker on the bottom row](assets/compact.png)
+![A board compaction mid-run: the Input pane shows the full-width context map with the summarizer's categories clearing item by item, the used run compacted left as free space takes their tokens, the wrapped category legend below, and the compacting marker on the bottom row](assets/compact.png)
 
 The director's prose appears in `Oversight` as each assistant message finishes. Advisor notes appear
 there too, or in the relevant `IRC` card for a worker. Advisor and system notice rows do not count as
