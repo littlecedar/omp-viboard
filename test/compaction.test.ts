@@ -4,7 +4,6 @@ import {
   COMPACT_CLEAR_MS,
   COMPACT_CLEAR_STEP_MS,
   COMPACT_DELETE_MS,
-  COMPACT_END_HOLD_MS,
   COMPACT_LANDING_MS,
   COMPACT_PRESENTATION,
   COMPACT_REVEAL_MS,
@@ -23,6 +22,7 @@ import {
   compactMapFromView,
   compactMapGeometry,
   compactRunBusy,
+  compactRunPainted,
   compactRunVisible,
   compactScanCell,
   compactScanGlow,
@@ -257,15 +257,28 @@ describe("delete sweep", () => {
     expect(compactDeleteProgress(settled({ phase: "failed" }), 2_000)).toBeUndefined();
   });
 
-  test("the finished frame retires COMPACT_END_HOLD_MS past the landing", () => {
+  test("retires when the landing ends", () => {
     const landed = COMPACT_DELETE_MS + COMPACT_LANDING_MS;
-    expect(compactDismissAt(settled())).toBe(landed + COMPACT_END_HOLD_MS);
+    expect(compactDismissAt(settled())).toBe(landed);
     // The commit starts the sweep even when the run finished later.
-    expect(compactDismissAt(settled({ finishedAt: 400 }))).toBe(landed + COMPACT_END_HOLD_MS);
-    // No map or no committed pair: nothing sweeps, so the hold starts at the finish.
-    expect(compactDismissAt(settled({ map: undefined, finishedAt: 400 }))).toBe(400 + COMPACT_END_HOLD_MS);
-    expect(compactDismissAt(settled({ afterTokens: undefined, finishedAt: 400 }))).toBe(400 + COMPACT_END_HOLD_MS);
-    expect(compactDismissAt(settled({ phase: "failed", finishedAt: 400 }))).toBe(400 + COMPACT_END_HOLD_MS);
+    expect(compactDismissAt(settled({ finishedAt: 400 }))).toBe(landed);
+    // No map or no committed pair: nothing sweeps, so the frame ends at the finish, with no hold.
+    expect(compactDismissAt(settled({ map: undefined, finishedAt: 400 }))).toBe(400);
+    expect(compactDismissAt(settled({ afterTokens: undefined, finishedAt: 400 }))).toBe(400);
+    expect(compactDismissAt(settled({ phase: "failed", finishedAt: 400 }))).toBe(400);
+  });
+
+  test("a settled run paints nothing past its dismissal", () => {
+    const end = COMPACT_DELETE_MS + COMPACT_LANDING_MS;
+    expect(compactRunPainted(settled(), end - 1)).toBe(true);
+    expect(compactRunPainted(settled(), end)).toBe(false);
+    // Without a sweep the frame ends at the finish: no held card, the thread row carries the result.
+    expect(compactRunPainted(settled({ map: undefined, finishedAt: 400 }), 400)).toBe(false);
+    // A failed run paints until the extension's own failed hold clears it.
+    expect(compactRunPainted(settled({ phase: "failed", finishedAt: 400 }), 400)).toBe(true);
+    // The reveal still gates a running run.
+    expect(compactRunPainted(run(), 1_000 + COMPACT_REVEAL_MS - 1)).toBe(false);
+    expect(compactRunPainted(undefined, 0)).toBe(false);
   });
 
   test("the removed span is the after..before tail of the used run", () => {

@@ -50,7 +50,7 @@ import type { PaneLayout } from "../src/settings";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type StatusSettings } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
 import { StreamFeed, type StreamSnapshot } from "../src/stream";
-import { COMPACT_DELETE_MS, COMPACT_SCAN_CELLS, type CompactMap, type CompactRun } from "../src/compaction";
+import { COMPACT_DELETE_MS, COMPACT_LANDING_MS, COMPACT_SCAN_CELLS, type CompactMap, type CompactRun } from "../src/compaction";
 
 const identityTheme = fakeTheme();
 // Emits real SGR so a test can inspect how the board re-balances styles around a junction.
@@ -6485,7 +6485,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
         phase: "settling",
         startedAt: now - 5_000,
         finishedAt: now,
-        deleteStartedAt: now - 350,
+        deleteStartedAt: now - COMPACT_DELETE_MS / 2,
         map: compactMapFixture(),
         beforeTokens: 5_000,
         afterTokens: 2_000,
@@ -6500,7 +6500,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     }
   });
 
-  test("the result title pulses for its landing window and then settles", () => {
+  test("the result title pulses for its landing window and then the overlay is gone", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     const now = 1_000_000;
@@ -6534,14 +6534,16 @@ test("the input pane leads with context then the large prompt pip; the stream st
       const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run, theme });
       expect(rightText(h.view.render(120))).toContain(title);
       expect(pulsing()).toBe(true);
+      // The landing ends and nothing paints: the committed row already sits in the thread.
       styled.length = 0;
       run = {
         ...run,
-        finishedAt: now - COMPACT_DELETE_MS - 500,
-        deleteStartedAt: now - COMPACT_DELETE_MS - 500,
+        finishedAt: now - COMPACT_DELETE_MS - COMPACT_LANDING_MS,
+        deleteStartedAt: now - COMPACT_DELETE_MS - COMPACT_LANDING_MS,
       };
-      expect(rightText(h.view.render(120))).toContain(title);
-      expect(pulsing()).toBe(false);
+      const gone = rightText(h.view.render(120));
+      expect(gone).not.toContain(title);
+      expect(gone).toContain("Reply to this thread");
       // Reduced motion paints the static title even inside the landing window.
       styled.length = 0;
       const reduced = harness({

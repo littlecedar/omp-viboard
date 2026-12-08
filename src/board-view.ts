@@ -39,7 +39,7 @@ import {
   compactMapCells,
   compactMapGeometry,
   compactRunBusy,
-  compactRunVisible,
+  compactRunPainted,
   compactScanCell,
   compactScanGlow,
   compactSweptMap,
@@ -2171,23 +2171,24 @@ export class BoardView {
     return this.#deps.compactRun?.();
   }
 
-  /** Whether an overlay (any run past the reveal) hides the composer and swallows input. */
+  /** Whether an overlay (any run still painting) hides the composer and swallows input. */
   #compactionCovering(): boolean {
-    return compactRunVisible(this.#compactionRun(), Date.now());
+    return compactRunPainted(this.#compactionRun(), Date.now());
   }
 
   /** The Input pane's compaction overlay, or undefined while the composer keeps the pane. */
   #renderCompactOverlay(width: number, height: number): readonly string[] | undefined {
     const run = this.#compactionRun();
     const now = Date.now();
-    // The same predicate as the input gates: a host auto-compaction covers Input too.
-    if (run === undefined || !compactRunVisible(run, now)) return undefined;
+    // The same predicate as the input gates: a host auto-compaction covers Input too, and a settled
+    // run paints nothing past its landing.
+    if (run === undefined || !compactRunPainted(run, now)) return undefined;
     const safeWidth = Math.max(1, width);
     const rows = Math.max(0, Math.floor(height));
     if (rows === 0) return [];
     let lines: string[];
-    // A settled run with a committed before → after pair keeps the map one delete sweep longer;
-    // reduced motion (no shimmer style) goes straight to the result line.
+    // A settled run with a committed before → after pair keeps the map one delete sweep longer, then
+    // the result line plays its landing; reduced motion (no shimmer style) paints it statically.
     const deleteProgress = compactDeleteProgress(run, now);
     const deleting = deleteProgress !== undefined && deleteProgress < 1 && this.#deps.shimmer?.() !== undefined;
     if (run.phase === "running" || deleting) {

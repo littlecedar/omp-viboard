@@ -48,12 +48,7 @@ export interface CompactRun {
 
 /** A slow run starts painting only after this long; a fast one never flashes a panel. */
 export const COMPACT_REVEAL_MS = 150;
-/**
- * A settled frame holds this long after its animation lands (the delete sweep plus the landing
- * shimmer), so the finished map and result stay readable after the motion ends. Runs with no map
- * have no sweep and land at their own finish.
- */
-export const COMPACT_END_HOLD_MS = 3_000;
+/** A failed run keeps its error line this long before the run retires. */
 export const COMPACT_FAILED_HOLD_MS = 2_500;
 /** The scan highlight is modelled time only: a 3-cell band stepping every 120 ms. */
 export const COMPACT_SCAN_STEP_MS = 120;
@@ -61,7 +56,7 @@ export const COMPACT_SCAN_CELLS = 3;
 /** Glow cells trailing the scan band, fading out behind it. */
 export const COMPACT_SCAN_TAIL = 6;
 /** The dropped-cell sweep is modelled time only: the committed removal erases over this long. */
-export const COMPACT_DELETE_MS = 700;
+export const COMPACT_DELETE_MS = 3_000;
 /** Each category's cells appear one step apart when a running map has no summary window yet. */
 export const COMPACT_CASCADE_STEP_MS = 36;
 /**
@@ -72,8 +67,8 @@ export const COMPACT_CASCADE_STEP_MS = 36;
 export const COMPACT_CLEAR_DELAY_MS = 360;
 export const COMPACT_CLEAR_STEP_MS = 220;
 export const COMPACT_CLEAR_MS = 480;
-/** The result title shimmers this long after the delete sweep lands. */
-export const COMPACT_LANDING_MS = 350;
+/** The result title shimmers this long after the delete sweep lands, then the overlay is gone. */
+export const COMPACT_LANDING_MS = 1_000;
 
 /**
  * Category colors and map glyph keys, copied from the host `/context` viewer
@@ -342,6 +337,17 @@ export function compactRunBusy(run: CompactRun | undefined): boolean {
   return run?.phase === "running" || run?.phase === "settling";
 }
 
+/**
+ * Whether the run still paints: visible, and a settled run stops at its own dismissal, so no settled
+ * frame outlives the landing (the thread notice carries the result). A failed run paints until the
+ * extension's failed hold clears it.
+ */
+export function compactRunPainted(run: CompactRun | undefined, now: number): boolean {
+  if (run === undefined || !compactRunVisible(run, now)) return false;
+  if (run.phase !== "settling" && run.phase !== "done") return true;
+  return now < compactDismissAt(run);
+}
+
 /** Flat index of the scan band's first cell at `now`; time only, never telemetry. */
 export function compactScanCell(now: number, startedAt: number, count: number): number {
   if (count <= 0) return 0;
@@ -405,17 +411,15 @@ export function compactLandingPulse(run: CompactRun | undefined, now: number): b
 }
 
 /**
- * When a settled run's frame retires. The delete sweep and its landing shimmer play out first; a
- * run with no committed sweep never animates and lands at its own finish. Either way the finished
- * frame then holds COMPACT_END_HOLD_MS. Time only.
+ * When a settled run's frame retires: the delete sweep and its landing shimmer play out first, and
+ * nothing paints past the landing (the committed row already sits in the thread). A run with no
+ * committed sweep lands at its own finish. Time only.
  */
 export function compactDismissAt(run: CompactRun): number {
   const start = sweepStart(run);
-  const landed =
-    compactDeleteProgress(run, start) === undefined
-      ? (run.finishedAt ?? run.startedAt)
-      : start + COMPACT_DELETE_MS + COMPACT_LANDING_MS;
-  return landed + COMPACT_END_HOLD_MS;
+  return compactDeleteProgress(run, start) === undefined
+    ? (run.finishedAt ?? run.startedAt)
+    : start + COMPACT_DELETE_MS + COMPACT_LANDING_MS;
 }
 
 /**
