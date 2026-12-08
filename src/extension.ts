@@ -142,11 +142,11 @@ import { IrcThreads, MAX_IRC_TITLE, type IrcSession } from "./irc";
 import { brandWord } from "./brand";
 import { formatTokenCount, formatTurnUsage } from "./tui/format";
 import {
-  COMPACT_DONE_HOLD_MS,
   COMPACT_FAILED_HOLD_MS,
   COMPACT_REVEAL_MS,
   compactClearedTokens,
   compactDeleteActive,
+  compactDismissAt,
   compactLandingPulse,
   compactSummarizeCategories,
   type CompactMap,
@@ -1760,7 +1760,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       return;
     }
     clearCompactHold();
-    const hold = phase === "failed" ? COMPACT_FAILED_HOLD_MS : COMPACT_DONE_HOLD_MS;
+    // The done hold counts from the animation's landing, not the commit: a settled run keeps its
+    // finished frame readable after the sweep and shimmer end.
+    const hold = phase === "failed" ? COMPACT_FAILED_HOLD_MS : Math.max(0, compactDismissAt(run) - Date.now());
     compactHold = {
       timer: ctx.setTimeout(() => {
         compactHold = undefined;

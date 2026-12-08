@@ -48,7 +48,12 @@ export interface CompactRun {
 
 /** A slow run starts painting only after this long; a fast one never flashes a panel. */
 export const COMPACT_REVEAL_MS = 150;
-export const COMPACT_DONE_HOLD_MS = 1_500;
+/**
+ * A settled frame holds this long after its animation lands (the delete sweep plus the landing
+ * shimmer), so the finished map and result stay readable after the motion ends. Runs with no map
+ * have no sweep and land at their own finish.
+ */
+export const COMPACT_END_HOLD_MS = 3_000;
 export const COMPACT_FAILED_HOLD_MS = 2_500;
 /** The scan highlight is modelled time only: a 3-cell band stepping every 120 ms. */
 export const COMPACT_SCAN_STEP_MS = 120;
@@ -353,6 +358,11 @@ export function compactScanGlow(index: number, head: number, count: number, phas
   return behind >= COMPACT_SCAN_TAIL ? 0 : 0.5 * (1 + Math.cos((Math.PI * behind) / COMPACT_SCAN_TAIL));
 }
 
+/** When the settled delete sweep starts: the commit, else the finish, else the run's start. */
+function sweepStart(run: CompactRun): number {
+  return run.deleteStartedAt ?? run.finishedAt ?? run.startedAt;
+}
+
 /**
  * Delete-sweep progress 0..1 for a settled run with a committed `before → after` pair and a map;
  * undefined while the pair is absent or the run is not settling/done. Time only.
@@ -366,7 +376,7 @@ export function compactDeleteProgress(run: CompactRun | undefined, now: number):
   if (!Number.isFinite(before) || !Number.isFinite(after) || before <= 0 || after < 0 || before <= after) {
     return undefined;
   }
-  const started = run.deleteStartedAt ?? run.finishedAt ?? run.startedAt;
+  const started = sweepStart(run);
   return Math.min(1, Math.max(0, (now - started) / COMPACT_DELETE_MS));
 }
 
@@ -389,9 +399,23 @@ export function compactLandingPulse(run: CompactRun | undefined, now: number): b
   if (!Number.isFinite(before) || !Number.isFinite(after) || before <= 0 || after < 0 || before <= after) {
     return false;
   }
-  const landed = (run.deleteStartedAt ?? run.finishedAt ?? run.startedAt) + COMPACT_DELETE_MS;
+  const landed = sweepStart(run) + COMPACT_DELETE_MS;
   const at = now - landed;
   return at >= 0 && at < COMPACT_LANDING_MS;
+}
+
+/**
+ * When a settled run's frame retires. The delete sweep and its landing shimmer play out first; a
+ * run with no committed sweep never animates and lands at its own finish. Either way the finished
+ * frame then holds COMPACT_END_HOLD_MS. Time only.
+ */
+export function compactDismissAt(run: CompactRun): number {
+  const start = sweepStart(run);
+  const landed =
+    compactDeleteProgress(run, start) === undefined
+      ? (run.finishedAt ?? run.startedAt)
+      : start + COMPACT_DELETE_MS + COMPACT_LANDING_MS;
+  return landed + COMPACT_END_HOLD_MS;
 }
 
 /**

@@ -170,7 +170,7 @@ as a temporary notice in that thread.
 | Answer a form | Select its thread; answer in Input, then submit |
 | Request a status update | `Ctrl+U` on the selected thread |
 | Request a review | `Ctrl+R`; the director decides whether to close the thread |
-| Compact the session | `Ctrl+K` in the board; the bottom row shows `compacting…` and the Input pane shows the context map until it settles. The host's own auto-compaction paints the same overlay |
+| Compact the session | `Ctrl+K` in the board; the bottom row shows `compacting…` and the Input pane shows the context map until it settles, then holds the finished result about three seconds before Input returns. The host's own auto-compaction paints the same overlay |
 | Start a plan | `Ctrl+P` or `/viboard plan <topic>` |
 | Move a growing conversation into a plan | Accept the board's plan offer form in that thread |
 | Decide on a plan | Submit the `Plan review` form; refine with feedback, execute, compact then execute, or save and stop |

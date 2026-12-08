@@ -4,6 +4,7 @@ import {
   COMPACT_CLEAR_MS,
   COMPACT_CLEAR_STEP_MS,
   COMPACT_DELETE_MS,
+  COMPACT_END_HOLD_MS,
   COMPACT_LANDING_MS,
   COMPACT_PRESENTATION,
   COMPACT_REVEAL_MS,
@@ -16,6 +17,7 @@ import {
   compactDeleteCells,
   compactDeleteProgress,
   compactDeleteState,
+  compactDismissAt,
   compactLandingPulse,
   compactMapCells,
   compactMapFromView,
@@ -253,6 +255,17 @@ describe("delete sweep", () => {
     expect(compactDeleteProgress(settled({ afterTokens: 5_000 }), 2_000)).toBeUndefined();
     expect(compactDeleteProgress(settled({ afterTokens: 6_000 }), 2_000)).toBeUndefined();
     expect(compactDeleteProgress(settled({ phase: "failed" }), 2_000)).toBeUndefined();
+  });
+
+  test("the finished frame retires COMPACT_END_HOLD_MS past the landing", () => {
+    const landed = COMPACT_DELETE_MS + COMPACT_LANDING_MS;
+    expect(compactDismissAt(settled())).toBe(landed + COMPACT_END_HOLD_MS);
+    // The commit starts the sweep even when the run finished later.
+    expect(compactDismissAt(settled({ finishedAt: 400 }))).toBe(landed + COMPACT_END_HOLD_MS);
+    // No map or no committed pair: nothing sweeps, so the hold starts at the finish.
+    expect(compactDismissAt(settled({ map: undefined, finishedAt: 400 }))).toBe(400 + COMPACT_END_HOLD_MS);
+    expect(compactDismissAt(settled({ afterTokens: undefined, finishedAt: 400 }))).toBe(400 + COMPACT_END_HOLD_MS);
+    expect(compactDismissAt(settled({ phase: "failed", finishedAt: 400 }))).toBe(400 + COMPACT_END_HOLD_MS);
   });
 
   test("the removed span is the after..before tail of the used run", () => {

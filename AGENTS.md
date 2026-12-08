@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1005 pass / 0
-fail / 9,748 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-08).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1006 pass / 0
+fail / 9,755 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-08).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -284,7 +284,10 @@ flowchart LR
   pending clear is cut at the commit, where the snapshot's cleared total starts the delete sweep
   from the arrangement the run reached (the committed before -> after stays the landing truth).
   The gradient header walks the committed total down during the erase, and the before -> after line
-  pulses while it lands. Board runs and the host's own auto-compaction both cover; the
+  pulses while it lands. A settled run then keeps its finished frame (map + result) for 3,000 ms
+  past the landing, or for 3,000 ms from the finish when there is no map to sweep, before the run
+  retires and Input returns; the deadline is `compactDismissAt`. A failed run holds 2,500 ms.
+  Board runs and the host's own auto-compaction both cover; the
   auto-compaction starts with no map and paints the bands until the snapshot load lands. Keys,
   paste, and Input clicks are swallowed except `escape`. A failed host-module load degrades to
   status bands.
@@ -503,8 +506,8 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-08 with Bun 1.4.5: **1005 pass / 0 fail / 9,748 expect() calls across 16
-  files** (3.0 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-08 with Bun 1.4.5: **1006 pass / 0 fail / 9,755 expect() calls across 16
+  files** (2.8 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -568,7 +571,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.40.2`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.41.0`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
   `v0.37.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

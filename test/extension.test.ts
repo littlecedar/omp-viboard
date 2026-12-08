@@ -37,7 +37,7 @@ import viboardExtension, {
 } from "../src/extension";
 import { summaryText, type BoardView, type BoardViewDeps, type BoardViewResult } from "../src/board-view";
 import { DEFAULT_COMPOSER_SETTINGS } from "../src/composer";
-import { COMPACT_DELETE_MS, COMPACT_LANDING_MS, type CompactMap, type CompactRun } from "../src/compaction";
+import { COMPACT_DELETE_MS, COMPACT_END_HOLD_MS, COMPACT_LANDING_MS, type CompactMap, type CompactRun } from "../src/compaction";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type BoardUsage } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
 import type { IrcSession } from "../src/irc";
@@ -1825,7 +1825,7 @@ describe("command", () => {
     expect(plain(bottom)).not.toContain("compacting…");
   });
 
-  test("ctrl-k paints the injected context map and settles on the committed counts", async () => {
+  test("ctrl-k paints the injected context map and holds the settled frame to its deadline", async () => {
     vi.useFakeTimers();
     try {
       const release = Promise.withResolvers<void>();
@@ -1833,6 +1833,7 @@ describe("command", () => {
       let started: CompactRun | undefined;
       let committed: CompactRun | undefined;
       let settled: CompactRun | undefined;
+      let commitAt = 0;
       const compactEvent = {
         type: "session_compact",
         compactionEntry: { type: "compaction", summary: "s", firstKeptEntryId: "x", tokensBefore: 100_000, tokensAfter: 20_000 },
@@ -1857,6 +1858,7 @@ describe("command", () => {
             for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
             started = deps?.compactRun?.() === undefined ? undefined : { ...deps.compactRun()! };
             pi.handlers.get("session_compact")!(compactEvent, fake.ctx);
+            commitAt = Date.now();
             committed = deps?.compactRun?.() === undefined ? undefined : { ...deps.compactRun()! };
             vi.advanceTimersByTime(200);
             release.resolve();
@@ -1876,7 +1878,12 @@ describe("command", () => {
       expect(typeof committed?.deleteStartedAt).toBe("number");
       expect(settled?.phase).toBe("done");
       expect(fake.notes).toEqual([]);
-      vi.advanceTimersByTime(1_500);
+      // The finished frame holds from the animation's landing, not the commit: the sweep and
+      // landing still show, then one due tick retires the run.
+      const deadline = commitAt + COMPACT_DELETE_MS + COMPACT_LANDING_MS + COMPACT_END_HOLD_MS;
+      vi.advanceTimersByTime(deadline - 1 - Date.now());
+      expect(deps?.compactRun?.()?.phase).toBe("done");
+      vi.advanceTimersByTime(1);
       expect(deps?.compactRun?.()).toBeUndefined();
     } finally {
       vi.useRealTimers();
@@ -2218,6 +2225,9 @@ describe("command", () => {
             screens.result = plain(result.join("\n"));
             screens.resultFooter = plain(result.slice(1).join("\n"));
             vi.advanceTimersByTime(700);
+            screens.held = deps?.compactRun?.()?.phase ?? "";
+            // Past the landing the finished frame still holds, then the run retires.
+            vi.advanceTimersByTime(COMPACT_DELETE_MS + COMPACT_LANDING_MS + COMPACT_END_HOLD_MS - 1_500);
             screens.cleared = deps?.compactRun?.() === undefined ? "yes" : "no";
             // Aborted: nothing ran, so no panel may claim it did.
             pi.handlers.get("auto_compaction_start")!({ reason: "threshold", action: "context-full" }, fake.ctx);
@@ -2244,6 +2254,7 @@ describe("command", () => {
       expect(screens.settledPhase).toBe("done");
       expect(screens.result).toContain("compacted · 100k → 20k tokens");
       expect(screens.resultFooter).not.toContain("compacting…");
+      expect(screens.held).toBe("done");
       expect(screens.cleared).toBe("yes");
       expect(screens.aborted).toBe("yes");
       expect(screens.failedPhase).toBe("failed");
@@ -2312,7 +2323,7 @@ describe("command", () => {
             );
             screens.lateThrowPhase = deps?.compactRun?.()?.phase ?? "";
             screens.lateThrow = plain(view.render(120).join("\n"));
-            vi.advanceTimersByTime(1_500);
+            vi.advanceTimersByTime(COMPACT_DELETE_MS + COMPACT_LANDING_MS + COMPACT_END_HOLD_MS);
             screens.lateThrowCleared = deps?.compactRun?.() === undefined ? "yes" : "no";
             return undefined;
           },
@@ -2353,7 +2364,7 @@ describe("command", () => {
       expect(mapCalls).toBe(0);
       // The run still settles through the shared hold timer even with nothing to paint it.
       expect(fake.timers.size).toBe(1);
-      vi.advanceTimersByTime(1_500);
+      vi.advanceTimersByTime(COMPACT_END_HOLD_MS);
       expect(fake.timers.size).toBe(0);
       expect(fake.notes).toEqual([]);
     } finally {
