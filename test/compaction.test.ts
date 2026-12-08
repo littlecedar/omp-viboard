@@ -346,6 +346,22 @@ describe("running clear sweep", () => {
     expect(compactClearedTokens(undefined, 9_999)).toBe(0);
   });
 
+  test("a running run that already carries the commit paints the frozen arrangement", () => {
+    // noteCompactCommit clears the summarize set while the phase is still running: no frame in that
+    // window may repaint the unswept snapshot.
+    const committed = sweeping({ beforeTokens: 5_000, afterTokens: 2_000, clearedTokens: 2_000 });
+    const mid = 1_000 + COMPACT_CLEAR_DELAY_MS + 100;
+    const frozen = compactClearedMap(committed, mid)!;
+    expect(frozen.used).toBe(3_000);
+    expect(frozen.free).toBe(6_000);
+    expect(frozen.segments.map(segment => segment.id)).toEqual(["system-prompt", "user-messages"]);
+    expect(frozen).toEqual(compactSweptMap(committed)!);
+    // Floored at the committed after when the clears over-shrank.
+    expect(compactClearedMap({ ...committed, clearedTokens: 3_500 }, mid)!.used).toBe(2_000);
+    // Before the commit the same run still clears live, on the schedule.
+    expect(compactClearedMap(sweeping(), mid)!.used).toBe(4_687.5);
+  });
+
   test("the settled sweep starts from the compacted arrangement", () => {
     const committed = sweeping({
       phase: "settling",

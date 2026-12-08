@@ -6385,6 +6385,39 @@ test("the input pane leads with context then the large prompt pip; the stream st
     }
   });
 
+  test("a running run that already carries the commit paints the frozen arrangement", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      // The commit lands on a still-running run (summarize set cleared, pair and frozen total set):
+      // the frame must match the settled sweep's start instead of popping the cleared cells back.
+      const base: CompactRun = {
+        initiator: "board",
+        phase: "running",
+        startedAt: now - 5_000,
+        map: compactMapFixture(),
+        beforeTokens: 5_000,
+        afterTokens: 2_000,
+        clearedTokens: 2_000,
+      };
+      const frame = (run: CompactRun): readonly string[] => {
+        const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+        return h.view.render(120);
+      };
+      const frozen = frame(base);
+      const settled = frame({ ...base, phase: "settling", finishedAt: now, deleteStartedAt: now - 10 });
+      expect(usedMapCells(frozen)).toBe(usedMapCells(settled));
+      // Not the unswept snapshot the pre-commit path would paint.
+      expect(usedMapCells(frozen)).toBeLessThan(usedMapCells(frame({ ...base, clearedTokens: undefined })));
+      expectMapFillsPane(frozen);
+      expect(frozen.join("\n")).not.toContain("\x1b[48;");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   test("the header label gradients on hex themes and falls back to plain accent", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);

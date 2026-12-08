@@ -279,12 +279,19 @@ function clearedMap(map: CompactMap, run: CompactRun, now: number): CompactMap {
 /**
  * The running map at `now`: each summarized category loses its tokens as its step clears and the
  * free window takes them up, so the used run shrinks and the remaining cells re-flow left. The
- * summarize set and the map are real; the pace is the model. A settled run paints its snapshot.
+ * summarize set and the map are real; the pace is the model. A run that already carries the commit
+ * (the pair lands before the phase flips) paints the arrangement the clears reached.
  */
 export function compactClearedMap(run: CompactRun | undefined, now: number): CompactMap | undefined {
   const map = run?.map;
   if (run === undefined || map === undefined) return undefined;
-  return run.phase === "running" ? clearedMap(map, run, now) : map;
+  if (run.phase !== "running") return map;
+  // The commit clears the summarize set before the phase flips: a running run that already carries
+  // the pair paints the frozen arrangement, so no frame pops the cleared cells back.
+  if (run.clearedTokens !== undefined && run.beforeTokens !== undefined && run.afterTokens !== undefined) {
+    return compactSweptMap(run) ?? map;
+  }
+  return clearedMap(map, run, now);
 }
 
 /**
