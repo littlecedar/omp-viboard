@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1009 pass / 0
-fail / 10,124 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-09).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1012 pass / 0
+fail / 10,024 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-09).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -228,7 +228,8 @@ flowchart LR
 - Four panes: Threads/Stream on the left, Conversation/Input on the right. Default 40/60 and 70/30
   splits. Both strips share a row, so a `┼` sits at the divider. Panes are titleless; Conversation,
   Input, and Stream inset content one cell; Conversation and Stream own a scrollbar in the last
-  column.
+  column. Every pane reserves one blank row above its bottom edge; the Input pane drops it while a
+  form or the compaction overlay fills the body, so those run to the last body row.
 - Cards are exactly four content rows plus a blank row (stride 5). Title:
   `[t#] mm:ss $spend TYPE [IRC session flavor] subject ... stamp`. TYPE tokens: `TOPIC`
   (`customMessageLabel`), `PLAN` (`accent`), `IRC` (`success`), `OVERSIGHT` (`warning`). Only the
@@ -256,7 +257,9 @@ flowchart LR
   on `borderMuted` rule cells, accent junctions with a fade (`glow.cells` horizontally,
   `ceil(cells/2)` vertically), `frame.focus` `live|always|off`. Scrollbars use a dark-theme neutral
   pair and fall back to host glyphs on light or unclassifiable themes.
-- Forms render in the Input pane as a framed panel over the host's `parseHtmlForm` AST; the pane
+- Forms render as Input pane content over the host's `parseHtmlForm` AST: a title row
+  (`Form · N of M answered`) first, then sections, a framed block per field, the Submit row and the
+  key hints, all on the terminal background — no surface tint, foreground colors only. The pane
   split never moves. The composer is `EditorModel` over the host `<editor>` node (undo, kills,
   history, autocomplete). Pointer reports arrive through the `viboard` canvas node; the board borrows
   `tui.mouse` for its lifetime and clears it on close.
@@ -270,8 +273,8 @@ flowchart LR
   compaction holds. The draft-save debounce is the one plain `setTimeout`, owned and cancelled by
   `BoardView`.
 - Compaction overlay: while a compaction covers Input (past a 150 ms reveal), the host `/context`
-  map is painted on the terminal background — no panel tint, foreground colors only (the form
-  panel's own surface is separate) — with ten categories, largest-remainder allocation, and a grid
+  map is painted on the terminal background — no panel tint, foreground colors only — with ten
+  categories, largest-remainder allocation, and a grid
   that fills the Input pane's body width and height (one glyph column per two body cells with a
   space gap on wide panes, one per body cell without it on narrow ones; only a parity cell is left
   free), one gradient header row above it. It runs a 3-cell/120 ms
@@ -513,8 +516,8 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-09 with Bun 1.4.5: **1009 pass / 0 fail / 10,124 expect() calls across 16
-  files** (3.3 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-09 with Bun 1.4.5: **1012 pass / 0 fail / 10,024 expect() calls across 16
+  files** (2.9 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -539,7 +542,8 @@ this host: it replaces the symlink with a package copy.
 - Contracts pinned by tests (do not break): the widget line, `formatList`/`formatReadThread`/
   `formatFormAnswer` strings, `Director`/`Operator`/`Advisor` labels and gradient hexes, the card
   title template and drop ladder, strip segments and budget drop order, notice rows, form semantics
-  (`Other` row, select wrap, paging, panel chrome), deadline gates, IRC titles/steering, plan split,
+  (`Other` row, select wrap, paging, field blocks, no background), deadline gates, IRC
+  titles/steering, plan split,
   frame chrome/junctions/footer hints, prompt markers, `QUESTION_FORM_ERROR`/`error: "form required"`,
   `error: "undecided"`, manifest parity, and skill packaging.
 - Known gaps with no direct assertions: `stamp`; `session_tree`; `loadRawSettings`;

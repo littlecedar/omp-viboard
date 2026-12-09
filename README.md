@@ -89,7 +89,8 @@ usage.
 
 ![The same board with an ask form open in the Input pane: a radio group with an Other row, a select, a text field and a textarea, with the active field highlighted](assets/form.png)
 
-Forms appear in the Input pane, with each field in its own frame and the active field highlighted.
+Forms appear in the Input pane, their title row opening the pane and their rows running down to its
+bottom frame, with each field in its own frame and the active field highlighted.
 Use `Tab` to move between fields, `Enter` or `Space` to choose or keep an answer, and `Ctrl+Enter`
 to submit. `Esc` leaves the form.
 
@@ -154,7 +155,7 @@ final map holds for about a second and Input returns; the category key names the
 the top of the Stream pane for those seconds, above the live feed when the pane has room; the committed
 row already in every thread carries the result, so no result line or finished card is painted. The
 clears ride slight per-item delays, and the commit cuts any that have not played, so no synthetic
-motion outlives the real compaction. All of the motion is foreground only: the panel never paints a
+motion outlives the real compaction. All of the motion is foreground only: the overlay never paints a
 background of its own.
 
 ![A board compaction mid-run: the Input pane shows the full-width context map with the summarizer's categories clearing item by item, the used run compacted left as free space takes their tokens, the category key at the top of the Stream pane, and the compacting marker on the bottom row](assets/compact.png)

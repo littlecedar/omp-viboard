@@ -721,9 +721,11 @@ interface PaneOptions {
   pad?: number;
   /** Cells of right gutter alone; defaults to `pad`. `0` lets a body's last column sit against the frame. */
   padRight?: number;
+  /** Whether this render's body takes the pane's full height: no blank row above the bottom edge. */
+  fill?: () => boolean;
 }
 
-/** Exact-height pane: the body, then one blank row above the pane's bottom edge. */
+/** Exact-height pane: the body, then one blank row above the pane's bottom edge (`fill` drops it). */
 class Pane {
   #height = 1;
   #width = 1;
@@ -741,7 +743,7 @@ class Pane {
     if (height <= 0) return [];
     const lines: string[] = [];
     // shortcut: panes under 2 content rows drop the bottom padding, their content row wins.
-    const blank = height >= 2 ? 1 : 0;
+    const blank = height >= 2 && this.options.fill?.() !== true ? 1 : 0;
     const inset = Math.max(0, this.options.pad ?? 0);
     const right = Math.max(0, this.options.padRight ?? inset);
     const bodyWidth = Math.max(1, safeWidth - inset - right);
@@ -1080,6 +1082,7 @@ export class BoardView {
         const composer = [`${prefix}${first}`, ...rest];
         return popupRows === 0 ? composer : [...this.#renderSuggestions(popup, width, popupRows), ...composer];
       },
+      fill: () => this.#compactionCovering() || (this.#formVisible && this.#form !== undefined),
       onMouse: (event, line) => {
         if (this.#compactionCovering()) return true;
         if (event.wheel !== null && this.#formVisible && this.#form) {

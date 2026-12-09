@@ -23,9 +23,6 @@ import { Ellipsis, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./tex
 import { EditorModel } from "./editor";
 import type { BoardTheme } from "./theme";
 
-/** The host's tool-block surface: the form reads as a panel, not rows floating on the transcript. */
-const FORM_BG = "toolPendingBg";
-
 /**
  * `content` wrapped beside `prefix`: the first row starts with `prefix`, the
  * others with `continuation` (default: blank cells as wide as `prefix`).
@@ -41,23 +38,6 @@ function wrapBeside(prefix: string, content: string, width: number, continuation
   const rows = wrapTextWithAnsi(content, Math.max(1, width - Math.max(prefixWidth, visibleWidth(next))));
   if (rows.length === 0) return [prefix];
   return rows.map((row, index) => `${index === 0 ? prefix : next}${row}`);
-}
-
-/** A rounded box titled ` title ` on its top edge; rows wider than the inside are cut. */
-function boxRows(theme: BoardTheme, title: string, content: readonly string[], width: number): string[] {
-  const box = theme.symbols.box;
-  const inner = Math.max(0, width - 4);
-  const edge = (text: string) => theme.fg("borderMuted", text);
-  const label = title === "" ? "" : truncateToWidth(` ${title} `, inner, theme.symbols.ellipsis);
-  const fill = Math.max(0, width - 3 - visibleWidth(label));
-  const rows = [
-    `${edge(`${box.topLeft}${box.horizontal}`)}${label && theme.style("strong", theme.fg("accent", label))}${edge(`${box.horizontal.repeat(fill)}${box.topRight}`)}`,
-  ];
-  for (const row of content) {
-    rows.push(`${edge(box.vertical)} ${padTo(truncateToWidth(row, inner, ""), inner)} ${edge(box.vertical)}`);
-  }
-  rows.push(edge(`${box.bottomLeft}${box.horizontal.repeat(Math.max(0, width - 2))}${box.bottomRight}`));
-  return rows;
 }
 
 export interface BoardFormOptions {
@@ -99,7 +79,7 @@ interface Row {
   caret?: boolean;
 }
 
-/** The box glyphs the form's panel and field blocks draw with. */
+/** The box glyphs the form's field blocks draw with. */
 interface BoxGlyphs {
   topLeft: string;
   topRight: string;
@@ -162,29 +142,25 @@ export class BoardForm {
     }
   }
 
-  /** Rows at `width` within `height` cells, scrolled to keep the cursor visible under a fixed frame. */
+  /** Rows at `width` within `height` cells, scrolled to keep the cursor visible. */
   render(width: number, height: number, env: PaintEnvironment): readonly string[] {
     this.#width = Math.max(1, Math.floor(width));
     this.#height = Math.max(1, Math.floor(height));
     const rows = this.#rows(env);
-    // The panel's own edges stay put: only the body between them scrolls.
-    const framed = rows.length >= 2 && this.#height >= 3;
-    const body = framed ? rows.slice(1, -1) : rows;
-    const bodyHeight = framed ? this.#height - 2 : this.#height;
-    const active = this.#cursorRow(body);
+    const active = this.#cursorRow(rows);
     if (this.#follow) {
       if (active < this.#scroll) this.#scroll = active;
-      else if (active >= this.#scroll + bodyHeight) this.#scroll = active - bodyHeight + 1;
+      else if (active >= this.#scroll + this.#height) this.#scroll = active - this.#height + 1;
     }
-    this.#bodyRows = body.length;
-    this.#bodyHeight = bodyHeight;
-    this.#scroll = Math.max(0, Math.min(this.#scroll, Math.max(0, body.length - bodyHeight)));
-    const visible = body.slice(this.#scroll, this.#scroll + bodyHeight);
+    this.#bodyRows = rows.length;
+    this.#bodyHeight = this.#height;
+    this.#scroll = Math.max(0, Math.min(this.#scroll, Math.max(0, rows.length - this.#height)));
+    const visible = rows.slice(this.#scroll, this.#scroll + this.#height);
     this.#hits = [];
     for (const [index, row] of visible.entries()) {
       if (row.field === undefined) continue;
       this.#hits.push({
-        row: index + (framed ? 1 : 0),
+        row: index,
         col: 0,
         width: this.#width,
         field: row.field,
@@ -192,8 +168,7 @@ export class BoardForm {
         ...(row.submit === true ? { submit: true as const } : {}),
       });
     }
-    if (!framed) return visible.map(row => row.text);
-    return [rows[0]!.text, ...visible.map(row => row.text), rows.at(-1)!.text];
+    return visible.map(row => row.text);
   }
 
   /** Scroll the body by wheel notches without moving the cursor; false when it all fits. */
@@ -254,7 +229,7 @@ export class BoardForm {
       }
       if (key.id === "tab" || key.id === "shift+tab") return this.#stepField(key.id === "tab" ? 1 : -1);
       // Up/down leave the editor from its first/last line; elsewhere they move the caret.
-      const width = Math.max(1, this.#width - (field!.kind === "text" ? 2 : 4));
+      const width = this.#editorWidth(field!);
       if (key.id === "up" && editor.caretRow(width) === 0) {
         this.#stepRow(-1);
         return true;
@@ -397,7 +372,13 @@ export class BoardForm {
     return this.#options.theme.symbols.symbol(key);
   }
 
-  /** The theme's box glyphs: the panel and its field blocks share the board's frame set. */
+  /** The cells a field's editor draws in: its block's inside, less the editor's indent. */
+  #editorWidth(field: FormField): number {
+    const content = Math.max(1, this.#width - 4);
+    return Math.max(1, content - (field.kind === "text" ? 2 : 4));
+  }
+
+  /** The theme's box glyphs: every field block draws with the board's frame set. */
   #box(): BoxGlyphs {
     const box = this.#options.theme.symbols.box;
     return {
@@ -433,7 +414,7 @@ export class BoardForm {
     const state = this.#state[index]!;
     const active = !this.#onSubmitRow && this.#field === index;
     const tone = active ? "accent" : "borderMuted";
-    const width = Math.max(6, this.#width - 4);
+    const width = Math.max(6, this.#width);
     const contentWidth = Math.max(1, width - 4);
     const rows: Row[] = [];
     const question = this.#questions.get(field) ?? field.name;
@@ -449,7 +430,7 @@ export class BoardForm {
       for (const row of wrapTextWithAnsi(question, contentWidth)) line(this.#paint(tone, row), { field: index });
     }
     const editorRows = (editor: EditorModel, option: number, indent: string): void => {
-      const room = Math.max(1, contentWidth - indent.length);
+      const room = this.#editorWidth(field);
       const caret = active && this.#row === option ? editor.caretRow(room) : -1;
       for (const [at, text] of editor.render(room, env).entries())
         line(`${indent}${text}`, { field: index, option, ...(at === caret ? { caret: true } : {}) });
@@ -503,7 +484,9 @@ export class BoardForm {
     const text = (rows: readonly string[]): void => {
       for (const row of rows) content.push({ text: row });
     };
-    const inner = Math.max(1, this.#width - 4);
+    const inner = Math.max(1, this.#width);
+    const heading = `${this.#options.title ?? "Form"} · ${answered} of ${total} answered`;
+    content.push({ text: this.#options.theme.style("strong", this.#paint("accent", heading)) });
     for (const section of this.#form.sections) {
       const title = spansText(section.title);
       if (title !== "") {
@@ -539,13 +522,7 @@ export class BoardForm {
       field: Math.max(0, this.#field),
     });
     content.push({ text: this.#paint("dim", "enter choose · tab next · ctrl+enter submit · esc cancel") });
-    const title = `${this.#options.title ?? "Form"} · ${answered} of ${total} answered`;
-    const panel = boxRows(this.#options.theme, title, content.map(row => row.text), this.#width);
-    // The panel owns its rows: every one carries the surface background across the pane's width.
-    return panel.map((row, at) => {
-      const source = at > 0 && at <= content.length ? content[at - 1] : undefined;
-      return { ...source, text: this.#options.theme.bg(FORM_BG, padTo(row, this.#width)) };
-    });
+    return content;
   }
 
   /** The row the cursor is on, for scrolling it into view. */
