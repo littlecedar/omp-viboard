@@ -109,6 +109,8 @@ const NEW_ACTION = "ctrl-n new";
 const PLAN_ACTION = "ctrl-p plan";
 const UPDATE_ACTION = "ctrl-u request update";
 const COMPACTING_NOTICE = "compacting…";
+/** Stream rows a running compaction's category key leaves below itself before it takes the pane. */
+const COMPACT_LEGEND_MIN_STREAM_ROWS = 3;
 /** The notice row for a reply typed while an ask form is open; the instruction itself stays out of the body. */
 const FORM_OPEN_ROW = "typed while the form is open";
 /** Shown when a selected mirror has no live feed left; never the director's blocks. */
@@ -964,6 +966,8 @@ export class BoardView {
   #statusCache: BoardStatusFacts | undefined;
   /** The Stream snapshot for this frame; the pane and the live focus gate read the same copy. */
   #streamCache: StreamSnapshot | undefined;
+  /** Stream body rows the last frame gave a running compaction's category key; the mouse skips them. */
+  #streamLegendRows = 0;
   #form: BoardForm | undefined;
   /** Disposer of the detached owner that keeps the form's nodes alive across paints. */
   #formRoot: (() => void) | undefined;
@@ -2191,13 +2195,9 @@ export class BoardView {
     if (run.phase === "failed") {
       lines = this.#compactResultRows(run, safeWidth, rows);
     } else {
+      // The key lives in Stream; the map keeps every row below the header.
       lines = [this.#compactHeader(run, safeWidth, now)];
-      if (rows >= 2) {
-        const legend = this.#compactLegendRows(run, safeWidth, rows);
-        const gridHeight = Math.max(0, rows - 1 - legend.length);
-        if (gridHeight > 0) lines.push(...this.#compactMapRows(run, safeWidth, gridHeight, now));
-        lines.push(...legend);
-      }
+      if (rows >= 2) lines.push(...this.#compactMapRows(run, safeWidth, rows - 1, now));
     }
     while (lines.length < rows) lines.push("");
     return lines.slice(0, rows);
@@ -2373,13 +2373,13 @@ export class BoardView {
   }
 
   /**
-   * The category key, packed whole-entry by whole-entry into up to `rows - 1` rows (the header owns
-   * row 0). Four tiers: full labels + counts, short labels + counts, short labels, then short labels
-   * with one `+N more` row; the map keeps at least its own minimum when the full key fits.
+   * The category key, packed whole-entry by whole-entry into at most `budget` rows. Four tiers:
+   * full labels + counts, short labels + counts, short names, then short names with one `+N more`
+   * row.
    */
-  #compactLegendRows(run: CompactRun, width: number, rows: number): string[] {
+  #compactLegendRows(run: CompactRun, width: number, budget: number): string[] {
     const map = run.map;
-    if (map === undefined) return [];
+    if (map === undefined || budget < 1) return [];
     const segments = [
       ...map.segments,
       { id: "buffer", label: "Auto-Compact Buffer", tokens: map.buffer },
@@ -2401,10 +2401,8 @@ export class BoardView {
           `${this.#compactSymbol(segment.id)} ${COMPACT_SHORT_LABEL[segment.id] ?? segment.label}`,
         ),
     );
-    const budget = Math.max(0, rows - 1);
-    const minMap = Math.min(4, Math.max(0, rows - 2));
     const fullRows = this.#compactLegendPack(full, width);
-    if (fullRows.length <= budget - minMap) return fullRows;
+    if (fullRows.length <= budget) return fullRows;
     const shortRows = this.#compactLegendPack(short, width);
     if (shortRows.length <= budget) return shortRows;
     const nameRows = this.#compactLegendPack(names, width);
@@ -2413,7 +2411,7 @@ export class BoardView {
     return [
       ...this.#compactLegendPack(names.slice(0, keep), width),
       ` ${this.#style("dim", `+${segments.length - keep} more`)}`,
-    ].slice(0, Math.max(1, budget));
+    ].slice(0, budget);
   }
 
   /** Greedy whole-entry packing with one leading space and a dim ` · ` between entries. */
@@ -2507,7 +2505,10 @@ export class BoardView {
     }
     // The title prompt replaces the stream body, so the bar it would hit is not drawn.
     if (this.#titlePrompt) return false;
-    return this.#scrollbarPress(view, event, line, col, width);
+    // A running compaction's key owns the stream body's top rows; the bar's own rows sit below it.
+    const offset = view === this.#streamView ? this.#streamLegendRows : 0;
+    if (line < offset) return false;
+    return this.#scrollbarPress(view, event, line - offset, col, width);
   }
 
   #conversationMouse(event: BoardMouseEvent, line: number, col: number, width: number): boolean {
@@ -2595,7 +2596,9 @@ export class BoardView {
   #renderStream(width: number, height: number): readonly string[] {
     // The auto scrollbar owns the pane's last column; text stops one cell short so a blank cell separates them.
     const textWidth = Math.max(1, width - 2);
-    this.#streamView.setHeight(height);
+    const legend = this.#compactStreamLegend(textWidth, height);
+    this.#streamLegendRows = legend.length;
+    this.#streamView.setHeight(height - legend.length);
     this.#streamView.setLines(
       streamLines(
         this.#streamSnapshot(),
@@ -2605,7 +2608,19 @@ export class BoardView {
         this.#deps.theme,
       ),
     );
-    return this.#streamView.render(width);
+    return [...legend, ...this.#streamView.render(width)];
+  }
+
+  /**
+   * A running compaction's category key at the Stream body's top: it packs into the rows left above
+   * `COMPACT_LEGEND_MIN_STREAM_ROWS` of the live feed, and takes the whole body when even those do
+   * not fit. Nothing is painted once the run settles or fails.
+   */
+  #compactStreamLegend(width: number, height: number): string[] {
+    const run = this.#compactionRun();
+    if (run === undefined || run.phase === "failed" || !compactRunPainted(run, Date.now())) return [];
+    const room = height - COMPACT_LEGEND_MIN_STREAM_ROWS;
+    return this.#compactLegendRows(run, width, room >= 1 ? room : height);
   }
 
   /** Markdown rows at a width, cached by content: a re-render never re-lexes a body. */

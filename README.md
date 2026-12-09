@@ -147,16 +147,17 @@ A thread's latest active form is shown when that thread is selected. Forms suppo
 checkbox groups, selects, text inputs, and textareas. A plan review form offers **Execute**,
 **Compact then execute**, **Refine**, and **Save and stop**. A compact decision is recorded before
 compaction starts; the Input pane shows the context map on the terminal background while it runs,
-its grid filling the pane's width, wrapping the category key across rows, shimmering the categories
-the summarizer is rewriting and clearing their cells one category at a time while free space takes
-them up, then erasing the dropped cells with a fading edge and a countdown header that stays on the
-committed after count while the final map holds for about a second and Input returns; the committed
+its grid filling the pane's whole body, shimmering the categories the summarizer is rewriting and
+clearing their cells one category at a time while free space takes them up, then erasing the dropped
+cells with a fading edge and a countdown header that stays on the committed after count while the
+final map holds for about a second and Input returns; the category key names the same categories at
+the top of the Stream pane for those seconds, above the live feed when the pane has room; the committed
 row already in every thread carries the result, so no result line or finished card is painted. The
 clears ride slight per-item delays, and the commit cuts any that have not played, so no synthetic
 motion outlives the real compaction. All of the motion is foreground only: the panel never paints a
 background of its own.
 
-![A board compaction mid-run: the Input pane shows the full-width context map with the summarizer's categories clearing item by item, the used run compacted left as free space takes their tokens, the wrapped category legend below, and the compacting marker on the bottom row](assets/compact.png)
+![A board compaction mid-run: the Input pane shows the full-width context map with the summarizer's categories clearing item by item, the used run compacted left as free space takes their tokens, the category key at the top of the Stream pane, and the compacting marker on the bottom row](assets/compact.png)
 
 The director's prose appears in `Oversight` as each assistant message finishes. Advisor notes appear
 there too, or in the relevant `IRC` card for a worker. Advisor and system notice rows do not count as

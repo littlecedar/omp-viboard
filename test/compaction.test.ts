@@ -112,9 +112,9 @@ describe("compact map", () => {
 
 describe("map geometry", () => {
   test("the grid spreads across the pane instead of capping at 16 columns", () => {
-    expect(compactMapGeometry(120, 20)).toEqual({ columns: 60, rows: 16, gap: " " });
-    expect(compactMapGeometry(85, 20)).toEqual({ columns: 43, rows: 16, gap: " " });
-    expect(compactMapGeometry(72, 20)).toEqual({ columns: 36, rows: 16, gap: " " });
+    expect(compactMapGeometry(120, 20)).toEqual({ columns: 60, rows: 20, gap: " " });
+    expect(compactMapGeometry(85, 20)).toEqual({ columns: 43, rows: 20, gap: " " });
+    expect(compactMapGeometry(72, 20)).toEqual({ columns: 36, rows: 20, gap: " " });
   });
 
   test("a narrow pane takes one column per cell and no gap", () => {
@@ -132,9 +132,9 @@ describe("map geometry", () => {
     }
   });
 
-  test("rows clamp to the available height", () => {
+  test("rows fill the available height", () => {
     expect(compactMapGeometry(80, 1)?.rows).toBe(1);
-    expect(compactMapGeometry(80, 99)?.rows).toBe(16);
+    expect(compactMapGeometry(80, 99)?.rows).toBe(99);
   });
 });
 

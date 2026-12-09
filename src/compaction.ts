@@ -136,7 +136,7 @@ export function compactMapGeometry(
   const wide = width >= 72;
   return {
     columns: Math.max(1, wide ? Math.floor((width + 1) / 2) : Math.floor(width)),
-    rows: Math.max(1, Math.min(16, Math.floor(height))),
+    rows: Math.max(1, Math.floor(height)),
     gap: wide ? " " : "",
   };
 }

@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1006 pass / 0
-fail / 9,775 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-08).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1009 pass / 0
+fail / 10,124 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-09).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -263,7 +263,8 @@ flowchart LR
 - `StreamFeed` is an in-memory tail (24 blocks, 8,000 chars per block, 24,000 total) of text,
   thinking, and tool blocks. A tool call is one dim row (`▸ name detail`) with a ` · 3 lines` or
   ` · ✗ exit 1` result tail. The pane keeps earlier turns; only the live rate and turn summary
-  restart per turn.
+  restart per turn. A running compaction's category key takes the body's top rows (see the
+  compaction overlay bullet), the feed getting the rest.
 - Timers: one contained 66 ms shimmer tick while any activity row or a drafting plan card is live;
   one 1 s countdown tick while a deadline or parked mirror counts down; the IRC expiry clock;
   compaction holds. The draft-save debounce is the one plain `setTimeout`, owned and cancelled by
@@ -271,12 +272,15 @@ flowchart LR
 - Compaction overlay: while a compaction covers Input (past a 150 ms reveal), the host `/context`
   map is painted on the terminal background — no panel tint, foreground colors only (the form
   panel's own surface is separate) — with ten categories, largest-remainder allocation, and a grid
-  that fills the Input pane's body width (one glyph column per two body cells with a space gap on
-  wide panes, one per body cell without it on narrow ones; only a parity cell is left free, and the
-  rows stay capped at 16 so the map never crowds out the header or key). It runs a 3-cell/120 ms
+  that fills the Input pane's body width and height (one glyph column per two body cells with a
+  space gap on wide panes, one per body cell without it on narrow ones; only a parity cell is left
+  free), one gradient header row above it. It runs a 3-cell/120 ms
   scan, a comet tail behind it (off during the erase), and a 3,000 ms delete sweep whose edge fades
-  behind a strong leading cell. The category key wraps whole entries across rows:
-  full labels + counts, short labels + counts, short names, then `+N more`. A running map cascades
+  behind a strong leading cell. The category key is painted by the Stream pane
+  (`#compactStreamLegend`), at the top of its body: whole entries packed into one row per line,
+  full labels + counts, then short labels + counts, short names, then `+N more`, packed into the
+  rows left above `COMPACT_LEGEND_MIN_STREAM_ROWS` (3) of the live feed; a pane too short for both
+  gives the key the whole body for those seconds. A running map cascades
   categories in one 36 ms step at a time, then clears the categories the host's summarize set names:
   each one loses its cells over its own 480 ms window, one item every 220 ms after the cascade's
   360 ms lead, and free takes the tokens up so the used run compacts left. The host exposes no
@@ -436,7 +440,7 @@ this host: it replaces the symlink with a package copy.
 |---|---|
 |`src/extension.ts`|Entry point (`export default viboardExtension(pi, options)`), `viboard` tool (`open`/`post`/`list`/`read`/`close`/`plan`/`propose`), `/viboard` command, lifecycle hooks, queue, deadlines, rename, spend, IRC orchestration, plan protocol, prompt injections. Test seams: `ViboardExtensionOptions` (settings, composer, statusSettings, style, subagents, advisor, activity, agents, awaitJudge, planJudge, ircSession, boardDeps, boardView, shimmer, compact, compactMap)|
 |`src/state.ts`|Pure domain: event types/builders/validation, `applyEvent`, `rebuildBoard`, drafts, thread ordering, form detection, queue/composer helpers, await heuristics, limits. Imports nothing|
-|`src/board-view.ts`|Fullscreen board: frame, panes, strips, layout, focus/key/mouse model, cards, conversation, composer (`EditorModel`), `BoardForm`, scrollbars, compaction overlay, render caches. `BoardViewDeps` starts at `:123`; `BoardView` at `:874`|
+|`src/board-view.ts`|Fullscreen board: frame, panes, strips, layout, focus/key/mouse model, cards, conversation, composer (`EditorModel`), `BoardForm`, scrollbars, compaction overlay, render caches. `BoardViewDeps` starts at `:130`; `BoardView` at `:898`|
 |`src/irc.ts`|`IrcThreads`: runtime-only mirror of subagent sessions; lifecycle, labels, caps, streams, unsubscribe, prune|
 |`src/plan.ts`|Plan copy: review form HTML, decision replies, plan prompt/gate/markers, split prompt/parser/result|
 |`src/stream.ts`|`StreamFeed` (text/thinking/tool blocks, budgets) + `TokenRateMeter` delegation + shared tool-row helpers (`toolDetail`, `resultText`, `toolSummary`)|
@@ -509,8 +513,8 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-08 with Bun 1.4.5: **1006 pass / 0 fail / 9,775 expect() calls across 16
-  files** (2.8 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-09 with Bun 1.4.5: **1009 pass / 0 fail / 10,124 expect() calls across 16
+  files** (3.3 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;

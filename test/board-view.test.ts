@@ -489,7 +489,7 @@ function overlayRows(lines: readonly string[]): string[] {
   return start < 0 ? [] : rows.slice(start);
 }
 
-/** Category-key short names, marking where the map block ends and the legend begins. */
+/** Category-key short names, as the Stream pane's compaction key spells them. */
 const COMPACT_KEY_NAMES = [
   "System",
   "Instruction",
@@ -505,11 +505,27 @@ const COMPACT_KEY_NAMES = [
   "Free",
 ];
 
-/** The overlay's map block: the rows between the header and the first category-key row. */
+/** The overlay's map block: every Input body row below the header, above the pane's pad row. */
 function compactMapRows(lines: readonly string[]): string[] {
-  const rows = overlayRows(lines);
-  const legend = rows.findIndex((row, at) => at > 0 && COMPACT_KEY_NAMES.some(name => row.includes(name)));
-  return legend < 0 ? [] : rows.slice(1, legend);
+  return overlayRows(lines).slice(1, -1);
+}
+
+/** The Stream pane's body rows in the left column, from the compaction key down. */
+function streamBodyRows(lines: readonly string[]): string[] {
+  const divider = dividerColumn(lines);
+  const left = inner(lines).map(line => plain(line).slice(1, divider));
+  const [first = -1, second = left.length] = stripRows(lines);
+  return first < 0 ? [] : left.slice(first + 1, second);
+}
+
+/** The compaction key at the Stream body's top: its leading rows that name a category. */
+function compactKeyRows(lines: readonly string[]): string[] {
+  const key: string[] = [];
+  for (const row of streamBodyRows(lines)) {
+    if (!COMPACT_KEY_NAMES.some(name => row.includes(name))) break;
+    key.push(row);
+  }
+  return key;
 }
 
 /** Painted used-category cells (content and message glyphs) across the map block. */
@@ -6046,9 +6062,10 @@ test("the input pane leads with context then the large prompt pip; the stream st
       afterTokens: 2_000,
     };
     const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run, theme });
-    const during = rightText(h.view.render(120));
+    const duringFrame = h.view.render(120);
+    const during = rightText(duringFrame);
     expect(during).toContain("Compacting context");
-    expect(during).toContain("System Prompt");
+    expect(compactKeyRows(duringFrame).join("\n")).toContain("System");
     expect(during).not.toContain("compacted · 5k → 2k tokens");
     // The leading removed cell flashes strong; the scan band is off during the sweep.
     expect((during.match(/\[/g) ?? []).length).toBe(1);
@@ -6061,9 +6078,10 @@ test("the input pane leads with context then the large prompt pip; the stream st
       theme,
       shimmer: () => undefined,
     });
-    const reducedDuring = rightText(reduced.view.render(120));
+    const reducedFrame = reduced.view.render(120);
+    const reducedDuring = rightText(reducedFrame);
     expect(reducedDuring).toContain("Compacting context");
-    expect(reducedDuring).toContain("System Prompt");
+    expect(compactKeyRows(reducedFrame).join("\n")).toContain("System");
     expect(reducedDuring).not.toContain("compacted · 5k → 2k tokens");
     // Past the sweep the map holds through the landing, clipped to the committed after so no
     // removed cell pops back; the thread row carries the result.
@@ -6071,7 +6089,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     const landed = h.view.render(120);
     const settled = rightText(landed);
     expect(settled).toContain("Compacting context");
-    expect(settled).toContain("System Prompt");
+    expect(compactKeyRows(landed).join("\n")).toContain("System");
     expect(settled).not.toContain("compacted · 5k → 2k tokens");
     expect(settled).toContain("2k of 10k");
     // The landing is the post-commit arrangement: the same grid as a map already clipped to after,
@@ -6137,7 +6155,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(marked(h.view.render(120))).toBe(COMPACT_SCAN_CELLS);
   });
 
-  test("the map legend names host categories and a missing map paints the bands", () => {
+  test("the category key names host categories in Stream and a missing map paints the bands", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     let run: CompactRun | undefined = {
@@ -6153,16 +6171,20 @@ test("the input pane leads with context then the large prompt pip; the stream st
       compactRun: () => run,
       status: () => ({ cwd: "/tmp/viboard", contextPercent: 50, compactionPercent: 85 }),
     });
-    const covered = rightText(h.view.render(120));
-    expect(covered).toContain("⛁ System Prompt");
-    expect(covered).toContain("⛃ Assistant Messages");
-    expect(covered).toContain("1k");
-    // Without a map: the same header, one status-facts band, and no category legend.
+    const covering = h.view.render(120);
+    // The key names the host's categories in Stream; Input is the map alone.
+    const key = compactKeyRows(covering).join("\n");
+    expect(key).toContain("⛁ System");
+    expect(key).toContain("⛃ Assistant");
+    expect(key).toContain("1k");
+    expect(rightText(covering)).not.toContain("System");
+    // Without a map: the same header, one status-facts band, and no category key.
     run = { initiator: "board", phase: "running", startedAt: Date.now() - 500 };
-    const bands = rightText(h.view.render(120));
+    const lines = h.view.render(120);
+    const bands = rightText(lines);
     expect(bands).toContain("Compacting context");
     expect(bands).toContain("⛁");
-    expect(bands).not.toContain("System Prompt");
+    expect(compactKeyRows(lines)).toEqual([]);
   });
 
   test("the compaction overlay never paints a background, only foreground", () => {
@@ -6227,30 +6249,8 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(backgrounds).toEqual([]);
   });
 
-  test("the category key wraps whole entries and leaves the map its rows", () => {
-    const names = [
-      "System",
-      "Instruction",
-      "Skills",
-      "Tools",
-      "Custom",
-      "User",
-      "Assistant",
-      "Thinking",
-      "Calls",
-      "Output",
-      "Buffer",
-      "Free",
-    ];
-    const tiers: Record<number, "full" | "short" | "names"> = { 120: "full", 80: "short", 60: "short", 40: "names" };
-    // The plan's 40-row table: 120/80/60/40 → key 5/5/7/8 rows, map 4/4/2/1 rows.
-    const geometry: Record<number, readonly [key: number, map: number]> = {
-      120: [5, 4],
-      80: [5, 4],
-      60: [7, 2],
-      40: [8, 1],
-    };
-    for (const width of [120, 80, 60, 40]) {
+  test("the category key packs whole entries at the top of Stream, above the live feed", () => {
+    for (const width of [120, 80]) {
       const board = createBoard();
       const t1 = open(board, "One", "first", 10);
       const run: CompactRun = {
@@ -6259,30 +6259,108 @@ test("the input pane leads with context then the large prompt pip; the stream st
         startedAt: Date.now() - 500,
         map: compactCategoryMap(),
       };
-      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+      const h = harness({
+        board,
+        initialThreadId: t1,
+        initialFocus: "input",
+        compactRun: () => run,
+        stream: () => ({
+          blocks: [{ id: 1, kind: "text", text: "LIVE-FEED-ROW" }],
+          active: true,
+          updatedAt: Date.now(),
+        }),
+      });
       const lines = h.view.render(width);
       expect(lines.every(line => visibleWidth(line) === width)).toBe(true);
-      const rows = overlayRows(lines);
-      const firstLegend = rows.findIndex((row, at) => at > 0 && names.some(name => row.includes(name)));
-      expect(firstLegend).toBeGreaterThan(0);
-      expect(rows.slice(1, firstLegend).length).toBeGreaterThan(0);
-      const key = rows.slice(firstLegend).join("\n");
-      const expected = geometry[width]!;
-      const keyRows = rows.slice(firstLegend).filter(row => names.some(name => row.includes(name))).length;
-      expect(keyRows).toBe(expected[0]);
-      expect(firstLegend - 1).toBe(expected[1]);
-      // Every entry stays a whole word: nothing is cut mid-label.
-      for (const name of names) expect(key).toMatch(new RegExp(`(^|[^A-Za-z])${name}([^A-Za-z]|$)`));
-      if (tiers[width] === "full") {
-        expect(key).toContain("System Prompt");
-        expect(key).toContain("Assistant Messages");
-      } else {
-        expect(key).not.toContain("System Prompt");
-        expect(key).not.toContain("Assistant Messages");
+      const body = streamBodyRows(lines);
+      const key = compactKeyRows(lines);
+      // The key leads the body; the feed's own rows keep the rest.
+      expect(key.length).toBeGreaterThan(0);
+      expect(key.length).toBeLessThan(body.length);
+      expect(body.slice(key.length)).toContainEqual(expect.stringContaining("LIVE-FEED-ROW"));
+      const text = key.join("\n");
+      // Every entry stays a whole word: nothing is cut mid-label, and no entry is dropped.
+      for (const name of COMPACT_KEY_NAMES) {
+        expect(text).toMatch(new RegExp(`(^|[^A-Za-z])${name}([^A-Za-z/]|$)`));
       }
-      if (tiers[width] === "names") expect(key).not.toMatch(/\d+k/);
-      else expect(key).toMatch(/\d+k/);
+      expect(text).not.toContain("more");
+      // The roomier column keeps the counts with the short labels; the narrower one drops them.
+      if (width >= 120) expect(text).toMatch(/\d+(\.\d+)?k/);
+      else expect(text).not.toMatch(/\d+k/);
+      // Input is the map alone: no category name lands in the right column.
+      const right = rightText(lines);
+      for (const name of COMPACT_KEY_NAMES) expect(right).not.toContain(name);
     }
+  });
+
+  test("a short Stream pane gives the key the body and hides the feed", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    let run: CompactRun | undefined = {
+      initiator: "board",
+      phase: "running",
+      startedAt: Date.now() - 500,
+      map: compactCategoryMap(),
+    };
+    const h = harness({
+      board,
+      rows: 14,
+      initialThreadId: t1,
+      initialFocus: "input",
+      compactRun: () => run,
+      stream: () => ({
+        blocks: [{ id: 1, kind: "text", text: "LIVE-FEED-ROW" }],
+        active: true,
+        updatedAt: Date.now(),
+      }),
+    });
+    const covered = h.view.render(120);
+    // The Stream body is three rows here: the key takes all of them and the feed waits.
+    expect(compactKeyRows(covered).length).toBeGreaterThan(0);
+    expect(leftText(covered)).toContain("more");
+    expect(leftText(covered)).not.toContain("LIVE-FEED-ROW");
+    // Idle, the same pane carries the feed and no key.
+    run = undefined;
+    const idle = h.view.render(120);
+    expect(compactKeyRows(idle)).toEqual([]);
+    expect(streamBodyRows(idle)).toContainEqual(expect.stringContaining("LIVE-FEED-ROW"));
+  });
+
+  test("a failed run keeps the key off Stream and the error card in Input", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const run: CompactRun = {
+      initiator: "board",
+      phase: "failed",
+      startedAt: Date.now() - 500,
+      finishedAt: Date.now(),
+      map: compactCategoryMap(),
+      error: "Nothing to compact",
+    };
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+    const lines = h.view.render(120);
+    expect(compactKeyRows(lines)).toEqual([]);
+    expect(rightText(lines)).toContain("compaction failed");
+  });
+
+  test("reduced motion paints the same key, statically", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const run: CompactRun = {
+      initiator: "board",
+      phase: "running",
+      startedAt: Date.now() - 500,
+      map: compactCategoryMap(),
+    };
+    const moving = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+    const still = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      compactRun: () => run,
+      shimmer: () => undefined,
+    });
+    expect(compactKeyRows(still.view.render(120))).toEqual(compactKeyRows(moving.view.render(120)));
   });
 
   test("every painted map row fills the Input pane at any board width", () => {
@@ -6409,9 +6487,10 @@ test("the input pane leads with context then the large prompt pip; the stream st
         initialFocus: "input",
         compactRun: () => ({ ...base, clearedTokens: 2_000, deleteStartedAt: now - COMPACT_DELETE_MS - 1 }),
       });
-      const landing = rightText(done.view.render(120));
+      const landingFrame = done.view.render(120);
+      const landing = rightText(landingFrame);
       expect(landing).toContain("Compacting context");
-      expect(landing).toContain("System Prompt");
+      expect(compactKeyRows(landingFrame).join("\n")).toContain("System");
       expect(landing).not.toContain("compacted · 5k → 2k tokens");
       expect(usedMapCells(done.view.render(120))).toBeLessThan(compacted);
     } finally {
@@ -6491,11 +6570,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
         map: compactCategoryMap(),
       };
       const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
-      const mapRows = (): string[] => {
-        const rows = overlayRows(h.view.render(120));
-        const legend = rows.findIndex((row, at) => at > 0 && /System|Assistant|Buffer|Free/.test(row));
-        return rows.slice(1, legend);
-      };
+      const mapRows = (): string[] => compactMapRows(h.view.render(120));
       run = { ...run, startedAt: now - 160 };
       const early = mapRows();
       expect(early.length).toBeGreaterThan(1);
@@ -6557,9 +6632,10 @@ test("the input pane leads with context then the large prompt pip; the stream st
         afterTokens: 2_000,
       };
       const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
-      const holding = rightText(h.view.render(120));
+      const holdingFrame = h.view.render(120);
+      const holding = rightText(holdingFrame);
       expect(holding).toContain("Compacting context");
-      expect(holding).toContain("System Prompt");
+      expect(compactKeyRows(holdingFrame).join("\n")).toContain("System");
       expect(holding).not.toContain(title);
       // Reduced motion paints the same final map, statically, with no result text.
       const reduced = harness({
