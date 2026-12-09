@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1012 pass / 0
-fail / 10,024 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-09).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1017 pass / 0
+fail / 10,040 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-09).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -256,13 +256,17 @@ flowchart LR
 - Frame: glyphs resolved per render from the live theme (`boxRound`/`boxSharp`), session-accent ramp
   on `borderMuted` rule cells, accent junctions with a fade (`glow.cells` horizontally,
   `ceil(cells/2)` vertically), `frame.focus` `live|always|off`. Scrollbars use a dark-theme neutral
-  pair and fall back to host glyphs on light or unclassifiable themes.
+  pair and fall back to host glyphs on light or unclassifiable themes. The accent mask is cached by
+  the geometry it reads — both sizes, focus, `frame.focus`, accent presence, the live feed, and the
+  three split ratios — and the paint walks only the cells no pane owns, so a frame repaints chrome
+  without rebuilding it or re-reading pane bodies.
 - Forms render as Input pane content over the host's `parseHtmlForm` AST: a title row
   (`Form · N of M answered`) first, then sections, a framed block per field, the Submit row and the
   key hints, all on the terminal background — no surface tint, foreground colors only. The pane
   split never moves. The composer is `EditorModel` over the host `<editor>` node (undo, kills,
   history, autocomplete). Pointer reports arrive through the `viboard` canvas node; the board borrows
-  `tui.mouse` for its lifetime and clears it on close.
+  `tui.mouse` (any-motion tracking) for its lifetime and clears it on close. A bare hover report —
+  motion with no button, wheel or open drag — repaints nothing; drags, wheels and clicks still do.
 - `StreamFeed` is an in-memory tail (24 blocks, 8,000 chars per block, 24,000 total) of text,
   thinking, and tool blocks. A tool call is one dim row (`▸ name detail`) with a ` · 3 lines` or
   ` · ✗ exit 1` result tail. The pane keeps earlier turns; only the live rate and turn summary
@@ -516,8 +520,8 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-09 with Bun 1.4.5: **1012 pass / 0 fail / 10,024 expect() calls across 16
-  files** (2.9 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-09 with Bun 1.4.5: **1017 pass / 0 fail / 10,040 expect() calls across 16
+  files** (2.6 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;

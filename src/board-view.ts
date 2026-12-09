@@ -970,6 +970,8 @@ export class BoardView {
   #streamCache: StreamSnapshot | undefined;
   /** Stream body rows the last frame gave a running compaction's category key; the mouse skips them. */
   #streamLegendRows = 0;
+  /** The accent mask for the geometry it was built from: a key mismatch rebuilds it. */
+  #maskCache: { key: string; mask: FrameMask | undefined } | undefined;
   #form: BoardForm | undefined;
   /** Disposer of the detached owner that keeps the form's nodes alive across paints. */
   #formRoot: (() => void) | undefined;
@@ -1227,17 +1229,22 @@ export class BoardView {
       this.#paneRect(this.#right, 0, false, width),
       this.#paneRect(this.#right, 2, false, width),
     ].filter((rect): rect is PaneRect => rect !== undefined);
+    const height = lines.length;
+    // A masked frame paints its chrome only: the cells no pane owns, read once from the pane rects.
+    // Every other cell is markup and is copied through as a run instead of being classified.
+    const chrome = mask === undefined ? undefined : this.#frameChrome(panes, width, height);
     const inPane = (row: number, col: number): boolean => {
       for (const rect of panes) {
         if (row >= rect.top && row <= rect.bottom && col >= rect.left && col <= rect.right) return true;
       }
       return false;
     };
-    const height = lines.length;
     for (let row = 0; row < height; row += 1) {
       const line = lines[row]!;
+      const base = row * width;
       let out = "";
-      let col = 0;
+      /** String index of the verbatim run not yet copied to `out`. */
+      let copied = 0;
       let sgr = "";
       let paint: string | undefined;
       let run = "";
@@ -1248,7 +1255,14 @@ export class BoardView {
         run = "";
         cells = 0;
       };
+      const copy = (end: number): void => {
+        if (end > copied) {
+          out += line.slice(copied, end);
+          copied = end;
+        }
+      };
       let at = 0;
+      let col = 0;
       while (at < line.length) {
         const code = line.charCodeAt(at);
         // One SGR token skips straight to the next glyph: no token object per character.
@@ -1258,55 +1272,86 @@ export class BoardView {
           if (end < line.length && line[end] === "m") {
             const token = line.slice(at, end + 1);
             flush();
+            copy(at);
             out += token;
             sgr = token;
             at = end + 1;
+            copied = at;
             continue;
           }
         }
         const pair = code >= 0xd800 && code <= 0xdbff;
         const glyph = pair ? line.slice(at, at + 2) : line[at]!;
-        at += pair ? 2 : 1;
         const cellsWide = pair || code >= 0x80 ? visibleWidth(glyph) : 1;
-        // Corners sit after nested style resets, so they never carry the muted run's SGR.
-        const corner =
-          glyph === glyphs.topLeft ||
-          glyph === glyphs.topRight ||
-          glyph === glyphs.bottomLeft ||
-          glyph === glyphs.bottomRight;
-        const repaint = rules[glyph] === true && (corner || sgr === muted) && !inPane(row, col);
-        if (repaint) {
-          const at = row * width + col;
-          // A masked, unlit cell restates the frame's own chrome, so a lit run's reset cannot
-          // leak into it; a lit cell ramps inside its own run. Unmasked keeps the whole-frame ramp.
-          const ansi =
-            mask !== undefined && mask.lit[at] !== 1
-              ? muted || undefined
-              : this.#bandAnsi(
-                  stops,
-                  glyph === glyphs.vertical
-                    ? (mask?.down[at] ?? row / Math.max(1, height - 1))
-                    : (mask?.across[at] ?? col / Math.max(1, width - 1)),
-                );
-          if (ansi !== undefined) {
-            if (paint === ansi && run === glyph) cells += 1;
-            else {
-              flush();
-              paint = ansi;
-              run = glyph;
-              cells = 1;
+        // Only a single-cell chrome glyph can repaint; the masked walk never looks inside a pane.
+        if (cellsWide === 1 && (chrome === undefined ? !inPane(row, col) : col < width && chrome[base + col] === 1)) {
+          // Corners sit after nested style resets, so they never carry the muted run's SGR.
+          const corner =
+            glyph === glyphs.topLeft ||
+            glyph === glyphs.topRight ||
+            glyph === glyphs.bottomLeft ||
+            glyph === glyphs.bottomRight;
+          if (rules[glyph] === true && (corner || sgr === muted)) {
+            const index = base + col;
+            // A masked, unlit cell restates the frame's own chrome, so a lit run's reset cannot
+            // leak into it; a lit cell ramps inside its own run. Unmasked keeps the whole-frame ramp.
+            const ansi =
+              mask !== undefined && mask.lit[index] !== 1
+                ? muted || undefined
+                : this.#bandAnsi(
+                    stops,
+                    glyph === glyphs.vertical
+                      ? (mask?.down[index] ?? row / Math.max(1, height - 1))
+                      : (mask?.across[index] ?? col / Math.max(1, width - 1)),
+                  );
+            if (ansi !== undefined) {
+              if (paint === ansi && run === glyph) cells += 1;
+              else {
+                flush();
+                copy(at);
+                paint = ansi;
+                run = glyph;
+                cells = 1;
+              }
+              col += 1;
+              at += 1;
+              copied = at;
+              continue;
             }
-            col += cellsWide;
-            continue;
           }
         }
-        flush();
-        out += glyph;
+        // A glyph the pass does not touch ends any pending run before it joins the copied text.
+        if (paint !== undefined) {
+          flush();
+          copy(at);
+        }
+        at += pair ? 2 : 1;
         col += cellsWide;
       }
       flush();
+      copy(line.length);
       lines[row] = out;
     }
+  }
+
+  /** The cells no pane owns — the frame chrome, and the only cells a masked paint pass may touch. */
+  #frameChrome(panes: readonly PaneRect[], width: number, height: number): Uint8Array {
+    const chrome = new Uint8Array(width * height);
+    const columns = [...panes].sort((a, b) => a.left - b.left);
+    for (let row = 0; row < height; row += 1) {
+      const base = row * width;
+      let cursor = 0;
+      for (const rect of columns) {
+        if (row < rect.top || row > rect.bottom) continue;
+        const left = Math.max(0, rect.left);
+        const right = Math.min(width - 1, rect.right);
+        if (right < cursor) continue;
+        if (left > cursor) chrome.fill(1, base + cursor, base + left);
+        cursor = Math.max(cursor, right + 1);
+      }
+      if (cursor < width) chrome.fill(1, base + cursor, base + width);
+    }
+    return chrome;
   }
 
   /** One pane's cells in board coordinates: its stack rows inside the border, its column's cells. */
@@ -1327,10 +1372,21 @@ export class BoardView {
    * outer border over its column, the divider column beside it, the strip row toward its neighbour.
    * The divider column is shared by both columns and a strip row lights when either neighbour is
    * lit. `undefined` keeps the whole-frame paint (off, or no session accent).
+   *
+   * The geometry is all the mask reads, so it survives across frames: every input that can move a
+   * pane — both sizes, the focus, the focus setting, whether an accent exists, the live feed, and
+   * the three split ratios a divider or strip drag rewrites — is in the key.
    */
   #frameMask(width: number, height: number): FrameMask | undefined {
     const focus = this.#deps.style?.frame?.focus ?? DEFAULT_FRAME_FOCUS;
-    if (focus === "off" || this.#accent === undefined) return undefined;
+    const key = `${width}x${height}|${this.#focus}|${focus}|${this.#accent === undefined ? 0 : 1}|${
+      this.#streamSnapshot().active ? 1 : 0
+    }|${this.#leftRatio}|${this.#threadsRatio}|${this.#conversationRatio}`;
+    if (this.#maskCache?.key === key) return this.#maskCache.mask;
+    if (focus === "off" || this.#accent === undefined) {
+      this.#maskCache = { key, mask: undefined };
+      return undefined;
+    }
     const lit = new Uint8Array(width * height);
     const light = (rect: PaneRect | undefined): void => {
       if (rect === undefined) return;
@@ -1376,7 +1432,9 @@ export class BoardView {
         row = end;
       }
     }
-    return { lit, across, down };
+    const mask = { lit, across, down };
+    this.#maskCache = { key, mask };
+    return mask;
   }
 
   #applyLayout(): void {
@@ -1709,6 +1767,17 @@ export class BoardView {
   /** A pointer report in board cells: a divider or thumb drag wins, then the frame's click targets. */
   #mouse(event: MouseEvent): void {
     const board = toBoardMouse(event);
+    // A bare hover report moves nothing the board draws: capture is borrowed for clicks and drags,
+    // so any-motion tracking would otherwise repaint the whole frame on every pointer move.
+    if (
+      board.motion &&
+      !board.leftClick &&
+      !board.release &&
+      board.wheel === null &&
+      this.#drag === undefined &&
+      this.#scrollDrag === undefined
+    )
+      return;
     if (this.#dragMouse(board)) {
       this.#deps.host.requestRender();
       return;
@@ -2639,24 +2708,25 @@ export class BoardView {
 
   #conversationContent(width: number, thread: Thread): string[] {
     const bodyWidth = Math.max(1, width - 3);
-    // A queued row's age changes every second, so lines that paint one are never cached; the
-    // previously cached lines are exactly right again once the queue empties.
+    // A queued row's age is the only thing in the body that moves without a message: bucket it to
+    // the second, so the cache survives the frames in between and the age still lands on time.
     const queued = this.#deps.queuedRows?.();
     const live = queued !== undefined && thread.messages.some(message => queued.has(message));
-    const key = `${thread.id}|${turnStart(thread)}|${thread.messages.length}|${thread.messages.at(-1)?.at ?? thread.createdAt}|${width}`;
+    const now = Date.now();
+    const key = `${thread.id}|${turnStart(thread)}|${thread.messages.length}|${thread.messages.at(-1)?.at ?? thread.createdAt}|${width}|${live ? Math.floor(now / 1_000) : ""}`;
     const epoch = this.#deps.themeEpoch?.() ?? 0;
     const cache = this.#conversationCache;
-    if (!live && cache?.key === key && cache.epoch === epoch) return cache.lines;
+    if (cache?.key === key && cache.epoch === epoch) return cache.lines;
     const lines = conversationLines(
       thread,
       width,
       this.#style,
       (text, textStyle) => this.#markdownRows(text, textStyle, bodyWidth),
-      Date.now(),
+      now,
       this.#deps.theme,
       queued,
     );
-    if (!live) this.#conversationCache = { key, epoch, lines };
+    this.#conversationCache = { key, epoch, lines };
     return lines;
   }
 

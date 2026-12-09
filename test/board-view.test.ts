@@ -7905,7 +7905,7 @@ describe("irc threads", () => {
     expect(after.some(line => line.includes("\x1b[3m"))).toBe(false);
   });
 
-  test("a queued age advances because the conversation cache is bypassed", () => {
+  test("a queued age advances once the second turns", () => {
     const { board, row } = queuedReply();
     vi.useFakeTimers();
     try {
@@ -7919,6 +7919,33 @@ describe("irc threads", () => {
       expect(rightText(h.view.render(120))).toContain("queued for: 12s");
       vi.advanceTimersByTime(3_000);
       expect(rightText(h.view.render(120))).toContain("queued for: 15s");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("the conversation stays cached within the second a queued age is bucketed to", () => {
+    const { board, row } = queuedReply();
+    vi.useFakeTimers();
+    try {
+      // Land just past a wall-clock second so the advances below straddle one boundary, not two.
+      vi.advanceTimersByTime(1_000 - (Date.now() % 1_000) + 10);
+      const queuedAt = Date.now() - 12_000;
+      // Every call reports a later queue time, so any rebuild shows a different age than the cache.
+      let drift = 0;
+      const h = harness({
+        board,
+        theme: emTheme,
+        markdown: sgrMarkdown,
+        queuedRows: () => new Map([[row, Date.now() - 12_000 - 5_000 * drift++]]),
+      });
+      expect(rightText(h.view.render(120))).toContain("queued for: 12s");
+      vi.advanceTimersByTime(500);
+      // Same second: the lines are reused, so the drifted age never lands.
+      expect(rightText(h.view.render(120))).toContain("queued for: 12s");
+      vi.advanceTimersByTime(600);
+      // Next second rebuilds, and the age is read at that render's own clock.
+      expect(rightText(h.view.render(120))).toContain("queued for: 22s");
     } finally {
       vi.useRealTimers();
     }
@@ -8920,3 +8947,116 @@ describe("form pane", () => {
   });
 });
 
+describe("frame paint cache", () => {
+  const accented = (): { board: BoardState; t1: string } => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first ─│┌ corner 漢字 text", 10);
+    applyEvent(board, buildReplyEvent(t1, "reply ──── wide 漢 and more", 11));
+    return { board, t1 };
+  };
+
+  test("the masked chrome paint keeps the pre-cache frame bytes", () => {
+    const { board, t1 } = accented();
+    const lines = harness({
+      board,
+      initialThreadId: t1,
+      rows: 12,
+      theme: frameTheme,
+      status: () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME }),
+      initialFocus: "threads",
+      style: { ...DEFAULT_STYLE_SETTINGS, frame: { focus: "always" } },
+    }).view.render(64);
+    // FNV-1a over the whole frame, recorded from the cell-by-cell walk this pass replaced.
+    let hash = 0x811c9dc5;
+    for (const char of lines.join("\n")) {
+      hash ^= char.codePointAt(0)!;
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    expect(hash.toString(16)).toBe("c98c6dbb");
+    expect(lines.every(line => visibleWidth(line) === 64)).toBe(true);
+    expect(lines.map(line => plain(line))).toEqual([
+      "\u256d\u2500 ViBoard > 1 open \u2500\u2500\u2500\u2500\u2500\u252c\u2500 Fix context rows \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e",
+      "\u2502\u258c [t1] TOPIC 1970-01-01\u2588\u2502   first \u2500\u2502\u250c corner \u6f22\u5b57 text       \u2502\u2502",
+      "\u2502\u258c   Operator: reply    \u2588\u2502                                    \u2588\u2502",
+      "\u2502\u258c   \u2500\u2500\u2500\u2500 wide \u6f22 and\u2026  \u2588\u2502 Operator \u00b7 1970-01-01              \u2588\u2502",
+      "\u2502\u258c   waiting for agent  \u2502\u2502   reply \u2500\u2500\u2500\u2500 wide \u6f22 and more      \u2588\u2502",
+      "\u2502                        \u2502                                     \u2502",
+      "\u251c\u2500 \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524",
+      "\u2502  no output yet         \u2502 \u276f              Reply to this thread \u2502",
+      "\u2502                        \u2502                                     \u2502",
+      "\u251c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524",
+      "\u2502              \u2191/\u2193 select > tab pane > enter or type to reply  \u2502",
+      "\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f",
+    ]);
+  });
+
+  test("a mask lit for one focus is not reused for the next", () => {
+    const { board, t1 } = accented();
+    const common = {
+      board,
+      initialThreadId: t1,
+      rows: 20,
+      theme: frameTheme,
+      status: () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME }),
+      style: { ...DEFAULT_STYLE_SETTINGS, frame: { focus: "always" as const } },
+    };
+    const shifted = harness({ ...common, initialFocus: "threads" });
+    const before = shifted.view.render(100);
+    shifted.view.handleInput("\t");
+    expect(shifted.view.focus).toBe("conversation");
+    const after = shifted.view.render(100);
+    // A cold view at that focus never held the Threads mask, so equal bytes mean nothing went stale.
+    expect(after).toEqual(harness({ ...common, initialFocus: "conversation" }).view.render(100));
+    expect(after).not.toEqual(before);
+  });
+
+  test("a divider drag rebuilds the mask for the moved split", () => {
+    const { board, t1 } = accented();
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      rows: 20,
+      theme: frameTheme,
+      status: () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME }),
+      initialFocus: "threads",
+      style: { ...DEFAULT_STYLE_SETTINGS, frame: { focus: "always" } },
+    });
+    const before = h.view.render(100);
+    const stale = dividerColumn(before);
+    const ramp = /^\x1b\[38;2;[\d;]+m$/;
+    // The Threads ring lights the divider column on every body row of its band.
+    expect(sgrAt(before[3]!, stale)).toMatch(ramp);
+    h.view.handleInput(`\x1b[<0;${stale + 1};2M`);
+    h.view.handleInput(`\x1b[<32;${stale + 11};2M`);
+    h.view.handleInput(`\x1b[<0;${stale + 11};2m`);
+    const after = h.view.render(100);
+    const moved = dividerColumn(after);
+    expect(moved).toBeGreaterThan(stale);
+    // A mask built for the old split would leave the real divider muted and glow the dead column.
+    expect(sgrAt(after[3]!, moved)).toMatch(ramp);
+    expect(sgrAt(after[3]!, stale)).not.toMatch(ramp);
+  });
+
+  test("bare pointer motion adds no render request; a drag or wheel still does", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1 });
+    h.view.render(120);
+    const settled = h.renders();
+    // Hover, then a button-held report no board drag owns, both paint nothing.
+    h.view.handleInput("\x1b[<35;40;6M");
+    h.view.handleInput("\x1b[<35;80;20M");
+    h.view.handleInput("\x1b[<32;40;6M");
+    expect(h.renders()).toBe(settled);
+    // A press on the column divider opens a drag; its motion must repaint.
+    const divider = dividerColumn(h.view.render(120));
+    h.view.handleInput(`\x1b[<0;${divider + 1};2M`);
+    const pressed = h.renders();
+    h.view.handleInput(`\x1b[<32;${divider + 6};2M`);
+    expect(h.renders()).toBeGreaterThan(pressed);
+    // A wheel report is not motion: it still repaints.
+    const wheeled = h.renders();
+    h.view.handleInput("\x1b[<65;81;6M");
+    expect(h.renders()).toBeGreaterThan(wheeled);
+  });
+});
