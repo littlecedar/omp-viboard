@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1017 pass / 0
-fail / 10,040 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-09).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1026 pass / 0
+fail / 10,244 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-09).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -260,10 +260,16 @@ flowchart LR
   the geometry it reads — both sizes, focus, `frame.focus`, accent presence, the live feed, and the
   three split ratios — and the paint walks only the cells no pane owns, so a frame repaints chrome
   without rebuilding it or re-reading pane bodies.
-- Forms render as Input pane content over the host's `parseHtmlForm` AST: a title row
-  (`Form · N of M answered`) first, then sections, a framed block per field, the Submit row and the
-  key hints, all on the terminal background — no surface tint, foreground colors only. The pane
-  split never moves. The composer is `EditorModel` over the host `<editor>` node (undo, kills,
+- Forms render as Input pane content over the host's `parseHtmlForm` AST: a title row (`Form` in
+  accent, `N of M answered` in dim) over a dim rule, then section headings (`▸` marker), a framed
+  block per field (its question on the top edge with a dim `n/M` counter right-aligned; a question
+  that would crowd the counter moves inside and wraps), the Submit row (`❯ Submit` in accent on the
+  cursor, dim otherwise) and the key hints, all on the terminal background — no surface tint, no
+  background escapes anywhere, foreground colors only. Empty editors show a dim placeholder after
+  the caret (`Type an answer…`, `Other…`). Enter advances to the next field (a textarea keeps Enter
+  as its newline); `Ctrl+Enter` submits. Arrows skip disabled options, Tab/Shift+Tab step fields and
+  Submit and wrap, and a body taller than the pane paints a dim `▾ N more` on its last row — never a
+  hit row, and never over the cursor's row. The pane split never moves. The composer is `EditorModel` over the host `<editor>` node (undo, kills,
   history, autocomplete). Pointer reports arrive through the `viboard` canvas node; the board borrows
   `tui.mouse` (any-motion tracking) for its lifetime and clears it on close. A bare hover report —
   motion with no button, wheel or open drag — repaints nothing; drags, wheels and clicks still do.
@@ -520,8 +526,8 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-09 with Bun 1.4.5: **1017 pass / 0 fail / 10,040 expect() calls across 16
-  files** (2.6 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-09 with Bun 1.4.5: **1026 pass / 0 fail / 10,244 expect() calls across 16
+  files** (2.7 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -546,8 +552,8 @@ this host: it replaces the symlink with a package copy.
 - Contracts pinned by tests (do not break): the widget line, `formatList`/`formatReadThread`/
   `formatFormAnswer` strings, `Director`/`Operator`/`Advisor` labels and gradient hexes, the card
   title template and drop ladder, strip segments and budget drop order, notice rows, form semantics
-  (`Other` row, select wrap, paging, field blocks, no background), deadline gates, IRC
-  titles/steering, plan split,
+  (`Other` row, select wrap, paging, field blocks, no background, counters, placeholders, the
+  overflow marker, Enter-advances and Tab wrap), deadline gates, IRC titles/steering, plan split,
   frame chrome/junctions/footer hints, prompt markers, `QUESTION_FORM_ERROR`/`error: "form required"`,
   `error: "undecided"`, manifest parity, and skill packaging.
 - Known gaps with no direct assertions: `stamp`; `session_tree`; `loadRawSettings`;

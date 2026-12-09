@@ -1486,7 +1486,7 @@ describe("board view", () => {
         .replace(/\s+/g, " ");
       // The question outgrows the edge, so it moves inside a plain-edged block with every word.
       expect(body).toContain(question);
-      expect(form.some(row => /╭─+╮/.test(row))).toBe(true);
+      expect(form.some(row => /╭─+ 1\/2 ╮/.test(row))).toBe(true);
       // An option's continuation sits under its label, after the marker.
       const optionRow = form.findIndex(row => row.includes("Roll the whole fleet"));
       const optionLabel = form[optionRow]!.indexOf("Roll the whole fleet");
@@ -8520,6 +8520,8 @@ describe("form pane", () => {
     const shown = rightText(h.view.render(120));
     expect(shown).toContain("◉ Other");
     expect(shown).toContain("manual");
+    // Enter steps to Submit now; the second Enter submits.
+    h.view.handleInput("\r");
     h.view.handleInput("\r");
     await Promise.resolve();
     await Promise.resolve();
@@ -8530,6 +8532,8 @@ describe("form pane", () => {
     const h = formHarness(FORM_HTML);
     toOther(h);
     expect(rightText(h.view.render(120))).toContain("○ Other");
+    // Enter steps to Submit now; the second Enter submits.
+    h.view.handleInput("\r");
     h.view.handleInput("\r");
     await Promise.resolve();
     await Promise.resolve();
@@ -8543,6 +8547,8 @@ describe("form pane", () => {
     expect(rightText(h.view.render(120))).toContain("◉ Other");
     for (let step = 0; step < 6; step += 1) h.view.handleInput("\x7f");
     expect(rightText(h.view.render(120))).toContain("○ Other");
+    // Enter steps to Submit now; the second Enter submits.
+    h.view.handleInput("\r");
     h.view.handleInput("\r");
     await Promise.resolve();
     await Promise.resolve();
@@ -8574,6 +8580,8 @@ describe("form pane", () => {
     for (const char of "manual") h.view.handleInput(char);
     const checked = h.deps.theme.symbols.symbol("checkbox.checked");
     expect(rightText(h.view.render(120))).toContain(`${checked} Other`);
+    // Enter steps to Submit now; the second Enter submits.
+    h.view.handleInput("\r");
     h.view.handleInput("\r");
     await Promise.resolve();
     await Promise.resolve();
@@ -8588,6 +8596,8 @@ describe("form pane", () => {
     expect(rightText(h.view.render(120))).toContain(`${checked} Other`);
     for (let step = 0; step < 6; step += 1) h.view.handleInput("\x7f");
     expect(rightText(h.view.render(120))).toContain("☐ Other");
+    // Enter steps to Submit now; the second Enter submits.
+    h.view.handleInput("\r");
     h.view.handleInput("\r");
     await Promise.resolve();
     await Promise.resolve();
@@ -8944,6 +8954,174 @@ describe("form pane", () => {
     expect(formBody(h).join("\n")).not.toContain("Field 1 ");
     // A second frame with no key keeps the page where it was put.
     expect(formBody(h).join("\n")).not.toContain("Field 1 ");
+  });
+
+  test("empty editors show a dim placeholder that typing replaces", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Notes?", 10, TEXT_FORM);
+    const h = harness({ board, rows: 63, theme: frameTheme, initialThreadId: t1, initialFocus: "input" });
+    const lines = h.view.render(120);
+    const row = lines.find(line => plain(line).includes("Type an answer…"));
+    expect(row).toBeDefined();
+    // Foreground only, in the theme's dim token.
+    expect(sgrAt(row!, plain(row!).indexOf("Type an answer…"))).toBe(`\x1b[38;5;${FRAME_COLORS.dim!}m`);
+    h.view.handleInput("q");
+    expect(rightText(h.view.render(120))).not.toContain("Type an answer…");
+  });
+
+  test("the automatic Other editor shows its own placeholder", () => {
+    const h = formHarness(FORM_HTML);
+    toOther(h);
+    expect(rightText(h.view.render(120))).toContain("Other…");
+    h.view.handleInput("m");
+    expect(rightText(h.view.render(120))).not.toContain("Other…");
+  });
+
+  test("each field block's top edge carries its whole dim counter", () => {
+    const html = ["<form>"]
+      .concat(Array.from({ length: 4 }, (_, at) => `<label>Question ${at + 1} <input type="text" name="f${at + 1}"></label>`))
+      .concat("</form>")
+      .join("");
+    const board = createBoard();
+    const t1 = open(board, "One", "Fill", 10, html);
+    const lines = harness({ board, rows: 63, theme: frameTheme, initialThreadId: t1, initialFocus: "input" }).view.render(120);
+    for (let at = 1; at <= 4; at += 1) {
+      const row = lines.find(line => plain(line).includes(`Question ${at} `));
+      expect(row, `field ${at}`).toBeDefined();
+      const text = plain(row!);
+      // The counter sits whole at the block's right corner, painted dim.
+      expect(text, `field ${at}`).toContain(` ${at}/4 ╮`);
+      expect(sgrAt(row!, text.indexOf(`${at}/4`))).toBe(`\x1b[38;5;${FRAME_COLORS.dim!}m`);
+    }
+  });
+
+  test("a question too long for the edge moves inside and the counter stays whole", () => {
+    const question =
+      "Which deployment strategy should the release candidate follow when the primary cluster is drained for maintenance?";
+    const html = [
+      "<form><fieldset>",
+      `<legend>${question}</legend>`,
+      '<label><input type="radio" name="strategy" value="all"> Roll it</label>',
+      "</fieldset></form>",
+    ].join("");
+    const board = createBoard();
+    const t1 = open(board, "One", "Pick one", 10, html);
+    const lines = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input" }).view.render(120);
+    const rows = rightText(lines).split("\n");
+    const top = rows.findIndex(row => row.includes(" 1/1 ╮"));
+    expect(top).toBeGreaterThan(0);
+    // The edge keeps its counter and no question; every word of the question is inside the block.
+    expect(rows[top]).not.toContain("Which deployment");
+    const inside = rows.slice(top + 1, rows.findIndex((row, at) => at > top && row.includes("╰")));
+    const words = inside
+      .map(row => row.replace(/[│╭╮╰╯─]/g, " "))
+      .join(" ")
+      .replace(/\s+/g, " ");
+    expect(words).toContain(question);
+  });
+
+  test("a dim rule parts the form's header from its content", () => {
+    const h = formHarness(FORM_HTML);
+    const lines = h.view.render(120);
+    const body = inputRows(lines);
+    expect(body[0]).toContain("answered");
+    expect(body[1]!.trim()).toBe("─".repeat(body[1]!.trim().length));
+    expect(body[1]!.trim().length).toBeGreaterThan(20);
+    const row = lines.find(line => plain(line).includes("─".repeat(20)) && plain(line).includes("answered") === false);
+    expect(row).toBeDefined();
+  });
+
+  test("a long form marks the rows below and drops the marker at the end", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Fill", 10, TALL_FORM);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
+    h.view.render(120);
+    tabToForm(h.view);
+    wheel(h, "down");
+    const marked = h.view.render(120);
+    const marker = inputRows(marked).at(-1)!;
+    expect(marker).toMatch(/▾ \d+ more/);
+    // The marker is no hit row: a click on it changes nothing.
+    clickRow(h.view, "more");
+    expect(h.view.render(120)).toEqual(marked);
+    // Scrolled to the end, the marker is gone and the hints own the last body row.
+    for (let step = 0; step < 20; step += 1) wheel(h, "down");
+    const end = inputRows(h.view.render(120));
+    expect(end.join("\n")).not.toContain("more");
+    expect(end.at(-1)).toContain("esc cancel");
+  });
+
+  test("arrow keys skip a disabled option", async () => {
+    const html = [
+      "<form><p>Pick one</p>",
+      '<label><input type="radio" name="pick" value="a"> Alpha</label>',
+      '<label><input type="radio" name="pick" value="b" disabled> Bravo</label>',
+      '<label><input type="radio" name="pick" value="c"> Charlie</label>',
+      "</form>",
+    ].join("");
+    const openForm = (): Harness => {
+      const board = createBoard();
+      const t1 = open(board, "One", "Which?", 10, html);
+      const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input" });
+      h.view.render(120);
+      return h;
+    };
+    // Down from Alpha lands on Charlie, so a space picks Charlie.
+    const down = openForm();
+    down.view.handleInput("\x1b[B");
+    down.view.handleInput(" ");
+    clickRow(down.view, "Submit");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(down.sentForms).toEqual([["t1", { pick: "c" }]]);
+    // Up from Charlie (via Submit) lands on Alpha, so a space picks Alpha.
+    const up = openForm();
+    up.view.handleInput("\x1b[B");
+    up.view.handleInput("\x1b[B");
+    up.view.handleInput("\x1b[A");
+    up.view.handleInput("\x1b[A");
+    up.view.handleInput(" ");
+    clickRow(up.view, "Submit");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(up.sentForms).toEqual([["t1", { pick: "a" }]]);
+  });
+
+  test("Tab and Shift+Tab step fields and Submit and wrap", () => {
+    const h = formHarness(TEXT_FORM);
+    tabToForm(h.view);
+    expect(rightText(h.view.render(120))).toContain("  Submit");
+    h.view.handleInput("\t");
+    expect(rightText(h.view.render(120))).toContain("❯ Submit");
+    h.view.handleInput("\t");
+    expect(rightText(h.view.render(120))).toContain("  Submit");
+    h.view.handleInput("\x1b[Z");
+    expect(rightText(h.view.render(120))).toContain("❯ Submit");
+  });
+
+  test("Enter in a text field steps to the next field; Ctrl+Enter submits", async () => {
+    const html = [
+      "<form>",
+      '<label>First <input type="text" name="a"></label>',
+      '<label>Second <input type="text" name="b"></label>',
+      "</form>",
+    ].join("");
+    const board = createBoard();
+    const t1 = open(board, "One", "Notes?", 10, html);
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input" });
+    h.view.render(120);
+    h.view.handleInput("a");
+    h.view.handleInput("\r");
+    // Enter stepped into the second field instead of submitting.
+    expect(h.sentForms).toEqual([]);
+    h.view.handleInput("b");
+    const shown = rightText(h.view.render(120));
+    expect(shown).toContain("a");
+    expect(shown).toContain("b");
+    h.view.handleInput("\x1b[13;5u");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([[t1, { a: "a", b: "b" }]]);
   });
 });
 

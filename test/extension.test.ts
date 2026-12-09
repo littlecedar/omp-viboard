@@ -7264,7 +7264,7 @@ describe("planning threads", () => {
       view.handleInput("\x1b[B"); // Compact -> Refine
       view.handleInput("\r");
       for (const char of "Add a rollback step.") view.handleInput(char);
-      view.handleInput("\t");
+      // Tab reaches Submit; a second Tab would wrap back to the decision field.
       view.handleInput("\t");
       view.handleInput("\r");
       for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();

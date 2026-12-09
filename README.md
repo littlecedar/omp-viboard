@@ -89,10 +89,12 @@ usage.
 
 ![The same board with an ask form open in the Input pane: a radio group with an Other row, a select, a text field and a textarea, with the active field highlighted](assets/form.png)
 
-Forms appear in the Input pane, their title row opening the pane and their rows running down to its
-bottom frame, with each field in its own frame and the active field highlighted.
-Use `Tab` to move between fields, `Enter` or `Space` to choose or keep an answer, and `Ctrl+Enter`
-to submit. `Esc` leaves the form.
+Forms appear in the Input pane, their title row opening the pane under a thin rule and their rows
+running down to its bottom frame. Each field sits in its own framed block with a dim `n/M` counter
+on its edge, and the active field is highlighted. An empty field shows a dim placeholder.
+Use `Tab` to move between fields and Submit (it wraps), `Enter` or `Space` to choose or keep an
+answer, and `Ctrl+Enter` to submit. Arrow keys skip disabled options, and a form taller than the
+pane marks the rows below with `▾ N more`. `Esc` leaves the form.
 
 ## How it works
 

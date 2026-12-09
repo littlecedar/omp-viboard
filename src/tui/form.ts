@@ -93,6 +93,8 @@ export class BoardForm {
   readonly #form: HtmlForm;
   readonly #options: BoardFormOptions;
   readonly #questions: Map<FormField, string>;
+  /** The dim hint a field's empty editor draws, by field index. */
+  readonly #placeholders = new Map<number, string>();
   readonly #state: FieldState[] = [];
   /** The field the cursor is in, the row within it, and whether it sits on the submit row. */
   #field = 0;
@@ -123,7 +125,6 @@ export class BoardForm {
         field.kind === "text"
           ? new EditorModel({
               onSubmit: () => {},
-              placeholder: field.placeholder || undefined,
               onChange: () => this.#options.onChange?.(),
             })
           : undefined;
@@ -139,6 +140,8 @@ export class BoardForm {
         }),
         text,
       });
+      if (field.kind === "text") this.#placeholders.set(index, field.placeholder || "Type an answer…");
+      else if (field.other) this.#placeholders.set(index, "Other…");
     }
   }
 
@@ -151,13 +154,23 @@ export class BoardForm {
     if (this.#follow) {
       if (active < this.#scroll) this.#scroll = active;
       else if (active >= this.#scroll + this.#height) this.#scroll = active - this.#height + 1;
+      // Once the body has scrolled, keep one row of content below the cursor while more follows,
+      // so the overflow marker never covers the row the cursor is on. The opening window keeps the
+      // header: a long form's first frame shows its title before any scrolling.
+      else if (this.#scroll > 0 && active >= this.#scroll + this.#height - 1)
+        this.#scroll = Math.max(0, active - this.#height + 2);
     }
     this.#bodyRows = rows.length;
     this.#bodyHeight = this.#height;
     this.#scroll = Math.max(0, Math.min(this.#scroll, Math.max(0, rows.length - this.#height)));
     const visible = rows.slice(this.#scroll, this.#scroll + this.#height);
+    // The marker replaces the last body row, so that row is no longer a click target — and it never
+    // replaces the row the cursor is on.
+    const below = rows.length - (this.#scroll + visible.length);
+    const coversCursor = active === this.#scroll + visible.length - 1;
+    const marker = below > 0 && this.#height >= 2 && !coversCursor ? below : 0;
     this.#hits = [];
-    for (const [index, row] of visible.entries()) {
+    for (const [index, row] of (marker > 0 ? visible.slice(0, -1) : visible).entries()) {
       if (row.field === undefined) continue;
       this.#hits.push({
         row: index,
@@ -168,7 +181,9 @@ export class BoardForm {
         ...(row.submit === true ? { submit: true as const } : {}),
       });
     }
-    return visible.map(row => row.text);
+    const text = visible.map(row => row.text);
+    if (marker > 0) text[text.length - 1] = this.#overflowRow(marker);
+    return text;
   }
 
   /** Scroll the body by wheel notches without moving the cursor; false when it all fits. */
@@ -193,6 +208,9 @@ export class BoardForm {
   }
 
   handleMouse(hit: FormHit): void {
+    const field = this.#form.fields[Math.min(hit.field, Math.max(0, this.#form.fields.length - 1))];
+    // A disabled option is no cursor target: a click on it changes nothing.
+    if (field !== undefined && hit.option !== undefined && this.#disabled(field, hit.option)) return;
     this.#follow = true;
     this.#field = Math.min(hit.field, Math.max(0, this.#form.fields.length - 1));
     this.#onSubmitRow = hit.submit === true;
@@ -201,7 +219,6 @@ export class BoardForm {
       this.#submit();
       return;
     }
-    const field = this.#form.fields[this.#field];
     // A click on an answer picks it; a click on the Other row moves into its editor (its text is the
     // answer), and a click on any other editor or legend row only moves the cursor there.
     if (field?.kind === "choice" && !(field.select && !field.multi) && hit.option !== undefined) {
@@ -223,8 +240,10 @@ export class BoardForm {
     const field = this.#form.fields[this.#field];
     const editor = field === undefined ? undefined : this.#editorOf(field);
     if (editor && !this.#onSubmitRow && this.#row === this.#editorRow(field!)) {
+      // Enter advances to the next field; Ctrl+Enter is the submit. A textarea keeps Enter as its
+      // own newline key.
       if (key.id === "enter" && !(field!.kind === "text" && field!.multiline)) {
-        this.#submit();
+        this.#stepField(1);
         return true;
       }
       if (key.id === "tab" || key.id === "shift+tab") return this.#stepField(key.id === "tab" ? 1 : -1);
@@ -265,14 +284,20 @@ export class BoardForm {
         return true;
       case "left":
       case "right": {
-        // A select's one line steps through its options with the horizontal arrows.
+        // A select's one line steps through its options with the horizontal arrows, never landing
+        // on a disabled one.
         const select = this.#form.fields[this.#field];
         if (select?.kind !== "choice" || !select.select || select.multi) return true;
         const count = Math.max(1, select.options.length);
         const state = this.#state[this.#field]!;
         const current = Math.max(0, select.options.findIndex((_option, at) => state.checked.has(at)));
         const step = key.id === "right" ? 1 : -1;
-        state.checked = new Set([(((current + step) % count) + count) % count]);
+        for (let hop = 1; hop <= count; hop += 1) {
+          const at = (((current + step * hop) % count) + count) % count;
+          if (select.options[at]!.disabled === true) continue;
+          state.checked = new Set([at]);
+          break;
+        }
         return true;
       }
       default:
@@ -329,6 +354,19 @@ export class BoardForm {
     if (field.kind === "text") return 0;
     if (field.select && !field.multi) return 0;
     return Math.max(0, field.options.length - 1 + (field.other ? 1 : 0));
+  }
+
+  /** Whether the row is a choice option the host disabled; the Other row and editors never are. */
+  #disabled(field: FormField, row: number): boolean {
+    return field.kind === "choice" && row < field.options.length && field.options[row]!.disabled === true;
+  }
+
+  /** The first row of a field the cursor may land on: disabled options are skipped. */
+  #firstEnabled(index: number): number {
+    const field = this.#form.fields[index];
+    if (field === undefined) return 0;
+    for (let row = 0; row <= this.#optionRows(field); row += 1) if (!this.#disabled(field, row)) return row;
+    return 0;
   }
 
   /**
@@ -403,6 +441,33 @@ export class BoardForm {
     return this.#paint(tone, `${left}${glyphs.horizontal} ${label} ${fill}${right}`);
   }
 
+  /** A block's top edge: its question on the left, the dim field counter on the right. */
+  #edgeWithCounter(legend: string, tone: string, width: number, counter: string): string {
+    const glyphs = this.#box();
+    const room = Math.max(0, width - 2);
+    // The counter is never cut; the question yields to it, and to the corners on a tiny block.
+    const mark = visibleWidth(counter) + 2 <= room ? counter : "";
+    const label = legend === "" ? "" : truncateToWidth(legend, Math.max(0, room - 5 - visibleWidth(mark)), Ellipsis.Omit);
+    const head = label === "" ? `${glyphs.topLeft}${glyphs.horizontal}` : `${glyphs.topLeft}${glyphs.horizontal} ${label} `;
+    const tail = mark === "" ? "" : ` ${mark} `;
+    const fill = Math.max(0, room - 1 - (label === "" ? 0 : visibleWidth(label) + 2) - visibleWidth(tail));
+    return `${this.#paint(tone, head)}${this.#paint(tone, glyphs.horizontal.repeat(fill))}${tail === "" ? "" : this.#paint("dim", tail)}${this.#paint(tone, glyphs.topRight)}`;
+  }
+
+  /** The dim `▾ N more` overflow marker, right-aligned in the pane's body. */
+  #overflowRow(more: number): string {
+    const glyph = this.#options.theme.symbols.symbol("nav.collapse") || "↓";
+    const text = this.#paint("dim", `${glyph} ${more} more`);
+    return `${" ".repeat(Math.max(0, this.#width - visibleWidth(text)))}${text}`;
+  }
+
+  /** A dim placeholder after an empty editor's caret, cut to the cells the row has left. */
+  #placeholderTail(text: string, room: number, hint: string): string {
+    const left = room - visibleWidth(text) - 1;
+    if (left < 4) return "";
+    return ` ${this.#paint("dim", truncateToWidth(hint, left, Ellipsis.Omit))}`;
+  }
+
   /** A block body row `│ content… │` at `width`, painted `tone`. */
   #line(content: string, tone: string, width: number): string {
     const glyphs = this.#box();
@@ -418,11 +483,15 @@ export class BoardForm {
     const contentWidth = Math.max(1, width - 4);
     const rows: Row[] = [];
     const question = this.#questions.get(field) ?? field.name;
+    const counter = `${index + 1}/${this.#form.fields.length}`;
     // A group whose question is just its lone option's label draws the label once, as the option.
     const repeatsOption = field.kind === "choice" && field.options.some(option => spansText(option.label) === question);
     // A question the edge would cut moves inside the block, so every word stays readable.
-    const onEdge = repeatsOption || visibleWidth(question) <= width - 6;
-    rows.push({ text: this.#edge(onEdge && !repeatsOption ? question : "", tone, width, true), field: index });
+    const onEdge = repeatsOption || visibleWidth(question) <= width - 7 - visibleWidth(counter);
+    rows.push({
+      text: this.#edgeWithCounter(onEdge && !repeatsOption ? question : "", tone, width, counter),
+      field: index,
+    });
     const line = (text: string, extra: Partial<Row> = {}): void => {
       rows.push({ ...extra, text: this.#line(text, tone, width) });
     };
@@ -432,8 +501,11 @@ export class BoardForm {
     const editorRows = (editor: EditorModel, option: number, indent: string): void => {
       const room = this.#editorWidth(field);
       const caret = active && this.#row === option ? editor.caretRow(room) : -1;
-      for (const [at, text] of editor.render(room, env).entries())
-        line(`${indent}${text}`, { field: index, option, ...(at === caret ? { caret: true } : {}) });
+      const hint = editor.text() === "" ? (this.#placeholders.get(index) ?? "") : "";
+      for (const [at, text] of editor.render(room, env).entries()) {
+        const tail = hint === "" ? "" : this.#placeholderTail(text, room, hint);
+        line(`${indent}${text}${tail}`, { field: index, option, ...(at === caret ? { caret: true } : {}) });
+      }
     };
     if (field.kind === "text") {
       editorRows(state.text!, 0, "  ");
@@ -485,13 +557,25 @@ export class BoardForm {
       for (const row of rows) content.push({ text: row });
     };
     const inner = Math.max(1, this.#width);
-    const heading = `${this.#options.title ?? "Form"} · ${answered} of ${total} answered`;
-    content.push({ text: this.#options.theme.style("strong", this.#paint("accent", heading)) });
+    const glyphs = this.#box();
+    const heading = this.#options.title ?? "Form";
+    const tally = ` · ${answered} of ${total} answered`;
+    content.push({
+      text: `${this.#options.theme.style("strong", this.#paint("accent", heading))}${this.#paint("dim", tally)}`,
+    });
+    // A thin foreground rule parts the header from the content.
+    content.push({ text: this.#paint("dim", glyphs.horizontal.repeat(inner)) });
     for (const section of this.#form.sections) {
       const title = spansText(section.title);
       if (title !== "") {
         blank();
-        text(wrapTextWithAnsi(this.#paint("muted", title), inner));
+        const marker = this.#options.theme.symbols.symbol("nav.expand");
+        text(
+          wrapTextWithAnsi(
+            `${this.#paint("accent", `${marker} `)}${this.#options.theme.style("strong", this.#paint("text", title))}`,
+            inner,
+          ),
+        );
       }
       for (const block of section.blocks) {
         if (block.kind !== "field") {
@@ -517,11 +601,13 @@ export class BoardForm {
     }
     blank();
     content.push({
-      text: this.#paint(this.#onSubmitRow ? "accent" : "muted", `${this.#onSubmitRow ? "❯ " : "  "}Submit`),
+      text: this.#onSubmitRow
+        ? this.#options.theme.style("strong", this.#paint("accent", "❯ Submit"))
+        : this.#paint("dim", "  Submit"),
       submit: true,
       field: Math.max(0, this.#field),
     });
-    content.push({ text: this.#paint("dim", "enter choose · tab next · ctrl+enter submit · esc cancel") });
+    content.push({ text: this.#paint("dim", "enter choose/advance · tab next · ctrl+enter submit · esc cancel") });
     return content;
   }
 
@@ -546,8 +632,10 @@ export class BoardForm {
     }
     const field = this.#form.fields[this.#field];
     if (field === undefined) return;
+    // A disabled option is no cursor target, so it decides nothing.
+    if (this.#disabled(field, this.#row)) return;
     if (field.kind === "text") {
-      if (confirm) this.#submit();
+      if (confirm) this.#stepField(1);
       return;
     }
     if (field.select && !field.multi) {
@@ -576,35 +664,51 @@ export class BoardForm {
       if (delta < 0) this.#onSubmitRow = false;
       return;
     }
-    const field = this.#form.fields[this.#field];
-    if (field === undefined) {
-      this.#onSubmitRow = true;
-      return;
-    }
-    const next = this.#row + delta;
-    if (next < 0) {
-      if (this.#field === 0) return;
-      this.#field -= 1;
-      this.#row = Math.max(0, this.#optionRows(this.#form.fields[this.#field]!) - 1);
-      return;
-    }
-    if (next > this.#optionRows(field)) {
-      if (this.#field >= this.#form.fields.length - 1) {
-        this.#onSubmitRow = true;
-        return;
+    const next = this.#walk(this.#field, this.#row, delta);
+    this.#onSubmitRow = next.submit;
+    this.#field = next.field;
+    this.#row = next.row;
+  }
+
+  /** The cursor `delta` rows on, hopping disabled options and fields that hold only those. */
+  #walk(field: number, row: number, delta: number): { field: number; row: number; submit: boolean } {
+    let at = field;
+    let next = row + delta;
+    for (;;) {
+      const current = this.#form.fields[at];
+      if (current === undefined) return { field: at, row: 0, submit: true };
+      if (next < 0) {
+        if (at === 0) return { field: 0, row: 0, submit: false };
+        at -= 1;
+        next = this.#optionRows(this.#form.fields[at]!);
+        continue;
       }
-      this.#field += 1;
-      this.#row = 0;
-      return;
+      if (next > this.#optionRows(current)) {
+        if (at >= this.#form.fields.length - 1) return { field: at, row: this.#optionRows(current), submit: true };
+        at += 1;
+        next = 0;
+        continue;
+      }
+      if (this.#disabled(current, next)) {
+        next += delta;
+        continue;
+      }
+      return { field: at, row: next, submit: false };
     }
-    this.#row = next;
   }
 
   #stepField(delta: number): boolean {
-    const next = this.#field + delta;
-    this.#onSubmitRow = next >= this.#form.fields.length;
-    this.#field = Math.max(0, Math.min(next, Math.max(0, this.#form.fields.length - 1)));
-    this.#row = 0;
+    const count = this.#form.fields.length;
+    if (count === 0) {
+      this.#onSubmitRow = true;
+      return true;
+    }
+    // Submit sits after the last field, so Tab wraps through it and Shift+Tab wraps back to it.
+    const here = this.#onSubmitRow ? count : this.#field;
+    const next = (here + delta + count + 1) % (count + 1);
+    this.#onSubmitRow = next === count;
+    this.#field = Math.min(next, count - 1);
+    this.#row = this.#firstEnabled(this.#field);
     return true;
   }
 
