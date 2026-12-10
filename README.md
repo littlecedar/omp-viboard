@@ -87,13 +87,14 @@ The top border shows open and waiting counts, sort order, working directory, git
 session name. The Stream strip shows the model and live token rate; the Input strip shows context
 usage.
 
-![The same board with an ask form open in the Input pane: a radio group with an Other row, a select, a text field and a textarea, with the active field highlighted](assets/form.png)
+![The same board with an ask form open in the Input pane: a radio group with an Other row, a select, a text field and a textarea, with the active field's block chrome shining](assets/form.png)
 
 Forms appear in the Input pane, their title row opening the pane under a thin rule and their rows
 running down to its bottom frame. Each field sits in its own framed block with a dim `n/M` counter
-on its edge, and the field questions carry the frame's accent gradient: the active field's question
-shines brightest at its left and fades toward the frame's quiet colour, while the other questions
-wear a faint version of the same ramp. An empty field shows a dim placeholder.
+on its edge, and the block's rule chrome ramps from the theme's purple toward the frame's quiet
+colour: the active field's block shines brightest at its left, while the other blocks start a third
+of the way in and stay faint. The question text itself stays plain — the bright foreground, or
+purple on the active field. An empty field shows a dim placeholder.
 Use `Tab` to move between fields and Submit (it wraps), `Enter` or `Space` to choose or keep an
 answer, and `Ctrl+Enter` to submit. Arrow keys skip disabled options, and a form taller than the
 pane marks the rows below with `▾ N more`. `Esc` leaves the form.

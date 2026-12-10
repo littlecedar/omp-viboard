@@ -23,24 +23,24 @@ import {
 import { Ellipsis, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./text";
 import { EditorModel } from "./editor";
 import { blendHex, parseHex, type BoardTheme, type Rgb, themeHex } from "./theme";
-import type { SessionAccentStops } from "./accent";
+import { neutralGray, type SessionAccentStops } from "./accent";
 
-/** Dim question's left edge: this far off the ramp's quiet end, toward the accent's shine. */
+/** Faint blocks start this far off the ramp's quiet end, toward the shine. */
 const DIM_SHINE = 0.3;
-/** The dim edge may climb this far before it stops reading as dim. */
+/** A faint start may climb this far before it stops reading as faint. */
 const DIM_SHINE_MAX = 0.5;
-/** Channel gap below which a question cell would read as the rule it sits on. */
+/** Channel gap below which a faint start would sink into the block rule. */
 const QUESTION_MIN_GAP = 24;
 
 function channelGap(a: Rgb, b: Rgb): number {
   return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
 }
 
-/** The dim ramp's left colour, lifted toward the accent until it clears the block rule. */
-function dimShine(stops: SessionAccentStops, rule: string | undefined): string | undefined {
+/** A faint block's shine end, lifted toward `shine` until it clears the block rule. */
+function dimShine(shine: string, quiet: string, rule: string | undefined): string | undefined {
   const ruleRgb = rule === undefined ? undefined : parseHex(rule);
-  for (let shine = DIM_SHINE; shine <= DIM_SHINE_MAX; shine += 0.05) {
-    const hex = blendHex(stops.quiet, stops.accent, shine);
+  for (let start = DIM_SHINE; start <= DIM_SHINE_MAX; start += 0.05) {
+    const hex = blendHex(quiet, shine, start);
     const rgb = hex === undefined ? undefined : parseHex(hex);
     if (hex === undefined || rgb === undefined) return undefined;
     if (ruleRgb === undefined || channelGap(rgb, ruleRgb) >= QUESTION_MIN_GAP) return hex;
@@ -48,14 +48,21 @@ function dimShine(stops: SessionAccentStops, rule: string | undefined): string |
   return undefined;
 }
 
-/** A row painted cell by cell along the frame's accent → quiet ramp. */
-function rampPaint(text: string, from: string, to: string, depth: ColorDepth): string | undefined {
+/** A run painted cell by cell from `from` to `to`; `at` places a cell on the ramp. */
+function rampPaint(
+  text: string,
+  from: string,
+  to: string,
+  depth: ColorDepth,
+  at?: (offset: number) => number,
+): string | undefined {
   const cells = visibleWidth(text);
   if (cells === 0) return "";
   const out: string[] = [];
   let offset = 0;
   for (const char of text) {
-    const hex = blendHex(from, to, cells <= 1 ? 0 : offset / (cells - 1));
+    const t = at === undefined ? (cells <= 1 ? 0 : offset / (cells - 1)) : at(offset);
+    const hex = blendHex(from, to, t);
     if (hex === undefined) return undefined;
     out.push(`${fgSgr(hex, depth)}${char}${FG_DEFAULT}`);
     offset += visibleWidth(char);
@@ -129,6 +136,12 @@ interface BoxGlyphs {
   bottomRight: string;
   horizontal: string;
   vertical: string;
+}
+
+/** A field block's chrome: the flat role paint and, when hexes resolve, the rule ramp. */
+interface BlockChrome {
+  role: string;
+  ramp?: { from: string; to: string; depth: ColorDepth };
 }
 
 export class BoardForm {
@@ -441,20 +454,39 @@ export class BoardForm {
     return this.#options.theme.fg(color, text);
   }
 
-  /** A block's question: the frame's accent ramp, brightest in the cursor's block. */
-  #questionPaint(text: string, active: boolean): string {
+  /** A block's question: the bright foreground, or the chrome shine in the cursor's block. */
+  #questionPaint(chrome: BlockChrome, text: string, active: boolean): string {
+    return this.#paint(active ? chrome.role : "text", text);
+  }
+
+  /**
+   * A block's chrome: the theme's purple (then `borderAccent`, then `borderMuted`) fading to the
+   * frame's quiet end. A theme whose hexes will not resolve keeps the flat role paint.
+   */
+  #blockChrome(active: boolean): BlockChrome {
     const theme = this.#options.theme;
-    const stops = this.#options.accent?.();
-    if (stops !== undefined) {
-      try {
-        const from = active ? stops.accent : dimShine(stops, themeHex(theme, "borderMuted"));
-        const row = from === undefined ? undefined : rampPaint(text, from, stops.quiet, theme.depth);
-        if (row !== undefined) return row;
-      } catch {
-        // An unblendable theme falls through to the flat token paints.
+    const role = ["customMessageLabel", "borderAccent", "borderMuted"].find(name => theme.has(name)) ?? "borderMuted";
+    try {
+      const shine = themeHex(theme, role);
+      const rule = themeHex(theme, "borderMuted");
+      const quiet = this.#options.accent?.()?.quiet ?? (rule === undefined ? undefined : neutralGray(rule));
+      if (shine !== undefined && quiet !== undefined) {
+        const from = active ? shine : dimShine(shine, quiet, rule);
+        if (from !== undefined) return { role, ramp: { from, to: quiet, depth: theme.depth } };
       }
+    } catch {
+      // The role alone still paints the chrome flat.
     }
-    return this.#paint(active ? "accent" : "text", text);
+    return { role };
+  }
+
+  /** One rule run on the block's ramp, or the flat block tone when it cannot blend. */
+  #rulePaint(text: string, chrome: BlockChrome, tone: string, at?: (offset: number) => number): string {
+    if (chrome.ramp !== undefined) {
+      const painted = rampPaint(text, chrome.ramp.from, chrome.ramp.to, chrome.ramp.depth, at);
+      if (painted !== undefined) return painted;
+    }
+    return this.#paint(tone, text);
   }
 
   /** The theme's purple for the counters and block corners, or `accent` when it paints none. */
@@ -492,35 +524,39 @@ export class BoardForm {
     };
   }
 
-  /** A block edge `╭─ legend ────╮` (or its bottom) at `width`, painted `tone`. */
-  #edge(legend: string, tone: string, width: number, top: boolean): string {
+  /** A block's bottom edge: its rule cells ramp, its corners keep the label hue. */
+  #bottomEdge(chrome: BlockChrome, tone: string, width: number): string {
     const glyphs = this.#box();
-    const left = top ? glyphs.topLeft : glyphs.bottomLeft;
-    const right = top ? glyphs.topRight : glyphs.bottomRight;
     const room = Math.max(0, width - 2);
     const corner = this.#labelTone();
-    if (legend === "")
-      return `${this.#paint(corner, left)}${this.#paint(tone, glyphs.horizontal.repeat(room))}${this.#paint(corner, right)}`;
-    const label = truncateToWidth(legend, Math.max(0, room - 4), Ellipsis.Omit);
-    const fill = glyphs.horizontal.repeat(Math.max(0, room - 3 - visibleWidth(label)));
-    return this.#paint(tone, `${left}${glyphs.horizontal} ${label} ${fill}${right}`);
+    return `${this.#paint(corner, glyphs.bottomLeft)}${this.#rulePaint(glyphs.horizontal.repeat(room), chrome, tone)}${this.#paint(corner, glyphs.bottomRight)}`;
   }
 
-  /** A block's top edge: its question on the left, the purple field counter on the right. */
-  #edgeWithCounter(legend: string, tone: string, paintQuestion: (text: string) => string, width: number, counter: string): string {
+  /** A block's top edge: its question and counter sit in a rule run that ramps cell by cell. */
+  #topEdge(legend: string, chrome: BlockChrome, tone: string, paintQuestion: (text: string) => string, width: number, counter: string): string {
     const glyphs = this.#box();
     const room = Math.max(0, width - 2);
     // The counter is never cut; the question yields to it, and to the corners on a tiny block.
     const mark = visibleWidth(counter) + 2 <= room ? counter : "";
     const label = legend === "" ? "" : truncateToWidth(legend, Math.max(0, room - 5 - visibleWidth(mark)), Ellipsis.Omit);
     const corner = this.#labelTone();
-    const head =
-      label === ""
-        ? `${this.#paint(corner, glyphs.topLeft)}${this.#paint(tone, glyphs.horizontal)}`
-        : `${this.#paint(corner, glyphs.topLeft)}${this.#paint(tone, `${glyphs.horizontal} `)}${paintQuestion(label)}${this.#paint(tone, " ")}`;
     const tail = mark === "" ? "" : ` ${mark} `;
     const fill = Math.max(0, room - 1 - (label === "" ? 0 : visibleWidth(label) + 2) - visibleWidth(tail));
-    return `${head}${this.#paint(tone, glyphs.horizontal.repeat(fill))}${tail === "" ? "" : this.#paint(corner, tail)}${this.#paint(corner, glyphs.topRight)}`;
+    // The rule cells ramp as one run: the lead before the question, then the fill after it.
+    const cells = label === "" ? fill + 1 : fill + 3;
+    let seen = 0;
+    const rule = (text: string): string => {
+      const start = seen;
+      seen += visibleWidth(text);
+      return this.#rulePaint(text, chrome, tone, offset => (cells <= 1 ? 0 : (start + offset) / (cells - 1)));
+    };
+    const cornerText = (glyph: string): string => this.#paint(corner, glyph);
+    const head =
+      label === ""
+        ? `${cornerText(glyphs.topLeft)}${rule(glyphs.horizontal.repeat(fill + 1))}`
+        : `${cornerText(glyphs.topLeft)}${rule(`${glyphs.horizontal} `)}${paintQuestion(label)}${rule(` ${glyphs.horizontal.repeat(fill)}`)}`;
+    const tailText = tail === "" ? "" : this.#paint(corner, tail);
+    return `${head}${tailText}${cornerText(glyphs.topRight)}`;
   }
 
   /** The dim `▾ N more` overflow marker, right-aligned in the pane's body. */
@@ -537,21 +573,17 @@ export class BoardForm {
     return ` ${this.#paint("dim", truncateToWidth(hint, left, Ellipsis.Omit))}`;
   }
 
-  /** A block body row `│ content… │` at `width`, painted `tone`. */
-  #line(content: string, tone: string, width: number): string {
-    const glyphs = this.#box();
-    return `${this.#paint(tone, glyphs.vertical)} ${padTo(content, Math.max(0, width - 4))} ${this.#paint(tone, glyphs.vertical)}`;
-  }
-
   /** One field as a framed block: its question on the top edge, its controls inside. */
   #fieldBlock(field: FormField, index: number, env: PaintEnvironment): Row[] {
     const state = this.#state[index]!;
     const active = !this.#onSubmitRow && this.#field === index;
     const tone = active ? "accent" : "borderMuted";
-    const paintQuestion = (text: string): string => this.#questionPaint(text, active);
+    const chrome = this.#blockChrome(active);
+    const paintQuestion = (text: string): string => this.#questionPaint(chrome, text, active);
     const width = Math.max(6, this.#width);
     const contentWidth = Math.max(1, width - 4);
     const rows: Row[] = [];
+    const body: { content: string; extra: Partial<Row> }[] = [];
     const question = this.#questions.get(field) ?? field.name;
     const counter = `${index + 1}/${this.#form.fields.length}`;
     // A group whose question is just its lone option's label draws the label once, as the option.
@@ -559,11 +591,11 @@ export class BoardForm {
     // A question the edge would cut moves inside the block, so every word stays readable.
     const onEdge = repeatsOption || visibleWidth(question) <= width - 7 - visibleWidth(counter);
     rows.push({
-      text: this.#edgeWithCounter(onEdge && !repeatsOption ? question : "", tone, paintQuestion, width, counter),
+      text: this.#topEdge(onEdge && !repeatsOption ? question : "", chrome, tone, paintQuestion, width, counter),
       field: index,
     });
     const line = (text: string, extra: Partial<Row> = {}): void => {
-      rows.push({ ...extra, text: this.#line(text, tone, width) });
+      body.push({ content: text, extra });
     };
     if (!onEdge) {
       for (const row of wrapTextWithAnsi(question, contentWidth)) line(paintQuestion(row), { field: index });
@@ -603,7 +635,14 @@ export class BoardForm {
         editorRows(state.other, at, "    ");
       }
     }
-    rows.push({ text: this.#edge("", tone, width, false) });
+    // The sides ramp down the block once its height is known.
+    const glyphs = this.#box();
+    for (const [at, row] of body.entries()) {
+      const t = body.length <= 1 ? 0 : at / (body.length - 1);
+      const side = this.#rulePaint(glyphs.vertical, chrome, tone, () => t);
+      rows.push({ ...row.extra, text: `${side} ${padTo(row.content, Math.max(0, width - 4))} ${side}` });
+    }
+    rows.push({ text: this.#bottomEdge(chrome, tone, width) });
     return rows;
   }
 

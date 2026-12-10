@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  mirror), AGPL-3.0-only, version `0.47.4`.
+  mirror), AGPL-3.0-only, version `0.47.5`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
@@ -262,12 +262,13 @@ flowchart LR
   without rebuilding it or re-reading pane bodies.
 - Forms render as Input pane content over the host's `parseHtmlForm` AST: a title row (`Form` in
   accent, `N of M answered` in dim) over a dim rule, then section headings (`▸` marker), a framed
-  block per field (its question on the top edge painted cell by cell on the frame's session-accent
-  ramp — full shine at the cursor block's left edge fading to the frame's quiet colour, while every
-  other question starts a third of the way in so it stays faint but legible, nudged toward the shine
-  when a theme would sink it into the rule — with an `n/M` counter right-aligned in
-  `customMessageLabel`, the theme's purple, and the block's four corners in that same hue; `accent`
-  stands in when the theme paints no `customMessageLabel`; a question that would crowd the counter
+  block per field (its rule cells — the top and bottom runs and the sides — ramp cell by cell from
+  the theme's purple (`customMessageLabel`, then `borderAccent`, then `borderMuted`) to the frame's
+  quiet end: full shine on the cursor's block, a third of the way in on every other block, nudged
+  toward the shine when a theme would sink it into the rule. The question on the top edge stays
+  `text`, the cursor block's in that purple; the `n/M` counter sits right-aligned in
+  `customMessageLabel`, the theme's purple, and the block's four corners keep that same hue, `accent`
+  standing in when the theme paints no `customMessageLabel`; a question that would crowd the counter
   moves inside and wraps), the Submit
   row (`❯ Submit` in accent on the cursor, dim otherwise) and the key hints, all on the terminal
   background — no surface tint, no background escapes anywhere, foreground colors only. Empty editors
@@ -531,8 +532,8 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-10 with Bun 1.4.5: **1028 pass / 0 fail / 10,280 expect() calls across 16
-  files** (3.0 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-10 with Bun 1.4.5: **1028 pass / 0 fail / 10,333 expect() calls across 16
+  files** (3.1 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -597,7 +598,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.47.4`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.47.5`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
   `v0.37.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

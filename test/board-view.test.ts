@@ -1507,7 +1507,7 @@ describe("board view", () => {
     expect(rightText(lines)).toContain("╭─ Which database? ─");
   });
 
-  test("a field block ramps its question along the frame accent and keeps the label purple", () => {
+  test("a field block ramps its rule chrome and keeps plain question text", () => {
     const html = [
       "<form><fieldset><legend>Deployment</legend>",
       "<p>Which database?</p>",
@@ -1520,17 +1520,23 @@ describe("board view", () => {
     const board = createBoard();
     const id = open(board, "Tones", "Which?", 10, html);
     const status = () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" });
+    // The purple the counters use is also the blocks' shine; the quiet end is the frame's.
+    const PURPLE = "#b281d6";
+    const chromeTheme = fakeTheme({
+      has: () => true,
+      hex: color => (color === "customMessageLabel" ? PURPLE : (FRAME_HEX[color] ?? "#e5e5e7")),
+      fg: frameTheme.fg,
+    });
     const render = (theme: Theme): readonly string[] =>
       harness({ board, theme, status, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(120);
-    const lines = render(frameTheme);
-    const stops = sessionAccentStops(frameTheme, "split-probe", true)!;
+    const lines = render(chromeTheme);
+    const stops = sessionAccentStops(chromeTheme, "split-probe", true)!;
     const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
+    const text = `\x1b[38;5;${FRAME_COLORS.text!}m`;
     const label = `\x1b[38;5;${FRAME_COLORS.customMessageLabel!}m`;
     const reset = "\x1b[39m";
     const rowWith = (needle: string): string => lines.find(line => plain(line).includes(needle))!;
-    // The question is one contiguous run of per-cell truecolor stops.
-    const runFor = (row: string, text: string): string =>
-      (row.match(/(?:\x1b\[38;2;\d+;\d+;\d+m.\x1b\[39m)+/gu) ?? []).find(run => plain(run) === text)!;
+    const runsOf = (row: string): string[] => row.match(/(?:\x1b\[38;2;\d+;\d+;\d+m.\x1b\[39m)+/gu) ?? [];
     const hexesOf = (run: string): string[] =>
       [...run.matchAll(/\x1b\[38;2;(\d+);(\d+);(\d+)m/gu)].map(
         ([, r, g, b]) => `#${[r, g, b].map(value => Number(value).toString(16).padStart(2, "0")).join("")}`,
@@ -1539,26 +1545,41 @@ describe("board view", () => {
       const [r, g, b] = [1, 3, 5].map(at => Number.parseInt(hex.slice(at, at + 2), 16)) as [number, number, number];
       return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     };
-    // The cursor's question starts on the session accent and fades to the frame's quiet end.
-    const active = hexesOf(runFor(rowWith("Which database?"), "Which database?"));
-    expect(active).toHaveLength("Which database?".length);
-    expect(active[0]).toBe(stops.accent);
-    expect(active.at(-1)).toBe(stops.quiet);
-    for (let at = 1; at < active.length; at += 1) expect(lumaOf(active[at]!)).toBeLessThan(lumaOf(active[at - 1]!));
-    // The dim block ramps toward the same end from a strictly dimmer start.
-    const dim = hexesOf(runFor(rowWith("Which zone?"), "Which zone?"));
-    expect(dim).toHaveLength("Which zone?".length);
-    expect(dim[0]).not.toBe(active[0]);
-    expect(lumaOf(dim[0]!)).toBeLessThan(lumaOf(active[0]!));
-    expect(dim.at(-1)).toBe(stops.quiet);
+    // A block's rule run under its block: the bottom edge's horizontal cells.
+    const bottomRule = (from: string): string => {
+      for (let at = lines.findIndex(line => plain(line).includes(from)); at < lines.length; at += 1) {
+        const run = runsOf(lines[at]!).find(candidate => /^─+$/u.test(plain(candidate)));
+        if (run !== undefined) return run;
+      }
+      throw new Error("no block rule run");
+    };
+    const questions = [
+      { row: rowWith("Which database?"), rule: bottomRule("Which database?") },
+      { row: rowWith("Which zone?"), rule: bottomRule("Which zone?") },
+    ] as const;
+    // Questions are token paints again: the bright foreground, and the purple in the cursor's block.
+    expect(questions[0]!.row).toContain(`${label}Which database?${reset}`);
+    expect(questions[1]!.row).toContain(`${text}Which zone?${reset}`);
+    // The top edge's first rule cell starts on the purple; the bottom edge fades to the quiet end.
+    const activeRule = hexesOf(questions[0]!.rule);
+    const faintRule = hexesOf(questions[1]!.rule);
+    expect(hexesOf(runsOf(questions[0]!.row).find(run => plain(run).startsWith("─"))!)[0]).toBe(PURPLE);
+    expect(activeRule[0]).toBe(PURPLE);
+    expect(activeRule.at(-1)).toBe(stops.quiet);
+    expect(activeRule).toHaveLength(faintRule.length);
+    for (let at = 1; at < activeRule.length; at += 1) expect(lumaOf(activeRule[at]!)).toBeLessThanOrEqual(lumaOf(activeRule[at - 1]!));
+    // The other blocks ramp from a strictly dimmer start toward the same quiet end.
+    expect(faintRule[0]).not.toBe(activeRule[0]);
+    expect(lumaOf(faintRule[0]!)).toBeLessThan(lumaOf(activeRule[0]!));
+    expect(faintRule.at(-1)).toBe(stops.quiet);
     // The paint adds no cells: the same rows read the same in a theme that paints no colors.
     const plainLines = harness({ board, theme: identityTheme, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(120);
     for (const needle of ["Which database?", "Which zone?"]) {
       expect(plain(rowWith(needle))).toBe(plain(plainLines.find(line => plain(line).includes(needle))!));
     }
-    // Counters and all four block corners carry the one hue that is neither gold nor gray.
-    expect(rowWith("Which database?")).toContain(`${label} 1/2 ${reset}`);
-    expect(rowWith("Which zone?")).toContain(`${label} 2/2 ${reset}`);
+    // Counters and all four block corners carry the label hue.
+    expect(questions[0]!.row).toContain(`${label} 1/2 ${reset}`);
+    expect(questions[1]!.row).toContain(`${label} 2/2 ${reset}`);
     const all = lines.join("\n");
     for (const corner of ["╭", "╮", "╰", "╯"]) expect(all).toContain(`${label}${corner}${reset}`);
     // The form still paints no background anywhere.
@@ -8798,7 +8819,7 @@ describe("form pane", () => {
     // The title row wears the accent; there is no panel edge around the form.
     expect(right[top]!.slice(1, -1).trimStart().startsWith("Form ·")).toBe(true);
     expect(cell(top, 1)).toBe(accent);
-    // The cursor's field block wears the accent on its rules and verticals, the label hue on its corners.
+    // The cursor's field block ramps its rules and verticals; the corners keep the label hue.
     const fieldRow = right.findIndex(row => row.includes("Which database?"));
     expect(fieldRow).toBeGreaterThan(top);
     const blockLeft = right[fieldRow]!.indexOf("╭");
@@ -8807,13 +8828,14 @@ describe("form pane", () => {
     expect(blockRight).toBeGreaterThan(blockLeft);
     expect(cell(fieldRow, blockLeft)).toBe(label);
     expect(cell(fieldRow, blockRight)).toBe(label);
+    const ramp = /^\x1b\[38;2;[\d;]+m$/;
     for (let col = blockLeft + 1; col < blockRight; col += 1) {
-      if (right[fieldRow]![col] === "─") expect(cell(fieldRow, col)).toBe(accent);
+      if (right[fieldRow]![col] === "─") expect(cell(fieldRow, col)).toMatch(ramp);
     }
     expect(right[fieldRow + 1]![blockLeft]).toBe("│");
     expect(right[fieldRow + 1]![blockRight]).toBe("│");
-    expect(cell(fieldRow + 1, blockLeft)).toBe(accent);
-    expect(cell(fieldRow + 1, blockRight)).toBe(accent);
+    expect(cell(fieldRow + 1, blockLeft)).toMatch(ramp);
+    expect(cell(fieldRow + 1, blockRight)).toMatch(ramp);
     // No cell inside the form falls back to the terminal's default foreground.
     for (let row = top; row <= bottom; row += 1) {
       for (let col = 0; col < right[row]!.length; col += 1) {
