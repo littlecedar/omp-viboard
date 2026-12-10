@@ -1565,12 +1565,27 @@ describe("board view", () => {
     expect(chromeLch.c).toBeLessThan(hexToOklch(sessionAccent).c);
     expect(chromeLch.l).toBeGreaterThanOrEqual(0.55);
     expect(chromeLch.l).toBeLessThanOrEqual(0.85);
-    // Questions stay neutral: the bright foreground in every block, weighted on the cursor's.
-    expect(questions[0]!.row).toContain(`${text}Which database?`);
-    expect(questions[1]!.row).toContain(`${text}Which zone?`);
-    // The option cursor is the marker glyph in chrome; its label stays neutral.
+    // Questions are the theme text dimmed 33% toward the quiet end, weighted on the cursor's.
+    const dimHex = blendHex("#e5e5e7", stops.quiet, 0.33)!;
+    expect(questions[0]!.row).toContain(`${fgSgr(dimHex, "truecolor")}Which database?\x1b[39m`);
+    expect(questions[1]!.row).toContain(`${fgSgr(dimHex, "truecolor")}Which zone?\x1b[39m`);
+    expect(questions[0]!.row).not.toContain(`${text}Which database?`);
+    // The cursor question carries the strong weight; the inactive one does not.
+    const strongTheme = fakeTheme({
+      ...frameTheme,
+      style: (tokens: string | undefined, value: string) => (tokens?.includes("strong") ? `\x1b[1m${value}\x1b[22m` : value),
+    });
+    const strongLines = render(strongTheme);
+    const strongRow = strongLines.find(line => plain(line).includes("Which database?"))!;
+    expect(strongRow).toContain(`\x1b[1m${fgSgr(dimHex, "truecolor")}Which database?`);
+    const quietRow = strongLines.find(line => plain(line).includes("Which zone?"))!;
+    expect(quietRow).not.toContain(`\x1b[1m${fgSgr(dimHex, "truecolor")}Which zone?`);
+    // The option cursor's marker glyph is the chrome hue spun 33% of the wheel; its label stays neutral.
     const optionRow = rowWith("SQLite");
-    expect(optionRow).toContain(`${fgSgr(chrome, "truecolor")}○\x1b[39m`);
+    const markerSgr = optionRow.match(/(\x1b\[38;2;\d+;\d+;\d+m)○/)![1]!;
+    const marker = hexOfSgr(markerSgr);
+    expect(marker).not.toBe(chrome);
+    expect(hueDistance(hueOf(marker), (hueOf(chrome) + 0.33 * 360) % 360)).toBeLessThan(2);
     expect(optionRow).toContain(`${text}SQLite`);
     // The cursor block fades from its chrome to the quiet end; the faint block starts dimmer.
     expect(activeRule.at(-1)).toBe(stops.quiet);

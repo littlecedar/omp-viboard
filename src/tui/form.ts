@@ -47,9 +47,25 @@ const CHROME_CHROMA_SCALE = 0.75;
 const CHROME_CHROMA_MAX = 0.16;
 /** Chrome stays inside this lightness band so it never outshines the frame accent. */
 const CHROME_LIGHTNESS = { min: 0.55, max: 0.85 };
+/** 33% of the wheel: the operator's marker rotation, spun off the chrome hue. */
+const MARKER_HUE_ROTATION = 0.33;
+/** Question text settles this far from the theme's text colour toward the frame's quiet end. */
+const QUESTION_DIM = 0.33;
 
 function channelGap(a: Rgb, b: Rgb): number {
   return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
+}
+
+/** The chrome hue spun 33% of the wheel; undefined when the hex will not convert. */
+function markerHex(chrome: string | undefined): string | undefined {
+  if (chrome === undefined) return undefined;
+  try {
+    const lch = hexToOklch(chrome);
+    if (![lch.l, lch.c, lch.h].every(Number.isFinite)) return undefined;
+    return oklchToHex({ l: lch.l, c: lch.c, h: (lch.h + MARKER_HUE_ROTATION * 360) % 360 });
+  } catch {
+    return undefined;
+  }
 }
 
 /** A faint block's shine end, lifted toward `shine` until it clears the block rule. */
@@ -470,10 +486,20 @@ export class BoardForm {
     return this.#options.theme.fg(color, text);
   }
 
-  /** A block's question: the bright foreground in every block, weighted up on the cursor's. */
+  /** A block's question: the theme text dimmed toward the frame's quiet end, weighted on the cursor's. */
   #questionPaint(text: string, active: boolean): string {
-    const painted = this.#paint("text", text);
-    return active ? this.#options.theme.style("strong", painted) : painted;
+    const theme = this.#options.theme;
+    let painted: string | undefined;
+    try {
+      const rule = themeHex(theme, "borderMuted");
+      const quiet = this.#options.accent?.()?.quiet ?? (rule === undefined ? undefined : neutralGray(rule));
+      const dimmed = quiet === undefined ? undefined : blendHex(theme.hex("text"), quiet, QUESTION_DIM);
+      if (dimmed !== undefined) painted = `${fgSgr(dimmed, theme.depth)}${text}${FG_DEFAULT}`;
+    } catch {
+      painted = undefined;
+    }
+    const base = painted ?? this.#paint("text", text);
+    return active ? this.#options.theme.style("strong", base) : base;
   }
 
   /**
@@ -691,11 +717,18 @@ export class BoardForm {
         line(this.#paint("text", text), { field: index, option: 0 });
       }
     } else {
+      // The cursor marker is the chrome hue spun 33% of the wheel; everything else stays neutral.
+      const cursorMarker = markerHex(chrome.ramp?.from);
+      const paintGlyph = (glyph: string, tone: string, cursorRow: boolean): string => {
+        if (!cursorRow) return this.#paint(tone, glyph);
+        if (cursorMarker === undefined) return chrome.paint(glyph);
+        return `${fgSgr(cursorMarker, this.#options.theme.depth)}${glyph}${FG_DEFAULT}`;
+      };
       field.options.forEach((option, at) => {
         const cursorRow = active && this.#row === at;
         const glyph = this.#marker(field, state.checked.has(at));
         const tone = option.disabled ? "dim" : "text";
-        const marker = `${cursorRow ? chrome.paint(glyph) : this.#paint(tone, glyph)} `;
+        const marker = `${paintGlyph(glyph, tone, cursorRow)} `;
         for (const text of wrapBeside(marker, this.#paint(tone, spansText(option.label)), contentWidth)) {
           line(text, { field: index, option: at });
         }
@@ -704,7 +737,7 @@ export class BoardForm {
         const at = field.options.length;
         const cursorRow = active && this.#row === at;
         const glyph = this.#marker(field, state.checked.has(at));
-        const marker = `${cursorRow ? chrome.paint(glyph) : this.#paint("text", glyph)} `;
+        const marker = `${paintGlyph(glyph, "text", cursorRow)} `;
         for (const text of wrapBeside(marker, this.#paint("text", "Other"), contentWidth)) {
           line(text, { field: index, option: at });
         }

@@ -95,10 +95,11 @@ on its edge, and the block's rule chrome ramps from a chrome hue toward the fram
 the chrome hue is the frame's session accent rotated onto a complementary hue, taking the cool side
 of the wheel first and kept clear of the theme accent (never gold); the active field's block shines
 brightest at its left, while the other blocks start a third of the way in and stay faint. Text stays
-neutral: questions are the bright foreground (weighted on the active field, never coloured), option
-labels stay the foreground with the cursor row marked by a chrome glyph, and the only chrome on a
-form is its rules, corners, counters, section marker, title rule and the cursor's Submit row. An
-empty field shows a dim placeholder.
+neutral: questions are the theme's text colour dimmed 33% toward the frame's quiet end (weighted on
+the active field, never coloured), option labels stay the foreground with the cursor row marked by
+its marker glyph in the chrome hue spun 33% of the wheel, and the only chrome on a form is its rules,
+corners, counters, section marker, title rule and the cursor's Submit row. An empty field shows a dim
+placeholder.
 Use `Tab` to move between fields and Submit (it wraps), `Enter` or `Space` to choose or keep an
 answer, and `Ctrl+Enter` to submit. Arrow keys skip disabled options, and a form taller than the
 pane marks the rows below with `▾ N more`. `Esc` leaves the form.
