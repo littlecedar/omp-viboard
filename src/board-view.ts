@@ -24,7 +24,7 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from "./tui/text";
-import { shimmerTiers, themeHex, type ThemeColor } from "./tui/theme";
+import { shimmerTiers, blendHex, themeHex, type ThemeColor } from "./tui/theme";
 import { Viewport } from "./tui/viewport";
 import {
   COMPACT_CASCADE_STEP_MS,
@@ -70,7 +70,7 @@ import {
 import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "./composer";
 import { DEFAULT_PANE_LAYOUT, type PaneLayout } from "./settings";
 import { DEFAULT_FRAME_FOCUS, DEFAULT_STYLE_SETTINGS, type StyleSettings } from "./style";
-import { blendHex, brandWord, gradientWord, scrollbarPaints, sessionAccentStops, type SessionAccentStops } from "./brand";
+import { brandWord, gradientWord, scrollbarPaints, sessionAccentStops, type SessionAccentStops } from "./brand";
 import {
   DEFAULT_STATUS_SETTINGS,
   inlineContextText,

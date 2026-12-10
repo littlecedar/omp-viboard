@@ -1,39 +1,12 @@
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { type ColorDepth, FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { sessionAccentHex } from "./tui/accent";
-import { themeHex, type ThemeColor } from "./tui/theme";
+import { blendHex, parseHex, type Rgb, themeHex, type ThemeColor, toHex } from "./tui/theme";
 
 /** Gradient start: saturated magenta. End is the theme's borderMuted. */
 const BRAND_FROM = "#ff2fd6";
 /** Uppercase letters lift this far toward white so they read brightest. */
 const CAP_BOOST = 0.35;
-
-type Rgb = readonly [number, number, number];
-
-function parseHex(hex: string): Rgb | undefined {
-  const match = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
-  if (!match) return undefined;
-  const value = Number.parseInt(match[1]!, 16);
-  return [(value >> 16) & 0xff, (value >> 8) & 0xff, value & 0xff];
-}
-
-function toHex(rgb: Rgb): string {
-  const [r, g, b] = rgb;
-  return `#${((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1)}`;
-}
-
-/** Interpolate two `#rrggbb` colors; undefined when either is not a hex color. */
-export function blendHex(from: string, to: string, t: number): string | undefined {
-  const a = parseHex(from);
-  const b = parseHex(to);
-  if (!a || !b) return undefined;
-  const at = Math.max(0, Math.min(1, t));
-  return toHex([
-    Math.round(a[0] + (b[0] - a[0]) * at),
-    Math.round(a[1] + (b[1] - a[1]) * at),
-    Math.round(a[2] + (b[2] - a[2]) * at),
-  ]);
-}
 
 /** Per-letter color across `from` → `to`; plain letters where a color will not blend. */
 function paintGradient(word: string, from: string, to: string, depth: ColorDepth, capBoost: number): string {

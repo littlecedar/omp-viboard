@@ -20,8 +20,8 @@ import {
   thinkingToken,
 } from "./tui/format";
 import { Ellipsis, truncateToWidth, visibleWidth } from "./tui/text";
-import type { StyleFn } from "./tui/theme";
-import { blendHex, type SessionAccentStops } from "./brand";
+import { blendHex, type StyleFn } from "./tui/theme";
+import type { SessionAccentStops } from "./brand";
 import {
   cfgGitEnabled,
   cfgStatusLineCompactThinkingLevel,

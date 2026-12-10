@@ -5,6 +5,7 @@
  */
 import type { KeyEvent, PasteEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { PaintEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { padTo, spaces } from "@oh-my-pi/pi-tui/text/width";
 import {
   choiceValue,
@@ -21,7 +22,39 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 import { Ellipsis, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./text";
 import { EditorModel } from "./editor";
-import type { BoardTheme } from "./theme";
+import { blendHex, parseHex, type BoardTheme, type Rgb, themeHex } from "./theme";
+
+/** Cursor question tint: the theme accent settled this far toward the block's rule. */
+const QUESTION_TINT = 0.45;
+/** Channel gap below which the tint would read as the inactive question or the block rule. */
+const QUESTION_MIN_GAP = 24;
+
+function channelGap(a: Rgb, b: Rgb): number {
+  return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
+}
+
+/**
+ * The cursor question's faint accent tint, or undefined when the theme cannot blend one.
+ * A theme whose accent and rule nearly coincide settles nearer the accent instead.
+ */
+function questionTint(theme: BoardTheme): string | undefined {
+  const accent = themeHex(theme, "accent");
+  const rule = themeHex(theme, "borderMuted");
+  if (accent === undefined || rule === undefined) return undefined;
+  const ruleRgb = parseHex(rule);
+  const textHex = themeHex(theme, "text");
+  const textRgb = textHex === undefined ? undefined : parseHex(textHex);
+  for (let step = Math.round(QUESTION_TINT * 100); step > 0; step -= 5) {
+    const tint = blendHex(accent, rule, step / 100);
+    const rgb = tint === undefined ? undefined : parseHex(tint);
+    if (rgb === undefined) return undefined;
+    const clear =
+      (ruleRgb === undefined || channelGap(rgb, ruleRgb) >= QUESTION_MIN_GAP) &&
+      (textRgb === undefined || channelGap(rgb, textRgb) >= QUESTION_MIN_GAP);
+    if (clear) return tint;
+  }
+  return accent;
+}
 
 /**
  * `content` wrapped beside `prefix`: the first row starts with `prefix`, the
@@ -399,6 +432,18 @@ export class BoardForm {
     return this.#options.theme.fg(color, text);
   }
 
+  /** A block's question: `text` when inactive, the faint accent tint in the cursor's block. */
+  #questionPaint(text: string, active: boolean): string {
+    if (!active) return this.#paint("text", text);
+    try {
+      const theme = this.#options.theme;
+      const tint = questionTint(theme);
+      return tint === undefined ? this.#paint("accent", text) : `${fgSgr(tint, theme.depth)}${text}${FG_DEFAULT}`;
+    } catch {
+      return this.#paint("accent", text);
+    }
+  }
+
   /** The theme's purple for the counters and block corners, or `accent` when it paints none. */
   #labelTone(): string {
     return this.#options.theme.has("customMessageLabel") ? "customMessageLabel" : "accent";
@@ -449,7 +494,7 @@ export class BoardForm {
   }
 
   /** A block's top edge: its question on the left, the purple field counter on the right. */
-  #edgeWithCounter(legend: string, tone: string, textTone: string, width: number, counter: string): string {
+  #edgeWithCounter(legend: string, tone: string, paintQuestion: (text: string) => string, width: number, counter: string): string {
     const glyphs = this.#box();
     const room = Math.max(0, width - 2);
     // The counter is never cut; the question yields to it, and to the corners on a tiny block.
@@ -459,7 +504,7 @@ export class BoardForm {
     const head =
       label === ""
         ? `${this.#paint(corner, glyphs.topLeft)}${this.#paint(tone, glyphs.horizontal)}`
-        : `${this.#paint(corner, glyphs.topLeft)}${this.#paint(tone, `${glyphs.horizontal} `)}${this.#paint(textTone, label)}${this.#paint(tone, " ")}`;
+        : `${this.#paint(corner, glyphs.topLeft)}${this.#paint(tone, `${glyphs.horizontal} `)}${paintQuestion(label)}${this.#paint(tone, " ")}`;
     const tail = mark === "" ? "" : ` ${mark} `;
     const fill = Math.max(0, room - 1 - (label === "" ? 0 : visibleWidth(label) + 2) - visibleWidth(tail));
     return `${head}${this.#paint(tone, glyphs.horizontal.repeat(fill))}${tail === "" ? "" : this.#paint(corner, tail)}${this.#paint(corner, glyphs.topRight)}`;
@@ -490,8 +535,7 @@ export class BoardForm {
     const state = this.#state[index]!;
     const active = !this.#onSubmitRow && this.#field === index;
     const tone = active ? "accent" : "borderMuted";
-    // An inactive question reads in the bright foreground; the active one keeps the accent.
-    const questionTone = active ? "accent" : "text";
+    const paintQuestion = (text: string): string => this.#questionPaint(text, active);
     const width = Math.max(6, this.#width);
     const contentWidth = Math.max(1, width - 4);
     const rows: Row[] = [];
@@ -502,14 +546,14 @@ export class BoardForm {
     // A question the edge would cut moves inside the block, so every word stays readable.
     const onEdge = repeatsOption || visibleWidth(question) <= width - 7 - visibleWidth(counter);
     rows.push({
-      text: this.#edgeWithCounter(onEdge && !repeatsOption ? question : "", tone, questionTone, width, counter),
+      text: this.#edgeWithCounter(onEdge && !repeatsOption ? question : "", tone, paintQuestion, width, counter),
       field: index,
     });
     const line = (text: string, extra: Partial<Row> = {}): void => {
       rows.push({ ...extra, text: this.#line(text, tone, width) });
     };
     if (!onEdge) {
-      for (const row of wrapTextWithAnsi(question, contentWidth)) line(this.#paint(questionTone, row), { field: index });
+      for (const row of wrapTextWithAnsi(question, contentWidth)) line(paintQuestion(row), { field: index });
     }
     const editorRows = (editor: EditorModel, option: number, indent: string): void => {
       const room = this.#editorWidth(field);

@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { sessionAccentHex } from "../src/tui/accent";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { blendHex, brandWord, sessionAccentStops } from "../src/brand";
+import { blendHex } from "../src/tui/theme";
+import { brandWord, sessionAccentStops } from "../src/brand";
 import { fakeTheme } from "./helpers/tui";
 
 const HEX: Record<string, string> = {

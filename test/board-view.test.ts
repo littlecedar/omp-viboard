@@ -43,7 +43,7 @@ import {
   type Thread,
   type ThreadSort,
 } from "../src/state";
-import { blendHex } from "../src/brand";
+import { blendHex } from "../src/tui/theme";
 import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "../src/composer";
 import { PLAN_OFFER_TEXT, planChoiceHtml, planOfferHtml } from "../src/plan";
 import type { PaneLayout } from "../src/settings";
@@ -1507,7 +1507,7 @@ describe("board view", () => {
     expect(rightText(lines)).toContain("╭─ Which database? ─");
   });
 
-  test("a field block reads its question bright and its counter in the label purple", () => {
+  test("a field block tints its question and paints its counter in the label purple", () => {
     const html = [
       "<form><fieldset><legend>Deployment</legend>",
       "<p>Which database?</p>",
@@ -1527,8 +1527,10 @@ describe("board view", () => {
     const label = `\x1b[38;5;${FRAME_COLORS.customMessageLabel!}m`;
     const reset = "\x1b[39m";
     const rowWith = (needle: string): string => lines.find(line => plain(line).includes(needle))!;
-    // The active field keeps its accent question; the inactive one lifts to the bright foreground.
-    expect(rowWith("Which database?")).toContain(`${accent}Which database?${reset}`);
+    // The cursor's question wears the faint accent tint; the inactive one the bright foreground.
+    const tint = blendHex(FRAME_HEX.accent!, FRAME_HEX.borderMuted!, 0.45)!;
+    expect(rowWith("Which database?")).toContain(`${fgSgr(tint, "truecolor")}Which database?${reset}`);
+    expect(rowWith("Which database?")).not.toContain(`${accent}Which database?`);
     expect(rowWith("Which zone?")).toContain(`${text}Which zone?${reset}`);
     // Counters and all four block corners carry the one hue that is neither gold nor gray.
     expect(rowWith("Which database?")).toContain(`${label} 1/2 ${reset}`);
@@ -1540,6 +1542,14 @@ describe("board view", () => {
     // A theme with no label token falls back to its accent for the counters and corners.
     const fallback = render(fakeTheme({ has: color => color !== "customMessageLabel", hex: () => "#e5e5e7", fg: frameTheme.fg }));
     expect(fallback.find(line => plain(line).includes("Which database?"))!).toContain(`${accent} 1/2 ${reset}`);
+    // An accent already close to the rule settles back on the accent, never into the block chrome.
+    const dim = fakeTheme({
+      has: () => true,
+      hex: color => (color === "accent" ? "#3a3a3a" : color === "borderMuted" ? "#303030" : "#e5e5e7"),
+      fg: frameTheme.fg,
+    });
+    const guarded = render(dim);
+    expect(guarded.find(line => plain(line).includes("Which database?"))!).toContain(`${fgSgr("#3a3a3a", "truecolor")}Which database?${reset}`);
   });
 
   test("a board mounted with an active form draws it inside the Input pane on the first frame", () => {
