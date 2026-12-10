@@ -32,8 +32,11 @@ const DIM_SHINE = 0.3;
 const DIM_SHINE_MAX = 0.5;
 /** Channel gap below which a faint start would sink into the block rule. */
 const QUESTION_MIN_GAP = 24;
-/** Complementary hue offsets, scanned in order before the frame hue itself is kept. */
-const COMPLEMENT_OFFSETS = [180, 165, 150, 135, 120, -120, -135, -150, -165];
+/**
+ * Complementary hue offsets, scanned in order before the frame hue itself is kept.
+ * The complement of a warm frame is warm too, so the cool half of the arc goes first.
+ */
+const COMPLEMENT_OFFSETS = [-120, -135, -150, -165, 180, 165, 150, 135, 120];
 /** The chrome hue must stay this far from the theme accent's hue (gold must never return). */
 const ACCENT_HUE_GAP = 45;
 /** ...and this far from the theme's label hue. */
@@ -467,9 +470,10 @@ export class BoardForm {
     return this.#options.theme.fg(color, text);
   }
 
-  /** A block's question: the bright foreground, or the chrome hue in the cursor's block. */
-  #questionPaint(chrome: BlockChrome, text: string, active: boolean): string {
-    return active ? chrome.paint(text) : this.#paint("text", text);
+  /** A block's question: the bright foreground in every block, weighted up on the cursor's. */
+  #questionPaint(text: string, active: boolean): string {
+    const painted = this.#paint("text", text);
+    return active ? this.#options.theme.style("strong", painted) : painted;
   }
 
   /**
@@ -647,7 +651,7 @@ export class BoardForm {
     const active = !this.#onSubmitRow && this.#field === index;
     const chrome = this.#blockChrome(active);
     const tone = active ? undefined : "borderMuted";
-    const paintQuestion = (text: string): string => this.#questionPaint(chrome, text, active);
+    const paintQuestion = (text: string): string => this.#questionPaint(text, active);
     const width = Math.max(6, this.#width);
     const contentWidth = Math.max(1, width - 4);
     const rows: Row[] = [];
@@ -684,21 +688,25 @@ export class BoardForm {
       const label = chosen < 0 ? "Select…" : spansText(field.options[chosen]!.label);
       const prefix = `${this.#options.theme.symbols.symbol("nav.expand")} `;
       for (const text of wrapBeside(prefix, label, contentWidth)) {
-        line(active ? chrome.paint(text) : this.#paint("text", text), { field: index, option: 0 });
+        line(this.#paint("text", text), { field: index, option: 0 });
       }
     } else {
       field.options.forEach((option, at) => {
-        const marker = `${this.#marker(field, state.checked.has(at))} `;
         const cursorRow = active && this.#row === at;
-        for (const text of wrapBeside(marker, spansText(option.label), contentWidth)) {
-          line(option.disabled ? this.#paint("dim", text) : cursorRow ? chrome.paint(text) : this.#paint("text", text), { field: index, option: at });
+        const glyph = this.#marker(field, state.checked.has(at));
+        const tone = option.disabled ? "dim" : "text";
+        const marker = `${cursorRow ? chrome.paint(glyph) : this.#paint(tone, glyph)} `;
+        for (const text of wrapBeside(marker, this.#paint(tone, spansText(option.label)), contentWidth)) {
+          line(text, { field: index, option: at });
         }
       });
       if (field.other) {
         const at = field.options.length;
-        const marker = `${this.#marker(field, state.checked.has(at))} `;
-        for (const text of wrapBeside(marker, "Other", contentWidth)) {
-          line(active && this.#row === at ? chrome.paint(text) : this.#paint("muted", text), { field: index, option: at });
+        const cursorRow = active && this.#row === at;
+        const glyph = this.#marker(field, state.checked.has(at));
+        const marker = `${cursorRow ? chrome.paint(glyph) : this.#paint("text", glyph)} `;
+        for (const text of wrapBeside(marker, this.#paint("text", "Other"), contentWidth)) {
+          line(text, { field: index, option: at });
         }
         editorRows(state.other, at, "    ");
       }
@@ -740,10 +748,10 @@ export class BoardForm {
     const heading = this.#options.title ?? "Form";
     const tally = ` · ${answered} of ${total} answered`;
     content.push({
-      text: `${this.#options.theme.style("strong", chrome(heading))}${this.#paint("dim", tally)}`,
+      text: `${this.#options.theme.style("strong", this.#paint("text", heading))}${this.#paint("dim", tally)}`,
     });
-    // A thin foreground rule parts the header from the content.
-    content.push({ text: this.#paint("dim", glyphs.horizontal.repeat(inner)) });
+    // A thin chrome rule parts the header from the content.
+    content.push({ text: chrome(glyphs.horizontal.repeat(inner)) });
     for (const section of this.#form.sections) {
       const title = spansText(section.title);
       if (title !== "") {

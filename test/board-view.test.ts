@@ -1565,9 +1565,13 @@ describe("board view", () => {
     expect(chromeLch.c).toBeLessThan(hexToOklch(sessionAccent).c);
     expect(chromeLch.l).toBeGreaterThanOrEqual(0.55);
     expect(chromeLch.l).toBeLessThanOrEqual(0.85);
-    // Questions stay plain: the cursor's flat chrome, every other block the bright foreground.
-    expect(questions[0]!.row).toContain(`${fgSgr(chrome, "truecolor")}Which database?${reset}`);
-    expect(questions[1]!.row).toContain(`${text}Which zone?${reset}`);
+    // Questions stay neutral: the bright foreground in every block, weighted on the cursor's.
+    expect(questions[0]!.row).toContain(`${text}Which database?`);
+    expect(questions[1]!.row).toContain(`${text}Which zone?`);
+    // The option cursor is the marker glyph in chrome; its label stays neutral.
+    const optionRow = rowWith("SQLite");
+    expect(optionRow).toContain(`${fgSgr(chrome, "truecolor")}○\x1b[39m`);
+    expect(optionRow).toContain(`${text}SQLite`);
     // The cursor block fades from its chrome to the quiet end; the faint block starts dimmer.
     expect(activeRule.at(-1)).toBe(stops.quiet);
     expect(activeRule).toHaveLength(faintRule.length);
@@ -1595,7 +1599,7 @@ describe("board view", () => {
     const borderAccent = `\x1b[38;5;${FRAME_COLORS.borderAccent!}m`;
     const fallback = render(fakeTheme({ has: color => color === "borderAccent", hex: () => "#e5e5e7", fg: frameTheme.fg }), false);
     expect(fallback.find(line => plain(line).includes("Which database?"))!).toContain(`${borderAccent} 1/2 ${reset}`);
-    expect(fallback.find(line => plain(line).includes("Form ·"))!).toContain(`${borderAccent}Form${reset}`);
+    expect(fallback.join("\n")).toContain(`${borderAccent}───`);
   });
 
   test("a board mounted with an active form draws it inside the Input pane on the first frame", () => {
@@ -8830,10 +8834,12 @@ describe("form pane", () => {
     };
     const hueOf = (hex: string): number => hexToOklch(hex).h;
     const sessionAccent = sessionAccentHex(frameTheme, ACCENT_NAME)!;
-    // The title row wears the complement-derived chrome; there is no panel edge around the form.
+    const text = `\x1b[38;5;${FRAME_COLORS.text!}m`;
+    // The title word is a neutral heading; the thin rule under it is chrome.
     expect(right[top]!.slice(1, -1).trimStart().startsWith("Form ·")).toBe(true);
-    expect(cell(top, 1)).toMatch(ramp);
-    const chrome = hexOf(cell(top, 1));
+    expect(cell(top, 1)).toBe(text);
+    expect(cell(top + 1, 1)).toMatch(ramp);
+    const chrome = hexOf(cell(top + 1, 1));
     expect(hueDistance(hueOf(chrome), hueOf(sessionAccent))).toBeGreaterThanOrEqual(100);
     expect(hueDistance(hueOf(chrome), hueOf(FRAME_HEX.accent!))).toBeGreaterThanOrEqual(45);
     expect(chrome).not.toBe("#febc38");
@@ -8908,9 +8914,9 @@ describe("form pane", () => {
     expect(sgrAt(lines[0]!, 1)).toMatch(ramp);
     expect(sgrAt(lines[1]!, 0)).toMatch(ramp);
     expect(sgrAt(lines.at(-1)!, 1)).toMatch(ramp);
-    // The form keeps its own chrome under the whole-frame pass: the title and the block's corners.
-    expect(sgrAt(lines[top]!, divider + 2)).toMatch(ramp);
-    expect(sgrAt(lines[top]!, divider + 2)).not.toBe(accent);
+    // The form keeps its own chrome under the whole-frame pass: the rule under the neutral title.
+    expect(sgrAt(lines[top]!, divider + 2)).toBe(`\x1b[38;5;${FRAME_COLORS.text!}m`);
+    expect(sgrAt(lines[top + 1]!, divider + 2)).toMatch(ramp);
     const fieldRow = right.findIndex(row => row.includes("Which database?"));
     expect(fieldRow).toBeGreaterThan(top);
     const blockLeft = right[fieldRow]!.indexOf("╭");
