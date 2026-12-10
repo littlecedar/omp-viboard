@@ -35,10 +35,18 @@ vmain=$(git -C "$REPO" show origin/main:package.json | jq -r .version) \
 tags=$(git -C "$REPO" ls-remote --tags origin "refs/tags/v$vmain") \
   || die "ls-remote tags failed"
 if [ -z "$tags" ]; then
-  git -C "$REPO" tag -a "v$vmain" -m "ViBoard $vmain" origin/main \
-    || die "repair tag failed"
-  git -C "$REPO" push origin "v$vmain" || die "repair tag push failed"
-  log "repaired the missing tag v$vmain"
+  cat_v=$(git -C "$REPO" show origin/main:.omp-plugin/marketplace.json | jq -r '.plugins[0].version') \
+    || die "cannot read catalog version at origin/main"
+  cat_ref=$(git -C "$REPO" show origin/main:.omp-plugin/marketplace.json | jq -r '.plugins[0].source.ref') \
+    || die "cannot read catalog ref at origin/main"
+  if [ "$cat_v" != "$vmain" ] || [ "$cat_ref" != "v$vmain" ]; then
+    log "origin/main $vmain has a lagging catalog ($cat_v/$cat_ref); leaving it untagged"
+  else
+    git -C "$REPO" tag -a "v$vmain" -m "ViBoard $vmain" origin/main \
+      || die "repair tag failed"
+    git -C "$REPO" push origin "v$vmain" || die "repair tag push failed"
+    log "repaired the missing tag v$vmain"
+  fi
 fi
 
 # b. Resolve upstream: npm latest (the installable artifact) and the GitHub
@@ -231,8 +239,9 @@ git -C "$wt" push -u origin "$branch" || die "branch push failed"
 pr_url=$(gh -R "$slug" pr create --base main --head "$branch" --title "$subject" \
   --body "Automated pin refresh from tools/host-refresh.sh.") || die "PR create failed"
 pr=${pr_url##*/}
-gh -R "$slug" pr merge "$pr" --auto --squash --delete-branch \
-  || die "auto-merge not enabled"
+# The queue refuses --delete-branch; the repo deletes head branches on merge,
+# which the next run's single-flight guard depends on.
+gh -R "$slug" pr merge "$pr" --auto --squash || die "auto-merge not enabled"
 
 # k. Bounded wait for the queue. Never tag a commit that is not on origin/main;
 # a red check or a stuck queue leaves the PR for a human and the next run skips.
