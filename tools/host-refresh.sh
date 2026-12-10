@@ -120,10 +120,12 @@ jq -e --arg v "$next" --arg ref "v$next" \
   "$wt/.omp-plugin/marketplace.json" >/dev/null \
   || die "marketplace catalog did not update"
 
-[ "$(grep -c 'omp-viboard\.git#v[0-9]' "$wt/README.md")" -eq 1 ] \
+# The installed URL may use either the old `viboard` name (which GitHub redirects) or `omp-viboard`.
+readme_ref='(omp-)?viboard\.git#v[0-9]+\.[0-9]+\.[0-9]+'
+[ "$(grep -cE "$readme_ref" "$wt/README.md")" -eq 1 ] \
   || die "README fallback tag not found exactly once"
-sed -i -E "s|(omp-viboard\.git#)v[0-9]+\.[0-9]+\.[0-9]+|\1v$next|" "$wt/README.md"
-grep -q "omp-viboard\.git#v$next" "$wt/README.md" || die "README fallback tag did not update"
+sed -i -E "s|((omp-)?viboard\.git#)v[0-9]+\.[0-9]+\.[0-9]+|\1v$next|" "$wt/README.md"
+grep -qE "(omp-)?viboard\.git#v$next" "$wt/README.md" || die "README fallback tag did not update"
 
 awk -v v="$npm_v" -v o="$omp_v" -v n="$next" '
   /^- Current pin state:/ {
