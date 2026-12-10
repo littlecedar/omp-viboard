@@ -37,7 +37,8 @@ the public repository with no local checkout. Restart omp, enter vibe mode with 
 `Oversight` thread, displayed as `General`, with Input focused.
 
 Type and press `Enter`. Replies queue while the director works and land at its next `vibe_wait` or
-turn end. `Enter` on an empty composer sends the oldest queued prompt; `Ctrl+Up` recalls the newest.
+turn end. `Enter` on an empty composer sends the oldest non-deferred queued prompt; `Ctrl+Up`
+recalls the newest.
 
 `Esc` closes the board; `/viboard` reopens it. Outside, `/viboard <topic>` opens a topic and
 `/viboard plan <topic>` a planning thread; inside, `Ctrl+N` and `Ctrl+P`.
@@ -205,9 +206,10 @@ only a stop. A timeout falls back to the heuristic. `awaitNudge: false` disables
 | `sessionRenameSeconds` | 300 | Seconds between session-title updates. `0` stops renaming. |
 | `ircMirrorIdleSeconds` | 300 | How long a yielded worker's `IRC` card stays. `0` keeps all. |
 
-Renaming happens at a turn boundary after the interval, only when the turn produced output. ViBoard
-asks the session's model and can overwrite `/rename`. `sessionRenameSeconds: 0` stops future writes
-but does not restore omp's naming; set `0` and start `/new` to hand it back.
+Renaming happens at a turn boundary after the interval, only when the turn produced assistant
+output. ViBoard asks the session's model and can overwrite `/rename`. `sessionRenameSeconds: 0`
+stops future writes but does not restore omp's automatic naming in this session; set `0` and start
+`/new` to hand it back.
 
 Layout applies next open; drag dividers for this session. Most settings wait for the next open.
 Reminders, await, rename, mirror expiry, and deadlines apply from the next turn.
