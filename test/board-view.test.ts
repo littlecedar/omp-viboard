@@ -1507,6 +1507,41 @@ describe("board view", () => {
     expect(rightText(lines)).toContain("╭─ Which database? ─");
   });
 
+  test("a field block reads its question bright and its counter in the label purple", () => {
+    const html = [
+      "<form><fieldset><legend>Deployment</legend>",
+      "<p>Which database?</p>",
+      '<label><input type="radio" name="db" value="sqlite"> SQLite</label>',
+      "</fieldset><fieldset><legend>Region</legend>",
+      "<p>Which zone?</p>",
+      '<label><input type="radio" name="zone" value="eu"> EU</label>',
+      "</fieldset></form>",
+    ].join("");
+    const board = createBoard();
+    const id = open(board, "Tones", "Which?", 10, html);
+    const render = (theme: Theme): readonly string[] =>
+      harness({ board, theme, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(120);
+    const lines = render(frameTheme);
+    const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
+    const text = `\x1b[38;5;${FRAME_COLORS.text!}m`;
+    const label = `\x1b[38;5;${FRAME_COLORS.customMessageLabel!}m`;
+    const reset = "\x1b[39m";
+    const rowWith = (needle: string): string => lines.find(line => plain(line).includes(needle))!;
+    // The active field keeps its accent question; the inactive one lifts to the bright foreground.
+    expect(rowWith("Which database?")).toContain(`${accent}Which database?${reset}`);
+    expect(rowWith("Which zone?")).toContain(`${text}Which zone?${reset}`);
+    // Counters and all four block corners carry the one hue that is neither gold nor gray.
+    expect(rowWith("Which database?")).toContain(`${label} 1/2 ${reset}`);
+    expect(rowWith("Which zone?")).toContain(`${label} 2/2 ${reset}`);
+    const all = lines.join("\n");
+    for (const corner of ["╭", "╮", "╰", "╯"]) expect(all).toContain(`${label}${corner}${reset}`);
+    // The form still paints no background anywhere.
+    expect(all).not.toContain("\x1b[48;");
+    // A theme with no label token falls back to its accent for the counters and corners.
+    const fallback = render(fakeTheme({ has: color => color !== "customMessageLabel", hex: () => "#e5e5e7", fg: frameTheme.fg }));
+    expect(fallback.find(line => plain(line).includes("Which database?"))!).toContain(`${accent} 1/2 ${reset}`);
+  });
+
   test("a board mounted with an active form draws it inside the Input pane on the first frame", () => {
     const board = createBoard();
     const idle = open(board, "Plain", "no form here", 10);
@@ -8732,19 +8767,20 @@ describe("form pane", () => {
     expect(top).toBeGreaterThan(0);
     expect(bottom).toBeGreaterThan(top);
     const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
+    const label = `\x1b[38;5;${FRAME_COLORS.customMessageLabel!}m`;
     const cell = (row: number, col: number): string => sgrAt(lines[row]!, divider + 1 + col);
     // The title row wears the accent; there is no panel edge around the form.
     expect(right[top]!.slice(1, -1).trimStart().startsWith("Form ·")).toBe(true);
     expect(cell(top, 1)).toBe(accent);
-    // The cursor's field block wears accent on its corners, rules and verticals.
+    // The cursor's field block wears the accent on its rules and verticals, the label hue on its corners.
     const fieldRow = right.findIndex(row => row.includes("Which database?"));
     expect(fieldRow).toBeGreaterThan(top);
     const blockLeft = right[fieldRow]!.indexOf("╭");
     const blockRight = right[fieldRow]!.lastIndexOf("╮");
     expect(blockLeft).toBeGreaterThan(0);
     expect(blockRight).toBeGreaterThan(blockLeft);
-    expect(cell(fieldRow, blockLeft)).toBe(accent);
-    expect(cell(fieldRow, blockRight)).toBe(accent);
+    expect(cell(fieldRow, blockLeft)).toBe(label);
+    expect(cell(fieldRow, blockRight)).toBe(label);
     for (let col = blockLeft + 1; col < blockRight; col += 1) {
       if (right[fieldRow]![col] === "─") expect(cell(fieldRow, col)).toBe(accent);
     }
@@ -8780,6 +8816,7 @@ describe("form pane", () => {
     expect(top).toBeGreaterThan(0);
     expect(bottom).toBeGreaterThan(top);
     const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
+    const label = `\x1b[38;5;${FRAME_COLORS.customMessageLabel!}m`;
     // The unmasked frame pass still ramps along its own rules and verticals.
     const ramp = /^\x1b\[38;2;[\d;]+m$/;
     expect(sgrAt(lines[0]!, 1)).toMatch(ramp);
@@ -8791,8 +8828,8 @@ describe("form pane", () => {
     expect(fieldRow).toBeGreaterThan(top);
     const blockLeft = right[fieldRow]!.indexOf("╭");
     const blockRight = right[fieldRow]!.lastIndexOf("╮");
-    expect(sgrAt(lines[fieldRow]!, divider + 1 + blockLeft)).toBe(accent);
-    expect(sgrAt(lines[fieldRow]!, divider + 1 + blockRight)).toBe(accent);
+    expect(sgrAt(lines[fieldRow]!, divider + 1 + blockLeft)).toBe(label);
+    expect(sgrAt(lines[fieldRow]!, divider + 1 + blockRight)).toBe(label);
     for (let row = top; row <= bottom; row += 1) {
       for (let col = 0; col < right[row]!.length; col += 1) {
         if (right[row]![col] !== " ") expect(sgrAt(lines[row]!, divider + 1 + col)).not.toBe("");
@@ -8977,7 +9014,7 @@ describe("form pane", () => {
     expect(rightText(h.view.render(120))).not.toContain("Other…");
   });
 
-  test("each field block's top edge carries its whole dim counter", () => {
+  test("each field block's top edge carries its whole label counter", () => {
     const html = ["<form>"]
       .concat(Array.from({ length: 4 }, (_, at) => `<label>Question ${at + 1} <input type="text" name="f${at + 1}"></label>`))
       .concat("</form>")
@@ -8989,9 +9026,9 @@ describe("form pane", () => {
       const row = lines.find(line => plain(line).includes(`Question ${at} `));
       expect(row, `field ${at}`).toBeDefined();
       const text = plain(row!);
-      // The counter sits whole at the block's right corner, painted dim.
+      // The counter sits whole at the block's right corner, painted the label hue.
       expect(text, `field ${at}`).toContain(` ${at}/4 ╮`);
-      expect(sgrAt(row!, text.indexOf(`${at}/4`))).toBe(`\x1b[38;5;${FRAME_COLORS.dim!}m`);
+      expect(sgrAt(row!, text.indexOf(`${at}/4`))).toBe(`\x1b[38;5;${FRAME_COLORS.customMessageLabel!}m`);
     }
   });
 

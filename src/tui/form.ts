@@ -399,6 +399,11 @@ export class BoardForm {
     return this.#options.theme.fg(color, text);
   }
 
+  /** The theme's purple for the counters and block corners, or `accent` when it paints none. */
+  #labelTone(): string {
+    return this.#options.theme.has("customMessageLabel") ? "customMessageLabel" : "accent";
+  }
+
   #marker(field: ChoiceField, checked: boolean): string {
     const key = field.multi
       ? checked
@@ -435,23 +440,29 @@ export class BoardForm {
     const left = top ? glyphs.topLeft : glyphs.bottomLeft;
     const right = top ? glyphs.topRight : glyphs.bottomRight;
     const room = Math.max(0, width - 2);
-    if (legend === "") return this.#paint(tone, `${left}${glyphs.horizontal.repeat(room)}${right}`);
+    const corner = this.#labelTone();
+    if (legend === "")
+      return `${this.#paint(corner, left)}${this.#paint(tone, glyphs.horizontal.repeat(room))}${this.#paint(corner, right)}`;
     const label = truncateToWidth(legend, Math.max(0, room - 4), Ellipsis.Omit);
     const fill = glyphs.horizontal.repeat(Math.max(0, room - 3 - visibleWidth(label)));
     return this.#paint(tone, `${left}${glyphs.horizontal} ${label} ${fill}${right}`);
   }
 
-  /** A block's top edge: its question on the left, the dim field counter on the right. */
-  #edgeWithCounter(legend: string, tone: string, width: number, counter: string): string {
+  /** A block's top edge: its question on the left, the purple field counter on the right. */
+  #edgeWithCounter(legend: string, tone: string, textTone: string, width: number, counter: string): string {
     const glyphs = this.#box();
     const room = Math.max(0, width - 2);
     // The counter is never cut; the question yields to it, and to the corners on a tiny block.
     const mark = visibleWidth(counter) + 2 <= room ? counter : "";
     const label = legend === "" ? "" : truncateToWidth(legend, Math.max(0, room - 5 - visibleWidth(mark)), Ellipsis.Omit);
-    const head = label === "" ? `${glyphs.topLeft}${glyphs.horizontal}` : `${glyphs.topLeft}${glyphs.horizontal} ${label} `;
+    const corner = this.#labelTone();
+    const head =
+      label === ""
+        ? `${this.#paint(corner, glyphs.topLeft)}${this.#paint(tone, glyphs.horizontal)}`
+        : `${this.#paint(corner, glyphs.topLeft)}${this.#paint(tone, `${glyphs.horizontal} `)}${this.#paint(textTone, label)}${this.#paint(tone, " ")}`;
     const tail = mark === "" ? "" : ` ${mark} `;
     const fill = Math.max(0, room - 1 - (label === "" ? 0 : visibleWidth(label) + 2) - visibleWidth(tail));
-    return `${this.#paint(tone, head)}${this.#paint(tone, glyphs.horizontal.repeat(fill))}${tail === "" ? "" : this.#paint("dim", tail)}${this.#paint(tone, glyphs.topRight)}`;
+    return `${head}${this.#paint(tone, glyphs.horizontal.repeat(fill))}${tail === "" ? "" : this.#paint(corner, tail)}${this.#paint(corner, glyphs.topRight)}`;
   }
 
   /** The dim `▾ N more` overflow marker, right-aligned in the pane's body. */
@@ -479,6 +490,8 @@ export class BoardForm {
     const state = this.#state[index]!;
     const active = !this.#onSubmitRow && this.#field === index;
     const tone = active ? "accent" : "borderMuted";
+    // An inactive question reads in the bright foreground; the active one keeps the accent.
+    const questionTone = active ? "accent" : "text";
     const width = Math.max(6, this.#width);
     const contentWidth = Math.max(1, width - 4);
     const rows: Row[] = [];
@@ -489,14 +502,14 @@ export class BoardForm {
     // A question the edge would cut moves inside the block, so every word stays readable.
     const onEdge = repeatsOption || visibleWidth(question) <= width - 7 - visibleWidth(counter);
     rows.push({
-      text: this.#edgeWithCounter(onEdge && !repeatsOption ? question : "", tone, width, counter),
+      text: this.#edgeWithCounter(onEdge && !repeatsOption ? question : "", tone, questionTone, width, counter),
       field: index,
     });
     const line = (text: string, extra: Partial<Row> = {}): void => {
       rows.push({ ...extra, text: this.#line(text, tone, width) });
     };
     if (!onEdge) {
-      for (const row of wrapTextWithAnsi(question, contentWidth)) line(this.#paint(tone, row), { field: index });
+      for (const row of wrapTextWithAnsi(question, contentWidth)) line(this.#paint(questionTone, row), { field: index });
     }
     const editorRows = (editor: EditorModel, option: number, indent: string): void => {
       const room = this.#editorWidth(field);
