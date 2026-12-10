@@ -8,7 +8,7 @@ import type { HtmlFormData } from "@oh-my-pi/pi-coding-agent/tools/html-form/dat
 import { sessionAccentSgr, sessionAccentStops, type SessionAccentStops } from "./tui/accent";
 import { boardNode } from "./tui/board-node";
 import { EditorModel, type AutocompleteView, type ComposerAutocomplete } from "./tui/editor";
-import { BoardForm } from "./tui/form";
+import { BoardForm, formTextPalette } from "./tui/form";
 import { billingSummary, formatTokenCount } from "./tui/format";
 import { type BoardMouseEvent, decodeInput, type MouseEvent, toBoardMouse } from "./tui/keys";
 import { ColumnSplit, type LayoutChild, RowStack } from "./tui/layout";
@@ -1433,6 +1433,11 @@ export class BoardView {
       }
     }
     const mask = { lit, across, down };
+    // The bottom border is chrome end to end: the footer row keeps the pane ring off it, so light
+    // the whole run and ramp it left to right like the top border.
+    const bottom = (height - 1) * width;
+    for (let col = 0; col < width; col += 1) lit[bottom + col] = 1;
+    ramp(across, bottom, 1, width, Math.max(1, width - 1));
     this.#maskCache = { key, mask };
     return mask;
   }
@@ -3259,6 +3264,19 @@ export class BoardView {
     this.#deps.host.requestRender();
   }
 
+  /** Footer hints wear the form's dimmed question tone, falling back to the dim token. */
+  #hintPaint(text: string): string {
+    const hex = formTextPalette(this.#accent)?.question;
+    if (hex !== undefined) {
+      try {
+        return `${fgSgr(hex, this.#deps.theme.depth)}${text}${FG_DEFAULT}`;
+      } catch {
+        // Fall through to the dim token.
+      }
+    }
+    return this.#style("dim", text);
+  }
+
   /**
    * The bottom row's one container: the in-flight marker (a send or either compaction initiator)
    * owns the row when present, left-justified; otherwise the key hints sit as one right-justified
@@ -3277,7 +3295,7 @@ export class BoardView {
     const tail = Math.min(2, Math.max(0, inner - lead));
     const room = Math.max(0, inner - lead - tail);
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
-    const styled = (part: string): string => this.#style("dim", part);
+    const styled = (part: string): string => this.#hintPaint(part);
     const join = (parts: readonly string[]): string => parts.map(styled).join(separator);
     const horizontal = this.#frameGlyphs().horizontal;
     const rule = (cells: number): string => this.#style("borderMuted", horizontal.repeat(Math.max(0, cells)));

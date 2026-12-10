@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  mirror), AGPL-3.0-only, version `0.47.11`.
+  mirror), AGPL-3.0-only, version `0.48.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
@@ -251,10 +251,13 @@ flowchart LR
 - Top border: left `ViBoard · N open · K await · sort <mode> · subagent badge`; right path, git
   branch, session name. Git drops first, then path, then the name. `ctrl-s` flips the sort mode on a
   Threads-focused board, and the drawn `sort <mode>` segment is clickable. Bottom chrome from 7 rows:
-  separator (`┴` at the divider), one bottom row (progress marker or one right-justified hint run),
-  plain border; below 7 rows the footer lives in the border.
+  separator (`┴` at the divider), one bottom row (progress marker or one right-justified hint run in
+  the form's dimmed question tone, `dim` only without a ramp), then a bottom border that carries the
+  same left-to-right accent ramp as the top; below 7 rows the footer lives in the border, whose rule
+  cells still ramp while the hint glyphs keep their tone.
 - Frame: glyphs resolved per render from the live theme (`boxRound`/`boxSharp`), session-accent ramp
-  on `borderMuted` rule cells, accent junctions with a fade (`glow.cells` horizontally,
+  on `borderMuted` rule cells (the bottom border lit end to end), accent junctions with a fade
+  (`glow.cells` horizontally,
   `ceil(cells/2)` vertically), `frame.focus` `live|always|off`. Scrollbars use a dark-theme neutral
   pair and fall back to host glyphs on light or unclassifiable themes. The accent mask is cached by
   the geometry it reads — both sizes, focus, `frame.focus`, accent presence, the live feed, and the
@@ -269,19 +272,22 @@ flowchart LR
   scanned cool side first (‑120 degrees and down, since a warm frame's complement is warm too) and
   kept at least 45 degrees from the theme accent and 30 from its label hue, so the theme accent never
   returns, with its chroma held back and its lightness inside a band under the frame accent's. Content
-  text stays neutral: the question on the top edge is the theme's `text` colour dimmed 33% toward
-  the frame's quiet end, or its `muted` token when the theme leaves text at the terminal default
-  (the host guesses a near-white hex for that case), falling back to faint and then the plain token
-  (weighted `strong` on the cursor's). Option labels are `text` or `dim` with
-  the cursor row marked by its marker glyph in the chrome hue spun 33% of the wheel, a
-  single-select's value is `text`, and the `Other` label is `text`. Chrome appears only on the rules,
+  text comes off the same ramp and stays near-neutral: body text (questions, option labels, a single
+  select's value, the `Other` label, the heading and section titles) is the frame accent's hue at high
+  lightness with a tenth of its chroma (the band inverts to dark ink at low lightness on light
+  themes), secondary text (`N of M answered`, placeholders, disabled
+  labels, an off-cursor Submit range, key hints) sits one step darker at a sixteenth of it, and the
+  question on the top edge is body text dimmed 33% toward the frame's quiet end (weighted `strong` on
+  the cursor's). The cursor row's marker glyph is the chrome hue spun 33% of the wheel. Without a ramp
+  (no session accent) the tokens stand: `text`, `dim`, and the question ladder `muted` → faint →
+  `text`. Chrome appears only on the rules,
   the block's four corners, the `n/M` counter, the header rule, the `▸` marker and the cursor's
   `❯ Submit`; a question that would crowd the counter moves inside and wraps), the Submit row
-  (`❯ Submit` in the chrome hue on the cursor, dim otherwise) and the key hints, all on the terminal
+  (`❯ Submit` in the chrome hue on the cursor, secondary otherwise) and the key hints, all on the terminal
   background — no surface tint, no background escapes anywhere, foreground colors only. Empty editors
-  show a dim placeholder after the caret (`Type an answer…`, `Other…`). Enter advances to the next
+  show a secondary-tone placeholder after the caret (`Type an answer…`, `Other…`). Enter advances to the next
   field (a textarea keeps Enter as its newline); `Ctrl+Enter` submits. Arrows skip disabled options,
-  Tab/Shift+Tab step fields and Submit and wrap, and a body taller than the pane paints a dim `▾ N
+  Tab/Shift+Tab step fields and Submit and wrap, and a body taller than the pane paints a secondary `▾ N
   more` on its last row — never a hit row, and never over the cursor's row. The pane split never moves. The composer is `EditorModel` over the host `<editor>` node (undo, kills,
   history, autocomplete). Pointer reports arrive through the `viboard` canvas node; the board borrows
   `tui.mouse` (any-motion tracking) for its lifetime and clears it on close. A bare hover report —
@@ -539,8 +545,8 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-10 with Bun 1.4.5: **1029 pass / 0 fail / 10,790 expect() calls across 16
-  files** (3.0 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-10 with Bun 1.4.5: **1032 pass / 0 fail / 11,082 expect() calls across 16
+  files** (2.7 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -605,7 +611,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.47.11`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.48.0`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
   `v0.37.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

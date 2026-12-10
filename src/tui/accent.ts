@@ -190,6 +190,8 @@ export function neutralGray(hex: string): string | undefined {
 export interface SessionAccentStops {
   accent: string;
   quiet: string;
+  /** Theme background polarity; the form text band inverts with it. */
+  dark: boolean;
 }
 
 /** Session name's live accent stops; undefined when coloring is off, unnamed, or unresolved. */
@@ -208,7 +210,7 @@ export function sessionAccentStops(
       theme.dark === true
         ? (borderMuted === undefined ? undefined : neutralGray(borderMuted)) ?? NEUTRAL_DARK_GRAY
         : (borderMuted === undefined ? accent : (blendHex(accent, borderMuted, 0.55) ?? accent));
-    return { accent, quiet };
+    return { accent, quiet, dark: theme.dark === true };
   } catch {
     return undefined;
   }

@@ -37,7 +37,7 @@ const accentTheme = fakeTheme({
   has: () => true,
   hex: (color: string) => (color === "borderMuted" ? "#303030" : color === "borderAccent" ? "#3b82f6" : "#e5e5e7"),
 });
-const ACCENT = { accent: "#22d3ee", quiet: "#2c4952" };
+const ACCENT = { accent: "#22d3ee", quiet: "#2c4952", dark: true };
 /** SGR active at a visible cell of a single-line styled string. */
 function sgrAt(line: string, col: number): string {
   let sgr = "";
@@ -505,7 +505,7 @@ expect(inline(80, "off")).toBe("");
     expect(tone(sgrAt(accented, 20))).toBe(tone(sgrAt(plainGauge, 20)));
     expect(tone(sgrAt(accented, 30))).toBe(tone(sgrAt(plainGauge, 30)));
     // Stops that will not blend keep the flat borderAccent run.
-    const flat = gauge({ accent: "not-a-hex", quiet: "#2c4952" });
+    const flat = gauge({ accent: "not-a-hex", quiet: "#2c4952", dark: true });
     expect(plain(flat)).toBe(plain(plainGauge));
     expect(tone(sgrAt(flat, 0))).toBe(tone(sgrAt(plainGauge, 0)));
     expect(tone(sgrAt(flat, 14))).toBe(tone(sgrAt(plainGauge, 14)));

@@ -49,8 +49,15 @@ const CHROME_CHROMA_MAX = 0.16;
 const CHROME_LIGHTNESS = { min: 0.55, max: 0.85 };
 /** 33% of the wheel: the operator's marker rotation, spun off the chrome hue. */
 const MARKER_HUE_ROTATION = 0.33;
-/** Question text settles this far from the theme's text colour toward the frame's quiet end. */
+/** Question text settles this far from the ramp's body text toward the frame's quiet end. */
 const QUESTION_DIM = 0.33;
+/** Body text: near-neutral, one tenth of the frame accent's chroma at high lightness. */
+const BODY_TEXT = { lightness: 0.92, chroma: 0.1 };
+/** Secondary text (placeholders, disabled labels, hints) sits one step darker than body text. */
+const SECONDARY_TEXT = { lightness: 0.78, chroma: 0.06 };
+/** A light theme inverts the band: dark ink with the same faint frame cast. */
+const LIGHT_BODY_TEXT = { lightness: 0.35, chroma: 0.1 };
+const LIGHT_SECONDARY_TEXT = { lightness: 0.5, chroma: 0.06 };
 
 function channelGap(a: Rgb, b: Rgb): number {
   return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
@@ -78,6 +85,31 @@ function dimShine(shine: string, quiet: string, rule: string | undefined): strin
     if (ruleRgb === undefined || channelGap(rgb, ruleRgb) >= QUESTION_MIN_GAP) return hex;
   }
   return undefined;
+}
+
+export interface FormTextPalette {
+  body: string;
+  secondary: string;
+  question: string;
+}
+
+/** The form's text palette off a frame ramp: body, one step darker, and the dimmed question. */
+export function formTextPalette(stops: SessionAccentStops | undefined): FormTextPalette | undefined {
+  if (stops === undefined) return undefined;
+  try {
+    const lch = hexToOklch(stops.accent);
+    if (![lch.l, lch.c, lch.h].every(Number.isFinite)) return undefined;
+    const mix = (l: number, share: number): string => oklchToHex({ l, c: lch.c * share, h: lch.h });
+    const [bodyBand, secondaryBand] = stops.dark
+      ? [BODY_TEXT, SECONDARY_TEXT]
+      : [LIGHT_BODY_TEXT, LIGHT_SECONDARY_TEXT];
+    const body = mix(bodyBand.lightness, bodyBand.chroma);
+    const question = blendHex(body, stops.quiet, QUESTION_DIM);
+    if (question === undefined) return undefined;
+    return { body, secondary: mix(secondaryBand.lightness, secondaryBand.chroma), question };
+  } catch {
+    return undefined;
+  }
 }
 
 /** A run painted cell by cell from `from` to `to`; `at` places a cell on the ramp. */
@@ -486,31 +518,47 @@ export class BoardForm {
     return this.#options.theme.fg(color, text);
   }
 
+  /** A resolved hex paint, or undefined when the theme cannot emit 24-bit colour. */
+  #hexPaint(hex: string | undefined, text: string): string | undefined {
+    if (hex === undefined) return undefined;
+    try {
+      return `${fgSgr(hex, this.#options.theme.depth)}${text}${FG_DEFAULT}`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The form's text palette for this paint pass, resolved from the live ramp. */
+  #textTones(): FormTextPalette | undefined {
+    return formTextPalette(this.#options.accent?.());
+  }
+
+  /** Body text: the ramp's near-neutral mix, or the theme's `text` token without a ramp. */
+  #bodyPaint(text: string): string {
+    return this.#hexPaint(this.#textTones()?.body, text) ?? this.#paint("text", text);
+  }
+
+  /** Secondary text: one step darker on the ramp, or the theme's `dim` token without one. */
+  #secondaryPaint(text: string): string {
+    return this.#hexPaint(this.#textTones()?.secondary, text) ?? this.#paint("dim", text);
+  }
+
   /**
-   * A block's question: the text hex dimmed toward quiet, else the `muted` token, else faint on
-   * the default foreground, else the plain token — the host guesses a hex for an unset colour.
+   * A block's question: body text dimmed toward the quiet end, else the token ladder (muted,
+   * faint, plain) — the host guesses a hex for an unset colour.
    */
   #questionPaint(text: string, active: boolean): string {
     const theme = this.#options.theme;
-    const sgrOf = (key: string): string | undefined => {
+    const hexed = this.#hexPaint(this.#textTones()?.question, text);
+    if (hexed !== undefined) return active ? theme.style("strong", hexed) : hexed;
+    const terminalDefault = ((): boolean => {
       try {
-        return theme.fgSgr(key);
+        return theme.fgSgr("text") === FG_DEFAULT;
       } catch {
-        return undefined;
+        return false;
       }
-    };
+    })();
     try {
-      const terminalDefault = sgrOf("text") === FG_DEFAULT;
-      if (!terminalDefault) {
-        const rule = themeHex(theme, "borderMuted");
-        const quiet = this.#options.accent?.()?.quiet ?? (rule === undefined ? undefined : neutralGray(rule));
-        const textHex = theme.hex("text");
-        const dimmed = quiet === undefined ? undefined : blendHex(textHex, quiet, QUESTION_DIM);
-        if (dimmed !== undefined) {
-          const painted = `${fgSgr(dimmed, theme.depth)}${text}${FG_DEFAULT}`;
-          return active ? theme.style("strong", painted) : painted;
-        }
-      }
       // An unset text colour cannot blend: the muted token is the intended dimmer look.
       if (theme.has("muted")) {
         const painted = theme.fg("muted", text);
@@ -572,14 +620,7 @@ export class BoardForm {
   /** Flat chrome paint: the derived hex, or the host's borderAccent/borderMuted token without one. */
   #chromePaint(text: string, hex: string | undefined): string {
     const theme = this.#options.theme;
-    if (hex !== undefined) {
-      try {
-        return `${fgSgr(hex, theme.depth)}${text}${FG_DEFAULT}`;
-      } catch {
-        // Fall through to the token paint.
-      }
-    }
-    return this.#paint(theme.has("borderAccent") ? "borderAccent" : "borderMuted", text);
+    return this.#hexPaint(hex, text) ?? this.#paint(theme.has("borderAccent") ? "borderAccent" : "borderMuted", text);
   }
 
   /**
@@ -685,7 +726,7 @@ export class BoardForm {
   /** The dim `▾ N more` overflow marker, right-aligned in the pane's body. */
   #overflowRow(more: number): string {
     const glyph = this.#options.theme.symbols.symbol("nav.collapse") || "↓";
-    const text = this.#paint("dim", `${glyph} ${more} more`);
+    const text = this.#secondaryPaint(`${glyph} ${more} more`);
     return `${" ".repeat(Math.max(0, this.#width - visibleWidth(text)))}${text}`;
   }
 
@@ -693,7 +734,7 @@ export class BoardForm {
   #placeholderTail(text: string, room: number, hint: string): string {
     const left = room - visibleWidth(text) - 1;
     if (left < 4) return "";
-    return ` ${this.#paint("dim", truncateToWidth(hint, left, Ellipsis.Omit))}`;
+    return ` ${this.#secondaryPaint(truncateToWidth(hint, left, Ellipsis.Omit))}`;
   }
 
   /** One field as a framed block: its question on the top edge, its controls inside. */
@@ -702,6 +743,8 @@ export class BoardForm {
     const active = !this.#onSubmitRow && this.#field === index;
     const chrome = this.#blockChrome(active);
     const tone = active ? undefined : "borderMuted";
+    const bodyText = (text: string): string => this.#bodyPaint(text);
+    const secondaryText = (text: string): string => this.#secondaryPaint(text);
     const paintQuestion = (text: string): string => this.#questionPaint(text, active);
     const width = Math.max(6, this.#width);
     const contentWidth = Math.max(1, width - 4);
@@ -739,22 +782,22 @@ export class BoardForm {
       const label = chosen < 0 ? "Select…" : spansText(field.options[chosen]!.label);
       const prefix = `${this.#options.theme.symbols.symbol("nav.expand")} `;
       for (const text of wrapBeside(prefix, label, contentWidth)) {
-        line(this.#paint("text", text), { field: index, option: 0 });
+        line(bodyText(text), { field: index, option: 0 });
       }
     } else {
       // The cursor marker is the chrome hue spun 33% of the wheel; everything else stays neutral.
       const cursorMarker = markerHex(chrome.ramp?.from);
-      const paintGlyph = (glyph: string, tone: string, cursorRow: boolean): string => {
-        if (!cursorRow) return this.#paint(tone, glyph);
+      const paintGlyph = (glyph: string, paint: (text: string) => string, cursorRow: boolean): string => {
+        if (!cursorRow) return paint(glyph);
         if (cursorMarker === undefined) return chrome.paint(glyph);
         return `${fgSgr(cursorMarker, this.#options.theme.depth)}${glyph}${FG_DEFAULT}`;
       };
       field.options.forEach((option, at) => {
         const cursorRow = active && this.#row === at;
         const glyph = this.#marker(field, state.checked.has(at));
-        const tone = option.disabled ? "dim" : "text";
-        const marker = `${paintGlyph(glyph, tone, cursorRow)} `;
-        for (const text of wrapBeside(marker, this.#paint(tone, spansText(option.label)), contentWidth)) {
+        const paint = option.disabled ? secondaryText : bodyText;
+        const marker = `${paintGlyph(glyph, paint, cursorRow)} `;
+        for (const text of wrapBeside(marker, paint(spansText(option.label)), contentWidth)) {
           line(text, { field: index, option: at });
         }
       });
@@ -762,8 +805,8 @@ export class BoardForm {
         const at = field.options.length;
         const cursorRow = active && this.#row === at;
         const glyph = this.#marker(field, state.checked.has(at));
-        const marker = `${paintGlyph(glyph, "text", cursorRow)} `;
-        for (const text of wrapBeside(marker, this.#paint("text", "Other"), contentWidth)) {
+        const marker = `${paintGlyph(glyph, bodyText, cursorRow)} `;
+        for (const text of wrapBeside(marker, bodyText("Other"), contentWidth)) {
           line(text, { field: index, option: at });
         }
         editorRows(state.other, at, "    ");
@@ -803,10 +846,12 @@ export class BoardForm {
     const glyphs = this.#box();
     const chrome = (text: string): string => this.#chromePaint(text, this.#chromeHex(false));
     const cursorChrome = (text: string): string => this.#chromePaint(text, this.#chromeHex(true));
+    const bodyText = (text: string): string => this.#bodyPaint(text);
+    const secondaryText = (text: string): string => this.#secondaryPaint(text);
     const heading = this.#options.title ?? "Form";
     const tally = ` · ${answered} of ${total} answered`;
     content.push({
-      text: `${this.#options.theme.style("strong", this.#paint("text", heading))}${this.#paint("dim", tally)}`,
+      text: `${this.#options.theme.style("strong", bodyText(heading))}${secondaryText(tally)}`,
     });
     // A thin chrome rule parts the header from the content.
     content.push({ text: chrome(glyphs.horizontal.repeat(inner)) });
@@ -816,15 +861,12 @@ export class BoardForm {
         blank();
         const marker = this.#options.theme.symbols.symbol("nav.expand");
         text(
-          wrapTextWithAnsi(
-            `${chrome(`${marker} `)}${this.#options.theme.style("strong", this.#paint("text", title))}`,
-            inner,
-          ),
+          wrapTextWithAnsi(`${chrome(`${marker} `)}${this.#options.theme.style("strong", bodyText(title))}`, inner),
         );
       }
       for (const block of section.blocks) {
         if (block.kind !== "field") {
-          const body =
+          const prose =
             block.kind === "text"
               ? spansText(block.spans)
               : block.kind === "pre"
@@ -832,9 +874,9 @@ export class BoardForm {
                 : block.kind === "list"
                   ? block.items.map(item => `• ${spansText(item)}`).join("\n")
                   : "";
-          if (body !== "" && !questions.has(body)) {
+          if (prose !== "" && !questions.has(prose)) {
             blank();
-            text(wrapTextWithAnsi(body, inner));
+            text(wrapTextWithAnsi(prose, inner).map(row => bodyText(row)));
           }
           continue;
         }
@@ -848,11 +890,11 @@ export class BoardForm {
     content.push({
       text: this.#onSubmitRow
         ? this.#options.theme.style("strong", cursorChrome("❯ Submit"))
-        : this.#paint("dim", "  Submit"),
+        : secondaryText("  Submit"),
       submit: true,
       field: Math.max(0, this.#field),
     });
-    content.push({ text: this.#paint("dim", "enter choose/advance · tab next · ctrl+enter submit · esc cancel") });
+    content.push({ text: secondaryText("enter choose/advance · tab next · ctrl+enter submit · esc cancel") });
     return content;
   }
 

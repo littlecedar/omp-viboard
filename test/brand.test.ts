@@ -89,7 +89,7 @@ describe("brand word", () => {
   test("session accent stops derive the host accent and settle it toward the rule", () => {
     const accent = sessionAccentHex(theme, "Fix context rows")!;
     // A dark theme ends on one neutral gray at borderMuted's own brightness.
-    expect(sessionAccentStops(theme, "Fix context rows", true)).toEqual({ accent, quiet: "#303030" });
+    expect(sessionAccentStops(theme, "Fix context rows", true)).toEqual({ accent, quiet: "#303030", dark: true });
     // A light theme that cannot resolve borderMuted keeps the accent flat.
     const flatTheme = fakeTheme({
       dark: false,
@@ -100,6 +100,7 @@ describe("brand word", () => {
     expect(sessionAccentStops(flatTheme, "Fix context rows", true)).toEqual({
       accent: flatAccent,
       quiet: flatAccent,
+      dark: false,
     });
   });
 
@@ -124,12 +125,14 @@ describe("brand word", () => {
     expect(sessionAccentStops(light, "Fix context rows", true)).toEqual({
       accent: lightAccent,
       quiet: blendHex(lightAccent, "#303030", 0.55)!,
+      dark: false,
     });
     // A dark theme without a resolvable borderMuted ends on the constant neutral.
     const bare = fakeTheme({ has: () => false, hex: () => "" });
     expect(sessionAccentStops(bare, "Fix context rows", true)).toEqual({
       accent: sessionAccentHex(bare, "Fix context rows")!,
       quiet: "#3a3a3a",
+      dark: true,
     });
   });
 

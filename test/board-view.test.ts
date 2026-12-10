@@ -2,10 +2,11 @@ import { describe, expect, test, vi } from "bun:test";
 import { computed, createRoot, signal } from "@oh-my-pi/pi-tui";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { presetSymbols, ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
-import { hexToOklch, hueDistance } from "@oh-my-pi/pi-utils";
+import { hexToOklch, hueDistance, oklchToHex } from "@oh-my-pi/pi-utils";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { sessionAccentHex, sessionAccentStops } from "../src/tui/accent";
+import { formTextPalette } from "../src/tui/form";
 import { sliceWithWidth, visibleWidth } from "../src/tui/text";
 import { fakeTheme, hostMarkdown, plainMarkdown } from "./helpers/tui";
 import {
@@ -1566,11 +1567,18 @@ describe("board view", () => {
     expect(chromeLch.c).toBeLessThan(hexToOklch(sessionAccent).c);
     expect(chromeLch.l).toBeGreaterThanOrEqual(0.55);
     expect(chromeLch.l).toBeLessThanOrEqual(0.85);
-    // Questions are the theme text dimmed 33% toward the quiet end, weighted on the cursor's.
-    const dimHex = blendHex("#e5e5e7", stops.quiet, 0.33)!;
-    expect(questions[0]!.row).toContain(`${fgSgr(dimHex, "truecolor")}Which database?\x1b[39m`);
-    expect(questions[1]!.row).toContain(`${fgSgr(dimHex, "truecolor")}Which zone?\x1b[39m`);
+    // Questions come off the frame ramp: body text dimmed toward the quiet end, weighted on the cursor's.
+    const questionSgrOf = (row: string, question: string): string =>
+      row.match(new RegExp(`(\\x1b\\[38;2;\\d+;\\d+;\\d+m)${question.replace("?", "\\?")}`))![1]!;
+    const questionSgr = questionSgrOf(questions[0]!.row, "Which database?");
+    const questionHex = hexOfSgr(questionSgr);
+    expect(questionSgrOf(questions[1]!.row, "Which zone?")).toBe(questionSgr);
     expect(questions[0]!.row).not.toContain(`${text}Which database?`);
+    const accentLch = hexToOklch(stops.accent);
+    const questionLch = hexToOklch(questionHex);
+    expect(hueDistance(questionLch.h, accentLch.h)).toBeLessThan(5);
+    expect(questionLch.c).toBeLessThanOrEqual(accentLch.c * 0.12);
+    expect(questionLch.l).toBeGreaterThanOrEqual(0.55);
     // The cursor question carries the strong weight; the inactive one does not.
     const strongTheme = fakeTheme({
       ...frameTheme,
@@ -1578,16 +1586,23 @@ describe("board view", () => {
     });
     const strongLines = render(strongTheme);
     const strongRow = strongLines.find(line => plain(line).includes("Which database?"))!;
-    expect(strongRow).toContain(`\x1b[1m${fgSgr(dimHex, "truecolor")}Which database?`);
+    expect(strongRow).toContain(`\x1b[1m${fgSgr(questionHex, "truecolor")}Which database?`);
     const quietRow = strongLines.find(line => plain(line).includes("Which zone?"))!;
-    expect(quietRow).not.toContain(`\x1b[1m${fgSgr(dimHex, "truecolor")}Which zone?`);
-    // The option cursor's marker glyph is the chrome hue spun 33% of the wheel; its label stays neutral.
+    expect(quietRow).not.toContain(`\x1b[1m${fgSgr(questionHex, "truecolor")}Which zone?`);
+    // The option cursor's marker glyph is the chrome hue spun 33% of the wheel; its label is body text.
     const optionRow = rowWith("SQLite");
     const markerSgr = optionRow.match(/(\x1b\[38;2;\d+;\d+;\d+m)○/)![1]!;
     const marker = hexOfSgr(markerSgr);
     expect(marker).not.toBe(chrome);
     expect(hueDistance(hueOf(marker), (hueOf(chrome) + 0.33 * 360) % 360)).toBeLessThan(2);
-    expect(optionRow).toContain(`${text}SQLite`);
+    const labelSgr = optionRow.match(/(\x1b\[38;2;\d+;\d+;\d+m)SQLite/)![1]!;
+    const labelHex = hexOfSgr(labelSgr);
+    const labelLch = hexToOklch(labelHex);
+    expect(labelHex).not.toBe(questionHex);
+    expect(hueDistance(labelLch.h, accentLch.h)).toBeLessThan(5);
+    expect(labelLch.c).toBeLessThanOrEqual(accentLch.c * 0.12);
+    // Body text reads brighter than the question dimmed toward quiet.
+    expect(labelLch.l).toBeGreaterThan(questionLch.l);
     // The cursor block fades from its chrome to the quiet end; the faint block starts dimmer.
     expect(activeRule.at(-1)).toBe(stops.quiet);
     expect(activeRule).toHaveLength(faintRule.length);
@@ -1618,7 +1633,7 @@ describe("board view", () => {
     expect(fallback.join("\n")).toContain(`${borderAccent}───`);
   });
 
-  test("the built-in dark theme dims questions through its muted token", () => {
+  test("the built-in dark theme takes text from the ramp and its tokens without one", () => {
     const dark = loadThemeSync("dark");
     const html = [
       "<form><fieldset><legend>Deployment</legend>",
@@ -1641,13 +1656,72 @@ describe("board view", () => {
     }).view.render(120);
     const active = lines.find(line => plain(line).includes("Which database?"))!;
     const inactive = lines.find(line => plain(line).includes("Which zone?"))!;
-    // The theme leaves `text` at the terminal default, so questions take its muted token.
+    const hexOf = (sgr: string): string => {
+      const match = /38;2;(\d+);(\d+);(\d+)/u.exec(sgr)!;
+      return `#${[match[1], match[2], match[3]].map(value => Number(value).toString(16).padStart(2, "0")).join("")}`;
+    };
+    // The theme leaves `text` at the terminal default, so the ramp supplies the tone.
     expect(dark.fgSgr("text")).toBe("\x1b[39m");
-    expect(active).toContain(`\x1b[38;2;162;168;180mWhich database?\x1b[39m`);
-    expect(inactive).toContain(`\x1b[38;2;162;168;180mWhich zone?\x1b[39m`);
+    const stops = sessionAccentStops(dark, "split-probe", true)!;
+    const questionSgr = active.match(/(\x1b\[38;2;\d+;\d+;\d+m)Which database\?/)![1]!;
+    const questionLch = hexToOklch(hexOf(questionSgr));
+    const accentLch = hexToOklch(stops.accent);
+    expect(hueDistance(questionLch.h, accentLch.h)).toBeLessThan(5);
+    expect(questionLch.c).toBeLessThanOrEqual(accentLch.c * 0.12);
+    expect(inactive).toContain(`${questionSgr}Which zone?`);
+    expect(active).not.toContain("\x1b[38;2;162;168;180mWhich database?");
     // The cursor's question carries the strong weight, never the raw default paint.
     expect(active).toContain("\x1b[1m");
     expect(active).not.toContain("\x1b[39mWhich database?");
+    // Without a ramp the token ladder stands: the theme's muted token.
+    const withoutRamp = harness({ board, theme: dark, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(120);
+    const fallback = withoutRamp.find(line => plain(line).includes("Which database?"))!;
+    expect(fallback).toContain(`\x1b[38;2;162;168;180mWhich database?\x1b[39m`);
+  });
+
+  test("a light theme inverts the form text band and the footer hint tone", () => {
+    const light = fakeTheme({
+      dark: false,
+      has: () => true,
+      hex: color => (color === "statusLineBg" ? "#f5f5f5" : color === "accent" ? "#3b82f6" : "#7a7a7a"),
+    });
+    const board = createBoard();
+    const id = open(board, "Light", "Which?", 10, FORM_HTML);
+    const lines = harness({
+      board,
+      theme: light,
+      status: () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" }),
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "input",
+    }).view.render(120);
+    const stops = sessionAccentStops(light, "split-probe", true)!;
+    expect(stops.dark).toBe(false);
+    const lch = hexToOklch(stops.accent);
+    const mix = (l: number, share: number): string => oklchToHex({ l, c: lch.c * share, h: lch.h });
+    const body = mix(0.35, 0.1);
+    const question = blendHex(body, stops.quiet, 0.33)!;
+    const hexOf = (sgr: string): string => {
+      const match = /38;2;(\d+);(\d+);(\d+)/u.exec(sgr)!;
+      return `#${[match[1], match[2], match[3]].map(value => Number(value).toString(16).padStart(2, "0")).join("")}`;
+    };
+    const luma = (hex: string): number => {
+      const value = Number.parseInt(hex.slice(1), 16);
+      return 0.2126 * ((value >> 16) & 0xff) + 0.7152 * ((value >> 8) & 0xff) + 0.0722 * (value & 0xff);
+    };
+    const questionRow = lines.find(line => plain(line).includes("Which database?"))!;
+    const questionHex = hexOf(questionRow.match(/(\x1b\[38;2;\d+;\d+;\d+m)Which database\?/)![1]!);
+    expect(questionHex).toBe(question);
+    // Not the dark band's high-lightness mix, and darker than the page.
+    expect(questionHex).not.toBe(blendHex(mix(0.92, 0.1), stops.quiet, 0.33));
+    expect(luma(questionHex)).toBeLessThan(luma("#f5f5f5"));
+    const labelRow = lines.find(line => plain(line).includes("SQLite"))!;
+    const labelHex = hexOf(labelRow.match(/(\x1b\[38;2;\d+;\d+;\d+m)SQLite/)![1]!);
+    expect(labelHex).toBe(body);
+    expect(luma(labelHex)).toBeLessThan(luma("#f5f5f5"));
+    // Footer hints share the same inverted question tone.
+    const hintRow = lines.find(line => plain(line).includes("esc exit"))!;
+    expect(hexOf(hintRow.match(/(\x1b\[38;2;\d+;\d+;\d+m)esc exit/)![1]!)).toBe(question);
   });
 
   test("a board mounted with an active form draws it inside the Input pane on the first frame", () => {
@@ -3306,12 +3380,13 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(sgrAt(atRest[strip + 1]!, 0)).toBe(muted);
     expect(sgrAt(atRest[separatorRow(atRest)]!, 0)).toBe(muted);
     expect(sgrAt(atRest[atRest.length - 2]!, 0)).toBe(muted);
-    expect(sgrAt(atRest.at(-1)!, 0)).toBe(muted);
+    // The bottom rule ramps like the top even when the panes above are masked.
+    expect(sgrAt(atRest.at(-1)!, 0)).toMatch(ramp);
     expect(sgrAt(atRest[0]!, 119)).toBe(muted);
-    // The separator is the only boundary tee; the bottom row and border stay muted under a mask.
+    // The separator is the only boundary tee; the bottom row carries no junction.
     expect(cellAt(atRest[separatorRow(atRest)]!, divider)).toBe("┴");
     expect(plain(atRest.at(-1)!)).not.toContain("┴");
-    expect(sgrAt(atRest.at(-1)!, 1)).toBe(muted);
+    expect(sgrAt(atRest.at(-1)!, 1)).toMatch(ramp);
     // Moving the focus moves the lit run.
     h.view.handleInput("\t");
     expect(h.view.focus).toBe("conversation");
@@ -3335,7 +3410,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(sgrAt(typing[sep]!, 0)).toBe(muted);
     expect(sgrAt(typing[footerTop(typing)]!, 0)).toBe(muted);
     expect(sgrAt(typing[footerTop(typing)]!, 119)).toBe(muted);
-    expect(sgrAt(typing.at(-1)!, 0)).toBe(muted);
+    expect(sgrAt(typing.at(-1)!, 0)).toMatch(ramp);
     expect(plain(typing.at(-1)!)).not.toContain("┴");
   });
 
@@ -3414,8 +3489,9 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(sgrAt(idle[strip + 1]!, 0)).toBe(muted);
     expect(sgrAt(idle[separatorRow(idle)]!, 0)).toBe(muted);
     expect(sgrAt(idle[footerTop(idle)]!, 0)).toBe(muted);
-    // The border fill outside the lit run stays muted; the hint text keeps its own dim paint.
-    expect(sgrAt(idle.at(-1)!, 1)).toBe(muted);
+    // The border fill outside the lit run stays muted; the bottom rule is chrome end to end and
+    // the hint text wears the form's dimmed question tone.
+    expect(sgrAt(idle.at(-1)!, 1)).toMatch(ramp);
     expect(plain(idle.at(-1)!)).not.toContain("┴");
     active = true;
     const live = h.view.render(120);
@@ -8882,10 +8958,14 @@ describe("form pane", () => {
     };
     const hueOf = (hex: string): number => hexToOklch(hex).h;
     const sessionAccent = sessionAccentHex(frameTheme, ACCENT_NAME)!;
-    const text = `\x1b[38;5;${FRAME_COLORS.text!}m`;
-    // The title word is a neutral heading; the thin rule under it is chrome.
+    // The title word is ramp body text; the thin rule under it is chrome.
     expect(right[top]!.slice(1, -1).trimStart().startsWith("Form ·")).toBe(true);
-    expect(cell(top, 1)).toBe(text);
+    const titleSgr = cell(top, 1);
+    expect(titleSgr).toMatch(ramp);
+    const titleLch = hexToOklch(hexOf(titleSgr));
+    expect(hueDistance(titleLch.h, hueOf(sessionAccent))).toBeLessThan(5);
+    expect(titleLch.c).toBeLessThanOrEqual(hexToOklch(sessionAccent).c * 0.12);
+    expect(hexOf(titleSgr)).not.toBe("#e5e5e7");
     expect(cell(top + 1, 1)).toMatch(ramp);
     const chrome = hexOf(cell(top + 1, 1));
     expect(hueDistance(hueOf(chrome), hueOf(sessionAccent))).toBeGreaterThanOrEqual(100);
@@ -8962,8 +9042,10 @@ describe("form pane", () => {
     expect(sgrAt(lines[0]!, 1)).toMatch(ramp);
     expect(sgrAt(lines[1]!, 0)).toMatch(ramp);
     expect(sgrAt(lines.at(-1)!, 1)).toMatch(ramp);
-    // The form keeps its own chrome under the whole-frame pass: the rule under the neutral title.
-    expect(sgrAt(lines[top]!, divider + 2)).toBe(`\x1b[38;5;${FRAME_COLORS.text!}m`);
+    // The form keeps its own paints under the whole-frame pass: ramp body text under the title.
+    const accentLch = hexToOklch(sessionAccentHex(frameTheme, ACCENT_NAME)!);
+    const bodyHex = oklchToHex({ l: 0.92, c: accentLch.c * 0.1, h: accentLch.h });
+    expect(sgrAt(lines[top]!, divider + 2)).toBe(fgSgr(bodyHex, "truecolor"));
     expect(sgrAt(lines[top + 1]!, divider + 2)).toMatch(ramp);
     const fieldRow = right.findIndex(row => row.includes("Which database?"));
     expect(fieldRow).toBeGreaterThan(top);
@@ -9328,7 +9410,7 @@ describe("frame paint cache", () => {
       hash ^= char.codePointAt(0)!;
       hash = Math.imul(hash, 0x01000193) >>> 0;
     }
-    expect(hash.toString(16)).toBe("c98c6dbb");
+    expect(hash.toString(16)).toBe("ef3096da");
     expect(lines.every(line => visibleWidth(line) === 64)).toBe(true);
     expect(lines.map(line => plain(line))).toEqual([
       "\u256d\u2500 ViBoard > 1 open \u2500\u2500\u2500\u2500\u2500\u252c\u2500 Fix context rows \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e",
@@ -9414,5 +9496,58 @@ describe("frame paint cache", () => {
     const wheeled = h.renders();
     h.view.handleInput("\x1b[<65;81;6M");
     expect(h.renders()).toBeGreaterThan(wheeled);
+  });
+
+  test("the bottom border carries the accent ramp and keeps the hint run", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "hello", 10);
+    const h = harness({
+      board,
+      rows: 40,
+      theme: frameTheme,
+      status: () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME }),
+      initialThreadId: t1,
+      initialFocus: "input",
+    });
+    const lines = h.view.render(120);
+    const stops = sessionAccentStops(frameTheme, ACCENT_NAME, true)!;
+    const bottom = lines.at(-1)!;
+    // The leading rule cell starts on the session accent and fades right toward the quiet end.
+    expect(sgrAt(bottom, 1)).toBe(fgSgr(stops.accent, "truecolor"));
+    expect(sgrAt(bottom, 20)).toMatch(/^\x1b\[38;2;[\d;]+m$/);
+    expect(sgrAt(bottom, 20)).not.toBe(sgrAt(bottom, 1));
+    expect(sgrAt(bottom, 118)).toMatch(/^\x1b\[38;2;[\d;]+m$/);
+    // The hint row above keeps every hint, in the form's dimmed question tone, never `dim`.
+    const hintRow = lines.find(line => plain(line).includes("esc exit"))!;
+    expect(hintRow).not.toBe(bottom);
+    expect(plain(hintRow)).toContain("tab pane");
+    const question = formTextPalette(stops)!.question;
+    const hintSgr = hintRow.match(/(\x1b\[38;2;\d+;\d+;\d+m)esc exit/)![1]!;
+    expect(hintSgr).toBe(fgSgr(question, "truecolor"));
+    expect(hintSgr).not.toBe(`\x1b[38;5;${FRAME_COLORS.dim!}m`);
+    // Without a ramp the footer falls back to the dim token.
+    const noAccent = harness({ board, rows: 40, theme: frameTheme, initialThreadId: t1, initialFocus: "input" });
+    const fallbackRow = noAccent.view.render(120).find(line => plain(line).includes("esc exit"))!;
+    expect(fallbackRow).toContain(`\x1b[38;5;${FRAME_COLORS.dim!}mesc exit`);
+  });
+
+  test("a compact frame keeps its hint run inside the ramped border", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "hello", 10);
+    const h = harness({
+      board,
+      rows: 6,
+      theme: frameTheme,
+      status: () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME }),
+      initialThreadId: t1,
+      initialFocus: "input",
+    });
+    const bottom = h.view.render(120).at(-1)!;
+    expect(plain(bottom)).toContain("esc exit");
+    const question = formTextPalette(sessionAccentStops(frameTheme, ACCENT_NAME, true)!)!.question;
+    const hintSgr = bottom.match(/(\x1b\[38;2;\d+;\d+;\d+m)esc exit/)![1]!;
+    expect(hintSgr).toBe(fgSgr(question, "truecolor"));
+    // The ramp touches rule cells only, never the hint glyphs.
+    expect(sgrAt(bottom, 1)).not.toBe(hintSgr);
   });
 });

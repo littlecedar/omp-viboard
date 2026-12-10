@@ -95,12 +95,16 @@ on its edge, and the block's rule chrome ramps from a chrome hue toward the fram
 the chrome hue is the frame's session accent rotated onto a complementary hue, taking the cool side
 of the wheel first and kept clear of the theme accent (never gold); the active field's block shines
 brightest at its left, while the other blocks start a third of the way in and stay faint. Text stays
-neutral: questions are the theme's text colour dimmed 33% toward the frame's quiet end — or its
-`muted` token when the theme leaves text at the terminal default — weighted on the active field and
-never coloured; option labels stay the foreground with the cursor row marked by
-its marker glyph in the chrome hue spun 33% of the wheel, and the only chrome on a form is its rules,
-corners, counters, section marker, title rule and the cursor's Submit row. An empty field shows a dim
-placeholder.
+neutral: every form colour comes off the frame's ramp. Questions, option labels, select values, the
+`Other` label and headings are the accent's hue at high lightness with a tenth of its chroma (dark
+ink at low lightness on light themes), body
+text dimmed 33% toward the frame's quiet end on questions and weighted on the active field; secondary
+text (counters, placeholders, disabled labels, off-cursor Submit, key hints) sits one step darker,
+and the cursor row is marked by its marker glyph in the chrome hue spun 33% of the wheel. Never
+coloured by the theme's text tokens while a ramp exists; without one the tokens stand (dim hints,
+faint-then-muted questions). The only chrome on a form is its rules,
+corners, counters, section marker, title rule and the cursor's Submit row. An empty field shows a
+secondary-tone placeholder.
 Use `Tab` to move between fields and Submit (it wraps), `Enter` or `Space` to choose or keep an
 answer, and `Ctrl+Enter` to submit. Arrow keys skip disabled options, and a form taller than the
 pane marks the rows below with `▾ N more`. `Esc` leaves the form.
@@ -228,14 +232,16 @@ and sent message retain the full text. Vim mode is inert because extensions cann
 host.
 
 The bottom chrome is three rows: a separator whose `┴` sits at the pane divider (the divider's
-verticals end there), a bottom row with the keys for the focused pane as one right-justified run, and
-a plain border. The row pads with blanks around its content: the run ends at a two-cell blank tail,
+verticals end there), a bottom row with the keys for the focused pane as one right-justified run in
+the same derived tone as a dimmed form question (the theme `dim` token when no session accent
+exists), and a bottom border that carries the frame's left-to-right accent ramp like the top. The
+row pads with blanks around its content: the run ends at a two-cell blank tail,
 with blank fill to its left; when the run is full it drops whole tail indicators, never cutting one
 mid-word, and a terminal too narrow for the leading indicator leaves the row blank. The live marker
 (`sending…` or `compacting…`) takes the bottom row left-justified instead of the hints. The chrome is
 always three rows, so changing focus or opening a form never resizes the panes; below seven terminal
-rows the compact shape returns the hints and the marker to the bottom border, where the fill stays
-rule because the footer is the border row.
+rows the compact shape returns the hints and the marker to the bottom border, where only the rule
+cells ramp and the hint glyphs keep their tone.
 
 ## Settings
 
