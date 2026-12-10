@@ -95,12 +95,13 @@ on its edge, and the block's rule chrome ramps from a chrome hue toward the fram
 the chrome hue is the frame's session accent rotated onto a complementary hue, taking the cool side
 of the wheel first and kept clear of the theme accent (never gold); the active field's block shines
 brightest at its left, while the other blocks start a third of the way in and stay faint. Text stays
-neutral: every form colour comes off the frame's ramp. Questions, option labels, select values, the
-`Other` label and headings are the accent's hue at high lightness with a tenth of its chroma (dark
-ink at low lightness on light themes), body
-text dimmed 33% toward the frame's quiet end on questions and weighted on the active field; secondary
-text (counters, placeholders, disabled labels, off-cursor Submit, key hints) sits one step darker,
-and the cursor row is marked by its marker glyph in the chrome hue spun 33% of the wheel. Never
+neutral: every form colour comes off the frame's ramp. Option labels, select values, the `Other`
+label and headings are the accent's hue at high lightness with a tenth of its chroma (dark ink at
+low lightness on light themes); questions keep that hue with three tenths of the chroma, pairing
+with the chrome's complement, and sit on the block's top edge unless crowding it moves them inside
+under one blank row. Secondary text (counters, placeholders, disabled labels, off-cursor Submit, key
+hints) sits one step darker, and the cursor row is marked by its marker glyph in the chrome hue spun
+33% of the wheel. Never
 coloured by the theme's text tokens while a ramp exists; without one the tokens stand (dim hints,
 faint-then-muted questions). The only chrome on a form is its rules,
 corners, counters, section marker, title rule and the cursor's Submit row. An empty field shows a

@@ -1577,8 +1577,11 @@ describe("board view", () => {
     const accentLch = hexToOklch(stops.accent);
     const questionLch = hexToOklch(questionHex);
     expect(hueDistance(questionLch.h, accentLch.h)).toBeLessThan(5);
-    expect(questionLch.c).toBeLessThanOrEqual(accentLch.c * 0.12);
+    // A visible cast, not a highlighter: between a fifth and a third of the accent's chroma.
+    expect(questionLch.c).toBeGreaterThanOrEqual(accentLch.c * 0.2);
+    expect(questionLch.c).toBeLessThanOrEqual(accentLch.c * 0.35);
     expect(questionLch.l).toBeGreaterThanOrEqual(0.55);
+    expect(questionHex).not.toBe(chrome);
     // The cursor question carries the strong weight; the inactive one does not.
     const strongTheme = fakeTheme({
       ...frameTheme,
@@ -1601,8 +1604,8 @@ describe("board view", () => {
     expect(labelHex).not.toBe(questionHex);
     expect(hueDistance(labelLch.h, accentLch.h)).toBeLessThan(5);
     expect(labelLch.c).toBeLessThanOrEqual(accentLch.c * 0.12);
-    // Body text reads brighter than the question dimmed toward quiet.
-    expect(labelLch.l).toBeGreaterThan(questionLch.l);
+    // The label is body text: same hue, less chroma than the question title.
+    expect(labelLch.c).toBeLessThan(questionLch.c);
     // The cursor block fades from its chrome to the quiet end; the faint block starts dimmer.
     expect(activeRule.at(-1)).toBe(stops.quiet);
     expect(activeRule).toHaveLength(faintRule.length);
@@ -1667,7 +1670,8 @@ describe("board view", () => {
     const questionLch = hexToOklch(hexOf(questionSgr));
     const accentLch = hexToOklch(stops.accent);
     expect(hueDistance(questionLch.h, accentLch.h)).toBeLessThan(5);
-    expect(questionLch.c).toBeLessThanOrEqual(accentLch.c * 0.12);
+    expect(questionLch.c).toBeGreaterThanOrEqual(accentLch.c * 0.2);
+    expect(questionLch.c).toBeLessThanOrEqual(accentLch.c * 0.35);
     expect(inactive).toContain(`${questionSgr}Which zone?`);
     expect(active).not.toContain("\x1b[38;2;162;168;180mWhich database?");
     // The cursor's question carries the strong weight, never the raw default paint.
@@ -1700,7 +1704,7 @@ describe("board view", () => {
     const lch = hexToOklch(stops.accent);
     const mix = (l: number, share: number): string => oklchToHex({ l, c: lch.c * share, h: lch.h });
     const body = mix(0.35, 0.1);
-    const question = blendHex(body, stops.quiet, 0.33)!;
+    const question = mix(0.35, 0.3);
     const hexOf = (sgr: string): string => {
       const match = /38;2;(\d+);(\d+);(\d+)/u.exec(sgr)!;
       return `#${[match[1], match[2], match[3]].map(value => Number(value).toString(16).padStart(2, "0")).join("")}`;
@@ -1712,8 +1716,13 @@ describe("board view", () => {
     const questionRow = lines.find(line => plain(line).includes("Which database?"))!;
     const questionHex = hexOf(questionRow.match(/(\x1b\[38;2;\d+;\d+;\d+m)Which database\?/)![1]!);
     expect(questionHex).toBe(question);
+    // The accent hue survives the inversion, and the question is neither body nor chrome.
+    expect(hueDistance(hexToOklch(questionHex).h, lch.h)).toBeLessThan(5);
+    expect(questionHex).not.toBe(body);
+    const cornerHex = hexOf(questionRow.match(/(\x1b\[38;2;\d+;\d+;\d+m)╭/)![1]!);
+    expect(questionHex).not.toBe(cornerHex);
     // Not the dark band's high-lightness mix, and darker than the page.
-    expect(questionHex).not.toBe(blendHex(mix(0.92, 0.1), stops.quiet, 0.33));
+    expect(questionHex).not.toBe(mix(0.92, 0.3));
     expect(luma(questionHex)).toBeLessThan(luma("#f5f5f5"));
     const labelRow = lines.find(line => plain(line).includes("SQLite"))!;
     const labelHex = hexOf(labelRow.match(/(\x1b\[38;2;\d+;\d+;\d+m)SQLite/)![1]!);
@@ -9278,6 +9287,33 @@ describe("form pane", () => {
       .join(" ")
       .replace(/\s+/g, " ");
     expect(words).toContain(question);
+    // One blank row parts the in-body question from its first option.
+    const optionAt = rows.findIndex(row => row.includes("Roll it"));
+    expect(optionAt).toBeGreaterThan(top);
+    expect(rows[optionAt - 1]!.replace(/[│╭╮╰╯─]/gu, " ").trim()).toBe("");
+  });
+
+  test("an in-body question's gap counts against a short pane and keeps the marker last", () => {
+    const question =
+      "Which deployment strategy should the release candidate follow when the primary cluster is drained for maintenance?";
+    const html = [
+      "<form><fieldset>",
+      `<legend>${question}</legend>`,
+      '<label><input type="radio" name="strategy" value="all"> Roll it</label>',
+      '<label><input type="radio" name="strategy" value="one"> One at a time</label>',
+      "</fieldset></form>",
+    ].join("");
+    const board = createBoard();
+    const t1 = open(board, "One", "Pick one", 10, html);
+    const h = harness({ board, rows: 11, initialThreadId: t1, initialFocus: "input" });
+    h.view.render(120);
+    tabToForm(h.view);
+    wheel(h, "down");
+    const body = inputRows(h.view.render(120));
+    const marker = body.at(-1)!;
+    expect(marker).toMatch(/▾ \d+ more/);
+    // The marker owns only the last body row; the gap never displaces or joins it.
+    for (const row of body.slice(0, -1)) expect(row).not.toContain("more");
   });
 
   test("a dim rule parts the form's header from its content", () => {
@@ -9410,7 +9446,7 @@ describe("frame paint cache", () => {
       hash ^= char.codePointAt(0)!;
       hash = Math.imul(hash, 0x01000193) >>> 0;
     }
-    expect(hash.toString(16)).toBe("ef3096da");
+    expect(hash.toString(16)).toBe("87455396");
     expect(lines.every(line => visibleWidth(line) === 64)).toBe(true);
     expect(lines.map(line => plain(line))).toEqual([
       "\u256d\u2500 ViBoard > 1 open \u2500\u2500\u2500\u2500\u2500\u252c\u2500 Fix context rows \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e",

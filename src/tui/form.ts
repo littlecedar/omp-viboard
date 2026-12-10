@@ -49,8 +49,8 @@ const CHROME_CHROMA_MAX = 0.16;
 const CHROME_LIGHTNESS = { min: 0.55, max: 0.85 };
 /** 33% of the wheel: the operator's marker rotation, spun off the chrome hue. */
 const MARKER_HUE_ROTATION = 0.33;
-/** Question text settles this far from the ramp's body text toward the frame's quiet end. */
-const QUESTION_DIM = 0.33;
+/** Question titles: the accent hue at this share of its chroma, at the body's lightness. */
+const QUESTION_CHROMA = 0.3;
 /** Body text: near-neutral, one tenth of the frame accent's chroma at high lightness. */
 const BODY_TEXT = { lightness: 0.92, chroma: 0.1 };
 /** Secondary text (placeholders, disabled labels, hints) sits one step darker than body text. */
@@ -104,8 +104,8 @@ export function formTextPalette(stops: SessionAccentStops | undefined): FormText
       ? [BODY_TEXT, SECONDARY_TEXT]
       : [LIGHT_BODY_TEXT, LIGHT_SECONDARY_TEXT];
     const body = mix(bodyBand.lightness, bodyBand.chroma);
-    const question = blendHex(body, stops.quiet, QUESTION_DIM);
-    if (question === undefined) return undefined;
+    // The question title keeps the accent's own hue, pairing with the chrome's complement.
+    const question = mix(bodyBand.lightness, QUESTION_CHROMA);
     return { body, secondary: mix(secondaryBand.lightness, secondaryBand.chroma), question };
   } catch {
     return undefined;
@@ -765,6 +765,8 @@ export class BoardForm {
     };
     if (!onEdge) {
       for (const row of wrapTextWithAnsi(question, contentWidth)) line(paintQuestion(row), { field: index });
+      // One blank row parts an in-body question from its options.
+      line("");
     }
     const editorRows = (editor: EditorModel, option: number, indent: string): void => {
       const room = this.#editorWidth(field);
