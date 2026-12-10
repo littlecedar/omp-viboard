@@ -97,7 +97,8 @@ of the wheel first and kept clear of the theme accent (never gold); the active f
 brightest at its left, while the other blocks start a third of the way in and stay faint. Text stays
 neutral: every form colour comes off the frame's ramp. Option labels, select values, the `Other`
 label and headings are the accent's hue at high lightness with a tenth of its chroma (dark ink at
-low lightness on light themes); questions keep that hue with three tenths of the chroma, pairing
+low lightness on light themes); questions keep that hue one band below body with three tenths of the
+chroma, pairing
 with the chrome's complement, and sit on the block's top edge unless crowding it moves them inside
 under one blank row. Secondary text (counters, placeholders, disabled labels, off-cursor Submit, key
 hints) sits one step darker, and the cursor row is marked by its marker glyph in the chrome hue spun

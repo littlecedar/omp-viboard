@@ -49,8 +49,10 @@ const CHROME_CHROMA_MAX = 0.16;
 const CHROME_LIGHTNESS = { min: 0.55, max: 0.85 };
 /** 33% of the wheel: the operator's marker rotation, spun off the chrome hue. */
 const MARKER_HUE_ROTATION = 0.33;
-/** Question titles: the accent hue at this share of its chroma, at the body's lightness. */
+/** Question titles: the accent hue at this share of its chroma, one band below body. */
 const QUESTION_CHROMA = 0.3;
+/** How far below body the question title sits, so its cast never outshines body text. */
+const QUESTION_BAND = 0.12;
 /** Body text: near-neutral, one tenth of the frame accent's chroma at high lightness. */
 const BODY_TEXT = { lightness: 0.92, chroma: 0.1 };
 /** Secondary text (placeholders, disabled labels, hints) sits one step darker than body text. */
@@ -93,7 +95,7 @@ export interface FormTextPalette {
   question: string;
 }
 
-/** The form's text palette off a frame ramp: body, one step darker, and the dimmed question. */
+/** The form's text palette off a frame ramp: body, one step darker, and body one band below with the accent's cast. */
 export function formTextPalette(stops: SessionAccentStops | undefined): FormTextPalette | undefined {
   if (stops === undefined) return undefined;
   try {
@@ -104,8 +106,8 @@ export function formTextPalette(stops: SessionAccentStops | undefined): FormText
       ? [BODY_TEXT, SECONDARY_TEXT]
       : [LIGHT_BODY_TEXT, LIGHT_SECONDARY_TEXT];
     const body = mix(bodyBand.lightness, bodyBand.chroma);
-    // The question title keeps the accent's own hue, pairing with the chrome's complement.
-    const question = mix(bodyBand.lightness, QUESTION_CHROMA);
+    // The question title keeps the accent's own hue, one band below body, pairing with the chrome's complement.
+    const question = mix(bodyBand.lightness - QUESTION_BAND, QUESTION_CHROMA);
     return { body, secondary: mix(secondaryBand.lightness, secondaryBand.chroma), question };
   } catch {
     return undefined;

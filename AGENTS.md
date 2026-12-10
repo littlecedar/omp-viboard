@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  mirror), AGPL-3.0-only, version `0.48.1`.
+  mirror), AGPL-3.0-only, version `0.48.2`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
@@ -278,9 +278,10 @@ flowchart LR
   themes), secondary text (`N of M answered`, placeholders, disabled
   labels, an off-cursor Submit range, key hints) sits one step darker at a sixteenth of it, and the
   question title — on the top edge or, when the counter crowds it, inside the block — carries the
-  accent's own hue at the body's lightness with three tenths of its chroma (weighted `strong` on the
-  cursor's), so it pairs with the chrome's complement. An inside question leaves one blank row above
-  its options. The cursor row's marker glyph is the chrome hue spun 33% of the wheel. Without a ramp
+  accent's own hue one band below body (lightness minus 0.12) with three tenths of its chroma
+  (weighted `strong` on the cursor's), so it pairs with the chrome's complement. An inside question
+  leaves one blank row above its options. The cursor row's marker glyph is the chrome hue spun 33%
+  of the wheel. Without a ramp
   (no session accent) the tokens stand: `text`, `dim`, and the question ladder `muted` → faint →
   `text`. Chrome appears only on the rules,
   the block's four corners, the `n/M` counter, the header rule, the `▸` marker and the cursor's
@@ -547,7 +548,7 @@ this host: it replaces the symlink with a package copy.
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. There is no CI.
-- Measured on 2026-12-10 with Bun 1.4.5: **1033 pass / 0 fail / 11,105 expect() calls across 16
+- Measured on 2026-12-10 with Bun 1.4.5: **1033 pass / 0 fail / 11,111 expect() calls across 16
   files** (2.7 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
@@ -613,7 +614,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.48.1`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.48.2`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
   `v0.37.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

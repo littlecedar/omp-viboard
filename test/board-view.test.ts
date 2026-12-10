@@ -1606,6 +1606,11 @@ describe("board view", () => {
     expect(labelLch.c).toBeLessThanOrEqual(accentLch.c * 0.12);
     // The label is body text: same hue, less chroma than the question title.
     expect(labelLch.c).toBeLessThan(questionLch.c);
+    // One band below body, never as bright as the theme text token (#d4d4d4, luma 212),
+    // and clearly above the block rule.
+    expect(lumaOf(questionHex)).toBeLessThan(lumaOf(labelHex));
+    expect(lumaOf(questionHex)).toBeLessThan(212);
+    expect(lumaOf(questionHex)).toBeGreaterThan(lumaOf(stops.quiet) + 40);
     // The cursor block fades from its chrome to the quiet end; the faint block starts dimmer.
     expect(activeRule.at(-1)).toBe(stops.quiet);
     expect(activeRule).toHaveLength(faintRule.length);
@@ -1672,6 +1677,13 @@ describe("board view", () => {
     expect(hueDistance(questionLch.h, accentLch.h)).toBeLessThan(5);
     expect(questionLch.c).toBeGreaterThanOrEqual(accentLch.c * 0.2);
     expect(questionLch.c).toBeLessThanOrEqual(accentLch.c * 0.35);
+    const luma = (hex: string): number => {
+      const value = Number.parseInt(hex.slice(1), 16);
+      return 0.2126 * ((value >> 16) & 0xff) + 0.7152 * ((value >> 8) & 0xff) + 0.0722 * (value & 0xff);
+    };
+    const bodyHex = oklchToHex({ l: 0.92, c: accentLch.c * 0.1, h: accentLch.h });
+    expect(luma(hexOf(questionSgr))).toBeLessThan(luma(bodyHex));
+    expect(luma(hexOf(questionSgr))).toBeLessThan(212);
     expect(inactive).toContain(`${questionSgr}Which zone?`);
     expect(active).not.toContain("\x1b[38;2;162;168;180mWhich database?");
     // The cursor's question carries the strong weight, never the raw default paint.
@@ -1704,7 +1716,7 @@ describe("board view", () => {
     const lch = hexToOklch(stops.accent);
     const mix = (l: number, share: number): string => oklchToHex({ l, c: lch.c * share, h: lch.h });
     const body = mix(0.35, 0.1);
-    const question = mix(0.35, 0.3);
+    const question = mix(0.23, 0.3);
     const hexOf = (sgr: string): string => {
       const match = /38;2;(\d+);(\d+);(\d+)/u.exec(sgr)!;
       return `#${[match[1], match[2], match[3]].map(value => Number(value).toString(16).padStart(2, "0")).join("")}`;
@@ -1723,6 +1735,7 @@ describe("board view", () => {
     expect(questionHex).not.toBe(cornerHex);
     // Not the dark band's high-lightness mix, and darker than the page.
     expect(questionHex).not.toBe(mix(0.92, 0.3));
+    expect(luma(questionHex)).toBeLessThan(luma(body));
     expect(luma(questionHex)).toBeLessThan(luma("#f5f5f5"));
     const labelRow = lines.find(line => plain(line).includes("SQLite"))!;
     const labelHex = hexOf(labelRow.match(/(\x1b\[38;2;\d+;\d+;\d+m)SQLite/)![1]!);
@@ -9446,7 +9459,7 @@ describe("frame paint cache", () => {
       hash ^= char.codePointAt(0)!;
       hash = Math.imul(hash, 0x01000193) >>> 0;
     }
-    expect(hash.toString(16)).toBe("87455396");
+    expect(hash.toString(16)).toBe("777d7b64");
     expect(lines.every(line => visibleWidth(line) === 64)).toBe(true);
     expect(lines.map(line => plain(line))).toEqual([
       "\u256d\u2500 ViBoard > 1 open \u2500\u2500\u2500\u2500\u2500\u252c\u2500 Fix context rows \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e",
