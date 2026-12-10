@@ -239,8 +239,9 @@ git -C "$wt" push -u origin "$branch" || die "branch push failed"
 pr_url=$(gh -R "$slug" pr create --base main --head "$branch" --title "$subject" \
   --body "Automated pin refresh from tools/host-refresh.sh.") || die "PR create failed"
 pr=${pr_url##*/}
-gh -R "$slug" pr merge "$pr" --auto --squash --delete-branch \
-  || die "auto-merge not enabled"
+# The queue refuses --delete-branch; the repo deletes head branches on merge,
+# which the next run's single-flight guard depends on.
+gh -R "$slug" pr merge "$pr" --auto --squash || die "auto-merge not enabled"
 
 # k. Bounded wait for the queue. Never tag a commit that is not on origin/main;
 # a red check or a stuck queue leaves the PR for a human and the next run skips.
