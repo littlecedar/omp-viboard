@@ -4,6 +4,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { presetSymbols, ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { hexToOklch, hueDistance } from "@oh-my-pi/pi-utils";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { sessionAccentHex, sessionAccentStops } from "../src/tui/accent";
 import { sliceWithWidth, visibleWidth } from "../src/tui/text";
 import { fakeTheme, hostMarkdown, plainMarkdown } from "./helpers/tui";
@@ -1615,6 +1616,38 @@ describe("board view", () => {
     const fallback = render(fakeTheme({ has: color => color === "borderAccent", hex: () => "#e5e5e7", fg: frameTheme.fg }), false);
     expect(fallback.find(line => plain(line).includes("Which database?"))!).toContain(`${borderAccent} 1/2 ${reset}`);
     expect(fallback.join("\n")).toContain(`${borderAccent}───`);
+  });
+
+  test("the built-in dark theme dims questions through its muted token", () => {
+    const dark = loadThemeSync("dark");
+    const html = [
+      "<form><fieldset><legend>Deployment</legend>",
+      "<p>Which database?</p>",
+      '<label><input type="radio" name="db" value="sqlite"> SQLite</label>',
+      "</fieldset><fieldset><legend>Region</legend>",
+      "<p>Which zone?</p>",
+      '<label><input type="radio" name="zone" value="eu"> EU</label>',
+      "</fieldset></form>",
+    ].join("");
+    const board = createBoard();
+    const id = open(board, "Tones", "Which?", 10, html);
+    const lines = harness({
+      board,
+      theme: dark,
+      status: () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" }),
+      rows: 63,
+      initialThreadId: id,
+      initialFocus: "input",
+    }).view.render(120);
+    const active = lines.find(line => plain(line).includes("Which database?"))!;
+    const inactive = lines.find(line => plain(line).includes("Which zone?"))!;
+    // The theme leaves `text` at the terminal default, so questions take its muted token.
+    expect(dark.fgSgr("text")).toBe("\x1b[39m");
+    expect(active).toContain(`\x1b[38;2;162;168;180mWhich database?\x1b[39m`);
+    expect(inactive).toContain(`\x1b[38;2;162;168;180mWhich zone?\x1b[39m`);
+    // The cursor's question carries the strong weight, never the raw default paint.
+    expect(active).toContain("\x1b[1m");
+    expect(active).not.toContain("\x1b[39mWhich database?");
   });
 
   test("a board mounted with an active form draws it inside the Input pane on the first frame", () => {

@@ -95,8 +95,9 @@ on its edge, and the block's rule chrome ramps from a chrome hue toward the fram
 the chrome hue is the frame's session accent rotated onto a complementary hue, taking the cool side
 of the wheel first and kept clear of the theme accent (never gold); the active field's block shines
 brightest at its left, while the other blocks start a third of the way in and stay faint. Text stays
-neutral: questions are the theme's text colour dimmed 33% toward the frame's quiet end (weighted on
-the active field, never coloured), option labels stay the foreground with the cursor row marked by
+neutral: questions are the theme's text colour dimmed 33% toward the frame's quiet end — or its
+`muted` token when the theme leaves text at the terminal default — weighted on the active field and
+never coloured; option labels stay the foreground with the cursor row marked by
 its marker glyph in the chrome hue spun 33% of the wheel, and the only chrome on a form is its rules,
 corners, counters, section marker, title rule and the cursor's Submit row. An empty field shows a dim
 placeholder.

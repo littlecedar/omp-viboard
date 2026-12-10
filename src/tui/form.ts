@@ -486,20 +486,45 @@ export class BoardForm {
     return this.#options.theme.fg(color, text);
   }
 
-  /** A block's question: the theme text dimmed toward the frame's quiet end, weighted on the cursor's. */
+  /**
+   * A block's question: the text hex dimmed toward quiet, else the `muted` token, else faint on
+   * the default foreground, else the plain token — the host guesses a hex for an unset colour.
+   */
   #questionPaint(text: string, active: boolean): string {
     const theme = this.#options.theme;
-    let painted: string | undefined;
+    const sgrOf = (key: string): string | undefined => {
+      try {
+        return theme.fgSgr(key);
+      } catch {
+        return undefined;
+      }
+    };
     try {
-      const rule = themeHex(theme, "borderMuted");
-      const quiet = this.#options.accent?.()?.quiet ?? (rule === undefined ? undefined : neutralGray(rule));
-      const dimmed = quiet === undefined ? undefined : blendHex(theme.hex("text"), quiet, QUESTION_DIM);
-      if (dimmed !== undefined) painted = `${fgSgr(dimmed, theme.depth)}${text}${FG_DEFAULT}`;
+      const terminalDefault = sgrOf("text") === FG_DEFAULT;
+      if (!terminalDefault) {
+        const rule = themeHex(theme, "borderMuted");
+        const quiet = this.#options.accent?.()?.quiet ?? (rule === undefined ? undefined : neutralGray(rule));
+        const textHex = theme.hex("text");
+        const dimmed = quiet === undefined ? undefined : blendHex(textHex, quiet, QUESTION_DIM);
+        if (dimmed !== undefined) {
+          const painted = `${fgSgr(dimmed, theme.depth)}${text}${FG_DEFAULT}`;
+          return active ? theme.style("strong", painted) : painted;
+        }
+      }
+      // An unset text colour cannot blend: the muted token is the intended dimmer look.
+      if (theme.has("muted")) {
+        const painted = theme.fg("muted", text);
+        return active ? theme.style("strong", painted) : painted;
+      }
+      if (terminalDefault) {
+        const painted = `\x1b[2m${text}\x1b[22m`;
+        return active ? theme.style("strong", painted) : painted;
+      }
     } catch {
-      painted = undefined;
+      // The plain token is the last rung.
     }
-    const base = painted ?? this.#paint("text", text);
-    return active ? this.#options.theme.style("strong", base) : base;
+    const painted = this.#paint("text", text);
+    return active ? theme.style("strong", painted) : painted;
   }
 
   /**
