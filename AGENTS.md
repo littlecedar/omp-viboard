@@ -14,15 +14,16 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.49.2`.
+  repository), AGPL-3.0-only, version `0.49.3`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
   helper, about 19.8k lines.
 - User-visible branding is always `ViBoard`; identifiers stay lowercase (`viboard` tool, `/viboard`
   command, `omp-viboard` package).
-- `README.md` is the operator manual (install, keys, settings, troubleshooting) and links here for
-  architecture and conventions. `AGENTS.md` is this agent-facing guide.
+- `README.md` is the operator manual (quickstart, board, tasks, keys, settings, internals,
+  troubleshooting) and links here for architecture and conventions. `AGENTS.md` is this
+  agent-facing guide.
 
 ## Architecture & Data Flow
 
@@ -502,7 +503,7 @@ this host: it replaces the symlink with a package copy.
 |`package.json`|Manifest: `omp.extensions`, 15 settings knobs, scripts, exact dev pins, `files`|
 |`tsconfig.json`|Typecheck only: ES2022, `module: "Preserve"`, `moduleResolution: "bundler"`, `noEmit`, `strict`, `isolatedModules`, `types: ["bun"]`, `include: ["src","test"]`|
 |`skills/viboard/SKILL.md`|Shipped director skill: one thread per topic, operator-only decisions, forms, plan protocol, IRC relay, resume, close discipline|
-|`README.md`|Operator manual: install, board, tasks, keys, settings, appearance, troubleshooting|
+|`README.md`|Operator manual: quickstart, board, why, tasks, keys, settings, appearance, troubleshooting, internals|
 |`.omp/capture.ts`|Clone-local capture pipeline for the README PNGs (never tracked, never shipped)|
 
 ## Runtime/Tooling Preferences
@@ -621,7 +622,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.49.1`; newest tag `v0.48.5` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.49.3`; newest tag `v0.48.5` (annotated). The marketplace catalog pins
   `v0.48.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
