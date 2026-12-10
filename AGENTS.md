@@ -512,8 +512,8 @@ this host: it replaces the symlink with a package copy.
 - No runtime dependencies, no peer dependencies, no `engines`, no `packageManager`, and no npm
   lockfile. Dev dependencies: four exact `@oh-my-pi/*` pins plus `@types/bun ^1.3.0` and
   `typescript ^5.9.0`.
-- Current pin state: all four host packages pinned `19.4.8` (newest upstream omp); the
-  installed host is `omp/19.4.8` (cross-check only). Pins are exact, never caret ranges.
+- Current pin state: all four host packages pinned `19.4.11` (newest upstream omp); the
+  installed host is `omp/19.4.11` (cross-check only). Pins are exact, never caret ranges.
 - No build/bundle/emit; `omp.extensions` points at `./src/extension.ts`. Never add a `dist/` pipeline
   without changing the manifest.
 - No CI, no lint/format config, no coverage config, no `bunfig.toml`, no preload, no snapshots.
@@ -614,8 +614,8 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.48.4`; newest tag `v0.37.5` (annotated). The marketplace catalog pins
-  `v0.37.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
+- Current state: `main` at `0.48.5`; newest tag `v0.48.5` (annotated). The marketplace catalog pins
+  `v0.48.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
   bodies are prose wrapped at <=72 columns. Include the version bump in the same commit.

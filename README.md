@@ -23,7 +23,7 @@ The marketplace is named `viboard`; `omp plugin list` shows the installed plugin
 install as a fallback:
 
 ```sh
-omp plugin install https://github.com/littlecedar/viboard.git#v0.37.5
+omp plugin install https://github.com/littlecedar/viboard.git#v0.48.5
 ```
 
 Drop the `#vX.Y.Z` fragment to follow `main`, the development tip, which may break between releases.
