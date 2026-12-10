@@ -31,9 +31,10 @@ omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard
 ```
 
-The marketplace is named `viboard`; `omp plugin list` shows `omp-viboard@viboard`. Restart omp,
-enter vibe mode with `/vibe` (or `/vibe <prompt>`), then open the board with `/viboard`. A fresh
-session gets the permanent `Oversight` thread, displayed as `General`, with Input focused.
+The marketplace is named `viboard`; `omp plugin list` shows `omp-viboard@viboard`. It installs from
+the public repository with no local checkout. Restart omp, enter vibe mode with `/vibe` (or
+`/vibe <prompt>`), then open the board with `/viboard`. A fresh session gets the permanent
+`Oversight` thread, displayed as `General`, with Input focused.
 
 Type and press `Enter`. Replies queue while the director works and land at its next `vibe_wait` or
 turn end. `Enter` on an empty composer sends the oldest queued prompt; `Ctrl+Up` recalls the newest.
@@ -81,7 +82,7 @@ The top border carries open and waiting counts, sort order, cwd, branch, session
 
 Forms open in Input under a thin rule. Each field gets a framed block, a dim `n/M` counter, and
 chrome ramped from the session accent to the frame's quiet colour. The active block shines
-brightest. No gold, no theme text.
+brightest; the rest start a third of the way in and stay faint. No gold, no theme text.
 
 `Tab`/`Shift+Tab` moves between fields and Submit and wraps. `Enter`/`Space` chooses; `Ctrl+Enter`
 submits. Arrows skip disabled options; tall forms mark hidden rows with `▾ N more`. `Esc` leaves.
@@ -91,8 +92,9 @@ submits. Arrows skip disabled options; tall forms mark hidden rows with `▾ N m
 **Answers never block the work.** Replies queue while the director works and ship at the next
 `vibe_wait` or turn end. A queued row shows its age.
 
-**Forms, not interrogations.** A form asks once and records the answer. Leave it with `Esc` and
-reply; the reply asks the director to revise the form if the question changed. The form stays open.
+**Forms, not interrogations.** A form asks once and records the answer. Form answers ask the
+director to respond in that thread. Leave it with `Esc` and reply; the reply asks the director to
+revise the form if the question changed. The form stays open.
 
 **Plans while the work continues.** A plan is a proposal and your decision, not a stop sign. Draft
 it, argue, approve; the rest of the board keeps moving.
@@ -146,17 +148,18 @@ without implementing it.
 
 Typing a letter while Threads has focus moves to Input.
 
-Composer: undo (`Ctrl+Z`), selection, word deletion, yank, history. `@file` and `/command`
-suggestions accept with arrows, `Tab`, or `Enter`, dismiss with `Esc`. A paste over 1,000 characters
-or 10 lines shows one `pasted N lines · X.X KB` chip until the next edit; the draft and sent message
-keep the full text. Vim mode is inert: extensions cannot reach it here.
+Composer: undo (`Ctrl+Z`), selection, word deletion, yank, and up/down history. `@file` and
+`/command` suggestions accept with arrows, `Tab`, or `Enter`, dismiss with `Esc`. A paste over 1,000
+characters or 10 lines shows one `pasted N lines · X.X KB` chip until the next edit; the draft and
+sent message keep the full text. Vim mode is inert: extensions cannot reach it here.
 
 Bottom chrome is three rows. The separator carries `┴` at the divider. The bottom row carries the
 focused pane's keys right-justified in the dimmed-question tone (theme `dim` without an accent).
 The border carries the frame's accent ramp. The run ends at a two-cell blank tail; when full it
 drops whole indicators, and a narrow terminal leaves the row blank. `sending…`/`compacting…` takes
 the row left-justified instead of the hints. Always three rows, so focus and forms never resize.
-Below seven rows the hints and marker return to the bottom border, where only the rule cells ramp.
+Below seven rows the hints and marker return to the bottom border, where only the rule cells ramp
+and the hint glyphs keep their tone.
 
 ## Make it yours
 
@@ -237,6 +240,9 @@ a tenth of its chroma (dark ink on light themes). Questions sit one band below b
 on the top edge unless crowding moves them inside under a blank row. Counters, placeholders,
 disabled labels, off-cursor Submit, and key hints sit one step darker. The cursor glyph wears the
 hue spun 33% of the wheel. Without a ramp, theme tokens stand: dim hints, faint-then-muted questions.
+Text stays neutral: every form colour comes off the frame's ramp. The only chrome is the rules,
+corners, counters, section marker, title rule, and the cursor's Submit row. An empty field shows a
+secondary-tone placeholder.
 
 ## When something feels off
 
@@ -303,13 +309,14 @@ newest row. Later replies never jump it back.
 
 ![A compaction mid-run: the context map in Input, categories clearing, the category key at the top of Stream, and the compacting marker](assets/compact.png)
 
-Compaction is recorded before it starts. Input shows the context map on the terminal background.
-The grid fills the pane and shimmers the categories being rewritten. It clears them one at a time
-while free space takes their tokens, then erases dropped cells with a fading edge. A countdown
-header holds on the after count while the final map stays about a second and Input returns. The
-category key sits at the top of Stream above the live feed when there is room. The committed row
-already in every thread carries the result, so no result line or finished card is painted. Clears
-ride slight per-item delays; the commit cuts any unplayed. Foreground only.
+A compact decision is recorded before compaction starts. Input shows the context map on the terminal
+background. The grid fills the pane's whole body and shimmers the categories being rewritten. It
+clears them one at a time while free space takes their tokens, then erases dropped cells with a
+fading edge. A countdown header holds on the committed after count while the final map stays about a
+second and Input returns. The category key names the same categories at the top of Stream above the
+live feed when there is room. The committed row already in every thread carries the result, so no
+result line or finished card is painted. Clears ride slight per-item delays; the commit cuts any
+unplayed. Foreground only. The host's own auto-compaction paints the same overlay.
 
 The director's prose appears in `Oversight` as each assistant message finishes; advisor notes appear
 there or in the relevant `IRC` card. Advisor and system notices do not count as a speaker or change
