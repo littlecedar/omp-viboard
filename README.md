@@ -91,10 +91,11 @@ usage.
 
 Forms appear in the Input pane, their title row opening the pane under a thin rule and their rows
 running down to its bottom frame. Each field sits in its own framed block with a dim `n/M` counter
-on its edge, and the block's rule chrome ramps from the theme's purple toward the frame's quiet
-colour: the active field's block shines brightest at its left, while the other blocks start a third
-of the way in and stay faint. The question text itself stays plain — the bright foreground, or
-purple on the active field. An empty field shows a dim placeholder.
+on its edge, and the block's rule chrome ramps from a chrome hue toward the frame's quiet colour:
+the chrome hue is the frame's session accent rotated to a complementary hue, kept clear of the theme
+accent (never gold); the active field's block shines brightest at its left, while the other blocks
+start a third of the way in and stay faint. The question text stays plain — the bright foreground, or
+the chrome hue on the active field. An empty field shows a dim placeholder.
 Use `Tab` to move between fields and Submit (it wraps), `Enter` or `Space` to choose or keep an
 answer, and `Ctrl+Enter` to submit. Arrow keys skip disabled options, and a form taller than the
 pane marks the rows below with `▾ N more`. `Esc` leaves the form.

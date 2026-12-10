@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from "bun:test";
 import { computed, createRoot, signal } from "@oh-my-pi/pi-tui";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { presetSymbols, ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
+import { hexToOklch, hueDistance } from "@oh-my-pi/pi-utils";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { sessionAccentHex, sessionAccentStops } from "../src/tui/accent";
 import { sliceWithWidth, visibleWidth } from "../src/tui/text";
@@ -1507,7 +1508,7 @@ describe("board view", () => {
     expect(rightText(lines)).toContain("╭─ Which database? ─");
   });
 
-  test("a field block ramps its rule chrome and keeps plain question text", () => {
+  test("a field block ramps complement-derived chrome and keeps plain question text", () => {
     const html = [
       "<form><fieldset><legend>Deployment</legend>",
       "<p>Which database?</p>",
@@ -1520,20 +1521,12 @@ describe("board view", () => {
     const board = createBoard();
     const id = open(board, "Tones", "Which?", 10, html);
     const status = () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" });
-    // The purple the counters use is also the blocks' shine; the quiet end is the frame's.
-    const PURPLE = "#b281d6";
-    const chromeTheme = fakeTheme({
-      has: () => true,
-      hex: color => (color === "customMessageLabel" ? PURPLE : (FRAME_HEX[color] ?? "#e5e5e7")),
-      fg: frameTheme.fg,
-    });
-    const render = (theme: Theme): readonly string[] =>
-      harness({ board, theme, status, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(120);
-    const lines = render(chromeTheme);
-    const stops = sessionAccentStops(chromeTheme, "split-probe", true)!;
-    const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
+    const render = (theme: Theme, withStatus = true): readonly string[] =>
+      harness({ board, theme, status: withStatus ? status : undefined, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(120);
+    const lines = render(frameTheme);
+    const stops = sessionAccentStops(frameTheme, "split-probe", true)!;
+    const sessionAccent = sessionAccentHex(frameTheme, "split-probe")!;
     const text = `\x1b[38;5;${FRAME_COLORS.text!}m`;
-    const label = `\x1b[38;5;${FRAME_COLORS.customMessageLabel!}m`;
     const reset = "\x1b[39m";
     const rowWith = (needle: string): string => lines.find(line => plain(line).includes(needle))!;
     const runsOf = (row: string): string[] => row.match(/(?:\x1b\[38;2;\d+;\d+;\d+m.\x1b\[39m)+/gu) ?? [];
@@ -1541,14 +1534,16 @@ describe("board view", () => {
       [...run.matchAll(/\x1b\[38;2;(\d+);(\d+);(\d+)m/gu)].map(
         ([, r, g, b]) => `#${[r, g, b].map(value => Number(value).toString(16).padStart(2, "0")).join("")}`,
       );
+    const hexOfSgr = (sgr: string): string => hexesOf(sgr)[0]!;
+    const hueOf = (hex: string): number => hexToOklch(hex).h;
     const lumaOf = (hex: string): number => {
       const [r, g, b] = [1, 3, 5].map(at => Number.parseInt(hex.slice(at, at + 2), 16)) as [number, number, number];
       return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     };
-    // A block's rule run under its block: the bottom edge's horizontal cells.
+    // A block's rule run under its block: corners and rule cells share the chrome paint.
     const bottomRule = (from: string): string => {
       for (let at = lines.findIndex(line => plain(line).includes(from)); at < lines.length; at += 1) {
-        const run = runsOf(lines[at]!).find(candidate => /^─+$/u.test(plain(candidate)));
+        const run = runsOf(lines[at]!).find(candidate => /^╰─+╯$/u.test(plain(candidate)));
         if (run !== undefined) return run;
       }
       throw new Error("no block rule run");
@@ -1557,38 +1552,44 @@ describe("board view", () => {
       { row: rowWith("Which database?"), rule: bottomRule("Which database?") },
       { row: rowWith("Which zone?"), rule: bottomRule("Which zone?") },
     ] as const;
-    // Questions are token paints again: the bright foreground, and the purple in the cursor's block.
-    expect(questions[0]!.row).toContain(`${label}Which database?${reset}`);
+    const activeRule = hexesOf(questions[0]!.rule).slice(1, -1);
+    const faintRule = hexesOf(questions[1]!.rule).slice(1, -1);
+    const chrome = activeRule[0]!;
+    // The chrome hue is a complementary rotation: far from the session accent and the theme accent.
+    expect(hueDistance(hueOf(chrome), hueOf(sessionAccent))).toBeGreaterThanOrEqual(100);
+    expect(hueDistance(hueOf(chrome), hueOf(FRAME_HEX.accent!))).toBeGreaterThanOrEqual(45);
+    expect(chrome).not.toBe("#febc38");
+    // Questions stay plain: the cursor's flat chrome, every other block the bright foreground.
+    expect(questions[0]!.row).toContain(`${fgSgr(chrome, "truecolor")}Which database?${reset}`);
     expect(questions[1]!.row).toContain(`${text}Which zone?${reset}`);
-    // The top edge's first rule cell starts on the purple; the bottom edge fades to the quiet end.
-    const activeRule = hexesOf(questions[0]!.rule);
-    const faintRule = hexesOf(questions[1]!.rule);
-    expect(hexesOf(runsOf(questions[0]!.row).find(run => plain(run).startsWith("─"))!)[0]).toBe(PURPLE);
-    expect(activeRule[0]).toBe(PURPLE);
+    // The cursor block fades from its chrome to the quiet end; the faint block starts dimmer.
     expect(activeRule.at(-1)).toBe(stops.quiet);
     expect(activeRule).toHaveLength(faintRule.length);
     for (let at = 1; at < activeRule.length; at += 1) expect(lumaOf(activeRule[at]!)).toBeLessThanOrEqual(lumaOf(activeRule[at - 1]!));
-    // The other blocks ramp from a strictly dimmer start toward the same quiet end.
-    expect(faintRule[0]).not.toBe(activeRule[0]);
-    expect(lumaOf(faintRule[0]!)).toBeLessThan(lumaOf(activeRule[0]!));
+    expect(faintRule[0]).not.toBe(chrome);
+    expect(lumaOf(faintRule[0]!)).toBeLessThan(lumaOf(chrome));
     expect(faintRule.at(-1)).toBe(stops.quiet);
+    // Counters and all four corners carry the chrome hue.
+    const counter = questions[0]!.row.match(/(\x1b\[38;2;\d+;\d+;\d+m) 1\/2 \x1b\[39m/)![1]!;
+    expect(hueDistance(hueOf(hexOfSgr(counter)), hueOf(sessionAccent))).toBeGreaterThanOrEqual(100);
+    const all = lines.join("\n");
+    for (const corner of ["╭", "╮", "╰", "╯"]) expect(all).toMatch(new RegExp(`\\x1b\\[38;2;[\\d;]+m${corner}\\x1b\\[39m`));
+    // No cell carries the theme accent or the rejected gold.
+    const themesHue = hexesOf(all);
+    expect(themesHue).not.toContain(FRAME_HEX.accent);
+    expect(themesHue).not.toContain("#febc38");
     // The paint adds no cells: the same rows read the same in a theme that paints no colors.
     const plainLines = harness({ board, theme: identityTheme, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(120);
     for (const needle of ["Which database?", "Which zone?"]) {
       expect(plain(rowWith(needle))).toBe(plain(plainLines.find(line => plain(line).includes(needle))!));
     }
-    // Counters and all four block corners carry the label hue.
-    expect(questions[0]!.row).toContain(`${label} 1/2 ${reset}`);
-    expect(questions[1]!.row).toContain(`${label} 2/2 ${reset}`);
-    const all = lines.join("\n");
-    for (const corner of ["╭", "╮", "╰", "╯"]) expect(all).toContain(`${label}${corner}${reset}`);
     // The form still paints no background anywhere.
     expect(all).not.toContain("\x1b[48;");
-    // A theme with no purple and no borderAccent falls back to borderMuted for the chrome.
-    const borderMuted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
-    const fallback = render(fakeTheme({ has: color => color === "borderMuted", hex: () => "#e5e5e7", fg: frameTheme.fg }));
-    expect(fallback.find(line => plain(line).includes("Which database?"))!).toContain(`${borderMuted} 1/2 ${reset}`);
-    expect(fallback.find(line => plain(line).includes("Form ·"))!).toContain(`${borderMuted}Form${reset}`);
+    // Without a session accent the chrome falls back to the host's borderAccent token.
+    const borderAccent = `\x1b[38;5;${FRAME_COLORS.borderAccent!}m`;
+    const fallback = render(fakeTheme({ has: color => color === "borderAccent", hex: () => "#e5e5e7", fg: frameTheme.fg }), false);
+    expect(fallback.find(line => plain(line).includes("Which database?"))!).toContain(`${borderAccent} 1/2 ${reset}`);
+    expect(fallback.find(line => plain(line).includes("Form ·"))!).toContain(`${borderAccent}Form${reset}`);
   });
 
   test("a board mounted with an active form draws it inside the Input pane on the first frame", () => {
@@ -8815,23 +8816,30 @@ describe("form pane", () => {
     const bottom = right.findIndex(row => row.includes("esc cancel"));
     expect(top).toBeGreaterThan(0);
     expect(bottom).toBeGreaterThan(top);
-    const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
-    const label = `\x1b[38;5;${FRAME_COLORS.customMessageLabel!}m`;
     const cell = (row: number, col: number): string => sgrAt(lines[row]!, divider + 1 + col);
-    // The title row wears the chrome purple; there is no panel edge around the form.
+    const ramp = /^\x1b\[38;2;[\d;]+m$/;
+    const hexOf = (sgr: string): string => {
+      const match = /38;2;(\d+);(\d+);(\d+)/.exec(sgr)!;
+      return `#${[match[1], match[2], match[3]].map(value => Number(value).toString(16).padStart(2, "0")).join("")}`;
+    };
+    const hueOf = (hex: string): number => hexToOklch(hex).h;
+    const sessionAccent = sessionAccentHex(frameTheme, ACCENT_NAME)!;
+    // The title row wears the complement-derived chrome; there is no panel edge around the form.
     expect(right[top]!.slice(1, -1).trimStart().startsWith("Form ·")).toBe(true);
-    expect(cell(top, 1)).toBe(label);
-    expect(cell(top, 1)).not.toBe(accent);
-    // The cursor's field block ramps its rules and verticals; the corners keep the label hue.
+    expect(cell(top, 1)).toMatch(ramp);
+    const chrome = hexOf(cell(top, 1));
+    expect(hueDistance(hueOf(chrome), hueOf(sessionAccent))).toBeGreaterThanOrEqual(100);
+    expect(hueDistance(hueOf(chrome), hueOf(FRAME_HEX.accent!))).toBeGreaterThanOrEqual(45);
+    expect(chrome).not.toBe("#febc38");
+    // The cursor's field block ramps its rules and verticals; the corners carry the chrome hue.
     const fieldRow = right.findIndex(row => row.includes("Which database?"));
     expect(fieldRow).toBeGreaterThan(top);
     const blockLeft = right[fieldRow]!.indexOf("╭");
     const blockRight = right[fieldRow]!.lastIndexOf("╮");
     expect(blockLeft).toBeGreaterThan(0);
     expect(blockRight).toBeGreaterThan(blockLeft);
-    expect(cell(fieldRow, blockLeft)).toBe(label);
-    expect(cell(fieldRow, blockRight)).toBe(label);
-    const ramp = /^\x1b\[38;2;[\d;]+m$/;
+    expect(cell(fieldRow, blockLeft)).toMatch(ramp);
+    expect(cell(fieldRow, blockRight)).toMatch(ramp);
     for (let col = blockLeft + 1; col < blockRight; col += 1) {
       if (right[fieldRow]![col] === "─") expect(cell(fieldRow, col)).toMatch(ramp);
     }
@@ -8839,14 +8847,28 @@ describe("form pane", () => {
     expect(right[fieldRow + 1]![blockRight]).toBe("│");
     expect(cell(fieldRow + 1, blockLeft)).toMatch(ramp);
     expect(cell(fieldRow + 1, blockRight)).toMatch(ramp);
-    // The cursor's Submit row wears the chrome purple too.
+    // The cursor's Submit row wears the same chrome hue.
     tabToForm(h.view);
     for (let step = 0; step < 4 && !rightText(h.view.render(120)).includes("❯ Submit"); step += 1) h.view.handleInput("\t");
     const submitLines = h.view.render(120);
     const submitRow = submitLines.findIndex(line => plain(line).includes("❯ Submit"));
     expect(submitRow).toBeGreaterThan(top);
     const submitCol = plain(submitLines[submitRow]!).indexOf("❯", divider + 1);
-    expect(sgrAt(submitLines[submitRow]!, submitCol)).toBe(label);
+    const submitSgr = sgrAt(submitLines[submitRow]!, submitCol);
+    expect(submitSgr).toMatch(ramp);
+    expect(hueDistance(hueOf(hexOf(submitSgr)), hueOf(sessionAccent))).toBeGreaterThanOrEqual(100);
+    // No form cell carries the theme accent or the rejected gold.
+    for (let row = top; row <= bottom; row += 1) {
+      for (let col = 0; col < right[row]!.length; col += 1) {
+        const sgr = cell(row, col);
+        if (sgr === "") continue;
+        const similar = /38;2/.test(sgr);
+        if (similar) {
+          expect(hexOf(sgr)).not.toBe(FRAME_HEX.accent);
+          expect(hexOf(sgr)).not.toBe("#febc38");
+        }
+      }
+    }
     // No cell inside the form falls back to the terminal's default foreground.
     for (let row = top; row <= bottom; row += 1) {
       for (let col = 0; col < right[row]!.length; col += 1) {
@@ -8875,20 +8897,20 @@ describe("form pane", () => {
     expect(top).toBeGreaterThan(0);
     expect(bottom).toBeGreaterThan(top);
     const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
-    const label = `\x1b[38;5;${FRAME_COLORS.customMessageLabel!}m`;
     // The unmasked frame pass still ramps along its own rules and verticals.
     const ramp = /^\x1b\[38;2;[\d;]+m$/;
     expect(sgrAt(lines[0]!, 1)).toMatch(ramp);
     expect(sgrAt(lines[1]!, 0)).toMatch(ramp);
     expect(sgrAt(lines.at(-1)!, 1)).toMatch(ramp);
-    // The form keeps its own tokens under the whole-frame pass: the title and the block's corners.
-    expect(sgrAt(lines[top]!, divider + 2)).toBe(label);
+    // The form keeps its own chrome under the whole-frame pass: the title and the block's corners.
+    expect(sgrAt(lines[top]!, divider + 2)).toMatch(ramp);
+    expect(sgrAt(lines[top]!, divider + 2)).not.toBe(accent);
     const fieldRow = right.findIndex(row => row.includes("Which database?"));
     expect(fieldRow).toBeGreaterThan(top);
     const blockLeft = right[fieldRow]!.indexOf("╭");
     const blockRight = right[fieldRow]!.lastIndexOf("╮");
-    expect(sgrAt(lines[fieldRow]!, divider + 1 + blockLeft)).toBe(label);
-    expect(sgrAt(lines[fieldRow]!, divider + 1 + blockRight)).toBe(label);
+    expect(sgrAt(lines[fieldRow]!, divider + 1 + blockLeft)).toMatch(ramp);
+    expect(sgrAt(lines[fieldRow]!, divider + 1 + blockRight)).toMatch(ramp);
     for (let row = top; row <= bottom; row += 1) {
       for (let col = 0; col < right[row]!.length; col += 1) {
         if (right[row]![col] !== " ") expect(sgrAt(lines[row]!, divider + 1 + col)).not.toBe("");
@@ -9085,9 +9107,9 @@ describe("form pane", () => {
       const row = lines.find(line => plain(line).includes(`Question ${at} `));
       expect(row, `field ${at}`).toBeDefined();
       const text = plain(row!);
-      // The counter sits whole at the block's right corner, painted the label hue.
+      // The counter sits whole at the block's right corner, painted the chrome hue.
       expect(text, `field ${at}`).toContain(` ${at}/4 ╮`);
-      expect(sgrAt(row!, text.indexOf(`${at}/4`))).toBe(`\x1b[38;5;${FRAME_COLORS.customMessageLabel!}m`);
+      expect(sgrAt(row!, text.indexOf(`${at}/4`))).toBe(`\x1b[38;5;${FRAME_COLORS.borderAccent!}m`);
     }
   });
 

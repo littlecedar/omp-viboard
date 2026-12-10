@@ -22,6 +22,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 import { Ellipsis, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./text";
 import { EditorModel } from "./editor";
+import { hexToOklch, hueDistance, oklchToHex } from "@oh-my-pi/pi-utils";
 import { blendHex, parseHex, type BoardTheme, type Rgb, themeHex } from "./theme";
 import { neutralGray, type SessionAccentStops } from "./accent";
 
@@ -31,6 +32,12 @@ const DIM_SHINE = 0.3;
 const DIM_SHINE_MAX = 0.5;
 /** Channel gap below which a faint start would sink into the block rule. */
 const QUESTION_MIN_GAP = 24;
+/** Complementary hue offsets, scanned in order before the frame hue itself is kept. */
+const COMPLEMENT_OFFSETS = [180, 165, 150, 135, 120, -120, -135, -150, -165];
+/** The chrome hue must stay this far from the theme accent's hue (gold must never return). */
+const ACCENT_HUE_GAP = 45;
+/** ...and this far from the theme's label hue. */
+const LABEL_HUE_GAP = 30;
 
 function channelGap(a: Rgb, b: Rgb): number {
   return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
@@ -138,9 +145,9 @@ interface BoxGlyphs {
   vertical: string;
 }
 
-/** A field block's chrome: the flat role paint and, when hexes resolve, the rule ramp. */
+/** A block's chrome: the flat chrome paint and, when the hexes resolve, its rule ramp. */
 interface BlockChrome {
-  role: string;
+  paint: (text: string) => string;
   ramp?: { from: string; to: string; depth: ColorDepth };
 }
 
@@ -454,48 +461,97 @@ export class BoardForm {
     return this.#options.theme.fg(color, text);
   }
 
-  /** A block's question: the bright foreground, or the chrome shine in the cursor's block. */
+  /** A block's question: the bright foreground, or the chrome hue in the cursor's block. */
   #questionPaint(chrome: BlockChrome, text: string, active: boolean): string {
-    return this.#paint(active ? chrome.role : "text", text);
+    return active ? chrome.paint(text) : this.#paint("text", text);
   }
 
   /**
-   * The form's chrome hue: the theme's purple, then `borderAccent`, then `borderMuted`.
-   * Never the theme accent, which reads as gold on the stock dark palette.
+   * The form's chrome hex: the frame's session accent rotated to a complementary hue. The
+   * candidates are scanned in order and the first that clears the theme accent, the theme's
+   * label hue and the rule's channel gap wins; the frame hue itself is the last resort.
    */
-  #chromeRole(): string {
+  #chromeHex(active: boolean): string | undefined {
     const theme = this.#options.theme;
-    return ["customMessageLabel", "borderAccent", "borderMuted"].find(name => theme.has(name)) ?? "borderMuted";
+    const stops = this.#options.accent?.();
+    if (stops === undefined) return undefined;
+    try {
+      const base = hexToOklch(stops.accent);
+      if (![base.l, base.c, base.h].every(Number.isFinite)) return undefined;
+      const accentHex = themeHex(theme, "accent");
+      const accent = accentHex === undefined ? undefined : hexToOklch(accentHex);
+      const labelHex = themeHex(theme, "customMessageLabel");
+      const label = labelHex === undefined ? undefined : hexToOklch(labelHex);
+      const rule = themeHex(theme, "borderMuted");
+      const ruleRgb = rule === undefined ? undefined : parseHex(rule);
+      const quietRgb = parseHex(stops.quiet);
+      // The frame accent's own lightness holds; the cursor block lifts a touch.
+      const l = Math.max(0.45, Math.min(0.9, base.l + (active ? 0.06 : 0)));
+      const clear = (h: number, rgb: Rgb): boolean => {
+        if (accent !== undefined && Number.isFinite(accent.h) && hueDistance(h, accent.h) < ACCENT_HUE_GAP) return false;
+        if (label !== undefined && Number.isFinite(label.h) && hueDistance(h, label.h) < LABEL_HUE_GAP) return false;
+        if (ruleRgb !== undefined && channelGap(rgb, ruleRgb) < QUESTION_MIN_GAP) return false;
+        return quietRgb === undefined || channelGap(rgb, quietRgb) >= QUESTION_MIN_GAP;
+      };
+      for (const offset of COMPLEMENT_OFFSETS) {
+        const h = (base.h + offset + 360) % 360;
+        const hex = oklchToHex({ l, c: base.c, h });
+        const rgb = parseHex(hex);
+        if (rgb !== undefined && clear(h, rgb)) return hex;
+      }
+      // Nothing clears the guards: keep the frame's own hue rather than invent one.
+      return oklchToHex({ l, c: base.c, h: base.h });
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Flat chrome paint: the derived hex, or the host's borderAccent/borderMuted token without one. */
+  #chromePaint(text: string, hex: string | undefined): string {
+    const theme = this.#options.theme;
+    if (hex !== undefined) {
+      try {
+        return `${fgSgr(hex, theme.depth)}${text}${FG_DEFAULT}`;
+      } catch {
+        // Fall through to the token paint.
+      }
+    }
+    return this.#paint(theme.has("borderAccent") ? "borderAccent" : "borderMuted", text);
   }
 
   /**
-   * A block's chrome: the chrome hue fading to the frame's quiet end. A theme whose hexes will
-   * not resolve keeps the flat role paint.
+   * A block's chrome: the complementary hue fading to the frame's quiet end. A theme whose
+   * hexes will not resolve keeps the flat token paint.
    */
   #blockChrome(active: boolean): BlockChrome {
     const theme = this.#options.theme;
-    const role = this.#chromeRole();
+    const hex = this.#chromeHex(active);
+    const paint = (text: string): string => this.#chromePaint(text, hex);
     try {
-      const shine = themeHex(theme, role);
       const rule = themeHex(theme, "borderMuted");
       const quiet = this.#options.accent?.()?.quiet ?? (rule === undefined ? undefined : neutralGray(rule));
-      if (shine !== undefined && quiet !== undefined) {
-        const from = active ? shine : dimShine(shine, quiet, rule);
-        if (from !== undefined) return { role, ramp: { from, to: quiet, depth: theme.depth } };
+      if (hex !== undefined && quiet !== undefined) {
+        const from = active ? hex : dimShine(hex, quiet, rule);
+        if (from !== undefined) return { paint, ramp: { from, to: quiet, depth: theme.depth } };
       }
     } catch {
-      // The role alone still paints the chrome flat.
+      // The flat chrome paint stands alone.
     }
-    return { role };
+    return { paint };
   }
 
-  /** One rule run on the block's ramp, or the flat block tone when it cannot blend. */
-  #rulePaint(text: string, chrome: BlockChrome, tone: string, at?: (offset: number) => number): string {
+  /** One rule run on the block's ramp, or the flat block paint when it cannot blend. */
+  #rulePaint(
+    text: string,
+    chrome: BlockChrome,
+    fallback: string | undefined,
+    at?: (offset: number) => number,
+  ): string {
     if (chrome.ramp !== undefined) {
       const painted = rampPaint(text, chrome.ramp.from, chrome.ramp.to, chrome.ramp.depth, at);
       if (painted !== undefined) return painted;
     }
-    return this.#paint(tone, text);
+    return fallback === undefined ? chrome.paint(text) : this.#paint(fallback, text);
   }
 
   #marker(field: ChoiceField, checked: boolean): string {
@@ -529,21 +585,21 @@ export class BoardForm {
   }
 
   /** A block's bottom edge: its rule cells ramp, its corners keep the label hue. */
-  #bottomEdge(chrome: BlockChrome, tone: string, width: number): string {
+  #bottomEdge(chrome: BlockChrome, tone: string | undefined, width: number): string {
     const glyphs = this.#box();
     const room = Math.max(0, width - 2);
-    const corner = this.#chromeRole();
-    return `${this.#paint(corner, glyphs.bottomLeft)}${this.#rulePaint(glyphs.horizontal.repeat(room), chrome, tone)}${this.#paint(corner, glyphs.bottomRight)}`;
+    const corner = chrome.paint;
+    return `${corner(glyphs.bottomLeft)}${this.#rulePaint(glyphs.horizontal.repeat(room), chrome, tone)}${corner(glyphs.bottomRight)}`;
   }
 
   /** A block's top edge: its question and counter sit in a rule run that ramps cell by cell. */
-  #topEdge(legend: string, chrome: BlockChrome, tone: string, paintQuestion: (text: string) => string, width: number, counter: string): string {
+  #topEdge(legend: string, chrome: BlockChrome, tone: string | undefined, paintQuestion: (text: string) => string, width: number, counter: string): string {
     const glyphs = this.#box();
     const room = Math.max(0, width - 2);
     // The counter is never cut; the question yields to it, and to the corners on a tiny block.
     const mark = visibleWidth(counter) + 2 <= room ? counter : "";
     const label = legend === "" ? "" : truncateToWidth(legend, Math.max(0, room - 5 - visibleWidth(mark)), Ellipsis.Omit);
-    const corner = this.#chromeRole();
+    const corner = chrome.paint;
     const tail = mark === "" ? "" : ` ${mark} `;
     const fill = Math.max(0, room - 1 - (label === "" ? 0 : visibleWidth(label) + 2) - visibleWidth(tail));
     // The rule cells ramp as one run: the lead before the question, then the fill after it.
@@ -554,12 +610,12 @@ export class BoardForm {
       seen += visibleWidth(text);
       return this.#rulePaint(text, chrome, tone, offset => (cells <= 1 ? 0 : (start + offset) / (cells - 1)));
     };
-    const cornerText = (glyph: string): string => this.#paint(corner, glyph);
+    const cornerText = (glyph: string): string => corner(glyph);
     const head =
       label === ""
         ? `${cornerText(glyphs.topLeft)}${rule(glyphs.horizontal.repeat(fill + 1))}`
         : `${cornerText(glyphs.topLeft)}${rule(`${glyphs.horizontal} `)}${paintQuestion(label)}${rule(` ${glyphs.horizontal.repeat(fill)}`)}`;
-    const tailText = tail === "" ? "" : this.#paint(corner, tail);
+    const tailText = tail === "" ? "" : corner(tail);
     return `${head}${tailText}${cornerText(glyphs.topRight)}`;
   }
 
@@ -582,7 +638,7 @@ export class BoardForm {
     const state = this.#state[index]!;
     const active = !this.#onSubmitRow && this.#field === index;
     const chrome = this.#blockChrome(active);
-    const tone = active ? chrome.role : "borderMuted";
+    const tone = active ? undefined : "borderMuted";
     const paintQuestion = (text: string): string => this.#questionPaint(chrome, text, active);
     const width = Math.max(6, this.#width);
     const contentWidth = Math.max(1, width - 4);
@@ -620,21 +676,21 @@ export class BoardForm {
       const label = chosen < 0 ? "Select…" : spansText(field.options[chosen]!.label);
       const prefix = `${this.#options.theme.symbols.symbol("nav.expand")} `;
       for (const text of wrapBeside(prefix, label, contentWidth)) {
-        line(this.#paint(active ? chrome.role : "text", text), { field: index, option: 0 });
+        line(active ? chrome.paint(text) : this.#paint("text", text), { field: index, option: 0 });
       }
     } else {
       field.options.forEach((option, at) => {
         const marker = `${this.#marker(field, state.checked.has(at))} `;
-        const rowTone = option.disabled ? "dim" : active && this.#row === at ? chrome.role : "text";
+        const cursorRow = active && this.#row === at;
         for (const text of wrapBeside(marker, spansText(option.label), contentWidth)) {
-          line(this.#paint(rowTone, text), { field: index, option: at });
+          line(option.disabled ? this.#paint("dim", text) : cursorRow ? chrome.paint(text) : this.#paint("text", text), { field: index, option: at });
         }
       });
       if (field.other) {
         const at = field.options.length;
         const marker = `${this.#marker(field, state.checked.has(at))} `;
         for (const text of wrapBeside(marker, "Other", contentWidth)) {
-          line(this.#paint(active && this.#row === at ? chrome.role : "muted", text), { field: index, option: at });
+          line(active && this.#row === at ? chrome.paint(text) : this.#paint("muted", text), { field: index, option: at });
         }
         editorRows(state.other, at, "    ");
       }
@@ -671,11 +727,12 @@ export class BoardForm {
     };
     const inner = Math.max(1, this.#width);
     const glyphs = this.#box();
-    const role = this.#chromeRole();
+    const chrome = (text: string): string => this.#chromePaint(text, this.#chromeHex(false));
+    const cursorChrome = (text: string): string => this.#chromePaint(text, this.#chromeHex(true));
     const heading = this.#options.title ?? "Form";
     const tally = ` · ${answered} of ${total} answered`;
     content.push({
-      text: `${this.#options.theme.style("strong", this.#paint(role, heading))}${this.#paint("dim", tally)}`,
+      text: `${this.#options.theme.style("strong", chrome(heading))}${this.#paint("dim", tally)}`,
     });
     // A thin foreground rule parts the header from the content.
     content.push({ text: this.#paint("dim", glyphs.horizontal.repeat(inner)) });
@@ -686,7 +743,7 @@ export class BoardForm {
         const marker = this.#options.theme.symbols.symbol("nav.expand");
         text(
           wrapTextWithAnsi(
-            `${this.#paint(role, `${marker} `)}${this.#options.theme.style("strong", this.#paint("text", title))}`,
+            `${chrome(`${marker} `)}${this.#options.theme.style("strong", this.#paint("text", title))}`,
             inner,
           ),
         );
@@ -716,7 +773,7 @@ export class BoardForm {
     blank();
     content.push({
       text: this.#onSubmitRow
-        ? this.#options.theme.style("strong", this.#paint(role, "❯ Submit"))
+        ? this.#options.theme.style("strong", cursorChrome("❯ Submit"))
         : this.#paint("dim", "  Submit"),
       submit: true,
       field: Math.max(0, this.#field),
