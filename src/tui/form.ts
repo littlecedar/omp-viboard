@@ -5,7 +5,7 @@
  */
 import type { KeyEvent, PasteEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { PaintEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
+import { type ColorDepth, FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { padTo, spaces } from "@oh-my-pi/pi-tui/text/width";
 import {
   choiceValue,
@@ -23,37 +23,44 @@ import {
 import { Ellipsis, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./text";
 import { EditorModel } from "./editor";
 import { blendHex, parseHex, type BoardTheme, type Rgb, themeHex } from "./theme";
+import type { SessionAccentStops } from "./accent";
 
-/** Cursor question tint: the theme accent settled this far toward the block's rule. */
-const QUESTION_TINT = 0.45;
-/** Channel gap below which the tint would read as the inactive question or the block rule. */
+/** Dim question's left edge: this far off the ramp's quiet end, toward the accent's shine. */
+const DIM_SHINE = 0.3;
+/** The dim edge may climb this far before it stops reading as dim. */
+const DIM_SHINE_MAX = 0.5;
+/** Channel gap below which a question cell would read as the rule it sits on. */
 const QUESTION_MIN_GAP = 24;
 
 function channelGap(a: Rgb, b: Rgb): number {
   return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
 }
 
-/**
- * The cursor question's faint accent tint, or undefined when the theme cannot blend one.
- * A theme whose accent and rule nearly coincide settles nearer the accent instead.
- */
-function questionTint(theme: BoardTheme): string | undefined {
-  const accent = themeHex(theme, "accent");
-  const rule = themeHex(theme, "borderMuted");
-  if (accent === undefined || rule === undefined) return undefined;
-  const ruleRgb = parseHex(rule);
-  const textHex = themeHex(theme, "text");
-  const textRgb = textHex === undefined ? undefined : parseHex(textHex);
-  for (let step = Math.round(QUESTION_TINT * 100); step > 0; step -= 5) {
-    const tint = blendHex(accent, rule, step / 100);
-    const rgb = tint === undefined ? undefined : parseHex(tint);
-    if (rgb === undefined) return undefined;
-    const clear =
-      (ruleRgb === undefined || channelGap(rgb, ruleRgb) >= QUESTION_MIN_GAP) &&
-      (textRgb === undefined || channelGap(rgb, textRgb) >= QUESTION_MIN_GAP);
-    if (clear) return tint;
+/** The dim ramp's left colour, lifted toward the accent until it clears the block rule. */
+function dimShine(stops: SessionAccentStops, rule: string | undefined): string | undefined {
+  const ruleRgb = rule === undefined ? undefined : parseHex(rule);
+  for (let shine = DIM_SHINE; shine <= DIM_SHINE_MAX; shine += 0.05) {
+    const hex = blendHex(stops.quiet, stops.accent, shine);
+    const rgb = hex === undefined ? undefined : parseHex(hex);
+    if (hex === undefined || rgb === undefined) return undefined;
+    if (ruleRgb === undefined || channelGap(rgb, ruleRgb) >= QUESTION_MIN_GAP) return hex;
   }
-  return accent;
+  return undefined;
+}
+
+/** A row painted cell by cell along the frame's accent → quiet ramp. */
+function rampPaint(text: string, from: string, to: string, depth: ColorDepth): string | undefined {
+  const cells = visibleWidth(text);
+  if (cells === 0) return "";
+  const out: string[] = [];
+  let offset = 0;
+  for (const char of text) {
+    const hex = blendHex(from, to, cells <= 1 ? 0 : offset / (cells - 1));
+    if (hex === undefined) return undefined;
+    out.push(`${fgSgr(hex, depth)}${char}${FG_DEFAULT}`);
+    offset += visibleWidth(char);
+  }
+  return out.join("");
 }
 
 /**
@@ -79,6 +86,8 @@ export interface BoardFormOptions {
   /** Called after any edit in a field editor, so the board repaints what the form now shows. */
   onChange?: () => void;
   theme: BoardTheme;
+  /** The frame's session accent ramp for this render; undefined keeps the flat tokens. */
+  accent?: () => SessionAccentStops | undefined;
   /** Heading word: `Form` for an ask form, `Plan review` for a plan decision. */
   title?: string;
 }
@@ -432,16 +441,20 @@ export class BoardForm {
     return this.#options.theme.fg(color, text);
   }
 
-  /** A block's question: `text` when inactive, the faint accent tint in the cursor's block. */
+  /** A block's question: the frame's accent ramp, brightest in the cursor's block. */
   #questionPaint(text: string, active: boolean): string {
-    if (!active) return this.#paint("text", text);
-    try {
-      const theme = this.#options.theme;
-      const tint = questionTint(theme);
-      return tint === undefined ? this.#paint("accent", text) : `${fgSgr(tint, theme.depth)}${text}${FG_DEFAULT}`;
-    } catch {
-      return this.#paint("accent", text);
+    const theme = this.#options.theme;
+    const stops = this.#options.accent?.();
+    if (stops !== undefined) {
+      try {
+        const from = active ? stops.accent : dimShine(stops, themeHex(theme, "borderMuted"));
+        const row = from === undefined ? undefined : rampPaint(text, from, stops.quiet, theme.depth);
+        if (row !== undefined) return row;
+      } catch {
+        // An unblendable theme falls through to the flat token paints.
+      }
     }
+    return this.#paint(active ? "accent" : "text", text);
   }
 
   /** The theme's purple for the counters and block corners, or `accent` when it paints none. */

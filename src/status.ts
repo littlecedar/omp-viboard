@@ -21,7 +21,7 @@ import {
 } from "./tui/format";
 import { Ellipsis, truncateToWidth, visibleWidth } from "./tui/text";
 import { blendHex, type StyleFn } from "./tui/theme";
-import type { SessionAccentStops } from "./brand";
+import type { SessionAccentStops } from "./tui/accent";
 import {
   cfgGitEnabled,
   cfgStatusLineCompactThinkingLevel,

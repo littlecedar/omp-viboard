@@ -1,7 +1,7 @@
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { type ColorDepth, FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
-import { sessionAccentHex } from "./tui/accent";
-import { blendHex, parseHex, type Rgb, themeHex, type ThemeColor, toHex } from "./tui/theme";
+import { neutralGray } from "./tui/accent";
+import { blendHex, parseHex, themeHex, type ThemeColor } from "./tui/theme";
 
 /** Gradient start: saturated magenta. End is the theme's borderMuted. */
 const BRAND_FROM = "#ff2fd6";
@@ -39,46 +39,6 @@ export function brandWord(
     );
   } catch {
     return word;
-  }
-}
-
-/** Dark themes end the ramp on a neutral gray; this one when borderMuted will not resolve. */
-const NEUTRAL_DARK_GRAY = "#3a3a3a";
-
-/** Rec.709 luma of a hex as one neutral gray, so a dark ramp ends untinted. */
-function neutralGray(hex: string): string | undefined {
-  const rgb = parseHex(hex);
-  if (!rgb) return undefined;
-  const luma = Math.round(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]);
-  const level = Math.max(0, Math.min(255, luma));
-  return toHex([level, level, level]);
-}
-
-/** Accent and its settle toward frame rule; both `#rrggbb`. */
-export interface SessionAccentStops {
-  accent: string;
-  quiet: string;
-}
-
-/** Session name's live accent stops; undefined when coloring is off, unnamed, or unresolved. */
-export function sessionAccentStops(
-  theme: Theme | undefined,
-  name: string | undefined,
-  enabled: boolean,
-): SessionAccentStops | undefined {
-  if (!enabled || !name || !theme) return undefined;
-  try {
-    const accent = sessionAccentHex(theme, name);
-    if (accent === undefined) return undefined;
-    fgSgr(accent, theme.depth);
-    const borderMuted = themeHex(theme, "borderMuted");
-    const quiet =
-      theme.dark === true
-        ? (borderMuted === undefined ? undefined : neutralGray(borderMuted)) ?? NEUTRAL_DARK_GRAY
-        : (borderMuted === undefined ? accent : (blendHex(accent, borderMuted, 0.55) ?? accent));
-    return { accent, quiet };
-  } catch {
-    return undefined;
   }
 }
 

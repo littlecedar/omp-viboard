@@ -3,7 +3,7 @@ import { computed, createRoot, signal } from "@oh-my-pi/pi-tui";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { presetSymbols, ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
-import { sessionAccentHex } from "../src/tui/accent";
+import { sessionAccentHex, sessionAccentStops } from "../src/tui/accent";
 import { sliceWithWidth, visibleWidth } from "../src/tui/text";
 import { fakeTheme, hostMarkdown, plainMarkdown } from "./helpers/tui";
 import {
@@ -1507,7 +1507,7 @@ describe("board view", () => {
     expect(rightText(lines)).toContain("╭─ Which database? ─");
   });
 
-  test("a field block tints its question and paints its counter in the label purple", () => {
+  test("a field block ramps its question along the frame accent and keeps the label purple", () => {
     const html = [
       "<form><fieldset><legend>Deployment</legend>",
       "<p>Which database?</p>",
@@ -1519,19 +1519,43 @@ describe("board view", () => {
     ].join("");
     const board = createBoard();
     const id = open(board, "Tones", "Which?", 10, html);
+    const status = () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" });
     const render = (theme: Theme): readonly string[] =>
-      harness({ board, theme, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(120);
+      harness({ board, theme, status, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(120);
     const lines = render(frameTheme);
+    const stops = sessionAccentStops(frameTheme, "split-probe", true)!;
     const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
-    const text = `\x1b[38;5;${FRAME_COLORS.text!}m`;
     const label = `\x1b[38;5;${FRAME_COLORS.customMessageLabel!}m`;
     const reset = "\x1b[39m";
     const rowWith = (needle: string): string => lines.find(line => plain(line).includes(needle))!;
-    // The cursor's question wears the faint accent tint; the inactive one the bright foreground.
-    const tint = blendHex(FRAME_HEX.accent!, FRAME_HEX.borderMuted!, 0.45)!;
-    expect(rowWith("Which database?")).toContain(`${fgSgr(tint, "truecolor")}Which database?${reset}`);
-    expect(rowWith("Which database?")).not.toContain(`${accent}Which database?`);
-    expect(rowWith("Which zone?")).toContain(`${text}Which zone?${reset}`);
+    // The question is one contiguous run of per-cell truecolor stops.
+    const runFor = (row: string, text: string): string =>
+      (row.match(/(?:\x1b\[38;2;\d+;\d+;\d+m.\x1b\[39m)+/gu) ?? []).find(run => plain(run) === text)!;
+    const hexesOf = (run: string): string[] =>
+      [...run.matchAll(/\x1b\[38;2;(\d+);(\d+);(\d+)m/gu)].map(
+        ([, r, g, b]) => `#${[r, g, b].map(value => Number(value).toString(16).padStart(2, "0")).join("")}`,
+      );
+    const lumaOf = (hex: string): number => {
+      const [r, g, b] = [1, 3, 5].map(at => Number.parseInt(hex.slice(at, at + 2), 16)) as [number, number, number];
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    // The cursor's question starts on the session accent and fades to the frame's quiet end.
+    const active = hexesOf(runFor(rowWith("Which database?"), "Which database?"));
+    expect(active).toHaveLength("Which database?".length);
+    expect(active[0]).toBe(stops.accent);
+    expect(active.at(-1)).toBe(stops.quiet);
+    for (let at = 1; at < active.length; at += 1) expect(lumaOf(active[at]!)).toBeLessThan(lumaOf(active[at - 1]!));
+    // The dim block ramps toward the same end from a strictly dimmer start.
+    const dim = hexesOf(runFor(rowWith("Which zone?"), "Which zone?"));
+    expect(dim).toHaveLength("Which zone?".length);
+    expect(dim[0]).not.toBe(active[0]);
+    expect(lumaOf(dim[0]!)).toBeLessThan(lumaOf(active[0]!));
+    expect(dim.at(-1)).toBe(stops.quiet);
+    // The paint adds no cells: the same rows read the same in a theme that paints no colors.
+    const plainLines = harness({ board, theme: identityTheme, rows: 63, initialThreadId: id, initialFocus: "input" }).view.render(120);
+    for (const needle of ["Which database?", "Which zone?"]) {
+      expect(plain(rowWith(needle))).toBe(plain(plainLines.find(line => plain(line).includes(needle))!));
+    }
     // Counters and all four block corners carry the one hue that is neither gold nor gray.
     expect(rowWith("Which database?")).toContain(`${label} 1/2 ${reset}`);
     expect(rowWith("Which zone?")).toContain(`${label} 2/2 ${reset}`);
@@ -1542,14 +1566,6 @@ describe("board view", () => {
     // A theme with no label token falls back to its accent for the counters and corners.
     const fallback = render(fakeTheme({ has: color => color !== "customMessageLabel", hex: () => "#e5e5e7", fg: frameTheme.fg }));
     expect(fallback.find(line => plain(line).includes("Which database?"))!).toContain(`${accent} 1/2 ${reset}`);
-    // An accent already close to the rule settles back on the accent, never into the block chrome.
-    const dim = fakeTheme({
-      has: () => true,
-      hex: color => (color === "accent" ? "#3a3a3a" : color === "borderMuted" ? "#303030" : "#e5e5e7"),
-      fg: frameTheme.fg,
-    });
-    const guarded = render(dim);
-    expect(guarded.find(line => plain(line).includes("Which database?"))!).toContain(`${fgSgr("#3a3a3a", "truecolor")}Which database?${reset}`);
   });
 
   test("a board mounted with an active form draws it inside the Input pane on the first frame", () => {

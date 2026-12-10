@@ -5,7 +5,7 @@ import { FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { staticEnvironment, type StaticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { parseHtmlForm } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 import type { HtmlFormData } from "@oh-my-pi/pi-coding-agent/tools/html-form/data";
-import { sessionAccentSgr } from "./tui/accent";
+import { sessionAccentSgr, sessionAccentStops, type SessionAccentStops } from "./tui/accent";
 import { boardNode } from "./tui/board-node";
 import { EditorModel, type AutocompleteView, type ComposerAutocomplete } from "./tui/editor";
 import { BoardForm } from "./tui/form";
@@ -70,7 +70,7 @@ import {
 import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "./composer";
 import { DEFAULT_PANE_LAYOUT, type PaneLayout } from "./settings";
 import { DEFAULT_FRAME_FOCUS, DEFAULT_STYLE_SETTINGS, type StyleSettings } from "./style";
-import { brandWord, gradientWord, scrollbarPaints, sessionAccentStops, type SessionAccentStops } from "./brand";
+import { brandWord, gradientWord, scrollbarPaints } from "./brand";
 import {
   DEFAULT_STATUS_SETTINGS,
   inlineContextText,
@@ -2183,6 +2183,7 @@ export class BoardView {
         return new BoardForm(parseHtmlForm(html), {
           title: message.choice === "plan" ? "Plan review" : "Form",
           theme: this.#deps.theme,
+          accent: () => this.#accent,
           onChange: () => this.#deps.host.requestRender(),
           onSubmit: data => {
             void this.#submitForm(data);
