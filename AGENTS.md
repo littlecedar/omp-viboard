@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  mirror), AGPL-3.0-only, version `0.49.1`.
+  repository), AGPL-3.0-only, version `0.49.2`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
@@ -398,10 +398,10 @@ bun run refresh-host             # rehearse the pin refresh; the timer passes --
 Run against a live omp:
 
 ```sh
-omp plugin marketplace add https://github.com/littlecedar/viboard.git
+omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/viboard.git#v0.37.5  # newest tag
-omp plugin install https://github.com/littlecedar/viboard.git#main    # dev tip
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.37.5  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
 git worktree add ../omp-viboard-wt <branch> && (cd ../omp-viboard-wt && bun install)
@@ -417,8 +417,10 @@ omp plugin config set omp-viboard promptNudgeGap 2   # or /settings -> Plugins -
   then pins and gates in a throwaway worktree of `origin/main`, never the live checkout. It no-ops
   when all four pins already match. Without arguments (or with `--dry-run`) it rehearses: it applies
   the version/catalog/README/AGENTS edits, gates the edited tree again, prints the diff, and stops
-  before the commit, tag and push. Only `--release`, which the systemd unit passes, publishes. A red
-  gate leaves the pins at the last green version for a human.
+  before the commit, PR and push. Only `--release`, which the systemd unit passes, publishes: it
+  pushes a `host-refresh/vX.Y.Z` branch, opens a PR, enables squash auto-merge, waits for the merge
+  queue, and tags the squashed `origin/main` commit, never the branch. A red gate, or a red PR check,
+  leaves the pins at the last green version for a human.
 - A direct git install stays on the ref it recorded: `omp plugin upgrade` re-installs that ref and
   cannot advance it; install the new tag instead. A marketplace install advances with
   `omp plugin marketplace update viboard` then `omp plugin upgrade omp-viboard`, followed by an omp
@@ -427,8 +429,8 @@ omp plugin config set omp-viboard promptNudgeGap 2   # or /settings -> Plugins -
   `PATH="$HOME/.bun/bin:$PATH" bun .omp/capture.ts` (120x40, 8.4x17 cells, Hack Nerd Font Mono,
   `rsvg-convert`). Shimmer and relative times read the wall clock, so every run rewrites all three
   PNGs; commit them with the README.
-- There is no `build`, `lint`, `format`, `dev`, or coverage script, and no CI. `bun run check` locally
-  is the only gate.
+- There is no `build`, `lint`, `format`, `dev`, or coverage script. `bun run check` is the gate,
+  locally and in CI.
 
 Live-plugin hazard: `~/.omp/plugins/node_modules/omp-viboard` symlinks to this checkout, so any
 `git checkout` or `git bisect` here changes the running plugin, and `omp plugin list` reports the
@@ -516,13 +518,15 @@ this host: it replaces the symlink with a package copy.
   installed host is `omp/19.4.11` (cross-check only). Pins are exact, never caret ranges.
 - No build/bundle/emit; `omp.extensions` points at `./src/extension.ts`. Never add a `dist/` pipeline
   without changing the manifest.
-- No CI, no lint/format config, no coverage config, no `bunfig.toml`, no preload, no snapshots.
-  `bun run check` locally is the only gate.
+- `.github/workflows/check.yml` runs `bun run check` on every push, PR and merge-queue entry; a
+  `v*` tag run also publishes the Release. No lint/format config, no coverage config, no
+  `bunfig.toml`, no preload, no snapshots.
 - `.gitignore` is a stock template with no project edits; it swallows `lib/`, `build/`, `dist/`,
   `out/`, `var/`, and `target/`. Do not add code under those names. `.omp/`, `.idea/`, and `.swival/`
   are excluded only by clone-local `.git/info/exclude`, so a fresh clone shows them as untracked.
-- `package.json` has `"files": ["src","skills","README.md","LICENSE"]`, `"private": true`, and a
-  single Forgejo remote. Never publish to npm.
+- `package.json` has `"files": ["src","skills","README.md","LICENSE"]` and `"private": true`;
+  `origin` is GitHub and Forgejo is a read-only archive (its push URL is `no_push`). Never publish
+  to npm.
 - The extension loads TypeScript source directly, so a compile error or a missing bundled export
   fails at `omp` startup, not at install time.
 
@@ -539,15 +543,18 @@ this host: it replaces the symlink with a package copy.
   the pins stay at the last green version.
 - A systemd user timer (`tools/systemd/omp-viboard-host-refresh.{service,timer}`) runs the script
   hourly with `--release` from a clean machine checkout at `~/.local/share/omp-viboard-automation`;
-  a no-op exits 0 before any worktree is created. The manual alias and a bare script run rehearse:
-  they gate the fully edited tree, print the diff, and never commit, tag or push.
+  a no-op exits 0 before any worktree is created. The release lands through a PR squashed by the
+  merge queue, so the tag names the merged `origin/main` commit; an open `host-refresh/*` branch makes
+  the next run exit 0. The manual alias and a bare script run rehearse: they gate the fully edited
+  tree, print the diff, and never commit, open a PR, tag or push.
 
 ## Testing & QA
 
 - Framework: `bun:test` only (`describe`/`test`/`expect`; `vi` for fake timers). No snapshots, no
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
-  test-only type error fails. There is no CI.
+  test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
+  entry.
 - Measured on 2026-12-10 with Bun 1.4.5: **1033 pass / 0 fail / 11,111 expect() calls across 16
   files** (2.7 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.

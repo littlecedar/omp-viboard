@@ -2,7 +2,8 @@
 # Refresh ViBoard's four @oh-my-pi dev pins to the newest upstream omp release
 # in a throwaway worktree of origin/main. The default run rehearses: resolve,
 # pin, gate, apply the release edits, gate the edited tree, print the diff and
-# stop. --release, passed only by the systemd unit, commits, tags and pushes.
+# stop. --release, passed only by the systemd unit, commits, pushes a branch,
+# opens a PR for the merge queue to squash, waits, and tags the merged commit.
 set -euo pipefail
 
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -20,6 +21,25 @@ die() { log "error: $*"; exit 1; }
 # a. One run at a time; a concurrent run is a skip, not a failure.
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/omp-viboard-host-refresh.lock"
 flock -n 9 || { log "another run in progress; skipping"; exit 0; }
+
+# a2. Repo-level guards before any work: a refresh must not start while its
+# predecessor PR is open, and a merge that landed untagged is tagged before
+# the next release bumps past it.
+git -C "$REPO" fetch --quiet --prune origin main || die "fetch failed"
+open=$(git -C "$REPO" ls-remote --heads origin 'refs/heads/host-refresh/*') \
+  || die "ls-remote branches failed"
+[ -z "$open" ] || { log "a refresh PR is open; skipping"; exit 0; }
+vmain=$(git -C "$REPO" show origin/main:package.json | jq -r .version) \
+  || die "cannot read version at origin/main"
+[[ $vmain =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "origin/main version '$vmain' is not X.Y.Z"
+tags=$(git -C "$REPO" ls-remote --tags origin "refs/tags/v$vmain") \
+  || die "ls-remote tags failed"
+if [ -z "$tags" ]; then
+  git -C "$REPO" tag -a "v$vmain" -m "ViBoard $vmain" origin/main \
+    || die "repair tag failed"
+  git -C "$REPO" push origin "v$vmain" || die "repair tag push failed"
+  log "repaired the missing tag v$vmain"
+fi
 
 # b. Resolve upstream: npm latest (the installable artifact) and the GitHub
 # release tag (release notes). The installed omp binary is never the source.
@@ -177,7 +197,7 @@ if [ "$RELEASE" = 0 ]; then
   log "rehearsal: proposed release v$next (omp $npm_v)"
   git -C "$wt" --no-pager diff --stat
   git -C "$wt" --no-pager diff
-  log "rehearsal: nothing committed, tagged or pushed; rerun with --release to publish"
+  log "rehearsal: nothing committed, opened, tagged or pushed; rerun with --release to publish"
   exit 0
 fi
 
@@ -192,27 +212,60 @@ throwaway worktree of origin/main, before and after the release edits:
 tsc --noEmit and the full bun test suite. The catalog, README fallback
 tag and AGENTS release anchors advance to $next.
 EOF
-git -C "$wt" tag -a "v$next" -m "ViBoard $next"
+# j. Publish through a PR: the merge queue squashes it, and only then is the
+# squashed origin/main commit tagged. The bot needs no bypass and never pushes main.
+v=$(jq -r .version "$wt/package.json")
+branch="host-refresh/v$v"
+subject=$(git -C "$wt" log -1 --format=%s)
+origin_url=$(git -C "$wt" config --get remote.origin.url || true)
+case "$origin_url" in
+  *github.com/*) ;;
+  *) die "origin is not a GitHub URL: $origin_url" ;;
+esac
+slug=${origin_url#*github.com/}
+slug=${slug%.git}
 
-git -C "$REPO" fetch --quiet origin main || die "git fetch failed before push"
-now_base=$(git -C "$REPO" rev-parse refs/remotes/origin/main)
-if [ "$now_base" != "$base" ]; then
-  git -C "$wt" tag -d "v$next" >/dev/null
-  die "origin/main moved from $base to $now_base; retry next run"
-fi
-if git -C "$wt" ls-remote --exit-code --tags origin "refs/tags/v$next" >/dev/null 2>&1; then
-  die "tag v$next already exists on origin"
-fi
+git -C "$wt" switch -c "$branch" || die "branch create failed"
+git -C "$wt" push -u origin "$branch" || die "branch push failed"
 
-log "pushing tag v$next"
-git -C "$wt" push --porcelain origin "refs/tags/v$next" || die "tag push failed"
-pushed=0
-for i in 1 2 3; do
-  if git -C "$wt" push --porcelain origin HEAD:main; then pushed=1; break; fi
-  [ "$i" -lt 3 ] || break
-  sleep 5
+pr_url=$(gh -R "$slug" pr create --base main --head "$branch" --title "$subject" \
+  --body "Automated pin refresh from tools/host-refresh.sh.") || die "PR create failed"
+pr=${pr_url##*/}
+gh -R "$slug" pr merge "$pr" --auto --squash --delete-branch \
+  || die "auto-merge not enabled"
+
+# k. Bounded wait for the queue. Never tag a commit that is not on origin/main;
+# a red check or a stuck queue leaves the PR for a human and the next run skips.
+deadline=$((SECONDS + 1200))
+while :; do
+  state=$(gh -R "$slug" pr view "$pr" --json state -q .state) \
+    || die "PR state read failed"
+  [ "$state" = MERGED ] && break
+  [ "$state" = CLOSED ] && die "PR $pr was closed without merging; nothing tagged"
+  if [ "$(gh -R "$slug" pr view "$pr" --json mergeStateStatus -q .mergeStateStatus)" = DIRTY ]; then
+    log "PR $pr is out of date; rebasing the branch once"
+    git -C "$wt" fetch --quiet origin main || die "fetch failed before rebase"
+    new_base_v=$(git -C "$wt" show origin/main:package.json | jq -r .version)
+    [ "$new_base_v" = "$base_v" ] \
+      || die "origin/main moved to $new_base_v; left PR $pr open for a human"
+    if git -C "$wt" pull --rebase --quiet origin main; then
+      git -C "$wt" push --force-with-lease origin "$branch" || die "re-push failed"
+    else
+      git -C "$wt" rebase --abort >/dev/null 2>&1 || true
+      die "rebase conflicted on PR $pr; left open for a human"
+    fi
+  fi
+  if [ $SECONDS -ge $deadline ]; then
+    die "queue did not merge $pr within 20m; PR left queued, nothing tagged"
+  fi
+  sleep 20
 done
-[ "$pushed" = 1 ] || die "main push failed after the tag push; tag v$next is published"
 
-# k. Cleanup runs from the EXIT trap.
-log "released v$next (omp $npm_v) at $(git -C "$wt" rev-parse HEAD)"
+git -C "$wt" fetch --quiet origin main || die "fetch failed before tag"
+merged_v=$(git -C "$wt" show origin/main:package.json | jq -r .version)
+[ "$merged_v" = "$v" ] || die "origin/main version $merged_v is not $v; nothing tagged"
+git -C "$wt" tag -a "v$v" -m "ViBoard $v" origin/main || die "tag failed"
+git -C "$wt" push origin "v$v" || die "tag push failed"
+
+# l. Cleanup runs from the EXIT trap.
+log "released v$v (omp $npm_v) at $(git -C "$wt" rev-parse origin/main)"

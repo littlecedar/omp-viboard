@@ -14,7 +14,7 @@ director as ordinary user messages at a safe handoff point.
 Add the public marketplace once, then install ViBoard from it:
 
 ```sh
-omp plugin marketplace add https://github.com/littlecedar/viboard.git
+omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard
 ```
 
@@ -23,7 +23,7 @@ The marketplace is named `viboard`; `omp plugin list` shows the installed plugin
 install as a fallback:
 
 ```sh
-omp plugin install https://github.com/littlecedar/viboard.git#v0.48.5
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.48.5
 ```
 
 Drop the `#vX.Y.Z` fragment to follow `main`, the development tip, which may break between releases.
@@ -362,7 +362,7 @@ a session loads, so changes require a new session or an omp restart.
 ## Development
 
 ```sh
-git clone https://github.com/littlecedar/viboard.git omp-viboard
+git clone https://github.com/littlecedar/omp-viboard.git omp-viboard
 cd omp-viboard
 bun install
 bun run check    # tsc --noEmit && bun test

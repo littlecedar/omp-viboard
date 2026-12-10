@@ -1,0 +1,25 @@
+name: Feature request
+description: Propose a change to the board.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What the board cannot do today, and why it matters.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What should change, and where it belongs on the board (pane, key, setting, or tool).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other ways to solve it, or why the current behaviour is not enough.
+    validations:
+      required: false

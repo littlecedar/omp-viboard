@@ -1,0 +1,47 @@
+name: Bug report
+description: Something in the board is wrong or crashed.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The commands and keys that lead to it, from a fresh omp session if possible.
+      placeholder: |
+        1. omp
+        2. /vibe ...
+        3. /viboard, then ...
+    validations:
+      required: true
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: Paste the output of both commands.
+      placeholder: |
+        $ omp --version
+        $ omp plugin list
+    validations:
+      required: true
+  - type: input
+    id: terminal
+    attributes:
+      label: Terminal and board size
+      description: The terminal emulator and the board's rows x columns (the footer shows the size).
+      placeholder: kitty, 120x40
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or capture
+      description: Relevant log lines, a screenshot, or a recording. Redact anything private.
+    validations:
+      required: false
