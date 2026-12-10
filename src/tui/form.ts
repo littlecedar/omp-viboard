@@ -460,12 +460,21 @@ export class BoardForm {
   }
 
   /**
-   * A block's chrome: the theme's purple (then `borderAccent`, then `borderMuted`) fading to the
-   * frame's quiet end. A theme whose hexes will not resolve keeps the flat role paint.
+   * The form's chrome hue: the theme's purple, then `borderAccent`, then `borderMuted`.
+   * Never the theme accent, which reads as gold on the stock dark palette.
+   */
+  #chromeRole(): string {
+    const theme = this.#options.theme;
+    return ["customMessageLabel", "borderAccent", "borderMuted"].find(name => theme.has(name)) ?? "borderMuted";
+  }
+
+  /**
+   * A block's chrome: the chrome hue fading to the frame's quiet end. A theme whose hexes will
+   * not resolve keeps the flat role paint.
    */
   #blockChrome(active: boolean): BlockChrome {
     const theme = this.#options.theme;
-    const role = ["customMessageLabel", "borderAccent", "borderMuted"].find(name => theme.has(name)) ?? "borderMuted";
+    const role = this.#chromeRole();
     try {
       const shine = themeHex(theme, role);
       const rule = themeHex(theme, "borderMuted");
@@ -487,11 +496,6 @@ export class BoardForm {
       if (painted !== undefined) return painted;
     }
     return this.#paint(tone, text);
-  }
-
-  /** The theme's purple for the counters and block corners, or `accent` when it paints none. */
-  #labelTone(): string {
-    return this.#options.theme.has("customMessageLabel") ? "customMessageLabel" : "accent";
   }
 
   #marker(field: ChoiceField, checked: boolean): string {
@@ -528,7 +532,7 @@ export class BoardForm {
   #bottomEdge(chrome: BlockChrome, tone: string, width: number): string {
     const glyphs = this.#box();
     const room = Math.max(0, width - 2);
-    const corner = this.#labelTone();
+    const corner = this.#chromeRole();
     return `${this.#paint(corner, glyphs.bottomLeft)}${this.#rulePaint(glyphs.horizontal.repeat(room), chrome, tone)}${this.#paint(corner, glyphs.bottomRight)}`;
   }
 
@@ -539,7 +543,7 @@ export class BoardForm {
     // The counter is never cut; the question yields to it, and to the corners on a tiny block.
     const mark = visibleWidth(counter) + 2 <= room ? counter : "";
     const label = legend === "" ? "" : truncateToWidth(legend, Math.max(0, room - 5 - visibleWidth(mark)), Ellipsis.Omit);
-    const corner = this.#labelTone();
+    const corner = this.#chromeRole();
     const tail = mark === "" ? "" : ` ${mark} `;
     const fill = Math.max(0, room - 1 - (label === "" ? 0 : visibleWidth(label) + 2) - visibleWidth(tail));
     // The rule cells ramp as one run: the lead before the question, then the fill after it.
@@ -577,8 +581,8 @@ export class BoardForm {
   #fieldBlock(field: FormField, index: number, env: PaintEnvironment): Row[] {
     const state = this.#state[index]!;
     const active = !this.#onSubmitRow && this.#field === index;
-    const tone = active ? "accent" : "borderMuted";
     const chrome = this.#blockChrome(active);
+    const tone = active ? chrome.role : "borderMuted";
     const paintQuestion = (text: string): string => this.#questionPaint(chrome, text, active);
     const width = Math.max(6, this.#width);
     const contentWidth = Math.max(1, width - 4);
@@ -616,12 +620,12 @@ export class BoardForm {
       const label = chosen < 0 ? "Select…" : spansText(field.options[chosen]!.label);
       const prefix = `${this.#options.theme.symbols.symbol("nav.expand")} `;
       for (const text of wrapBeside(prefix, label, contentWidth)) {
-        line(this.#paint(active ? "accent" : "text", text), { field: index, option: 0 });
+        line(this.#paint(active ? chrome.role : "text", text), { field: index, option: 0 });
       }
     } else {
       field.options.forEach((option, at) => {
         const marker = `${this.#marker(field, state.checked.has(at))} `;
-        const rowTone = option.disabled ? "dim" : active && this.#row === at ? "accent" : "text";
+        const rowTone = option.disabled ? "dim" : active && this.#row === at ? chrome.role : "text";
         for (const text of wrapBeside(marker, spansText(option.label), contentWidth)) {
           line(this.#paint(rowTone, text), { field: index, option: at });
         }
@@ -630,7 +634,7 @@ export class BoardForm {
         const at = field.options.length;
         const marker = `${this.#marker(field, state.checked.has(at))} `;
         for (const text of wrapBeside(marker, "Other", contentWidth)) {
-          line(this.#paint(active && this.#row === at ? "accent" : "muted", text), { field: index, option: at });
+          line(this.#paint(active && this.#row === at ? chrome.role : "muted", text), { field: index, option: at });
         }
         editorRows(state.other, at, "    ");
       }
@@ -667,10 +671,11 @@ export class BoardForm {
     };
     const inner = Math.max(1, this.#width);
     const glyphs = this.#box();
+    const role = this.#chromeRole();
     const heading = this.#options.title ?? "Form";
     const tally = ` · ${answered} of ${total} answered`;
     content.push({
-      text: `${this.#options.theme.style("strong", this.#paint("accent", heading))}${this.#paint("dim", tally)}`,
+      text: `${this.#options.theme.style("strong", this.#paint(role, heading))}${this.#paint("dim", tally)}`,
     });
     // A thin foreground rule parts the header from the content.
     content.push({ text: this.#paint("dim", glyphs.horizontal.repeat(inner)) });
@@ -681,7 +686,7 @@ export class BoardForm {
         const marker = this.#options.theme.symbols.symbol("nav.expand");
         text(
           wrapTextWithAnsi(
-            `${this.#paint("accent", `${marker} `)}${this.#options.theme.style("strong", this.#paint("text", title))}`,
+            `${this.#paint(role, `${marker} `)}${this.#options.theme.style("strong", this.#paint("text", title))}`,
             inner,
           ),
         );
@@ -711,7 +716,7 @@ export class BoardForm {
     blank();
     content.push({
       text: this.#onSubmitRow
-        ? this.#options.theme.style("strong", this.#paint("accent", "❯ Submit"))
+        ? this.#options.theme.style("strong", this.#paint(role, "❯ Submit"))
         : this.#paint("dim", "  Submit"),
       submit: true,
       field: Math.max(0, this.#field),

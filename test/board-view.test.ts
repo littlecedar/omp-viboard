@@ -1584,9 +1584,11 @@ describe("board view", () => {
     for (const corner of ["╭", "╮", "╰", "╯"]) expect(all).toContain(`${label}${corner}${reset}`);
     // The form still paints no background anywhere.
     expect(all).not.toContain("\x1b[48;");
-    // A theme with no label token falls back to its accent for the counters and corners.
-    const fallback = render(fakeTheme({ has: color => color !== "customMessageLabel", hex: () => "#e5e5e7", fg: frameTheme.fg }));
-    expect(fallback.find(line => plain(line).includes("Which database?"))!).toContain(`${accent} 1/2 ${reset}`);
+    // A theme with no purple and no borderAccent falls back to borderMuted for the chrome.
+    const borderMuted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
+    const fallback = render(fakeTheme({ has: color => color === "borderMuted", hex: () => "#e5e5e7", fg: frameTheme.fg }));
+    expect(fallback.find(line => plain(line).includes("Which database?"))!).toContain(`${borderMuted} 1/2 ${reset}`);
+    expect(fallback.find(line => plain(line).includes("Form ·"))!).toContain(`${borderMuted}Form${reset}`);
   });
 
   test("a board mounted with an active form draws it inside the Input pane on the first frame", () => {
@@ -8816,9 +8818,10 @@ describe("form pane", () => {
     const accent = `\x1b[38;5;${FRAME_COLORS.accent!}m`;
     const label = `\x1b[38;5;${FRAME_COLORS.customMessageLabel!}m`;
     const cell = (row: number, col: number): string => sgrAt(lines[row]!, divider + 1 + col);
-    // The title row wears the accent; there is no panel edge around the form.
+    // The title row wears the chrome purple; there is no panel edge around the form.
     expect(right[top]!.slice(1, -1).trimStart().startsWith("Form ·")).toBe(true);
-    expect(cell(top, 1)).toBe(accent);
+    expect(cell(top, 1)).toBe(label);
+    expect(cell(top, 1)).not.toBe(accent);
     // The cursor's field block ramps its rules and verticals; the corners keep the label hue.
     const fieldRow = right.findIndex(row => row.includes("Which database?"));
     expect(fieldRow).toBeGreaterThan(top);
@@ -8836,6 +8839,14 @@ describe("form pane", () => {
     expect(right[fieldRow + 1]![blockRight]).toBe("│");
     expect(cell(fieldRow + 1, blockLeft)).toMatch(ramp);
     expect(cell(fieldRow + 1, blockRight)).toMatch(ramp);
+    // The cursor's Submit row wears the chrome purple too.
+    tabToForm(h.view);
+    for (let step = 0; step < 4 && !rightText(h.view.render(120)).includes("❯ Submit"); step += 1) h.view.handleInput("\t");
+    const submitLines = h.view.render(120);
+    const submitRow = submitLines.findIndex(line => plain(line).includes("❯ Submit"));
+    expect(submitRow).toBeGreaterThan(top);
+    const submitCol = plain(submitLines[submitRow]!).indexOf("❯", divider + 1);
+    expect(sgrAt(submitLines[submitRow]!, submitCol)).toBe(label);
     // No cell inside the form falls back to the terminal's default foreground.
     for (let row = top; row <= bottom; row += 1) {
       for (let col = 0; col < right[row]!.length; col += 1) {
@@ -8871,7 +8882,7 @@ describe("form pane", () => {
     expect(sgrAt(lines[1]!, 0)).toMatch(ramp);
     expect(sgrAt(lines.at(-1)!, 1)).toMatch(ramp);
     // The form keeps its own tokens under the whole-frame pass: the title and the block's corners.
-    expect(sgrAt(lines[top]!, divider + 2)).toBe(accent);
+    expect(sgrAt(lines[top]!, divider + 2)).toBe(label);
     const fieldRow = right.findIndex(row => row.includes("Which database?"));
     expect(fieldRow).toBeGreaterThan(top);
     const blockLeft = right[fieldRow]!.indexOf("╭");
