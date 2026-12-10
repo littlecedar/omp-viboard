@@ -144,10 +144,13 @@ awk -v v="$npm_v" -v o="$omp_v" -v n="$next" '
       found_state = 1
     } else if ($0 ~ /^  `v[0-9]+\.[0-9]+\.[0-9]+`; the README/) {
       sub(/^  `v[0-9]+\.[0-9]+\.[0-9]+`/, "  `v" n "`")
+    } else if ($0 ~ /AGPL-3\.0-only, version `[0-9]+\.[0-9]+\.[0-9]+`/) {
+      sub(/version `[0-9]+\.[0-9]+\.[0-9]+`/, "version `" n "`")
+      found_version = 1
     }
     print
   }
-  END { exit (found_pin && found_state) ? 0 : 1 }
+  END { exit (found_pin && found_state && found_version) ? 0 : 1 }
 ' "$wt/AGENTS.md" > "$tmp/AGENTS.md" || die "AGENTS state lines not found"
 mv "$tmp/AGENTS.md" "$wt/AGENTS.md"
 grep -q "^- Current pin state: all four host packages pinned \`$npm_v\`" "$wt/AGENTS.md" \
@@ -156,6 +159,8 @@ grep -q "^- Current state: \`main\` at \`$next\`; newest tag \`v$next\`" "$wt/AG
   || die "AGENTS current-state line did not update"
 grep -q "^  \`v$next\`; the README's" "$wt/AGENTS.md" \
   || die "AGENTS catalog pin did not update"
+grep -q "AGPL-3.0-only, version \`$next\`" "$wt/AGENTS.md" \
+  || die "AGENTS package version did not update"
 
 # C locale: the literal below is C-ordered; the service's en_US locale sorts differently.
 changed=$(git -C "$wt" diff --name-only | LC_ALL=C sort | tr '\n' ' ')
