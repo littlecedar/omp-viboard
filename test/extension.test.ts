@@ -887,7 +887,7 @@ describe("tool actions", () => {
     expect(result.content[0].text).toBe("Posted to ViBoard thread t1. Keep working; operator replies arrive as user messages.");
   });
 
-  test("read and close without a thread use the operator's last thread", async () => {
+  test("read without a thread reads the operator's last thread, but close refuses", async () => {
     const { pi, tool, fake } = setup();
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
     await tool.execute("2", { action: "open", title: "Two", text: "second" }, undefined, undefined, fake.ctx);
@@ -896,8 +896,12 @@ describe("tool actions", () => {
     const read = await tool.execute("3", { action: "read" }, undefined, undefined, fake.ctx);
     expect(read.details).toMatchObject({ action: "read", id: "t2" });
     expect(read.content[0].text).toContain("Operator: answer");
+    // Closing is destructive: a dropped id must not pick the thread they are still answering.
     const closed = await tool.execute("4", { action: "close" }, undefined, undefined, fake.ctx);
-    expect(closed.content[0].text).toBe("Closed ViBoard thread t2.");
+    expect(closed.content[0].text).toBe(
+      "No ViBoard thread (missing thread). Pass thread with one of the open ids: t1, t2.",
+    );
+    expect(closed.details).toMatchObject({ action: "close", error: "unknown thread", open: 2 });
   });
 
   test("a notice row does not move the default thread", async () => {
