@@ -1559,6 +1559,12 @@ describe("board view", () => {
     expect(hueDistance(hueOf(chrome), hueOf(sessionAccent))).toBeGreaterThanOrEqual(100);
     expect(hueDistance(hueOf(chrome), hueOf(FRAME_HEX.accent!))).toBeGreaterThanOrEqual(45);
     expect(chrome).not.toBe("#febc38");
+    // Restraint: chroma under its cap (a highlighter is not chrome) and lightness inside the band.
+    const chromeLch = hexToOklch(chrome);
+    expect(chromeLch.c).toBeLessThanOrEqual(0.16);
+    expect(chromeLch.c).toBeLessThan(hexToOklch(sessionAccent).c);
+    expect(chromeLch.l).toBeGreaterThanOrEqual(0.55);
+    expect(chromeLch.l).toBeLessThanOrEqual(0.85);
     // Questions stay plain: the cursor's flat chrome, every other block the bright foreground.
     expect(questions[0]!.row).toContain(`${fgSgr(chrome, "truecolor")}Which database?${reset}`);
     expect(questions[1]!.row).toContain(`${text}Which zone?${reset}`);

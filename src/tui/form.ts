@@ -38,6 +38,12 @@ const COMPLEMENT_OFFSETS = [180, 165, 150, 135, 120, -120, -135, -150, -165];
 const ACCENT_HUE_GAP = 45;
 /** ...and this far from the theme's label hue. */
 const LABEL_HUE_GAP = 30;
+/** Chrome, not a highlighter: the chrome keeps three quarters of the frame accent's chroma. */
+const CHROME_CHROMA_SCALE = 0.75;
+/** A ceiling for bright frame accents whose chroma would still glare at three quarters. */
+const CHROME_CHROMA_MAX = 0.16;
+/** Chrome stays inside this lightness band so it never outshines the frame accent. */
+const CHROME_LIGHTNESS = { min: 0.55, max: 0.85 };
 
 function channelGap(a: Rgb, b: Rgb): number {
   return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
@@ -485,8 +491,10 @@ export class BoardForm {
       const rule = themeHex(theme, "borderMuted");
       const ruleRgb = rule === undefined ? undefined : parseHex(rule);
       const quietRgb = parseHex(stops.quiet);
-      // The frame accent's own lightness holds; the cursor block lifts a touch.
-      const l = Math.max(0.45, Math.min(0.9, base.l + (active ? 0.06 : 0)));
+      // The frame accent's own lightness holds; the cursor block lifts a touch. Chroma is held
+      // back so rule chrome reads as chrome, never as a highlighter.
+      const l = Math.max(CHROME_LIGHTNESS.min, Math.min(CHROME_LIGHTNESS.max, base.l + (active ? 0.06 : 0)));
+      const c = Math.min(CHROME_CHROMA_MAX, base.c * CHROME_CHROMA_SCALE);
       const clear = (h: number, rgb: Rgb): boolean => {
         if (accent !== undefined && Number.isFinite(accent.h) && hueDistance(h, accent.h) < ACCENT_HUE_GAP) return false;
         if (label !== undefined && Number.isFinite(label.h) && hueDistance(h, label.h) < LABEL_HUE_GAP) return false;
@@ -495,12 +503,12 @@ export class BoardForm {
       };
       for (const offset of COMPLEMENT_OFFSETS) {
         const h = (base.h + offset + 360) % 360;
-        const hex = oklchToHex({ l, c: base.c, h });
+        const hex = oklchToHex({ l, c, h });
         const rgb = parseHex(hex);
         if (rgb !== undefined && clear(h, rgb)) return hex;
       }
       // Nothing clears the guards: keep the frame's own hue rather than invent one.
-      return oklchToHex({ l, c: base.c, h: base.h });
+      return oklchToHex({ l, c, h: base.h });
     } catch {
       return undefined;
     }
