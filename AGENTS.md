@@ -401,7 +401,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.37.5  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.48.5  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -538,7 +538,8 @@ this host: it replaces the symlink with a package copy.
   `releases/latest`. The locally installed `omp --version` is a cross-check written into the pin
   line, never the pin source.
 - `tools/host-refresh.sh` is the only pin path. It edits only `package.json`, `bun.lock`,
-  `.omp-plugin/marketplace.json`, the README fallback tag, and the two AGENTS state lines, and works
+  `.omp-plugin/marketplace.json`, the README fallback tag, and the AGENTS state lines (the two
+  release anchors and the newest-tag install example), and works
   only on a throwaway worktree of `origin/main`. It gates before the edits and again on the edited
   release tree, so a tag always points at a gate-verified tree. A red gate is a human decision and
   the pins stay at the last green version.
@@ -556,7 +557,7 @@ this host: it replaces the symlink with a package copy.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-10 with Bun 1.4.5: **1033 pass / 0 fail / 11,111 expect() calls across 16
+- Measured on 2026-12-10 with Bun 1.4.5: **1036 pass / 0 fail / 11,118 expect() calls across 16
   files** (2.7 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
