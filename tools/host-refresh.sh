@@ -189,6 +189,13 @@ grep -q "^  \`v$next\`; the README's" "$wt/AGENTS.md" \
   || die "AGENTS catalog pin did not update"
 grep -q "AGPL-3.0-only, version \`$next\`" "$wt/AGENTS.md" \
   || die "AGENTS package version did not update"
+# The newest-tag install example carries a literal tag; move it with the release.
+agents_ref='github\.com/littlecedar/omp-viboard\.git#v[0-9]+\.[0-9]+\.[0-9]+'
+[ "$(grep -cE "$agents_ref" "$wt/AGENTS.md")" -eq 1 ] \
+  || die "AGENTS install tag not found exactly once"
+sed -i -E "s|(omp-viboard\.git#)v[0-9]+\.[0-9]+\.[0-9]+|\1v$next|" "$wt/AGENTS.md"
+grep -q "omp-viboard\.git#v$next  # newest tag" "$wt/AGENTS.md" \
+  || die "AGENTS install tag did not update"
 
 # C locale: the literal below is C-ordered; the service's en_US locale sorts differently.
 changed=$(git -C "$wt" diff --name-only | LC_ALL=C sort | tr '\n' ' ')
