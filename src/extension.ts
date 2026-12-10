@@ -2108,6 +2108,22 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const missingThread = (threadId: string): string =>
     `No ViBoard thread ${threadId || "(missing thread)"}. Pass thread with one of the open ids: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`;
 
+  /**
+   * The thread the operator last wrote in: a post/read/close whose `thread` argument was dropped
+   * lands there instead of failing. Gate rows speak for the plan, not the operator, so they are skipped.
+   */
+  const lastOperatorThread = (): string => {
+    let found: { id: string; at: number } | undefined;
+    for (const thread of board.threads.values()) {
+      if (thread.status !== "open") continue;
+      for (const message of thread.messages) {
+        if (message.author !== "operator" || message.notice !== undefined) continue;
+        if (found === undefined || message.at > found.at) found = { id: thread.id, at: message.at };
+      }
+    }
+    return found?.id ?? "";
+  };
+
   const parameters = z.object({
     action: z
       .enum(["open", "post", "list", "read", "close", "plan", "propose"])
@@ -2115,7 +2131,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         "open: start a topic thread for general conversation; post: add a follow-up; list: show open threads; read: full transcript; close: end a thread; plan: start a planning thread; propose: post the plan file for the operator's decision",
       ),
     title: z.string().optional().describe("One-line topic for open/plan (max 120 characters)"),
-    thread: z.string().optional().describe("Thread id for post/read/close/propose, e.g. t1"),
+    thread: z
+      .string()
+      .optional()
+      .describe(
+        "Thread id for post/read/close/propose, e.g. t1. Omitting it on post/read/close uses the thread the operator wrote in last",
+      ),
     slug: z.string().optional().describe("Plan slug for plan (letters, numbers, underscores, hyphens; max 64)"),
     text: z.string().describe("Your message for open/post; the full plan markdown for propose; the plan brief for plan (max 20000 characters; may be empty when html carries the question)"),
     html: z.string().optional().describe("Optional one <form> for open/post (max 20000 characters)"),
@@ -2132,10 +2153,10 @@ Write every thread message in plain, human language for a non-expert: short sent
 
 Actions:
 - open: title + text (+ optional html); starts thread tN with your first message.
-- post: thread + text (+ optional html); thread may be omitted when exactly one thread is open; text may be empty when html carries the question.
+- post: thread + text (+ optional html); thread may be omitted — it defaults to the thread the operator wrote in last, or the only open thread; text may be empty when html carries the question.
 - list: open threads with id, title, message count, and last message.
-- read: thread; full transcript, with [form] markers.
-- close: thread; removes it from the operator's board.
+- read: thread; full transcript, with [form] markers. Omitted, it defaults like post.
+- close: thread; removes it from the operator's board. Omitted, it defaults like post.
 - plan: title + text (+ optional slug); starts a planning thread whose plan file is local://<slug>-plan.md.
 - propose: thread + the full plan markdown in text; ViBoard writes local://<slug>-plan.md and posts it with the execute/compact/refine/save choice form. Without text it posts the file as it stands. A complex plan may come back split into child plan threads instead of a single review.
 
@@ -2218,7 +2239,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
       if (params.action === "post") {
         const requested = (params.thread ?? "").trim();
         const open = openThreads(board);
-        const threadId = requested || (open.length === 1 ? open[0]!.id : "");
+        const threadId = requested || lastOperatorThread() || (open.length === 1 ? open[0]!.id : "");
         const thread = board.threads.get(threadId);
         if (!thread) {
           return textResult(missingThread(threadId), { action: "post", error: "unknown thread", open: open.length });
@@ -2489,7 +2510,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
       }
 
       if (params.action === "read") {
-        const threadId = (params.thread ?? "").trim();
+        const threadId = (params.thread ?? "").trim() || lastOperatorThread();
         const thread = board.threads.get(threadId);
         if (!thread) {
           return textResult(
@@ -2505,7 +2526,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
       }
 
       if (params.action === "close") {
-        const threadId = (params.thread ?? "").trim();
+        const threadId = (params.thread ?? "").trim() || lastOperatorThread();
         const thread = board.threads.get(threadId);
         if (!thread) {
           return textResult(

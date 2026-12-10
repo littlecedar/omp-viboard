@@ -876,6 +876,41 @@ describe("tool actions", () => {
     expect(result.details.error).toBe("unknown thread");
   });
 
+  test("post without a thread lands on the thread the operator wrote in last", async () => {
+    const { pi, tool, fake } = setup();
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    await tool.execute("2", { action: "open", title: "Two", text: "second" }, undefined, undefined, fake.ctx);
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "answer", at: Date.now() } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    const result = await tool.execute("3", { action: "post", text: "third" }, undefined, undefined, fake.ctx);
+    expect(result.details).toMatchObject({ action: "post", id: "t1" });
+    expect(result.content[0].text).toBe("Posted to ViBoard thread t1. Keep working; operator replies arrive as user messages.");
+  });
+
+  test("read and close without a thread use the operator's last thread", async () => {
+    const { pi, tool, fake } = setup();
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    await tool.execute("2", { action: "open", title: "Two", text: "second" }, undefined, undefined, fake.ctx);
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t2", text: "answer", at: Date.now() } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    const read = await tool.execute("3", { action: "read" }, undefined, undefined, fake.ctx);
+    expect(read.details).toMatchObject({ action: "read", id: "t2" });
+    expect(read.content[0].text).toContain("Operator: answer");
+    const closed = await tool.execute("4", { action: "close" }, undefined, undefined, fake.ctx);
+    expect(closed.content[0].text).toBe("Closed ViBoard thread t2.");
+  });
+
+  test("a notice row does not move the default thread", async () => {
+    const { pi, tool, fake } = setup();
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    await tool.execute("2", { action: "open", title: "Two", text: "second" }, undefined, undefined, fake.ctx);
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "answer", at: 10 } });
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t2", text: "gate", at: 20, notice: "gate" } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    const result = await tool.execute("3", { action: "post", text: "third" }, undefined, undefined, fake.ctx);
+    expect(result.details).toMatchObject({ action: "post", id: "t1" });
+  });
+
   test("post, list, read, and close work on an open thread", async () => {
     const { pi, tool, fake } = setup();
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);

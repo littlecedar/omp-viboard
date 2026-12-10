@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  mirror), AGPL-3.0-only, version `0.48.5`.
+  mirror), AGPL-3.0-only, version `0.49.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
@@ -614,7 +614,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.48.5`; newest tag `v0.48.5` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.49.0`; newest tag `v0.48.5` (annotated). The marketplace catalog pins
   `v0.48.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -625,6 +625,9 @@ git push origin main
 Facts an operator or support reader relies on; they have no better home.
 
 - Limits: thread title 120 characters, message 20,000, form 20,000.
+- A `post`, `read`, or `close` whose `thread` argument is missing lands on the thread the operator
+  wrote in last — notice rows (gate, review, update) do not count — and otherwise on the only open
+  thread. An explicit id always wins, so a dropped optional argument cannot strand the call.
 - Subagents never open threads; the board is top-level TUI only, and the director relays worker
   questions.
 - Only the newest active director form in a thread is rendered; answered or replaced forms never
