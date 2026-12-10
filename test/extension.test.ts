@@ -116,14 +116,28 @@ interface StoredEvent {
   data?: unknown;
 }
 
-function chain() {
-  const schema: Record<string, unknown> = {};
-  schema.optional = () => schema;
+type StubSchema = Record<string, unknown> & { __optional?: boolean };
+
+function chain(): StubSchema {
+  const schema: StubSchema = { __optional: false };
+  schema.optional = () => {
+    schema.__optional = true;
+    return schema;
+  };
   schema.describe = () => schema;
   return schema;
 }
 
-const zodStub = { object: () => chain(), enum: () => chain(), string: () => chain() };
+const zodStub = {
+  /** Fields of the last `z.object(...)`, so a test can pin which parameters are required. */
+  lastFields: undefined as Record<string, StubSchema> | undefined,
+  object: (fields: Record<string, StubSchema>) => {
+    zodStub.lastFields = fields;
+    return chain();
+  },
+  enum: () => chain(),
+  string: () => chain(),
+};
 
 interface FakePi {
   tools: FakeTool[];
@@ -593,6 +607,13 @@ describe("registration", () => {
     expect(tool.description).toContain("Put status in the thread that owns the topic and questions in a form on that thread");
     expect(command).toBeDefined();
   });
+
+  test("keeps text required so the model must send a message", () => {
+    setup();
+    expect(zodStub.lastFields?.text).toMatchObject({ __optional: false });
+    expect(zodStub.lastFields?.thread).toMatchObject({ __optional: true });
+    expect(zodStub.lastFields?.html).toMatchObject({ __optional: true });
+  });
 });
 
 describe("activation", () => {
@@ -952,6 +973,8 @@ describe("tool actions", () => {
     expect(noTitle.details.error).toContain("title is required");
     const noText = await tool.execute("2", { action: "open", title: "One" }, undefined, undefined, fake.ctx);
     expect(noText.details.error).toContain("message is required");
+    expect(noText.content[0].text).toContain('action "open"');
+    expect(noText.content[0].text).toContain("html");
     pi.appendError = new Error("disk full");
     const failed = await tool.execute("3", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
     expect(failed.content[0].text).toContain("disk full");

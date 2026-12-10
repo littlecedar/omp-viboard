@@ -2106,7 +2106,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
 
   /** Result text for an id the board does not know, listing what is open. */
   const missingThread = (threadId: string): string =>
-    `No ViBoard thread ${threadId || "(missing thread)"}. Open: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`;
+    `No ViBoard thread ${threadId || "(missing thread)"}. Pass thread with one of the open ids: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`;
 
   const parameters = z.object({
     action: z
@@ -2117,7 +2117,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     title: z.string().optional().describe("One-line topic for open/plan (max 120 characters)"),
     thread: z.string().optional().describe("Thread id for post/read/close/propose, e.g. t1"),
     slug: z.string().optional().describe("Plan slug for plan (letters, numbers, underscores, hyphens; max 64)"),
-    text: z.string().optional().describe("Your message for open/post; the full plan markdown for propose; the plan brief for plan (max 20000 characters; may be empty when html carries the question)"),
+    text: z.string().describe("Your message for open/post; the full plan markdown for propose; the plan brief for plan (max 20000 characters; may be empty when html carries the question)"),
     html: z.string().optional().describe("Optional one <form> for open/post (max 20000 characters)"),
   });
 
@@ -2178,7 +2178,13 @@ Worker spend lands on the card named by the brief's first words: start every bri
         const text = normalizeMessage(params.text);
         const formOnly = html.html !== undefined && (params.text ?? "").trim() === "";
         if (!text.ok && !formOnly) {
-          return textResult(text.error, { action: "open", error: text.error, open: openThreads(board).length });
+          // The operator's empty-composer notice is wrong guidance for a call: name the fields to send.
+          const body =
+            (params.text ?? "").trim() === ""
+              ? "ViBoard: nothing was posted — text is empty and no html form was sent. " +
+                `Call viboard again with action "open", title "${title.text}", and text, an <form> in html, or both.`
+              : text.error;
+          return textResult(body, { action: "open", error: text.error, open: openThreads(board).length });
         }
         if (html.html === undefined && text.ok && asksQuestion(text.text)) {
           return textResult(QUESTION_FORM_ERROR, {
@@ -2232,7 +2238,12 @@ Worker spend lands on the card named by the brief's first words: start every bri
         const text = normalizeMessage(params.text);
         const formOnly = html.html !== undefined && (params.text ?? "").trim() === "";
         if (!text.ok && !formOnly) {
-          return textResult(text.error, { action: "post", id: threadId, error: text.error, open: open.length });
+          const body =
+            (params.text ?? "").trim() === ""
+              ? "ViBoard: nothing was posted — text is empty and no html form was sent. " +
+                `Call viboard again with action "post", thread "${threadId}", and text, an <form> in html, or both.`
+              : text.error;
+          return textResult(body, { action: "post", id: threadId, error: text.error, open: open.length });
         }
         if (html.html === undefined && text.ok && asksQuestion(text.text)) {
           return textResult(QUESTION_FORM_ERROR, {
