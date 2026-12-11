@@ -16,6 +16,10 @@ jobs:
     runs-on: self-hosted
     steps:
       - uses: actions/checkout@v4
+      - name: Git identity
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - name: Install bun
         run: |
           set -euo pipefail
@@ -37,6 +41,10 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - name: Git identity
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - name: Verify tag, manifest and catalog agree
         run: |
           set -euo pipefail
@@ -63,6 +71,10 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
+      - name: Git identity
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
       - name: Record, close, delete
         env:
           GH_TOKEN: ${{ github.token }}
