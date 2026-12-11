@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -29,7 +29,7 @@ jobs:
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: check
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     permissions:
       contents: write
     steps:
@@ -53,7 +53,7 @@ jobs:
     if: >-
       always() && needs.check.result == 'failure' &&
       (startsWith(github.head_ref, 'bump-host-pins/') || startsWith(github.head_ref, 'release/'))
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     permissions:
       contents: write
       pull-requests: write
