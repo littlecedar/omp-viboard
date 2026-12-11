@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1027 pass / 0
-fail / 10,254 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-09).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1052 pass / 0
+fail / 11,202 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-10).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.50.0`.
+  repository), AGPL-3.0-only, version `0.51.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
@@ -80,6 +80,10 @@ flowchart LR
   merges board threads with live IRC mirrors through `orderedThreads([...board, ...mirrors], sort)`.
 - Drafts are a second entry family (`omp-viboard-draft`): per-thread composer text persists through
   a debounce (`draftSaveDelaySeconds`) and is replayed with the board; a send or recall clears it.
+- Form answers are view state (`#formAnswers`), keyed by thread and field name: `#releaseForm`
+  stashes the outgoing form's `answers()` and a rebuild passes them back, so a thread switch keeps
+  them; a replacement form keeps only names it still asks with the same kind, matched by option
+  value. A successful submit clears the thread's entry, and the answered message is not re-stashed.
 - Invariants: ids match `t\d+`; create/open raise `seq`; duplicate ids are refused; at most one
   oversight thread; oversight never closes (`error: "permanent"`); a plan closes only at `approved`
   (a replayed close on an undecided plan is ignored; the tool returns `error: "undecided"`); split
@@ -563,8 +567,8 @@ this host: it replaces the symlink with a package copy.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-10 with Bun 1.4.5: **1050 pass / 0 fail / 11,182 expect() calls across 16
-  files** (2.7 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-10 with Bun 1.4.5: **1052 pass / 0 fail / 11,202 expect() calls across 16
+  files** (2.75 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -629,7 +633,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.50.0`; newest tag `v0.48.5` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.51.0`; newest tag `v0.48.5` (annotated). The marketplace catalog pins
   `v0.48.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

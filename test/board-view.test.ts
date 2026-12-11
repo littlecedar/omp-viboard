@@ -8717,6 +8717,67 @@ describe("form pane", () => {
     expect(plain(h.view.render(120).join("\n"))).toContain("1 of 1 answered");
   });
 
+  const SWITCH_FORM = [
+    "<form><p>Deployment</p>",
+    '<label><input type="radio" name="db" value="sqlite"> SQLite</label>',
+    '<label><input type="radio" name="db" value="postgres"> Postgres</label>',
+    '<label>Note <input type="text" name="note"></label>',
+    "</form>",
+  ].join("");
+
+  test("answers survive a switch to another thread and back", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, SWITCH_FORM);
+    open(board, "Two", "Plain thread", 20);
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input" });
+    h.view.render(120);
+    tabToForm(h.view);
+    clickRow(h.view, "Postgres");
+    clickRow(h.view, "Note");
+    for (const char of "keep me") h.view.handleInput(char);
+    expect(rightText(h.view.render(120))).toContain("keep me");
+    // Away to a thread with no form, and back: the rebuilt form restores the answers.
+    clickRow(h.view, "Two");
+    h.view.render(120);
+    clickRow(h.view, "One");
+    const restored = rightText(h.view.render(120));
+    expect(restored).toContain("keep me");
+    expect(restored).toContain("◉ Postgres");
+    tabToForm(h.view);
+    clickRow(h.view, "Submit");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([[t1, { db: "postgres", note: "keep me" }]]);
+  });
+
+  test("a replacement form keeps the answers it still asks", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, SWITCH_FORM);
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input" });
+    h.view.render(120);
+    tabToForm(h.view);
+    clickRow(h.view, "Postgres");
+    clickRow(h.view, "Note");
+    for (const char of "keep me") h.view.handleInput(char);
+    post(board, t1, "revised", 30, [
+      "<form><p>Deployment, revised</p>",
+      '<label><input type="radio" name="db" value="postgres"> Postgres</label>',
+      '<label><input type="radio" name="db" value="sqlite"> SQLite</label>',
+      '<label>Region <input type="text" name="region"></label>',
+      "</form>",
+    ].join(""));
+    const shown = rightText(h.view.render(120));
+    expect(shown).toContain("Deployment, revised");
+    // Value-matched, though the options are now in the other order; the dropped field is gone.
+    expect(shown).toContain("◉ Postgres");
+    expect(shown).not.toContain("keep me");
+    tabToForm(h.view);
+    clickRow(h.view, "Submit");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([[t1, { db: "postgres", region: "" }]]);
+  });
+
   test("the automatic Other row takes two keystrokes through the board", () => {
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, FORM_HTML);

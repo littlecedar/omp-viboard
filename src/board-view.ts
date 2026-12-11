@@ -8,7 +8,7 @@ import type { HtmlFormData } from "@oh-my-pi/pi-coding-agent/tools/html-form/dat
 import { sessionAccentSgr, sessionAccentStops, type SessionAccentStops } from "./tui/accent";
 import { boardNode } from "./tui/board-node";
 import { EditorModel, type AutocompleteView, type ComposerAutocomplete } from "./tui/editor";
-import { BoardForm, formTextPalette } from "./tui/form";
+import { BoardForm, type FormAnswers, formTextPalette } from "./tui/form";
 import { billingSummary, formatTokenCount } from "./tui/format";
 import { type BoardMouseEvent, decodeInput, type MouseEvent, toBoardMouse } from "./tui/keys";
 import { ColumnSplit, type LayoutChild, RowStack } from "./tui/layout";
@@ -977,6 +977,10 @@ export class BoardView {
   #formRoot: (() => void) | undefined;
   #formThreadId: string | undefined;
   #formMessage: Message | undefined;
+  /** Operator answers kept per thread, so a switch away and back rebuilds them. */
+  #formAnswers = new Map<string, Readonly<Record<string, FormAnswers>>>();
+  /** The form message that was answered: its answers must not be stashed again on release. */
+  #formAnswered: Message | undefined;
   #formVisible = false;
   #autoFocusForm = false;
 
@@ -2153,6 +2157,8 @@ export class BoardView {
    * widget's stale snapshot got the next edit rejected).
    */
   #releaseForm(): void {
+    if (this.#form && this.#formThreadId !== undefined && this.#formMessage !== this.#formAnswered)
+      this.#formAnswers.set(this.#formThreadId, this.#form.answers());
     this.#form?.dispose();
     this.#formRoot?.();
     this.#formRoot = undefined;
@@ -2163,10 +2169,11 @@ export class BoardView {
     const thread = this.#thread();
     const message = thread && thread.kind !== "irc" ? activeFormMessage(thread) : undefined;
     if (!thread || !message) {
+      // Release while the outgoing thread is still named: that is when its answers are stashed.
+      this.#dropForm();
       this.#formThreadId = undefined;
       this.#formMessage = undefined;
       this.#autoFocusForm = false;
-      this.#dropForm();
       return;
     }
     if (this.#form && this.#formThreadId === thread.id && this.#formMessage === message) return;
@@ -2181,12 +2188,14 @@ export class BoardView {
       return;
     }
     let form: BoardForm;
+    this.#formAnswered = undefined;
     try {
       // Detached owner: the form lives until `#releaseForm`, not until this paint reruns.
       form = createRoot(dispose => {
         this.#formRoot = dispose;
         return new BoardForm(parseHtmlForm(html), {
           title: message.choice === "plan" ? "Plan review" : "Form",
+          answers: this.#formAnswers.get(thread.id),
           theme: this.#deps.theme,
           accent: () => this.#accent,
           onChange: () => this.#deps.host.requestRender(),
@@ -2232,6 +2241,10 @@ export class BoardView {
       const result = await this.#deps.sendForm(threadId, data);
       if (result.ok) {
         this.#leaveForm();
+        // The answer is delivered: the thread's next form starts clean, and this
+        // widget's answers must not be stashed back when its message is replaced.
+        this.#formAnswered = this.#formMessage;
+        this.#formAnswers.delete(threadId);
         // This thread's next form is this turn's answer; focus it when it lands.
         this.#autoFocusForm = true;
         this.#notice = undefined;

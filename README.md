@@ -95,7 +95,8 @@ submits. Arrows skip disabled options; tall forms mark hidden rows with `▾ N m
 
 **Forms, not interrogations.** A form asks once and records the answer. Form answers ask the
 director to respond in that thread. Leave it with `Esc` and reply; the reply asks the director to
-revise the form if the question changed. The form stays open.
+revise the form if the question changed. The form stays open, and switching threads and back keeps
+what you have typed; a replacement form keeps the answers to the questions it still asks.
 
 **Plans while the work continues.** A plan is a proposal and your decision, not a stop sign. Draft
 it, argue, approve; the rest of the board keeps moving.
