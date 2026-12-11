@@ -153,6 +153,17 @@ function wrapBeside(prefix: string, content: string, width: number, continuation
   return rows.map((row, index) => `${index === 0 ? prefix : next}${row}`);
 }
 
+/** One named field's operator input; safe to keep after the form it came from is disposed. */
+export interface FormAnswers {
+  kind: "choice" | "text";
+  /** Checked option values: a rebuilt form matches them by value, not by index. */
+  values: readonly string[];
+  /** The free-text Other answer. */
+  other: string;
+  /** A text field's text. */
+  text?: string;
+}
+
 export interface BoardFormOptions {
   onSubmit: (data: HtmlFormData) => void;
   onCancel: () => void;
@@ -163,6 +174,8 @@ export interface BoardFormOptions {
   accent?: () => SessionAccentStops | undefined;
   /** Heading word: `Form` for an ask form, `Plan review` for a plan decision. */
   title?: string;
+  /** Answers a rebuilt form keeps, by field name; a mismatched kind is dropped. */
+  answers?: Readonly<Record<string, FormAnswers>>;
 }
 
 /** One clickable row: the field and option it belongs to, or the submit row. */
@@ -263,6 +276,23 @@ export class BoardForm {
       });
       if (field.kind === "text") this.#placeholders.set(index, field.placeholder || "Type an answer…");
       else if (field.other) this.#placeholders.set(index, "Other…");
+    }
+    // Saved answers win over the HTML prefill: the operator's input outranks a default.
+    for (const [index, field] of form.fields.entries()) {
+      const saved = field.name ? options.answers?.[field.name] : undefined;
+      if (!saved || saved.kind !== field.kind) continue;
+      const state = this.#state[index]!;
+      if (field.kind === "text") {
+        state.text?.setText(saved.text ?? "");
+        continue;
+      }
+      state.checked = new Set(
+        saved.values
+          .map(value => field.options.findIndex(option => option.value === value))
+          .filter(at => at >= 0),
+      );
+      state.other.setText(saved.other);
+      this.#syncOther(index);
     }
   }
 
@@ -430,6 +460,22 @@ export class BoardForm {
   handlePaste(paste: PasteEvent): boolean {
     const field = this.#form.fields[this.#field];
     return field === undefined ? false : (this.#editorOf(field)?.handlePaste(paste) ?? false);
+  }
+
+  /** Every named field's operator input, so a rebuilt form can keep what it still asks. */
+  answers(): Readonly<Record<string, FormAnswers>> {
+    const answers: Record<string, FormAnswers> = {};
+    this.#form.fields.forEach((field, index) => {
+      if (!field.name) return;
+      const state = this.#state[index]!;
+      if (field.kind === "text") {
+        answers[field.name] = { kind: "text", values: [], other: "", text: state.text?.text() ?? "" };
+        return;
+      }
+      const values = field.options.filter((_option, at) => state.checked.has(at)).map(option => option.value);
+      answers[field.name] = { kind: "choice", values, other: state.other.text() };
+    });
+    return answers;
   }
 
   /** Hidden inputs, preselected options and prefilled text, then what the operator answered. */
