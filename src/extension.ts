@@ -2564,6 +2564,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           error: `ViBoard: feedback is too long (${feedback.length} > ${MAX_QUERY_FEEDBACK} characters); shorten it.`,
         };
       }
+      if (answers.every(answer => answer === "") && feedback === "") {
+        return {
+          ok: false,
+          error: "ViBoard: answer at least one question or add a note; nothing was submitted.",
+        };
+      }
     }
     // A query form's answers are the substance, so only the four-choice refine needs a note.
     if (!isQueryForm && decision === "refine" && feedback === "") {

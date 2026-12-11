@@ -7028,6 +7028,32 @@ describe("planning threads", () => {
     }
   });
 
+  test("a query form with every answer blank and blank feedback is refused", async () => {
+    const queries = ["Which border tone should the form use?", "Should the optional table pass be included?"];
+    const { pi, deps, close } = await boardWith([
+      { v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } },
+      {
+        v: 1,
+        kind: "propose",
+        id: "t1",
+        path: PLAN_PATH,
+        text: "Plan: body",
+        html: planQuestionFormHtml(queries),
+        query: queries,
+        at: 20,
+      },
+    ]);
+    try {
+      expect(await deps.sendForm("t1", { decision: "refine" })).toEqual({
+        ok: false,
+        error: "ViBoard: answer at least one question or add a note; nothing was submitted.",
+      });
+      expect(pi.entries.map(entry => entry.data as StoredEvent).some(event => event.kind === "reply")).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
   test("the four-choice refine still refuses blank feedback", async () => {
     const { deps, close } = await boardWith(planEvents(planChoiceHtml()));
     try {
