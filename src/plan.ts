@@ -124,7 +124,8 @@ export function formatQueryRefineReply(
     const answer = (answers[index] ?? "").trim();
     return `Q: ${question}\nA: ${answer === "" ? "(unanswered)" : answer}`;
   });
-  return `Plan file: ${planPath}\n\nrefine\n\n${pairs.join("\n\n")}\n\nFeedback: ${feedback}\n\nUpdate the plan file, answer or incorporate every Q/A above, then call viboard propose again on thread ${threadId}. Do not implement yet.`;
+  const note = feedback.trim() || "(none)";
+  return `Plan file: ${planPath}\n\nrefine\n\n${pairs.join("\n\n")}\n\nFeedback: ${note}\n\nUpdate the plan file, answer or incorporate every Q/A above, then call viboard propose again on thread ${threadId}. Do not implement yet.`;
 }
 
 /** The shortest entry that can carry a context sentence and the question; below it the operator answers blind. */

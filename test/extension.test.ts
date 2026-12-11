@@ -6973,10 +6973,6 @@ describe("planning threads", () => {
       },
     ]);
     try {
-      expect(await deps.sendForm("t1", { decision: "refine", q1: "Match the board." })).toEqual({
-        ok: false,
-        error: "ViBoard: refine needs feedback; add a note before submitting.",
-      });
       expect(
         await deps.sendForm("t1", { decision: "refine", q1: "x".repeat(1001), feedback: "Keep it small." }),
       ).toEqual({ ok: false, error: "ViBoard: answer 1 is too long (1001 > 1000 characters); shorten it." });
@@ -6997,6 +6993,48 @@ describe("planning threads", () => {
       );
       expect(reply.data).toMatchObject({ decision: "refine", q1: "Match the board.", feedback: "Keep it small." });
       expect(deps.board().threads.get("t1")!.planStage).toBe("drafting");
+    } finally {
+      await close();
+    }
+  });
+
+  test("an answered question form accepts blank feedback and names it (none)", async () => {
+    const queries = ["Which border tone should the form use?", "Should the optional table pass be included?"];
+    const { pi, deps, close } = await boardWith([
+      { v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } },
+      {
+        v: 1,
+        kind: "propose",
+        id: "t1",
+        path: PLAN_PATH,
+        text: "Plan: body",
+        html: planQuestionFormHtml(queries),
+        query: queries,
+        at: 20,
+      },
+    ]);
+    try {
+      expect(
+        await deps.sendForm("t1", { decision: "refine", q1: "Match the board.", q2: "Include it." }),
+      ).toEqual({ ok: true });
+      const reply = pi.entries.map(entry => entry.data as StoredEvent).find(event => event.kind === "reply")!;
+      expect(reply.text).toBe(
+        `Plan file: ${PLAN_PATH}\n\nrefine\n\nQ: Which border tone should the form use?\nA: Match the board.\n\nQ: Should the optional table pass be included?\nA: Include it.\n\nFeedback: (none)\n\nUpdate the plan file, answer or incorporate every Q/A above, then call viboard propose again on thread t1. Do not implement yet.`,
+      );
+      expect(reply.data).toMatchObject({ decision: "refine", q1: "Match the board.", q2: "Include it." });
+      expect(deps.board().threads.get("t1")!.planStage).toBe("drafting");
+    } finally {
+      await close();
+    }
+  });
+
+  test("the four-choice refine still refuses blank feedback", async () => {
+    const { deps, close } = await boardWith(planEvents(planChoiceHtml()));
+    try {
+      expect(await deps.sendForm("t1", { decision: "refine" })).toEqual({
+        ok: false,
+        error: "ViBoard: refine needs feedback; add a note or pick another option.",
+      });
     } finally {
       await close();
     }
