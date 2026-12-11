@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1078 pass / 0
-fail / 11,322 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-10).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1088 pass / 0
+fail / 11,346 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-11).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.53.2`.
+  repository), AGPL-3.0-only, version `0.53.3`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 12.9k lines; 17 `bun:test` files plus one
@@ -220,7 +220,9 @@ flowchart LR
   main-session assistant message's text parts are mirrored into the open Oversight thread at its own
   `message_end`, deduped per turn and by a near-duplicate rule (both bodies >= 120 normalized
   characters and >= 0.9 token-set Jaccard similarity); `agent_end` is a backstop and adds no second
-  row.
+  row. A turn that appended a row to Oversight through the `viboard` tool (`post`, form or text) is
+  not mirrored: the tool row is that turn's General record, and the flag resets with
+  `turnUsedBoard`.
 - A committed compaction appends one labelled `Compaction` row to every open non-IRC thread
   (`compacted · before -> after tokens`), skipped for subagent sessions, non-finite counts, and
   closed threads. These rows do not replay on resume, never speak for a side (`lastReplyMessage`
@@ -633,7 +635,7 @@ this host: it replaces the symlink with a package copy.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.53.2`; newest tag `v0.52.0` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.53.3`; newest tag `v0.52.0` (annotated). The marketplace catalog pins
   `v0.52.0`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -696,3 +698,6 @@ Facts an operator or support reader relies on; they have no better home.
   Out-of-range values clamp; unknown keys are ignored.
 - The permanent thread is created as `Oversight`, displayed as `General`, and pinned above every
   other card. Closing refuses with `error: "permanent"`; opening a second one is refused too.
+- Free prose's one home is the final assistant message, which is mirrored to General. The `viboard`
+  tool is for forms and mid-turn status; a turn that posts to General (form or text) is not mirrored,
+  so its prose is not repeated there.
