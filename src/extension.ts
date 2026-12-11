@@ -2380,9 +2380,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     if (!applyEvent(board, event)) return;
     const decision = item.data?.decision;
-    if (thread.kind === "plan" && isPlanDecision(decision)) {
-      // The submitted form is already marked answered, so `applyEvent`'s own stage check cannot see
-      // it; replay rebuilds this same stage from the stored reply.
+    if (thread.kind === "plan" && thread.planStage === "review" && isPlanDecision(decision)) {
+      // The submitted form is already marked answered, so `applyEvent`'s own form check cannot see
+      // it; the stage check above mirrors replay, so one stored decision moves the stage once.
       thread.planStage = decision === "refine" ? "drafting" : "approved";
       pendingPlanAck = planAckPrompt(item.threadId, decision);
       if (decision === "save") {
