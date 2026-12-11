@@ -21,9 +21,12 @@ jobs:
         with:
           client-id: ${{ secrets.HOST_REFRESH_CLIENT_ID }}
           private-key: ${{ secrets.HOST_REFRESH_APP_PRIVATE_KEY }}
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
+      - name: Install bun
+        run: |
+          set -euo pipefail
+          curl -fsSL https://bun.sh/install | bash
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+          "$HOME/.bun/bin/bun" --version
       - name: Guards
         id: v
         env:
