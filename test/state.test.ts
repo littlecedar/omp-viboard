@@ -5,6 +5,7 @@ import {
   MAX_HTML,
   MAX_MESSAGE,
   MAX_PLAN_PARTS,
+  MAX_QUERY_LENGTH,
   MAX_RUN_ID,
   MAX_SLUG,
   MAX_TITLE,
@@ -1005,6 +1006,56 @@ describe("plan threads", () => {
     expect(thread.messages).toHaveLength(2);
     expect(thread.messages[1]!.choice).toBe("plan");
     expect(activeFormMessage(thread)).toBe(thread.messages[1]!);
+  });
+
+  test("a propose query persists on the event and the message", () => {
+    const state = createBoard();
+    applyEvent(state, buildOpenEvent(state, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
+    const propose = buildProposeEvent("t1", planPath, "Plan: body", `<form><input name="a"></form>`, 20, [
+      "Which border tone?",
+      "Ship tables?",
+    ]);
+    expect(parseEvent(propose)).toEqual(propose);
+    applyEvent(state, propose);
+    expect(state.threads.get("t1")!.messages[1]!.query).toEqual(["Which border tone?", "Ship tables?"]);
+    // No query means no key at all, so the standard event stays byte-identical.
+    const plain = buildProposeEvent("t1", planPath, "Plan", `<form><input name="a"></form>`, 30);
+    expect("query" in plain).toBe(false);
+    expect(parseEvent(plain)).toEqual(plain);
+  });
+
+  test("a malformed propose query rejects the event", () => {
+    const base = {
+      v: 1,
+      kind: "propose",
+      id: "t1",
+      path: planPath,
+      text: "Plan",
+      html: `<form><input name="a"></form>`,
+      at: 20,
+    };
+    expect(parseEvent({ ...base, query: ["ok"] })).toMatchObject({ query: ["ok"] });
+    const bad = [
+      ["a", "b", "c", "d", "e", "f", "g"],
+      [""],
+      ["x".repeat(MAX_QUERY_LENGTH + 1)],
+      [7],
+      "not a list",
+    ];
+    for (const query of bad) expect(parseEvent({ ...base, query })).toBeUndefined();
+  });
+
+  test("a refine reply on a query propose returns the plan to drafting", () => {
+    const state = createBoard();
+    applyEvent(state, buildOpenEvent(state, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
+    applyEvent(
+      state,
+      buildProposeEvent("t1", planPath, "Plan", `<form><input type="hidden" name="decision" value="refine"></form>`, 20, [
+        "Which?",
+      ]),
+    );
+    applyEvent(state, buildReplyEvent("t1", "refine", 30, { decision: "refine", q1: "this" }));
+    expect(state.threads.get("t1")!.planStage).toBe("drafting");
   });
 
   test("decision replies set the plan stage", () => {

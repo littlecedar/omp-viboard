@@ -6,6 +6,14 @@ export const MAX_HTML = 20_000;
 export const MAX_SLUG = 64;
 /** Child plans one split may create; the side turn is asked for 2..this many. */
 export const MAX_PLAN_PARTS = 6;
+/** Questions one propose may ask; the form is tabbed and each question takes its own block. */
+export const MAX_PLAN_QUERIES = 6;
+/** One plan question is a one-line prompt; longer text belongs in the plan itself. */
+export const MAX_QUERY_LENGTH = 500;
+/** One typed answer; caps the combined refine reply comfortably under MAX_MESSAGE. */
+export const MAX_QUERY_ANSWER = 1_000;
+/** Refine feedback typed beside the answers on a query form. */
+export const MAX_QUERY_FEEDBACK = 4_000;
 /** Cap on a run id a cost event may name; registry ids are short, so anything long is corrupt. */
 export const MAX_RUN_ID = 200;
 /** Speaker label of the compaction notice rows; they mark the session and never speak for a side. */
@@ -37,6 +45,8 @@ export interface Message {
   at: number;
   html?: string;
   choice?: "plan";
+  /** A propose's open questions; their form's answers arrive as a refine pass. */
+  query?: string[];
   data?: Record<string, unknown>;
   /** Speaker override: IRC rows (`<agent> #1`, `Main`) and the `Compaction`/`Advisor` marker rows; topic/plan rows leave it unset. */
   label?: string;
@@ -123,6 +133,7 @@ export interface ProposeEvent {
   path: string;
   text: string;
   html: string;
+  query?: string[];
   at: number;
 }
 
@@ -234,6 +245,18 @@ function optionalPlan(value: unknown): PlanMeta | undefined | false {
   if (value === undefined) return undefined;
   if (!isPlainObject(value) || typeof value.path !== "string" || !PLAN_URL.test(value.path)) return false;
   return { path: value.path };
+}
+
+/** A validated question list; one forged or overlong entry rejects the whole propose event. */
+function optionalQuery(value: unknown): string[] | undefined | false {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_PLAN_QUERIES) return false;
+  const query: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string" || entry.trim() === "" || entry.length > MAX_QUERY_LENGTH) return false;
+    query.push(entry);
+  }
+  return query;
 }
 
 /** One validated child part; any bad field rejects the whole split, so a half-applied split cannot replay. */
@@ -359,7 +382,18 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       if (typeof value.text !== "string" || value.text.length < 1 || value.text.length > MAX_MESSAGE) return undefined;
       if (typeof value.html !== "string" || value.html.length < 1 || value.html.length > MAX_HTML) return undefined;
       if (!value.html.includes("<form")) return undefined;
-      return { v: EVENT_VERSION, kind: "propose", id, path: value.path, text: value.text, html: value.html, at };
+      const query = optionalQuery(value.query);
+      if (query === false) return undefined;
+      return {
+        v: EVENT_VERSION,
+        kind: "propose",
+        id,
+        path: value.path,
+        text: value.text,
+        html: value.html,
+        at,
+        ...(query === undefined ? {} : { query }),
+      };
     }
     case "promote": {
       const plan = optionalPlan(value.plan);
@@ -472,7 +506,14 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
     if (thread.kind !== "plan") return false;
     thread.planPath = event.path;
     thread.planStage = "review";
-    thread.messages.push({ author: "director", text: event.text, at: event.at, html: event.html, choice: "plan" });
+    thread.messages.push({
+      author: "director",
+      text: event.text,
+      at: event.at,
+      html: event.html,
+      choice: "plan",
+      ...(event.query === undefined ? {} : { query: event.query }),
+    });
     return true;
   }
   if (event.kind === "post") {
@@ -584,8 +625,24 @@ export function buildOpenEvent(
   };
 }
 
-export function buildProposeEvent(id: string, path: string, text: string, html: string, now: number): ProposeEvent {
-  return { v: EVENT_VERSION, kind: "propose", id, path, text, html, at: now };
+export function buildProposeEvent(
+  id: string,
+  path: string,
+  text: string,
+  html: string,
+  now: number,
+  query?: readonly string[],
+): ProposeEvent {
+  return {
+    v: EVENT_VERSION,
+    kind: "propose",
+    id,
+    path,
+    text,
+    html,
+    at: now,
+    ...(query === undefined || query.length === 0 ? {} : { query: [...query] }),
+  };
 }
 
 export function buildPromoteEvent(id: string, path: string, now: number): PromoteEvent {
@@ -1139,7 +1196,10 @@ export function formatPlanOpenResult(id: string, path: string, open: number, siz
   return `Opened ViBoard plan thread ${id} (${plural(open, "thread")}). Plan file: ${path}. The worker drafting the plan is read-only and answers only about the plan; other work continues normally. Once the scope and the operator's preferences are known, brief a \`good\` vibe worker to draft the plan, verify its critical claims, and call viboard propose with its markdown in text so ViBoard writes the file and posts the review. The thread cannot be closed until the operator approves the plan.${conversationHint(size)}`;
 }
 
-export function formatProposeResult(id: string, path: string): string {
+export function formatProposeResult(id: string, path: string, queryCount = 0): string {
+  if (queryCount > 0) {
+    return `Plan ${id} is in review on the board (${path}); the operator answers your ${plural(queryCount, "question")} on the form and the answers arrive as a refine pass. Do not implement or close the thread until the refined plan is approved.`;
+  }
   return `Plan ${id} is in review on the board (${path}), written from the text you proposed. Wait for the operator's decision; do not implement or close the thread until it arrives.`;
 }
 

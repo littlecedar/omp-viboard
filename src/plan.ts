@@ -1,6 +1,10 @@
 import {
   MAX_MESSAGE,
   MAX_PLAN_PARTS,
+  MAX_PLAN_QUERIES,
+  MAX_QUERY_ANSWER,
+  MAX_QUERY_FEEDBACK,
+  MAX_QUERY_LENGTH,
   MAX_SLUG,
   MAX_TITLE,
   activeFormMessage,
@@ -8,6 +12,7 @@ import {
   conversationHint,
   formHtml,
   messageText,
+  proseOnly,
   sanitizeText,
   type ConversationSize,
   type PlanDecision,
@@ -81,6 +86,95 @@ export function formatDecisionReply(
 
 export function planSlug(path: string): string | undefined {
   return SLUG.exec(path)?.[1];
+}
+
+/** HTML-escaped prose for a generated form, so a question can never inject markup. */
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+/**
+ * The question form a propose shows when it carries open questions: one block per question, a
+ * refine feedback box, and a hidden `decision` so submitting it is a refine even when every
+ * answer is blank. An empty query never reaches this builder.
+ */
+export function planQuestionFormHtml(queries: readonly string[]): string {
+  const lines = ["<form>", '  <input type="hidden" name="decision" value="refine">'];
+  queries.forEach((question, index) => {
+    lines.push(
+      `  <label>${escapeHtml(question)}<textarea name="q${index + 1}" maxlength="${MAX_QUERY_ANSWER}"></textarea></label>`,
+    );
+  });
+  lines.push(
+    `  <label>Feedback for refine <textarea name="feedback" maxlength="${MAX_QUERY_FEEDBACK}"></textarea></label>`,
+  );
+  lines.push("</form>");
+  return lines.join("\n");
+}
+
+/** The refine instruction a query form's answers become; unanswered questions are named, not dropped. */
+export function formatQueryRefineReply(
+  threadId: string,
+  planPath: string,
+  queries: readonly string[],
+  answers: readonly string[],
+  feedback: string,
+): string {
+  const pairs = queries.map((question, index) => {
+    const answer = (answers[index] ?? "").trim();
+    return `Q: ${question}\nA: ${answer === "" ? "(unanswered)" : answer}`;
+  });
+  return `Plan file: ${planPath}\n\nrefine\n\n${pairs.join("\n\n")}\n\nFeedback: ${feedback}\n\nUpdate the plan file, answer or incorporate every Q/A above, then call viboard propose again on thread ${threadId}. Do not implement yet.`;
+}
+
+/** Normalize `propose.query` before anything is written; empty or absent reads as no questions. */
+export function normalizePlanQuery(value: unknown): { ok: true; query: string[] } | { ok: false; error: string } {
+  if (value === undefined) return { ok: true, query: [] };
+  if (!Array.isArray(value)) return { ok: false, error: "ViBoard: query must be a list of questions." };
+  if (value.length > MAX_PLAN_QUERIES) {
+    return { ok: false, error: `ViBoard: query has too many questions (${value.length} > ${MAX_PLAN_QUERIES}).` };
+  }
+  const query: string[] = [];
+  for (const [index, entry] of value.entries()) {
+    if (typeof entry !== "string") {
+      return { ok: false, error: `ViBoard: query question ${index + 1} must be text.` };
+    }
+    const text = sanitizeText(entry).replace(/\s+/g, " ").trim();
+    if (text === "") return { ok: false, error: `ViBoard: query question ${index + 1} is empty.` };
+    if (text.length > MAX_QUERY_LENGTH) {
+      return {
+        ok: false,
+        error: `ViBoard: query question ${index + 1} is too long (${text.length} > ${MAX_QUERY_LENGTH} characters).`,
+      };
+    }
+    query.push(text);
+  }
+  return { ok: true, query };
+}
+
+const PLAN_QUESTION_MARK = /\?(\s|$)/;
+const OPEN_QUESTIONS_HEADING = /^#{1,6}\s.*\bopen questions?\b/i;
+const NO_QUESTIONS = /^(none|n\/?a)\b/i;
+
+/**
+ * Whether a plan's prose asks the operator something. Broader than the message heuristic: a plan
+ * wraps questions across lines and collects them under an "open questions" heading, so any question
+ * mark in prose, or a non-empty open-questions section, counts.
+ */
+export function planAsksQuestion(text: string): boolean {
+  let openLevel = 0;
+  for (const line of proseOnly(text).split("\n")) {
+    const heading = /^(#{1,6})\s/.exec(line);
+    if (heading) {
+      const level = heading[1]!.length;
+      if (openLevel !== 0 && level <= openLevel) openLevel = 0;
+      if (OPEN_QUESTIONS_HEADING.test(line)) openLevel = level;
+      continue;
+    }
+    if (PLAN_QUESTION_MARK.test(line)) return true;
+    if (openLevel !== 0 && line.trim() !== "" && !NO_QUESTIONS.test(line.trim())) return true;
+  }
+  return false;
 }
 
 export function matchPlanMarker(prompt: string): { threadId: string; slug: string } | undefined {
@@ -163,7 +257,7 @@ export function formatPlanPrompt(threads: readonly Thread[]): string {
     "<system-reminder>",
     `ViBoard plan thread(s): ${threads.map(thread => `${thread.id} (${thread.planPath}, ${thread.planStage ?? "drafting"})`).join("; ")}.`,
     "A plan is under review, not approved: only the worker holding the plan task is read-only and answers only about the plan, while other threads, workers, and changes continue normally. Never steer that worker into unrelated work — a plan worker steered elsewhere returns changes nobody approved — and do not implement the plan before the operator approves it; a pending review is never approval.",
-    "- Ask the operator preference questions as ViBoard forms in the plan thread; never ask what a worker can quickly establish.",
+    "- Ask the operator preference questions that block drafting as ViBoard forms in the plan thread; pass the plan's own open questions to propose as `query` — the answers arrive as a refine pass — and never ask what a worker can quickly establish.",
     `- ${PLAN_FORM_SENTENCE}`,
     "- Once the scope and the operator's preferences are known, brief a `good` vibe worker to draft the plan: research, exact files and symbols, ordered steps, a Verification section, and any Assumptions, with no repo edits. Keep working while it drafts, then verify its critical claims yourself with read.",
     "- Call viboard action propose with the returned plan markdown in `text`: ViBoard writes local://<slug>-plan.md and posts it for review. The operator picks the next step on the board; never ask for approval in a message or form, and keep the thread open until the operator decides.",
