@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.51.0`.
+  repository), AGPL-3.0-only, version `0.52.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
@@ -403,7 +403,7 @@ bun run typecheck                # tsc --noEmit over src + test
 bun test                         # whole suite
 bun test test/state.test.ts      # one module
 bun test -t "manifest defaults"  # one test name (--test-name-pattern also works)
-bun run refresh-host             # rehearse the pin refresh; the timer passes --release
+bun run release                  # rehearse the release choreography; --release publishes
 ```
 
 Run against a live omp:
@@ -411,7 +411,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.48.5  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.52.0  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -423,15 +423,12 @@ omp plugin uninstall omp-viboard
 omp plugin config set omp-viboard promptNudgeGap 2   # or /settings -> Plugins -> omp-viboard
 ```
 
-- `bun run refresh-host` runs `tools/host-refresh.sh`, the only pin path: it resolves the newest
-  upstream omp release from npm's `latest` dist-tag, cross-checks the GitHub `releases/latest` tag,
-  then pins and gates in a throwaway worktree of `origin/main`, never the live checkout. It no-ops
-  when all four pins already match. Without arguments (or with `--dry-run`) it rehearses: it applies
-  the version/catalog/README/AGENTS edits, gates the edited tree again, prints the diff, and stops
-  before the commit, PR and push. Only `--release`, which the systemd unit passes, publishes: it
-  pushes a `host-refresh/vX.Y.Z` branch, opens a PR, enables squash auto-merge, waits for the merge
-  queue, and tags the squashed `origin/main` commit, never the branch. A red gate, or a red PR check,
-  leaves the pins at the last green version for a human.
+- `bun run release` runs `tools/release.sh`, the release half: it reads `origin/main` and no-ops
+  when version, catalog and tag agree, repairs a missing tag, refuses a catalog that disagrees with
+  the package version, or choreographs the next patch release — version, catalog, README fallback tag
+  and the AGENTS release anchors together — in a throwaway worktree, gates the edited tree, pushes a
+  `release/vX.Y.Z` branch, opens a PR, waits for the merge queue, and tags the squashed `origin/main`
+  commit. A bare run or `--dry-run` rehearses: edits, gates, prints the diff, publishes nothing.
 - A direct git install stays on the ref it recorded: `omp plugin upgrade` re-installs that ref and
   cannot advance it; install the new tag instead. A marketplace install advances with
   `omp plugin marketplace update viboard` then `omp plugin upgrade omp-viboard`, followed by an omp
@@ -475,7 +472,7 @@ this host: it replaces the symlink with a package copy.
   `test/*.test.ts` and `README.md` in the same change.
 - Vendored host helpers (`src/tui/accent.ts`, `src/tui/format.ts`, `wrapBeside` and `boxRows` in
   `src/tui/form.ts`, the composer autocomplete contract) carry provenance headers and must be
-  re-checked on every `refresh-host`. Never depend on host-private structure without one named place,
+  re-checked on every host-pin bump. Never depend on host-private structure without one named place,
   a comment, and a test that fails when the host changes; verify an export in the running omp's
   bundled surface, not just the package source.
 - Host packages are pinned exactly to the version the running omp bundles; deep unversioned subpaths
@@ -525,13 +522,14 @@ this host: it replaces the symlink with a package copy.
 - No runtime dependencies, no peer dependencies, no `engines`, no `packageManager`, and no npm
   lockfile. Dev dependencies: four exact `@oh-my-pi/*` pins plus `@types/bun ^1.3.0` and
   `typescript ^5.9.0`.
-- Current pin state: all four host packages pinned `19.4.11` (newest upstream omp); the
-  installed host is `omp/19.4.11` (cross-check only). Pins are exact, never caret ranges.
+- Current pin state: all four host packages pinned `19.4.11` (newest upstream omp). Pins are exact,
+  never caret ranges.
 - No build/bundle/emit; `omp.extensions` points at `./src/extension.ts`. Never add a `dist/` pipeline
   without changing the manifest.
 - `.github/workflows/check.yml` runs `bun run check` on every push, PR and merge-queue entry; a
-  `v*` tag run also publishes the Release. No lint/format config, no coverage config, no
-  `bunfig.toml`, no preload, no snapshots.
+  `v*` tag run also publishes the Release, and a red `check` on a `bump-host-pins/*` or `release/*`
+  PR runs the `reap` job that records it on `host-pins/status` and closes the PR. No lint/format
+  config, no coverage config, no `bunfig.toml`, no preload, no snapshots.
 - `.gitignore` is a stock template with no project edits; it swallows `lib/`, `build/`, `dist/`,
   `out/`, `var/`, and `target/`. Do not add code under those names. `.omp/`, `.idea/`, and `.swival/`
   are excluded only by clone-local `.git/info/exclude`, so a fresh clone shows them as untracked.
@@ -545,20 +543,19 @@ this host: it replaces the symlink with a package copy.
 
 - The four `@oh-my-pi/*` dev pins always track the newest upstream omp release. The target is npm's
   `latest` for `@oh-my-pi/pi-coding-agent`, cross-checked against GitHub `can1357/oh-my-pi`'s
-  `releases/latest`. The locally installed `omp --version` is a cross-check written into the pin
-  line, never the pin source.
-- `tools/host-refresh.sh` is the only pin path. It edits only `package.json`, `bun.lock`,
-  `.omp-plugin/marketplace.json`, the README fallback tag, and the AGENTS state lines (the two
-  release anchors and the newest-tag install example), and works
-  only on a throwaway worktree of `origin/main`. It gates before the edits and again on the edited
-  release tree, so a tag always points at a gate-verified tree. A red gate is a human decision and
-  the pins stay at the last green version.
-- A systemd user timer (`tools/systemd/omp-viboard-host-refresh.{service,timer}`) runs the script
-  hourly with `--release` from a clean machine checkout at `~/.local/share/omp-viboard-automation`;
-  a no-op exits 0 before any worktree is created. The release lands through a PR squashed by the
-  merge queue, so the tag names the merged `origin/main` commit; an open `host-refresh/*` branch makes
-  the next run exit 0. The manual alias and a bare script run rehearse: they gate the fully edited
-  tree, print the diff, and never commit, open a PR, tag or push.
+  `releases/latest`; a disagreement skips the tick rather than failing it.
+- `.github/workflows/host-pins.yml` is the only pin path: every 15 minutes (`7,22,37,52`, plus
+  `workflow_dispatch`) it resolves the target, no-ops when the pins already match or the version is
+  recorded broken, and otherwise opens one `bump-host-pins/<v>` PR (four exact pins plus `bun.lock`)
+  with squash auto-merge armed. A no-op tick still commits `heartbeat.json` to `host-pins/status`,
+  so the repository never idles long enough for GitHub to disable the schedule.
+- The watcher pushes with a write deploy key (`HOST_PINS_SSH_KEY`), never `GITHUB_TOKEN`: a token
+  push suppresses the `pull_request` run and the required `check` would never report.
+- A red `check` on a bump PR closes it and deletes the branch in the same run (`check.yml` `reap`),
+  records `status.json` on the `host-pins/status` branch, and the watcher refuses that version until
+  a newer release appears — no issues, no red PR left open, no masked test.
+- `tools/release.sh` is the release half (see Versioning & Releases); `tools/host-status.sh` owns
+  `status.json` and the heartbeat record.
 
 ## Testing & QA
 
@@ -607,9 +604,9 @@ this host: it replaces the symlink with a package copy.
 
 ## Versioning & Releases
 
-- Semver, hand-bumped in `package.json` on every pushed commit; the major stays `0` until release.
-  A feature or behavior change is a minor bump, a fix or docs-only change a patch. A multi-commit
-  push bumps each commit, never one bump for the series.
+- Semver: a feature or behavior change is a minor bump, a fix a patch; the major stays `0` until
+  release. Ordinary commits bump `package.json` by hand; `tools/release.sh` bumps the patch for a
+  release after a pin bump.
 - `main` is the only long-lived branch and the default. A release is an annotated tag `vX.Y.Z` on
   `main` HEAD whose commit's `package.json` version is `X.Y.Z`; a pushed tag is never moved.
   Versions on main may advance between tags, so a tag can skip numbers.
@@ -618,23 +615,16 @@ this host: it replaces the symlink with a package copy.
   (`source.ref`) and repeats that version as `plugins[0].version`; omp compares the installed
   version with the catalog version, so both fields are the update signal. The catalog intentionally
   lags `package.json` between releases.
-- A release commit updates `package.json` to `X.Y.Z`, the catalog to version `X.Y.Z` and ref
-  `vX.Y.Z`, the fallback tag in `README.md`, and the version/tag references in this file. Cut a
-  release only when the gate is green:
+- `.github/workflows/release.yml` runs `tools/release.sh --release` on every push to `main`. With the
+  pins already anchored it repairs a missing tag; with merged pins ahead of the anchors it advances
+  `package.json`, the catalog (`version` and `source.ref`), the README fallback tag and the AGENTS
+  release anchors in one commit, gates the edited tree in a throwaway worktree, publishes it through
+  a `release/vX.Y.Z` PR squashed by the queue, and tags the squashed `origin/main` commit. The
+  README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
+  pass, or the gate fails before anything is pushed.
 
-```sh
-bun run check
-v=$(jq -r .version package.json)
-test -z "$(git tag -l "v$v")" || { echo "v$v already exists"; exit 1; }
-test "$(jq -r '.plugins[0].version' .omp-plugin/marketplace.json)" = "$v"
-test "$(jq -r '.plugins[0].source.ref' .omp-plugin/marketplace.json)" = "v$v"
-git tag -a "v$v" -m "ViBoard $v"
-git push origin "v$v"   # tag first: it uploads the release commit
-git push origin main
-```
-
-- Current state: `main` at `0.51.0`; newest tag `v0.48.5` (annotated). The marketplace catalog pins
-  `v0.48.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
+- Current state: `main` at `0.52.0`; newest tag `v0.52.0` (annotated). The marketplace catalog pins
+  `v0.52.0`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
   bodies are prose wrapped at <=72 columns. Include the version bump in the same commit.

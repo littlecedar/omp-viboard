@@ -1,0 +1,46 @@
+name: release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: State
+        id: state
+        run: echo "need=$(tools/release.sh --state)" >> "$GITHUB_OUTPUT"
+      - uses: actions/create-github-app-token@v3
+        id: app
+        if: steps.state.outputs.need != 'done'
+        with:
+          app-id: ${{ secrets.HOST_REFRESH_APP_ID }}
+          private-key: ${{ secrets.HOST_REFRESH_APP_PRIVATE_KEY }}
+      - name: Auth git
+        if: steps.state.outputs.need != 'done'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: gh auth setup-git
+      - name: Release the merged pins
+        if: steps.state.outputs.need != 'done'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: tools/release.sh --release
