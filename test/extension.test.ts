@@ -6790,7 +6790,10 @@ describe("planning threads", () => {
       const { pi, tool, fake } = setup({ artifactsDir: dir });
       planWriter(pi);
       await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
-      const queries = ["Which border tone?", "Ship tables?"];
+      const queries = [
+        "The form chrome is still undecided; which border tone should it use?",
+        "The plan's scope is open; should it include the optional table pass?",
+      ];
       const proposed = await tool.execute(
         "2",
         { action: "propose", thread: "t1", text: "# Plan", query: queries },
@@ -6852,6 +6855,37 @@ describe("planning threads", () => {
       expect(refused.content[0]!.text).toContain("too many questions");
       expect(refused.details).toMatchObject({ action: "propose", id: "t1", error: "bad query" });
       expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).exists()).toBe(false);
+      const long = await tool.execute(
+        "3",
+        { action: "propose", thread: "t1", text: "# Plan", query: ["x".repeat(501)] },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(long.content[0]!.text).toContain("too long");
+      expect(long.details).toMatchObject({ action: "propose", id: "t1", error: "bad query" });
+      expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).exists()).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a terse propose query is refused with nothing written", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { tool, fake } = setup({ artifactsDir: dir });
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const refused = await tool.execute(
+        "2",
+        { action: "propose", thread: "t1", text: "# Plan", query: ["creds"] },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(refused.content[0]!.text).toContain("context sentence plus the question itself");
+      expect(refused.content[0]!.text).toContain("Nothing was written");
+      expect(refused.details).toMatchObject({ action: "propose", id: "t1", error: "query too terse" });
+      expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).exists()).toBe(false);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -6865,14 +6899,14 @@ describe("planning threads", () => {
       await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
       await tool.execute(
         "2",
-        { action: "propose", thread: "t1", text: "# Plan", query: ["Which border tone?"] },
+        { action: "propose", thread: "t1", text: "# Plan", query: ["Which border tone should the form use?"] },
         undefined,
         undefined,
         fake.ctx,
       );
       expect(pi.entries.some(entry => (entry.data as StoredEvent).kind === "split")).toBe(false);
       const propose = pi.entries.map(entry => entry.data as StoredEvent).find(event => event.kind === "propose")!;
-      expect(propose).toMatchObject({ html: planQuestionFormHtml(["Which border tone?"]) });
+      expect(propose).toMatchObject({ html: planQuestionFormHtml(["Which border tone should the form use?"]) });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

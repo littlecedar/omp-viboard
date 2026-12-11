@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1088 pass / 0
-fail / 11,346 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-11).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1090 pass / 0
+fail / 11,357 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-11).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.53.7`.
+  repository), AGPL-3.0-only, version `0.54.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 12.9k lines; 17 `bun:test` files plus one
@@ -195,12 +195,15 @@ flowchart LR
   `query` (at most 6 questions of 500 characters; answers capped at 1,000, feedback at 4,000)
   replaces the review form with a question form whose hidden `decision=refine` makes submitting it
   a refine pass: the reply is `refine`, one `Q:`/`A:` pair per question (`A: (unanswered)` for a
-  blank answer), and the feedback; the stage returns to `drafting`; no split runs. Empty or absent
-  `query` posts the standard review form byte for byte (Execute / Compact then execute / Refine /
-  Save and stop). Approval never closes the card; `save` closes it. A review landing while its plan
-  thread is selected opens Conversation at the plan's first row; a fresh open, resume or switch
-  baselines at the newest row, and only a new proposal re-anchors — later replies follow the
-  existing tail-distance rule.
+  blank answer), and the feedback; the stage returns to `drafting`; no split runs. Each question
+  must stand alone for someone who has not read the transcript, so its entry gives a short context
+  sentence (what is being decided or what the answer changes) and then the question; an entry
+  under 20 characters after trimming is refused with `error: "query too terse"` and nothing is
+  written. Empty or absent `query` posts the standard review form byte for byte (Execute / Compact
+  then execute / Refine / Save and stop). Approval never closes the card; `save` closes it. A review
+  landing while its plan thread is selected opens Conversation at the plan's first row; a fresh
+  open, resume or switch baselines at the newest row, and only a new proposal re-anchors — later
+  replies follow the existing tail-distance rule.
 - Split: JUDGE `askPlanSplit` (8 s, confidence >= 0.6, undefined without a `judge` role) -> one side
   turn (`tools:false`, purpose `viboard-plan-split`, 20 s) -> `parsePlanParts` 2..6 -> unique slugs
   against every `planPath` -> one `split` event. Any failure falls back to the single review and
@@ -577,8 +580,8 @@ this host: it replaces the symlink with a package copy.
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
 - Measured on 2026-12-10 with Bun 1.4.5: **1052 pass / 0 fail / 11,202 expect() calls across 16
-- Measured on 2026-12-11 with Bun 1.4.5: **1088 pass / 0 fail / 11,346 expect() calls across 17
-  files** (2.75 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-11 with Bun 1.4.5: **1090 pass / 0 fail / 11,357 expect() calls across 17
+  files** (2.97 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -636,7 +639,7 @@ this host: it replaces the symlink with a package copy.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.53.7`; newest tag `v0.52.0` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.54.0`; newest tag `v0.52.0` (annotated). The marketplace catalog pins
   `v0.52.0`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -679,6 +682,9 @@ Facts an operator or support reader relies on; they have no better home.
   submitting it is a refine pass; empty or absent `query` keeps the unchanged four-choice form
   (Execute, Compact then execute, Refine, Save and stop). A plan whose markdown asks a question
   with no `query` is refused (`error: "form required"`); `save` closes the thread.
+- Each `query` entry must stand alone on the form: a short context sentence, then the question;
+  an entry under 20 characters after trimming is refused (`error: "query too terse"`) before the
+  plan file is written.
 - A query form's answers are capped (1,000 characters each) and the feedback at 4,000; the refine
   reply lists every question, with `A: (unanswered)` for a blank answer, and the stage returns to
   `drafting`. The hidden `decision=refine` is submitted but never drawn.

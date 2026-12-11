@@ -2676,7 +2676,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       .array(z.string())
       .optional()
       .describe(
-        "propose: the plan's open questions, at most 6 of 500 characters each; the operator answers them on a form and the answers arrive as a refine pass",
+        "propose: the plan's open questions, at most 6 of 500 characters each; the operator answers them on a form and the answers arrive as a refine pass. Each entry is one self-contained question for someone who has not read the transcript: a short context sentence saying what is being decided or what the answer changes, then the question itself. Plain language, no jargon, no file paths, no bare nouns; an entry under 20 characters is refused",
       ),
   });
 
@@ -2928,7 +2928,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         // Validated before the plan file is touched: a bad question list must not rewrite the draft.
         const query = normalizePlanQuery(params.query);
         if (!query.ok) {
-          return textResult(query.error, { action: "propose", id: thread.id, error: "bad query", open: open.length });
+          return textResult(query.error, { action: "propose", id: thread.id, error: query.code, open: open.length });
         }
         const path = thread.planPath;
         const draft = (params.text ?? "").trim() === "" ? undefined : normalizeMessage(params.text);
