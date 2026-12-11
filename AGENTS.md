@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1094 pass / 0
-fail / 11,364 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-11).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1107 pass / 0
+fail / 11,442 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-11).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.54.3`.
+  repository), AGPL-3.0-only, version `0.54.4`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 12.9k lines; 17 `bun:test` files plus one
@@ -68,7 +68,8 @@ flowchart LR
 
 - Session entries are `{type:"custom", customType:"omp-viboard", data:<BoardEvent>}` with
   `EVENT_VERSION = 1`. Events: `create`, `open`, `post`, `reply`, `advisor`, `close`, `propose`,
-  `promote`, `split`, `recall`, `cost`. Drafts are a second family (`omp-viboard-draft`). Context
+  `promote`, `split`, `recall` (legacy; a recall now leaves no row and writes nothing — the replay
+  branch stays for old sessions), `cost`. Drafts are a second family (`omp-viboard-draft`). Context
   control adds two more: `omp-viboard-context` (the full marks list, last entry wins) and
   `omp-viboard-context-discipline` (strikes and revocation, written only when they change).
 - `applyEvent` is the only mutator, used both live and on replay. `rebuildBoard(entries)` replays
@@ -101,12 +102,18 @@ flowchart LR
 
 ### Operator input queue
 
-- `sendReplyToThread`, `sendFormToThread`, and `sendIrcSteer` build the row, append the event, then
-  `enqueueInput`. While the main agent has a turn open and no wait is in flight, the item is held in
-  the runtime `queued` array: a form answer unshifts to the front, an oversight item joins behind
-  earlier oversight items, everything else is FIFO. Held items carry the thread id, the conversation
-  row, `queuedAt`, and (for composer replies) the `text` and `deferred` flag that recall and ship
-  eligibility read.
+- `sendReplyToThread`, `sendFormToThread`, and `sendIrcSteer` build the payload and call
+  `enqueueInput`; only a `compact` decision commits at submit. While the main agent has a turn open
+  and no wait is in flight, the item is held in the runtime `queued` array: a form answer unshifts
+  to the front, an oversight item joins behind earlier oversight items, everything else is FIFO.
+  Held items carry the thread id, the row's `rowText`/`data`/`notice` (committed at delivery, never
+  carried as a `Message`), `queuedAt`, and (for composer replies) the `text` and `deferred` flag
+  that recall and ship eligibility read.
+- `thread.messages` holds delivered rows only, in delivery order: one `commitQueuedRow` builds,
+  appends and applies the reply event immediately before `sendUserMessage`. A batch commits every
+  row in queue order before its first send. A plan decision's stage, one-shot ack and `save` close
+  happen in that commit (reply apply -> ack -> close); until then the stage stays `review` and the
+  card and gate truthfully keep saying so.
 - A held queue flushes in order through plain `sendUserMessage` at a `vibe_wait`/`wait`
   `tool_execution_start`, and at `agent_start`/`agent_end` as turn-boundary backstops, skipping items
   whose thread still shows an active form. Input sent while a wait is already running goes at once; a
@@ -114,16 +121,21 @@ flowchart LR
 - Deferred prompts: a composer line whose first two characters are `->` is split off and queued after
   the ordinary reply; a bare marker refuses the whole buffer. `Enter` on an empty composer ships the
   selected thread's oldest non-deferred queued prompt as a nudge/steer through plain
-  `sendUserMessage`; its row stays in Conversation and only the `queued for:` age goes away. A
-  deferred (`->`) prompt never ships this way. `ctrl+up` is the only recall: it takes the newest
-  queued prompt back into the composer as plain text, so the next `Enter` replies through the
-  ordinary path (immediate when idle or at a wait, else held for the next yield) instead of
-  re-queueing as deferred. A recall appends a replay-safe `recall` event that removes that row.
+  `sendUserMessage`; its row lands at that send and its band entry clears. A deferred (`->`) prompt
+  never ships this way. `ctrl+up` is the only recall: it takes the newest queued prompt back into
+  the composer as plain text, so the next `Enter` replies through the ordinary path (immediate when
+  idle or at a wait, else held for the next yield) instead of re-queueing as deferred. A recall
+  removes only the queue item and writes no event: nothing was ever a row.
+- The pending band below the conversation is view-only: muted rows with their `queued for:` age, in
+  queue order, never a `Message`. Pending input never reaches `read`/`list`, the widget,
+  unread/deadline counts, the card summary, or replay.
 - The composer placeholder names what the selected thread's queue offers: `enter sends the next
   queued prompt` while it holds a non-deferred prompt, `ctrl+up recalls the next queued prompt` when
   only deferred ones remain.
-- The queue is runtime-only: `reload` clears it, nothing persists it, and a failed delivery warns
-  after the local row already exists.
+- The queue is runtime-only: `reload` clears it, nothing persists it, and pending text is lost,
+  including a queued plan decision (its form replays active and the stage is still `review`, so the
+  operator decides again). A failed delivery keeps the row (already committed) and drops the item;
+  there is no retry.
 
 ### Reply deadlines
 
@@ -580,9 +592,8 @@ this host: it replaces the symlink with a package copy.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-10 with Bun 1.4.5: **1052 pass / 0 fail / 11,202 expect() calls across 16
-- Measured on 2026-12-11 with Bun 1.4.5: **1090 pass / 0 fail / 11,357 expect() calls across 17
-  files** (2.97 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-11 with Bun 1.4.5: **1107 pass / 0 fail / 11,442 expect() calls across 17
+  files** (2.9 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -640,7 +651,7 @@ this host: it replaces the symlink with a package copy.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.54.3`; newest tag `v0.52.0` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.54.4`; newest tag `v0.52.0` (annotated). The marketplace catalog pins
   `v0.52.0`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -659,7 +670,12 @@ Facts an operator or support reader relies on; they have no better home.
   questions.
 - Only the newest active director form in a thread is rendered; answered or replaced forms never
   return. Switching threads hides the previous form and paints the newly selected thread's active
-  form.
+  form. A form is marked answered at submit (runtime-only flag), so the queued answer cannot be held
+  by its own form.
+- An unsent reply, a plan decision included, is not a message: it draws only in the conversation's
+  pending band (muted, with its `queued for:` age) and never appears in `read`/`list`, the widget,
+  unread or deadline counts, or the card summary. Its row lands, and a plan decision's stage moves,
+  at delivery; only `compact` records at submit, before its synchronous compaction.
 - Form grammar is the `ask` tool's: named radio/checkbox groups, `<select>`, text inputs and
   `<textarea>`; `checked`/`selected`/`value` preselect; no buttons, scripts, or styles; every radio
   and checkbox group gets an automatic free-text `Other` row. The first named `<form>` is extracted

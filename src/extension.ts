@@ -69,7 +69,7 @@ function toolCallSummary(args: { action?: string; title?: string; thread?: strin
   return `${summary}${args.html === undefined ? "" : " [form]"}`;
 }
 
-import { BoardView, type BoardViewDeps, type BoardViewResult, type PaneFocus } from "./board-view";
+import { BoardView, type BoardViewDeps, type BoardViewResult, type PaneFocus, type PendingReply } from "./board-view";
 import { composerAutocomplete, DEFAULT_COMPOSER_SETTINGS, readComposerSettings, type ComposerSettings } from "./composer";
 import {
   DEFAULT_STATUS_SETTINGS,
@@ -103,7 +103,6 @@ import {
   buildPostEvent,
   buildProposeEvent,
   buildPromoteEvent,
-  buildRecallEvent,
   buildReplyEvent,
   buildSplitEvent,
   createBoard,
@@ -123,6 +122,7 @@ import {
   formHtml,
   isPlanDecision,
   lastReplyMessage,
+  markFormAnswered,
   nearDuplicate,
   REVIEW_REQUEST,
   REVIEW_ROW,
@@ -2344,19 +2344,70 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const inFlight = (ctx: ExtensionContext): boolean =>
     ctx.agent.kind === "main" && turnStartedAt !== undefined && !idleHost(ctx);
 
-  /** Rows currently held in the queue, each with the moment it entered it. Derived every frame. */
-  const queuedRows = (): ReadonlyMap<Message, number> => {
-    const rows = new Map<Message, number>();
-    for (const item of queued) {
-      if (item.row !== undefined && item.queuedAt !== undefined) rows.set(item.row, item.queuedAt);
+  /**
+   * Held items that will become a Conversation row. The band is view-only: nothing here is a
+   * `Message`, and only the commit turns one into one.
+   */
+  const pendingReplies = (): readonly PendingReply[] =>
+    queued.flatMap(item =>
+      item.threadId === undefined || item.queuedAt === undefined || item.rowText === undefined || item.rowCommitted === true
+        ? []
+        : [
+            {
+              threadId: item.threadId,
+              queuedAt: item.queuedAt,
+              text: item.rowText,
+              ...(item.data ? { data: item.data } : {}),
+              ...(item.notice ? { notice: item.notice } : {}),
+            },
+          ],
+    );
+
+  /**
+   * The one place a held row reaches the transcript, always immediately before its send. The plan
+   * stage, its one-shot ack and a `save` close happen here too: a decision exists only once the
+   * director can receive it. `compact` alone commits at submit, with `rowCommitted`.
+   */
+  const commitQueuedRow = (ctx: ExtensionContext, item: QueuedInput): void => {
+    if (item.rowCommitted === true || item.threadId === undefined || item.rowText === undefined) return;
+    const thread = board.threads.get(item.threadId);
+    if (thread?.status !== "open") return;
+    const event = buildReplyEvent(item.threadId, item.rowText, Date.now(), item.data, item.notice);
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch {
+      ctx.ui.notify("ViBoard: reply could not be saved; it may be missing after resume.", "warning");
     }
-    return rows;
+    if (!applyEvent(board, event)) return;
+    const decision = item.data?.decision;
+    if (thread.kind === "plan" && isPlanDecision(decision)) {
+      // The submitted form is already marked answered, so `applyEvent`'s own stage check cannot see
+      // it; replay rebuilds this same stage from the stored reply.
+      thread.planStage = decision === "refine" ? "drafting" : "approved";
+      pendingPlanAck = planAckPrompt(item.threadId, decision);
+      if (decision === "save") {
+        // The reply above set `approved`, so the close guard admits it; a failed close leaves it open.
+        const close = buildCloseEvent(item.threadId, Date.now());
+        try {
+          pi.appendEntry(EVENT_TYPE, close);
+          applyEvent(board, close);
+        } catch (error) {
+          pi.logger.warn(`ViBoard: could not close plan thread ${item.threadId}: ${messageOf(error)}`);
+          ctx.ui.notify("ViBoard: the decision was saved but the thread could not be closed.", "warning");
+        }
+      }
+    } else pendingAckThreadId = item.threadId;
+    item.rowCommitted = true;
   };
 
   /** Deliver now when idle or already at a yield point; otherwise hold until the next one. */
   const enqueueInput = (ctx: ExtensionContext, item: QueuedInput, failure: string): void => {
     // A deferred prompt is the point of the queue: it never ships at once, even when idle.
     if (!item.deferred && (!inFlight(ctx) || waitInFlight)) {
+      commitQueuedRow(ctx, item);
+      bump();
+      void reloadDeadlines(ctx);
+      refreshWidget(ctx);
       void pi.sendUserMessage(item.message).catch((error: unknown) => {
         ctx.ui.notify(`${failure} (${messageOf(error)}).`, "error");
       });
@@ -2365,7 +2416,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     enqueueQueued(queued, item);
     item.queuedAt = Date.now();
     bump();
-    // One shared clock repaints the queued rows' ages while the board shows one.
+    // One shared clock repaints the pending band's ages while the board shows one.
     armClock(ctx);
   };
 
@@ -2383,9 +2434,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     for (const item of queued) (formHolds(item) ? held : items).push(item);
     if (items.length === 0) return;
     queued.splice(0, queued.length, ...held);
+    // Every row exists before its own send, in queue order, so one repaint clears the whole band.
+    for (const item of items) commitQueuedRow(ctx, item);
     bump();
     // A splice changes which rows are queued; the clock follows its new work.
     armClock(ctx);
+    void reloadDeadlines(ctx);
+    refreshWidget(ctx);
     for (const item of items) {
       try {
         await pi.sendUserMessage(item.message);
@@ -2398,15 +2453,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   /** Take the thread's newest queued prompt back into the composer. */
   const recallQueued = (ctx: ExtensionContext, threadId: string): string | undefined => {
     const item = queued.filter(item => item.threadId === threadId && item.text !== undefined).at(-1);
-    if (item === undefined || item.row === undefined || item.text === undefined) return undefined;
-    // The event names the row exactly (a review request's row text differs from its message).
-    const event = buildRecallEvent(threadId, item.row.at, item.row.text, Date.now());
-    try {
-      pi.appendEntry(EVENT_TYPE, event);
-    } catch {
-      pi.logger.warn("ViBoard: recall could not be saved; the row may return after resume.");
-    }
-    applyEvent(board, event);
+    if (item === undefined || item.text === undefined) return undefined;
     takeQueued(queued, item);
     bump();
     armClock(ctx);
@@ -2425,14 +2472,15 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (item === undefined) return undefined;
     // Take it out before the await: a second Enter must not pick the same item while it ships.
     queued.splice(index, 1);
+    // The row is already recorded at this point, so a failed send drops the item, never re-queues it.
+    commitQueuedRow(ctx, item);
     bump();
     armClock(ctx);
+    void reloadDeadlines(ctx);
+    refreshWidget(ctx);
     try {
       await pi.sendUserMessage(item.message);
     } catch (error) {
-      queued.splice(index, 0, item);
-      bump();
-      armClock(ctx);
       return { ok: false, error: `ViBoard: queued prompt could not be delivered (${messageOf(error)}).` };
     }
     return { ok: true };
@@ -2455,19 +2503,6 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (!thread || thread.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed.` };
     const message = formatReplyMessage(thread, text);
     const review = text === REVIEW_REQUEST;
-    const event = buildReplyEvent(threadId, review ? REVIEW_ROW : text, Date.now(), undefined, review ? "review" : undefined);
-    try {
-      pi.appendEntry(EVENT_TYPE, event);
-    } catch {
-      pi.logger.warn("ViBoard: reply could not be saved; it may be missing after resume.");
-    }
-    applyEvent(board, event);
-    // The same synchronous block as the append: this is the row the reply just added.
-    const row = board.threads.get(threadId)?.messages.at(-1);
-    void reloadDeadlines(ctx);
-    pendingAckThreadId = threadId;
-    refreshWidget(ctx);
-    bump();
     enqueueInput(
       ctx,
       {
@@ -2476,10 +2511,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         threadId,
         text,
         ...(deferred ? { deferred: true } : {}),
-        ...(row === undefined ? {} : { row }),
+        rowText: review ? REVIEW_ROW : text,
+        ...(review ? { notice: "review" as const } : {}),
       },
       "ViBoard: reply saved locally but could not be delivered",
     );
+    bump();
     return { ok: true };
   };
 
@@ -2588,33 +2625,21 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const latest = board.threads.get(threadId);
     if (!latest || latest.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed.` };
     const message = formatReplyMessage(latest, normalized.text);
-    const event = buildReplyEvent(threadId, normalized.text, Date.now(), data);
-    try {
-      pi.appendEntry(EVENT_TYPE, event);
-    } catch {
-      ctx.ui.notify("ViBoard: form answer could not be saved; it may be missing after resume.", "warning");
-    }
-    applyEvent(board, event);
-    // Captured before a `save` decision closes the thread, so the answer still finds its row.
-    const row = board.threads.get(threadId)?.messages.at(-1);
-    void reloadDeadlines(ctx);
-    if (!isChoice) pendingAckThreadId = threadId;
-    else pendingPlanAck = planAckPrompt(threadId, decision as PlanDecision);
-    if (decision === "save") {
-      const close = buildCloseEvent(threadId, Date.now());
-      try {
-        pi.appendEntry(EVENT_TYPE, close);
-        applyEvent(board, close);
-        void reloadDeadlines(ctx);
-      } catch (error) {
-        pi.logger.warn(`ViBoard: could not close plan thread ${threadId}: ${messageOf(error)}`);
-        ctx.ui.notify("ViBoard: the decision was saved but the thread could not be closed.", "warning");
-      }
-    }
+    // The form is answered the moment its answer is queued: it must not hold that very answer.
+    markFormAnswered(latest, active);
+    const item: QueuedInput = {
+      message,
+      oversight: latest.kind === "oversight",
+      threadId,
+      front: true,
+      rowText: normalized.text,
+      data,
+    };
+    // The one submit-time commit: a `compact` decision runs a synchronous compaction, which must
+    // never swallow the operator's decision, so its row is on the board before that starts.
+    if (decision === "compact") commitQueuedRow(ctx, item);
     refreshWidget(ctx);
     bump();
-    // The answer is recorded before any compaction: a stalled or interrupted compaction must never
-    // swallow the operator's decision. Delivery waits for the compaction to settle.
     let planCompactRun: CompactRun | undefined;
     if (decision === "compact") {
       planCompactRun = await startBoardCompaction(ctx);
@@ -2628,11 +2653,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         }
       }
     }
-    enqueueInput(
-      ctx,
-      { message, oversight: latest.kind === "oversight", threadId, front: true, ...(row === undefined ? {} : { row }) },
-      "ViBoard: form answer saved locally but could not be delivered",
-    );
+    enqueueInput(ctx, item, "ViBoard: form answer saved locally but could not be delivered");
     // Only a settled compaction shows its result; a failed one keeps its error line until its hold.
     if (planCompactRun?.phase === "settling") finishCompaction(ctx, planCompactRun, "done");
     return { ok: true };
@@ -3405,7 +3426,7 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
               sendIrcSteer: (id, text) => sendIrcSteer(ctx, id, text),
               sendForm: (id, data) => sendFormToThread(ctx, id, data),
               queueCounts: () => queueCounts(queued),
-              queuedRows,
+              pendingReplies,
               recallQueued: id => recallQueued(ctx, id),
               shipQueued: id => shipQueued(ctx, id),
               queueHint,

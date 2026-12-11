@@ -91,7 +91,7 @@ submits. Arrows skip disabled options; tall forms mark hidden rows with `▾ N m
 ## Why it feels different
 
 **Answers never block the work.** Replies queue while the director works and ship at the next
-`vibe_wait` or turn end. A queued row shows its age.
+`vibe_wait` or turn end. A pending reply shows its age.
 
 **Forms, not interrogations.** A form asks once and records the answer. Form answers ask the
 director to respond in that thread. Leave it with `Esc` and reply; the reply asks the director to
@@ -320,17 +320,23 @@ resuming, or switching to review starts at its newest row. Later replies never j
 
 - Replies sent while the director works wait for its next `vibe_wait` or turn end; a reply sent
   while a wait runs goes through immediately.
-- A queued row draws dark and italic with a live `queued for:` age; it returns to normal when it
-  ships.
+- An unsent reply is not in the conversation yet: it waits in a muted band below the messages, in
+  queue order, with a live `queued for:` age. Its row lands at the send, and the band entry goes
+  with it. The band is view-only: `read`, `list` and the card summary never show unsent text.
 - A line starting with `->` is deferred. `Enter` sends the unmarked lines as one reply, then queues
   each `->` line in order with the marker stripped. A bare `->` refuses the whole buffer. Deferred
   prompts always queue, never ship on an empty `Enter`, and ship at the next delivery point.
-- `Enter` on an empty composer sends the oldest non-deferred queued prompt now; the row stays and
-  its age clears. `Ctrl+Up` recalls the newest into Input as plain text; the next `Enter` sends it
-  as an ordinary reply. The placeholder reads `enter sends the next queued prompt`, or
-  `ctrl+up recalls the next queued prompt` when only deferred remain.
+- `Enter` on an empty composer sends the oldest non-deferred queued prompt now; its row lands and
+  the band entry clears. `Ctrl+Up` recalls the newest into Input as plain text; the next `Enter`
+  sends it as an ordinary reply, and a recall leaves no row behind. The placeholder reads
+  `enter sends the next queued prompt`, or `ctrl+up recalls the next queued prompt` when only
+  deferred remain.
 - A queued reply on a thread with an unanswered form waits until the form is answered or the thread
   closes. A queued form answer goes to the front.
+- A plan decision (Execute, Compact, Refine, Save) is queued like any answer: the card and stage keep
+  saying `waiting for you` / review until the director receives it. Only Compact then execute records
+  immediately, before its compaction. Reload or a session switch drops pending text, including a
+  queued decision; the form reopens and you decide again.
 - Deadline reminders and `Ctrl+U` status requests are asides; they do not cut into a tool step.
 
 ### Compaction and notices
