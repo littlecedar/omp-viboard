@@ -150,8 +150,11 @@ without implementing it.
 
 Typing a letter while Threads has focus moves to Input.
 
-Composer: undo (`Ctrl+Z`), selection, word deletion, yank, and up/down history. `@file` and
-`/command` suggestions accept with arrows, `Tab`, or `Enter`, dismiss with `Esc`. A paste over 1,000
+Composer: undo (`Ctrl+Z`), selection, word deletion, yank, and up/down history. `@` mentions and
+`/command` suggestions accept with arrows, `Tab`, or `Enter`, dismiss with `Esc`. A bare `@` shows
+every host scope (files, models, chat, git, MCP, SSH, secrets); `Tab`/`Shift+Tab` walk them, and
+`@` paths quote themselves when they contain spaces. `:smile:` expands to its emoji as you type; a
+description-only `/command` row submits the typed text on `Enter`. A paste over 1,000
 characters or 10 lines shows one `pasted N lines · X.X KB` chip until the next edit; the draft and
 sent message keep the full text. Vim mode is inert: extensions cannot reach it here.
 

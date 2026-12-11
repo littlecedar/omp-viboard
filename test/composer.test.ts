@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+import type {
+  AutocompleteItem,
+  AutocompleteProvider,
+} from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
   composerAutocomplete,
@@ -19,6 +19,22 @@ function fakeSettings(values: Record<string, unknown>): Settings {
       return values[setting.segments.join(".")];
     },
   } as unknown as Settings;
+}
+
+function fakeBase(overrides: Partial<AutocompleteProvider> = {}): AutocompleteProvider {
+  return {
+    getSuggestions: async () => null,
+    applyCompletion: (lines, cursorLine, cursorCol, item, prefix) => {
+      const current = lines[cursorLine] ?? "";
+      const before = current.slice(0, cursorCol - prefix.length);
+      return {
+        lines: lines.map((line, index) => (index === cursorLine ? `${before}${item.value}${current.slice(cursorCol)}` : line)),
+        cursorLine,
+        cursorCol: before.length + item.value.length,
+      };
+    },
+    ...overrides,
+  };
 }
 
 describe("composer settings", () => {
@@ -66,13 +82,13 @@ describe("composer settings", () => {
 
 describe("composer autocomplete", () => {
   test("offers and applies magic keyword completions on Tab", async () => {
-    const provider: AutocompleteProvider = composerAutocomplete(DEFAULT_COMPOSER_SETTINGS, process.cwd());
+    const provider = composerAutocomplete(DEFAULT_COMPOSER_SETTINGS, fakeBase());
     const found = await provider.getForceFileSuggestions!(["say orch"], 0, 8);
     expect(found).toMatchObject({
       prefix: "orch",
       items: [expect.objectContaining({ value: "orchestrate", description: "magic keyword" })],
     });
-    const applied = provider.applyCompletion(
+    const applied = provider.applyCompletion!(
       ["say orch"],
       0,
       8,
@@ -83,46 +99,53 @@ describe("composer autocomplete", () => {
     expect(applied.cursorCol).toBe(15);
   });
 
-  test("keeps @file completion through the base provider", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "viboard-composer-"));
-    try {
-      await writeFile(join(cwd, "alpha.txt"), "x");
-      const provider = composerAutocomplete(DEFAULT_COMPOSER_SETTINGS, cwd);
-      const found = await provider.getSuggestions(["@alpha"], 0, 6);
-      expect(found?.items.some(item => item.value.includes("alpha.txt"))).toBe(true);
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
+  test("delegates plain suggestions and applies to the host provider", async () => {
+    const calls: string[] = [];
+    const base = fakeBase({
+      getSuggestions: async () => {
+        calls.push("suggest");
+        return { items: [{ value: "@alpha", label: "alpha" }], prefix: "@" };
+      },
+    });
+    const provider = composerAutocomplete(DEFAULT_COMPOSER_SETTINGS, base);
+    expect(await provider.getSuggestions(["@"], 0, 1)).toMatchObject({ prefix: "@" });
+    expect(calls).toEqual(["suggest"]);
+    const item: AutocompleteItem = { value: "@alpha", label: "alpha" };
+    expect(provider.applyCompletion!(["@"], 0, 1, item, "@").lines).toEqual(["@alpha"]);
+  });
+
+  test("forwards the host mention and inline-replacement paths", () => {
+    const snapshot = {
+      items: [],
+      prefix: "@",
+      mention: { scopes: [], typed: "", trigger: "@" as const },
+    };
+    const inline = { replaceLen: 1, insert: "x" };
+    const base = Object.assign(fakeBase(), {
+      trySyncMentionCompletion: () => snapshot,
+      getMentionSuggestions: async () => snapshot,
+      applyMentionCompletion: () => ({ lines: ["@m:"], cursorLine: 0, cursorCol: 3 }),
+      trySyncInlineReplace: () => inline,
+    });
+    const provider = composerAutocomplete(DEFAULT_COMPOSER_SETTINGS, base);
+    expect(provider.trySyncMentionCompletion?.(["@"], 0, 1)).toBe(snapshot);
+    expect(provider.trySyncInlineReplace?.(":smile:")).toBe(inline);
+    expect(provider.applyMentionCompletion?.(["@"], 0, 1, { value: "@m:", label: "m" }, "@")).toMatchObject({
+      cursorCol: 3,
+    });
   });
 
   test("never offers a hotword when magic keywords are disabled", async () => {
-    const provider = composerAutocomplete({ ...DEFAULT_COMPOSER_SETTINGS, magicKeywords: [] }, process.cwd());
+    const provider = composerAutocomplete({ ...DEFAULT_COMPOSER_SETTINGS, magicKeywords: [] }, fakeBase());
     const found = await provider.getForceFileSuggestions!(["say orch"], 0, 8);
     expect(found === null || !found.items.some(item => item.description === "magic keyword")).toBe(true);
   });
 
-  test("lists a directory, applies files with a space and directories without, and matches commands", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "viboard-composer-"));
-    try {
-      await mkdir(join(cwd, "src"));
-      await writeFile(join(cwd, "src", "alpha.ts"), "");
-      const settings = { ...DEFAULT_COMPOSER_SETTINGS, magicKeywords: [] };
-      const provider = composerAutocomplete(settings, cwd, [{ name: "model", description: "Pick model" }]);
-      const directory = await provider.getSuggestions(["@src/"], 0, 5);
-      expect(directory).toMatchObject({
-        prefix: "@src/",
-        items: [expect.objectContaining({ value: "@src/alpha.ts" })],
-      });
-      expect(provider.applyCompletion(["@src/"], 0, 5, { value: "@src/alpha.ts", label: "alpha.ts" }, "@src/").lines).toEqual([
-        "@src/alpha.ts ",
-      ]);
-      expect(provider.applyCompletion(["@s"], 0, 2, { value: "@src/", label: "src/" }, "@s").lines).toEqual(["@src/"]);
-      expect(await provider.getSuggestions(["/mod"], 0, 4)).toMatchObject({
-        prefix: "/mod",
-        items: [expect.objectContaining({ value: "/model" })],
-      });
-    } finally {
-      await rm(cwd, { recursive: true, force: true });
-    }
+  test("falls back to the host's forced file listing when no keyword matches", async () => {
+    const base = fakeBase({
+      getForceFileSuggestions: async () => ({ items: [{ value: "@alpha", label: "alpha" }], prefix: "@a" }),
+    });
+    const provider = composerAutocomplete(DEFAULT_COMPOSER_SETTINGS, base);
+    expect(await provider.getForceFileSuggestions!(["@a"], 0, 2)).toMatchObject({ prefix: "@a" });
   });
 });

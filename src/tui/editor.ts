@@ -22,9 +22,70 @@ import type {
   AutocompleteProvider,
 } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 
-/** The board needs suggestions and, when present, the provider's own apply path. */
+/** One scope of the host mention palette's bar. */
+export interface MentionScopeView {
+  readonly id: string;
+  readonly label: string;
+  readonly icon?: string;
+  readonly count?: number;
+}
+
+/** The host palette payload: its scopes, the active scope and the typed query. */
+export interface MentionPaletteView {
+  readonly scopes: readonly MentionScopeView[];
+  readonly scope?: string;
+  readonly typed: string;
+  readonly trigger: "@" | "^" | "#";
+  readonly loading?: boolean;
+}
+
+/** A unified-mention frame: the rows, the replaced prefix and the palette state. */
+export interface MentionSnapshot {
+  readonly items: readonly AutocompleteItem[];
+  readonly prefix: string;
+  readonly mention: MentionPaletteView;
+  readonly hasAsyncPending?: boolean;
+}
+
+/** A mention row, beyond the plain autocomplete item. */
+export interface MentionItemView extends AutocompleteItem {
+  readonly insertText?: string;
+  readonly appendSpace?: boolean;
+  readonly isDirectory?: boolean;
+  readonly isNamespaceShortcut?: boolean;
+}
+
+/** The board needs suggestions and, when present, the provider's own apply and mention paths. */
 export type ComposerAutocomplete = Pick<AutocompleteProvider, "getSuggestions"> &
-  Partial<Pick<AutocompleteProvider, "applyCompletion">>;
+  Partial<
+    Pick<
+      AutocompleteProvider,
+      "applyCompletion" | "getForceFileSuggestions" | "shouldTriggerFileCompletion"
+    >
+  > & {
+    trySyncMentionCompletion?(
+      lines: string[],
+      cursorLine: number,
+      cursorCol: number,
+      lock?: string,
+    ): MentionSnapshot | null;
+    getMentionSuggestions?(
+      lines: string[],
+      cursorLine: number,
+      cursorCol: number,
+      signal?: AbortSignal,
+      onPartial?: (snapshot: MentionSnapshot) => void,
+      lock?: string,
+    ): Promise<MentionSnapshot | null>;
+    applyMentionCompletion?(
+      lines: string[],
+      cursorLine: number,
+      cursorCol: number,
+      item: AutocompleteItem,
+      prefix: string,
+    ): { lines: string[]; cursorLine: number; cursorCol: number };
+    trySyncInlineReplace?(textBeforeCursor: string): { replaceLen: number; insert: string } | null;
+  };
 
 export interface EditorOptions {
   onSubmit: (text: string) => void;
@@ -33,6 +94,8 @@ export interface EditorOptions {
   onChange?: () => void;
   /** Host autocomplete provider; a broken provider is dropped, never allowed to block typing. */
   autocomplete?: ComposerAutocomplete;
+  /** Rows the popup shows; the host composer setting. */
+  maxSuggestions?: number;
 }
 
 /** The popup's window: the visible items, the absolute selection and its first index. */
@@ -40,6 +103,8 @@ export interface AutocompleteView {
   readonly items: readonly AutocompleteItem[];
   readonly selected: number;
   readonly offset: number;
+  /** Present while the host mention palette is open (scope strip). */
+  readonly mention?: MentionPaletteView;
 }
 
 /** Undo snapshots kept; a kill or a paste is one entry. */
@@ -59,6 +124,32 @@ function pasteChip(text: string): string | undefined {
   return `pasted ${lines} ${lines === 1 ? "line" : "lines"} · ${kb} KB`;
 }
 
+/** Scope id → the token namespace its rows write; Files has none. */
+const SCOPE_NAMESPACES: Readonly<Record<string, string | undefined>> = {
+  files: undefined,
+  models: "m",
+  chat: "chat",
+  git: "git",
+  mcp: "mcp",
+  ssh: "ssh",
+  secrets: "s",
+};
+
+function scopeToken(scope: string, typed: string): string {
+  const namespace = SCOPE_NAMESPACES[scope];
+  return namespace ? `@${namespace}:${typed}` : `@${typed}`;
+}
+
+/** A unified-mention row carries the canonical token it inserts. */
+function isMentionItem(item: AutocompleteItem): item is MentionItemView {
+  return "insertText" in item && typeof item.insertText === "string";
+}
+
+/** Host prompt actions execute against the main composer, so the board never renders them. */
+function isActionItem(item: AutocompleteItem): boolean {
+  return "actionId" in item && typeof item.actionId === "string";
+}
+
 export class EditorModel {
   readonly node: UiNode;
   readonly #options: EditorOptions;
@@ -76,7 +167,13 @@ export class EditorModel {
   #pageRows = 10;
   readonly #suggestions = signal<readonly AutocompleteItem[]>([]);
   readonly #selectedSuggestion = signal(0);
-  readonly #maxSuggestions = 5;
+  #maxSuggestions = 5;
+  #mention: MentionPaletteView | undefined;
+  /** Files has no token, so walking into it pins the query; any edit drops the pin. */
+  #mentionLock: string | undefined;
+  #lockText: string | undefined;
+  /** A row was picked by hand: Tab accepts it instead of walking scopes. */
+  #chosen = false;
   #provider: ComposerAutocomplete | undefined;
   #suggestionPrefix = "";
   #suggestionRequest = 0;
@@ -90,6 +187,7 @@ export class EditorModel {
   constructor(options: EditorOptions) {
     this.#options = options;
     this.#provider = options.autocomplete;
+    this.#maxSuggestions = Math.max(1, Math.floor(options.maxSuggestions ?? 5));
     this.#placeholder.set(options.placeholder);
     const node = jsx("editor", {
       text: () => this.#text(),
@@ -150,31 +248,52 @@ export class EditorModel {
     this.#caretVisible.set(visible);
   }
 
-  /** Rows the popup shows: up to five, windowed around the selection. */
+  /** Rows the popup shows: up to the window, around the selection, plus the scope strip. */
   autocompleteView(): AutocompleteView {
     const items = this.#suggestions();
-    if (items.length === 0) return { items, selected: 0, offset: 0 };
+    const mention = this.#mention;
+    if (items.length === 0 && !this.#scopeEntry()) return { items, selected: 0, offset: 0 };
     const max = this.#maxSuggestions;
-    const selected = Math.min(this.#selectedSuggestion(), items.length - 1);
+    const selected = Math.min(this.#selectedSuggestion(), Math.max(0, items.length - 1));
     const offset = Math.min(Math.max(0, selected - max + 1), Math.max(0, items.length - max));
-    return { items: items.slice(offset, offset + max), selected, offset };
+    return { items: items.slice(offset, offset + max), selected, offset, ...(mention ? { mention } : {}) };
   }
 
   /** Keys the open popup owns; false hands the key to the field. */
   autocompleteKey(key: KeyEvent): boolean {
-    if (key.kind === "release" || this.#suggestions().length === 0) return false;
+    if (key.kind === "release") return false;
+    const items = this.#suggestions();
+    const scopeEntry = this.#scopeEntry();
+    if (items.length === 0 && !scopeEntry) return false;
     if (key.id === "escape") {
       this.#dismissSuggestions();
       return true;
     }
+    // Nothing typed after a mention's `@` or scope token: Tab and Shift+Tab walk its scopes.
+    if ((key.id === "tab" || key.id === "shift+tab") && scopeEntry && !this.#chosen) {
+      return this.#cycleScope(key.id === "tab" ? 1 : -1);
+    }
     if (key.id === "up" || key.id === "down") {
-      const last = this.#suggestions().length - 1;
+      if (items.length === 0) return false;
+      const last = items.length - 1;
       const next = this.#selectedSuggestion() + (key.id === "up" ? -1 : 1);
       this.#selectedSuggestion.set(Math.max(0, Math.min(last, next)));
+      this.#chosen = true;
+      return true;
+    }
+    if (key.id === "tab" && items.length === 0) {
+      void this.#requestSuggestions(true);
       return true;
     }
     // Enter accepts instead of submitting; a bare LF stays the field's newline key.
     if (key.id === "tab" || (key.id === "enter" && key.raw !== "\n")) {
+      const item = items[Math.min(this.#selectedSuggestion(), items.length - 1)];
+      if (!item) return false;
+      // A description-only slash row is a browse hit: Enter submits the typed text.
+      if (key.id === "enter" && !this.#chosen && item.descriptionMatch) {
+        this.#submit();
+        return true;
+      }
       this.#acceptSuggestion();
       return true;
     }
@@ -199,14 +318,7 @@ export class EditorModel {
     }
     // A bare LF is the host field's newline key; only a CR (or a kitty enter) submits.
     if (key.id === "enter" && key.raw !== "\n") {
-      const text = this.#text();
-      if (text.trim() !== "") {
-        this.#history.unshift(text);
-        if (this.#history.length > HISTORY_LIMIT) this.#history.pop();
-      }
-      this.#historyIndex = -1;
-      this.#options.onSubmit(text);
-      this.#dismissSuggestions();
+      this.#submit();
       return true;
     }
     // History recall starts only from an empty composer; once walking, up/down keep walking.
@@ -294,6 +406,21 @@ export class EditorModel {
       if (this.#undo.length > UNDO_LIMIT) this.#undo.shift();
       this.#text.set(`${current.slice(0, event.from)}${event.text}${current.slice(event.to)}`);
       this.#cursor.set(Math.max(0, Math.min(this.#text().length, event.cursor)));
+      // The host composer expands `:name:` right after the closing colon; one undo step keeps
+      // the typed character and its replacement together.
+      if (event.text.length === 1 && this.#provider?.trySyncInlineReplace) {
+        const at = this.#cursor();
+        try {
+          const replacement = this.#provider.trySyncInlineReplace(this.#text().slice(0, at));
+          if (replacement && replacement.replaceLen > 0) {
+            const text = this.#text();
+            this.#text.set(`${text.slice(0, at - replacement.replaceLen)}${replacement.insert}${text.slice(at)}`);
+            this.#cursor.set(at - replacement.replaceLen + replacement.insert.length);
+          }
+        } catch {
+          // A broken provider must never take typing down with it.
+        }
+      }
       this.#historyIndex = -1;
       this.#options.onChange?.();
       this.#requestSuggestions();
@@ -333,11 +460,17 @@ export class EditorModel {
     const text = this.#text();
     const { line, col } = this.#caret();
     const lines = text.split("\n");
+    const mentionItem = this.#mention !== undefined && isMentionItem(item) ? item : undefined;
+    const provider = this.#provider;
     let next: { lines: string[]; cursorLine: number; cursorCol: number; onApplied?: () => void };
     try {
-      next = this.#provider?.applyCompletion
-        ? this.#provider.applyCompletion(lines, line, col, item, this.#suggestionPrefix)
-        : this.#replacePrefix(lines, line, col, item);
+      if (mentionItem && provider?.applyMentionCompletion) {
+        next = provider.applyMentionCompletion(lines, line, col, mentionItem, this.#suggestionPrefix);
+      } else if (provider?.applyCompletion) {
+        next = provider.applyCompletion(lines, line, col, item, this.#suggestionPrefix);
+      } else {
+        next = this.#replacePrefix(lines, line, col, item);
+      }
     } catch {
       this.#dismissSuggestions();
       return;
@@ -354,8 +487,11 @@ export class EditorModel {
     this.#options.onChange?.();
     this.#dismissSuggestions();
     next.onApplied?.();
-    // The host composer keeps the popup open on a directory's contents.
-    if (/[\\/]["']?$/.test(item.value)) this.#requestSuggestions(true);
+    // The host composer keeps the popup open on a directory's contents or a scope jump row.
+    const reopen = mentionItem
+      ? mentionItem.isDirectory === true || mentionItem.isNamespaceShortcut === true
+      : /[\\/]["']?$/.test(item.value);
+    if (reopen) this.#requestSuggestions(true);
   }
 
   /** Replace the matched prefix with the item's value; a provider apply path wins over this. */
@@ -373,12 +509,12 @@ export class EditorModel {
   }
 
   /** Ask the provider for the current text and caret; a stale reply never lands. */
-  #requestSuggestions(force = false): void {
+  #requestSuggestions(force = false, requery = false): void {
     const provider = this.#provider;
     if (!provider || this.#disposed) return;
     const text = this.#text();
     const query = `${this.#cursor()}\u0000${text}`;
-    if (!force && query === this.#suggestionQuery) return;
+    if (!force && !requery && query === this.#suggestionQuery) return;
     this.#suggestionQuery = query;
     const request = ++this.#suggestionRequest;
     this.#suggestionAbort?.abort();
@@ -386,19 +522,53 @@ export class EditorModel {
     this.#suggestionAbort = controller;
     const { line, col } = this.#caret();
     const lines = text.split("\n");
+    const lock = this.#mentionLock !== undefined && text === this.#lockText ? this.#mentionLock : undefined;
+    if (lock === undefined) {
+      this.#mentionLock = undefined;
+      this.#lockText = undefined;
+    }
+    const current = () =>
+      request === this.#suggestionRequest && !this.#disposed && !controller.signal.aborted;
     void (async () => {
       try {
-        const result = await provider.getSuggestions(lines, line, col, controller.signal);
-        if (request !== this.#suggestionRequest || this.#disposed) return;
-        if (!result || result.items.length === 0) {
-          this.#clearSuggestions();
-          return;
+        // The host's unified mention palette: a synchronous frame first, then its async pass.
+        if (!force && provider.trySyncMentionCompletion) {
+          const sync = provider.trySyncMentionCompletion(lines, line, col, lock);
+          if (sync) {
+            if (!current()) return;
+            this.#showMention(sync, !sync.hasAsyncPending || !provider.getMentionSuggestions);
+            if (!sync.hasAsyncPending || !provider.getMentionSuggestions) return;
+            const final = await provider.getMentionSuggestions(
+              lines,
+              line,
+              col,
+              controller.signal,
+              partial => {
+                if (current()) this.#showMention(partial, false);
+              },
+              lock,
+            );
+            if (!current()) return;
+            this.#showMention(final, true);
+            return;
+          }
         }
-        this.#suggestionPrefix = result.prefix;
-        this.#suggestions.set(result.items);
-        this.#selectedSuggestion.set(0);
+        // Tab with no row to accept: the provider's forced listing (files, or the keyword wrapper's).
+        if (force && provider.getForceFileSuggestions) {
+          if (provider.shouldTriggerFileCompletion?.(lines, line, col) !== false) {
+            const files = await provider.getForceFileSuggestions(lines, line, col, controller.signal);
+            if (!current()) return;
+            if (files) this.#show(files.items, files.prefix);
+            else this.#clearSuggestions();
+            return;
+          }
+        }
+        const result = await provider.getSuggestions(lines, line, col, controller.signal);
+        if (!current()) return;
+        if (result) this.#show(result.items, result.prefix);
+        else this.#clearSuggestions();
       } catch {
-        if (request !== this.#suggestionRequest || this.#disposed) return;
+        if (!current()) return;
         // A broken provider must never take typing down with it.
         this.#provider = undefined;
         this.#clearSuggestions();
@@ -406,10 +576,96 @@ export class EditorModel {
     })();
   }
 
+  /** Show a provider frame, keeping the selected row when the query is unchanged. */
+  #show(items: readonly AutocompleteItem[], prefix: string, mention?: MentionPaletteView): void {
+    const visible = items.filter(item => !isActionItem(item));
+    const previous =
+      prefix === this.#suggestionPrefix ? this.#suggestions()[this.#selectedSuggestion()]?.value : undefined;
+    const kept = previous === undefined ? -1 : visible.findIndex(item => item.value === previous);
+    if (prefix !== this.#suggestionPrefix) this.#chosen = false;
+    this.#suggestionPrefix = prefix;
+    this.#mention = mention;
+    if (visible.length === 0 && mention === undefined) {
+      this.#clearSuggestions();
+      return;
+    }
+    this.#suggestions.set(visible);
+    this.#selectedSuggestion.set(Math.max(0, kept));
+  }
+
+  /** Show one unified-mention frame; a scope entry stays open while it lists nothing. */
+  #showMention(snapshot: MentionSnapshot | null, final: boolean): void {
+    if (!snapshot) {
+      this.#clearSuggestions();
+      return;
+    }
+    const mention = snapshot.mention;
+    const scopeEntry = mention.trigger === "@" && mention.typed === "" && mention.scopes.length > 0;
+    if (snapshot.items.length === 0 && !scopeEntry && !mention.loading && final) {
+      this.#clearSuggestions();
+      return;
+    }
+    this.#show(snapshot.items, snapshot.prefix, mention);
+  }
+
+  /** A mention with nothing typed after its `@`: Tab walks its scopes. */
+  #scopeEntry(): boolean {
+    const mention = this.#mention;
+    return mention !== undefined && mention.trigger === "@" && mention.typed === "" && mention.scopes.length > 0;
+  }
+
+  /** Rewrite the mention token in the next scope, keeping what is typed after it. */
+  #cycleScope(step: 1 | -1): boolean {
+    const mention = this.#mention;
+    if (!mention || mention.scopes.length === 0) return false;
+    const at = mention.scope === undefined ? -1 : mention.scopes.findIndex(scope => scope.id === mention.scope);
+    const count = mention.scopes.length;
+    const next = at === -1 ? (step === 1 ? 0 : count - 1) : (at + step + count) % count;
+    const scope = mention.scopes[next]!.id;
+    const token = scopeToken(scope, mention.typed);
+    const cursor = this.#cursor();
+    const from = cursor - this.#suggestionPrefix.length;
+    const text = this.#text();
+    if (from < 0 || text.slice(from, cursor) !== this.#suggestionPrefix) return false;
+    this.#mentionLock = scope === "files" ? "files" : undefined;
+    this.#lockText = this.#mentionLock === undefined ? undefined : `${text.slice(0, from)}${token}${text.slice(cursor)}`;
+    this.#replaceRange(from, cursor, token, false, true);
+    return true;
+  }
+
+  /** Replace one range in the draft as a single undo step, then re-query. */
+  #replaceRange(from: number, to: number, insert: string, force = false, requery = false): void {
+    const current = this.#text();
+    this.#undo.push({ text: current, cursor: this.#cursor() });
+    if (this.#undo.length > UNDO_LIMIT) this.#undo.shift();
+    this.#chip = undefined;
+    this.#text.set(`${current.slice(0, from)}${insert}${current.slice(to)}`);
+    this.#cursor.set(from + insert.length);
+    this.#historyIndex = -1;
+    this.#options.onChange?.();
+    this.#requestSuggestions(force, requery);
+  }
+
+  /** Submit the draft; Enter on a description-only row uses the same path. */
+  #submit(): void {
+    const text = this.#text();
+    if (text.trim() !== "") {
+      this.#history.unshift(text);
+      if (this.#history.length > HISTORY_LIMIT) this.#history.pop();
+    }
+    this.#historyIndex = -1;
+    this.#options.onSubmit(text);
+    this.#dismissSuggestions();
+  }
+
   #clearSuggestions(): void {
     this.#suggestions.set([]);
     this.#selectedSuggestion.set(0);
     this.#suggestionPrefix = "";
+    this.#mention = undefined;
+    this.#mentionLock = undefined;
+    this.#lockText = undefined;
+    this.#chosen = false;
   }
 
   #dismissSuggestions(): void {

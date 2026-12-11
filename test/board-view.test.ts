@@ -4690,6 +4690,93 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(h.view.render(120).join("\n")).toContain("@beta");
   });
 
+  /** A host mention palette: Files/Models/Chat scopes over `@`, models over `@m:`. */
+  function fakeMentions(): NonNullable<BoardViewDeps["autocomplete"]> {
+    const scopes = [
+      { id: "files", label: "Files" },
+      { id: "models", label: "Models" },
+      { id: "chat", label: "Chat" },
+    ];
+    const snapshot = (scope: string | undefined, typed: string) => ({
+      prefix: scope === "models" ? `@m:${typed}` : `@${typed}`,
+      mention: { scopes, scope, typed, trigger: "@" as const },
+      items:
+        scope === "models"
+          ? [{ value: "opus", label: "opus", icon: "◇" }]
+          : [{ value: "alpha", label: "alpha", description: "file" }],
+    });
+    return {
+      getSuggestions: async () => null,
+      trySyncMentionCompletion: (lines, line, col, lock) => {
+        const before = (lines[line] ?? "").slice(0, col);
+        if (before.endsWith("@m:")) return snapshot("models", "");
+        if (lock === "files") return snapshot("files", "");
+        if (before.endsWith("@")) return snapshot(undefined, "");
+        return null;
+      },
+    };
+  }
+
+  test("a mention shows every scope and Tab walks them", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", autocomplete: fakeMentions() });
+    h.view.render(120);
+    h.view.handleInput("@");
+    await Promise.resolve();
+    const rows = h.view.render(120).map(plain);
+    const strip = rows.findIndex(row => row.includes("Files") && row.includes("Models") && row.includes("Chat"));
+    expect(strip).toBeGreaterThan(0);
+    expect(rows.findIndex(row => row.includes("alpha"))).toBeGreaterThan(strip);
+    h.view.handleInput("\t");
+    await Promise.resolve();
+    // Files is the first scope and has no token: the first Tab keeps `@`, the second enters Models.
+    h.view.handleInput("\t");
+    await Promise.resolve();
+    const text = h.view.render(120).join("\n");
+    expect(text).toContain("@m:");
+    expect(text).toContain("◇ opus");
+  });
+
+  test("enter submits on a description-only slash row", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      autocomplete: {
+        getSuggestions: async () => ({
+          items: [{ value: "/model", label: "/model", description: "model", descriptionMatch: true }],
+          prefix: "/mod",
+        }),
+      },
+    });
+    h.view.render(120);
+    h.view.handleInput("/mod");
+    await Promise.resolve();
+    h.view.handleInput("\r");
+    expect(h.sent).toEqual([[t1, "/mod"]]);
+  });
+
+  test("typing a complete emoji shortcode replaces it", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      autocomplete: {
+        getSuggestions: async () => null,
+        trySyncInlineReplace: text => (text.endsWith(":smile:") ? { replaceLen: 7, insert: "😄" } : null),
+      },
+    });
+    h.view.render(120);
+    for (const char of ":smile:") h.view.handleInput(char);
+    h.view.handleInput("\r");
+    expect(h.sent).toEqual([[t1, "😄"]]);
+  });
+
   test("escape closes from a pane, returns focus from the input", () => {
     const board = createBoard();
     open(board, "One", "first", 10);

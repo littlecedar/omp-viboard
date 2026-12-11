@@ -1,4 +1,5 @@
 import { type ExtensionAPI, type ExtensionContext, onThemeChange } from "@oh-my-pi/pi-coding-agent";
+import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isAgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { getSessionCompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
@@ -3254,6 +3255,11 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
     return { ok: true, id: event.id };
   };
 
+  // The host's live composer provider, captured through the pi-compatible factory. The factory
+  // runs on every provider rebuild, so the slot always points at the current instance.
+  let hostProvider: AutocompleteProvider | undefined;
+  let hostProviderRegistered = false;
+
   pi.registerCommand("viboard", {
     description: "Open ViBoard, or start a thread for a topic",
     handler: async (args, ctx) => {
@@ -3309,6 +3315,23 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
 
       const knobs = await knobsFor(ctx);
       const composer = await composerFor(ctx);
+      // Capture the host's own provider once per session; the board gets the live instance.
+      let autocomplete: BoardViewDeps["autocomplete"];
+      try {
+        const register = ctx.ui.addAutocompleteProvider;
+        if (typeof register !== "function") throw new Error("this host exposes no autocomplete factory");
+        if (!hostProviderRegistered) {
+          register(current => {
+            hostProvider = current;
+            return current;
+          });
+          hostProviderRegistered = true;
+        }
+        if (!hostProvider) throw new Error("the autocomplete factory returned no provider");
+        autocomplete = composerAutocomplete(composer, hostProvider);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: composer autocomplete unavailable: ${messageOf(error)}`);
+      }
       statusSettings = await statusSettingsFor(ctx);
       shimmerMode = await (options.shimmer ?? shimmerModeFor)(ctx);
       // Snapshot for this board session: `statusLine.sessionAccent` (like every strip setting)
@@ -3325,13 +3348,6 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
         await ctx.ui.custom<BoardViewResult | undefined>(
           (ui, _initialTheme, _keybindings, done) => {
             let view!: BoardView;
-            // One provider per board open; a host failure only costs the popup, never typing.
-            let autocomplete: BoardViewDeps["autocomplete"];
-            try {
-              autocomplete = composerAutocomplete(composer, ctx.cwd, pi.getCommands());
-            } catch (error) {
-              pi.logger.warn(`ViBoard: composer autocomplete unavailable: ${messageOf(error)}`);
-            }
             const deps: BoardViewDeps = {
               host: {
                 get terminal() {
