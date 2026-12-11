@@ -48,3 +48,29 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
             gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
               --title "ViBoard ${GITHUB_REF_NAME#v}"
+  reap:
+    needs: check
+    if: >-
+      always() && needs.check.result == 'failure' &&
+      (startsWith(github.head_ref, 'bump-host-pins/') || startsWith(github.head_ref, 'release/'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record, close, delete
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.number }}
+        run: |
+          set -euo pipefail
+          gh run view "$GITHUB_RUN_ID" --log-failed > /tmp/log.txt || true
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" \
+            --jq '[.jobs[]|select(.conclusion=="failure")|.name]|join(", ")')
+          tools/host-status.sh broken "${GITHUB_HEAD_REF#*/}" \
+            "check red" "$jobs" "$GITHUB_RUN_ID" /tmp/log.txt
+          gh pr close "$PR" --delete-branch \
+            --comment "check failed; recorded on host-pins/status"
+          echo "::error::automation PR closed; see host-pins/status"
