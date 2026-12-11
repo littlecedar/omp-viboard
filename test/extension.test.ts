@@ -356,6 +356,10 @@ interface FakeCtx {
   /** Errors thrown by a `custom` action, rethrown by the file-level afterEach guard. */
   actionErrors: unknown[];
   modeSetCalls: Array<{ mode: string; action: string }>;
+  /** How many autocomplete factories the extension registered. */
+  autocompleteRegistrations: number;
+  /** The fake host provider the factories were applied to. */
+  autocompleteProvider: unknown;
   /** Live `ctx.isIdle()` value, so a test can flip a missed run-end to idle. */
   idle: boolean;
 }
@@ -398,6 +402,8 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
     actions,
     actionErrors: [],
     modeSetCalls: [],
+    autocompleteRegistrations: 0,
+    autocompleteProvider: { getSuggestions: async () => null },
     idle: options.idle ?? false,
   };
   // Fake UI implements only the surfaces under test; the casts keep the fake small.
@@ -406,6 +412,10 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
       result.widget.push({ content, options: widgetOptions });
     },
     notify: (message: string, type?: string) => result.notes.push({ message, type }),
+    addAutocompleteProvider: (factory: (current: unknown) => unknown) => {
+      result.autocompleteRegistrations += 1;
+      result.autocompleteProvider = factory(result.autocompleteProvider);
+    },
     input: async () => inputs.shift(),
     size: () => ({ rows: 40, columns: 120 }),
     requestRender: () => {
@@ -653,6 +663,16 @@ describe("registration", () => {
     expect(viboard.query).toMatchObject({ __optional: true });
     expect(context.items).toMatchObject({ __optional: true });
     expect(context.focus).toMatchObject({ __optional: true });
+  });
+});
+
+describe("host autocomplete", () => {
+  test("registers one factory per session and keeps the host instance", async () => {
+    const { pi, fake } = setup();
+    await pi.commands.get("viboard")!.handler("", fake.ctx);
+    await pi.commands.get("viboard")!.handler("", fake.ctx);
+    expect(fake.autocompleteRegistrations).toBe(1);
+    expect(fake.autocompleteProvider).toMatchObject({ getSuggestions: expect.any(Function) });
   });
 });
 

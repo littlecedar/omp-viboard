@@ -1,6 +1,6 @@
 {
   "name": "omp-viboard",
-  "version": "0.52.0",
+  "version": "0.53.0",
   "description": "Threaded, non-blocking question board with HTML forms for omp vibe mode",
   "private": true,
   "type": "module",
@@ -9,7 +9,12 @@
     "type": "git",
     "url": "https://github.com/littlecedar/omp-viboard.git"
   },
-  "files": ["src", "skills", "README.md", "LICENSE"],
+  "files": [
+    "src",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test",
@@ -17,7 +22,9 @@
     "release": "./tools/release.sh"
   },
   "omp": {
-    "extensions": ["./src/extension.ts"],
+    "extensions": [
+      "./src/extension.ts"
+    ],
     "settings": {
       "draftSaveDelaySeconds": {
         "type": "number",

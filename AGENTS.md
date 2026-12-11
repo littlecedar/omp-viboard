@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.52.0`.
+  repository), AGPL-3.0-only, version `0.53.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 12.9k lines; 17 `bun:test` files plus one
@@ -476,13 +476,15 @@ this host: it replaces the symlink with a package copy.
   `DEFAULT_STYLE_SETTINGS`. User-visible copy and geometry are contracts pinned by tests: update
   `test/*.test.ts` and `README.md` in the same change.
 - Vendored host helpers (`src/tui/accent.ts`, `src/tui/format.ts`, `wrapBeside` and `boxRows` in
-  `src/tui/form.ts`, the composer autocomplete contract) carry provenance headers and must be
-  re-checked on every host-pin bump. Never depend on host-private structure without one named place,
-  a comment, and a test that fails when the host changes; verify an export in the running omp's
-  bundled surface, not just the package source.
+- Vendored host helpers (`src/tui/accent.ts`, `src/tui/format.ts`, `wrapBeside` and `boxRows` in
+  `src/tui/form.ts`) carry provenance headers and must be re-checked on every host-pin bump. Never
+  depend on host-private structure without one named place, a comment, and a test that fails when the
+  host changes; verify an export in the running omp's bundled surface, not just the package source.
+  The composer's autocomplete provider is captured through `ctx.ui.addAutocompleteProvider`; that
+  factory is the one named place for the host-private mention and inline-replacement methods.
 - Host packages are pinned exactly to the version the running omp bundles; deep unversioned subpaths
   mean all four move together. `@oh-my-pi/pi-agent-core` is host-provided only and never imported.
-  Source may use `node:` builtins (`composer.ts` uses `node:fs`/`node:path`), but no Bun APIs.
+  Source may use `node:` builtins, but no Bun APIs.
 
 ## Important Files
 
@@ -501,7 +503,7 @@ this host: it replaces the symlink with a package copy.
 |`src/brand.ts`|`ViBoard` gradient, `gradientWord`, scrollbar paints|
 |`src/style.ts`|`style.yaml` two-level parser, clamps, `frame.focus`, project-then-user file resolution|
 |`src/settings.ts`|`PLUGIN_NAME`, pane layout, `DEFAULT_KNOBS`, `readKnobs` (seconds -> ms, legacy keys, clamps)|
-|`src/composer.ts`|Composer settings + `@file`/`/command`/magic-keyword autocomplete over the host's `fuzzyFind`|
+|`src/composer.ts`|Composer settings + the host-provider wrapper: magic-keyword Tab completion over the captured autocomplete provider|
 |`src/host.ts`|Guarded host reads: agent roster, JUDGE-role probes, `tui.mouse` borrow, `/context` compaction map and `readContextView` snapshot|
 |`src/tui/text.ts`|Cell-model helpers over the host width engine (`truncateToWidth`, `replaceCells`, `Ellipsis`)|
 |`src/tui/theme.ts`|`BoardTheme`/`StyleFn` aliases, `themeHex`, `blendHex`/`parseHex`/`toHex` hex helpers, `shimmerTiers`|
@@ -511,7 +513,7 @@ this host: it replaces the symlink with a package copy.
 |`src/tui/markdown.ts`|`renderMarkdown` rows through the host renderer|
 |`src/tui/layout.ts`|`RowStack` (fixed/grow row budgets) and `ColumnSplit` (divider, measure)|
 |`src/tui/viewport.ts`|`Viewport`: clip, scrollbar geometry, reveal ranges|
-|`src/tui/editor.ts`|`EditorModel`: host `<editor>` node + field widget, undo, history, chip, autocomplete|
+|`src/tui/editor.ts`|`EditorModel`: host `<editor>` node + field widget, undo, history, chip, autocomplete (mention palette, scope walk, inline emoji)|
 |`src/tui/form.ts`|`BoardForm`: host `parseHtmlForm` AST drawn as rows, cursor, per-field editors, submit|
 |`src/tui/board-node.ts`|`viboard`-role canvas node: painter, one whole-board hit, pointer sink|
 |`package.json`|Manifest: `omp.extensions`, 16 settings knobs, scripts, exact dev pins, `files`|
@@ -631,7 +633,7 @@ this host: it replaces the symlink with a package copy.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.52.0`; newest tag `v0.52.0` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.53.0`; newest tag `v0.52.0` (annotated). The marketplace catalog pins
   `v0.52.0`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

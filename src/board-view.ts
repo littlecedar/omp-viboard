@@ -7,7 +7,12 @@ import { parseHtmlForm } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 import type { HtmlFormData } from "@oh-my-pi/pi-coding-agent/tools/html-form/data";
 import { sessionAccentSgr, sessionAccentStops, type SessionAccentStops } from "./tui/accent";
 import { boardNode } from "./tui/board-node";
-import { EditorModel, type AutocompleteView, type ComposerAutocomplete } from "./tui/editor";
+import {
+  EditorModel,
+  type AutocompleteView,
+  type ComposerAutocomplete,
+  type MentionPaletteView,
+} from "./tui/editor";
 import { BoardForm, type FormAnswers, formTextPalette } from "./tui/form";
 import { billingSummary, formatTokenCount } from "./tui/format";
 import { type BoardMouseEvent, decodeInput, type MouseEvent, toBoardMouse } from "./tui/keys";
@@ -1003,6 +1008,7 @@ export class BoardView {
     this.#editor = new EditorModel({
       placeholder: "Reply to this thread",
       autocomplete: deps.autocomplete,
+      maxSuggestions: deps.composer?.autocompleteMaxVisible ?? 5,
       onChange: () => {
         if (this.#loadingDraft) return;
         this.#dirtyText = this.#editor.text();
@@ -1074,7 +1080,9 @@ export class BoardView {
           this.focused && this.#focus === "input" && this.#titlePrompt === false
             ? this.#editor.autocompleteView()
             : { items: [], selected: 0, offset: 0 };
-        const popupRows = Math.min(popup.items.length, Math.max(0, height - 1));
+        // The mention palette's scope strip takes one popup row of its own.
+        const stripRows = popup.mention === undefined ? 0 : 1;
+        const popupRows = Math.min(popup.items.length + stripRows, Math.max(0, height - 1));
         const editorRows = Math.max(1, height - popupRows);
         this.#editor.setMaxLines(editorRows);
         this.#editor.setPageRows(editorRows);
@@ -1114,7 +1122,8 @@ export class BoardView {
         // The popup's first row is body row 0, above the composer; it is only drawn while focused.
         if (this.focused && this.#titlePrompt === false) {
           const popup = this.#editor.autocompleteView();
-          if (line < popup.items.length) this.#editor.autocompleteAccept(popup.offset + line);
+          const row = line - (popup.mention === undefined ? 0 : 1);
+          if (row >= 0 && row < popup.items.length) this.#editor.autocompleteAccept(popup.offset + row);
         }
         this.#deps.host.requestRender();
         return true;
@@ -1528,18 +1537,33 @@ export class BoardView {
     return this.#readOnly() ? "Steer this worker (via the director)" : "Reply to this thread";
   }
 
-  /** The composer popup: label, then dim detail, the selected row in the accent token. */
+  /** The composer popup: the mention scope strip, then icon, label and dim detail. */
   #renderSuggestions(view: AutocompleteView, width: number, rows: number): string[] {
     const lines: string[] = [];
-    for (let index = 0; index < rows; index += 1) {
-      const item = view.items[index];
+    let start = 0;
+    if (view.mention !== undefined && rows > 0) {
+      lines.push(truncateToWidth(` ${this.#renderScopes(view.mention)}`, Math.max(1, width), Ellipsis.Omit));
+      start = 1;
+    }
+    for (let index = start; index < rows; index += 1) {
+      const item = view.items[index - start];
       if (!item) break;
-      const label = view.offset + index === view.selected ? this.#style("accent", item.label) : item.label;
+      const text = item.icon === undefined ? item.label : `${item.icon} ${item.label}`;
+      const label = view.offset + index - start === view.selected ? this.#style("accent", text) : text;
       const detail = item.description ?? item.nativeDetail;
       const row = detail === undefined ? label : `${label} ${this.#style("dim", detail)}`;
       lines.push(truncateToWidth(` ${row}`, Math.max(1, width), Ellipsis.Omit));
     }
     return lines;
+  }
+
+  /** Every mention scope, the active one in the accent token. */
+  #renderScopes(mention: MentionPaletteView): string {
+    return mention.scopes
+      .map(scope =>
+        scope.id === mention.scope ? this.#style("accent", scope.label) : this.#style("dim", scope.label),
+      )
+      .join("  ");
   }
 
   render(width: number): readonly string[] {
