@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1052 pass / 0
-fail / 11,202 expect() calls across 16 files, Bun 1.4.5; measured 2026-12-10).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1078 pass / 0
+fail / 11,322 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-10).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -17,8 +17,8 @@ HTML forms, reply deadlines, per-thread spend, plan review, and a compaction ove
   repository), AGPL-3.0-only, version `0.51.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
-- 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
-  helper, about 19.8k lines.
+- 26 source files (15 in `src/`, 11 in `src/tui/`), about 12.9k lines; 17 `bun:test` files plus one
+  helper, about 21.3k lines.
 - User-visible branding is always `ViBoard`; identifiers stay lowercase (`viboard` tool, `/viboard`
   command, `omp-viboard` package).
 - `README.md` is the operator manual (quickstart, board, tasks, keys, settings, internals,
@@ -68,7 +68,9 @@ flowchart LR
 
 - Session entries are `{type:"custom", customType:"omp-viboard", data:<BoardEvent>}` with
   `EVENT_VERSION = 1`. Events: `create`, `open`, `post`, `reply`, `advisor`, `close`, `propose`,
-  `promote`, `split`, `recall`, `cost`. Drafts are a second family (`omp-viboard-draft`).
+  `promote`, `split`, `recall`, `cost`. Drafts are a second family (`omp-viboard-draft`). Context
+  control adds two more: `omp-viboard-context` (the full marks list, last entry wins) and
+  `omp-viboard-context-discipline` (strikes and revocation, written only when they change).
 - `applyEvent` is the only mutator, used both live and on replay. `rebuildBoard(entries)` replays
   matching entries, then promotes the newest open thread titled `Oversight` and retitles a legacy
   `Oversight` thread to `General`.
@@ -228,8 +230,10 @@ flowchart LR
 - Vibe prompt additions: a fixed `VIBE_TOOLSET_NOTE` (the `context` handler rewrites the host's
   toolset sentence to the same constant, preserving the provider prompt cache), `VIBE_DELEGATE_NOTE`,
   `VIBE_PEER_NOTE` when a live peer exists, the plan gate, deadline blocks, the one-shot
-  acknowledgment reminder, and the `VIBOARD_AWAIT_NOTE` (JUDGE hunger score at
-  `awaitJudgeThreshold`, phrase heuristic when no judge role is configured).
+  acknowledgment reminder, the one-shot `VIBOARD_AWAIT_NOTE` (JUDGE hunger score at
+  `awaitJudgeThreshold`, phrase heuristic when no judge role is configured), and the context-control
+  blocks: a per-turn `Context control note` naming whether the tool is available, off, or revoked,
+  and a one-shot `Context control warning` naming a misuse and its strike count.
 - Session rename: every `turn_end`/`agent_end` past `sessionRenameSeconds` runs one ephemeral turn
   for a title, rejects echoes of the current or already-used titles, writes through
   `pi.setSessionName`, and reads back before restarting the clock.
@@ -356,7 +360,7 @@ flowchart LR
 |`initialReplyDeadlineSeconds`|30|`threadsPercent`|70|
 |`initialReplyDeadlineMode`|`nudge`|`conversationPercent`|70|
 |`successiveReplyDeadlineSeconds`|300|`successiveReplyDeadlineMode`|`turn`|
-|`hardUpdateDeadlineSeconds`|600| | |
+|`hardUpdateDeadlineSeconds`|600|`contextTool`|true|
 
 - Defaults live in three places: `package.json` `omp.settings`, `DEFAULT_KNOBS`/
   `DEFAULT_PANE_LAYOUT` in `src/settings.ts`, and the README table. `test/settings.test.ts` enforces
@@ -375,17 +379,18 @@ flowchart LR
 ### Guards
 
 Board mount and tool activation, in order: subagent (`ctx.agent.kind !== "main"`), no UI, not TUI
-mode, vibe not active. The board belongs to the top-level session only.
+mode, vibe not active. The board belongs to the top-level session only. The `context` tool rides the
+same activation set as `viboard`; its own gate is `contextTool && !revoked` inside `execute`.
 
 ## Key Directories
 
 |Path|Purpose|
 |---|---|
-|`src/`|Extension source loaded directly by omp; 13 modules, no build step|
+|`src/`|Extension source loaded directly by omp; 15 modules, no build step|
 |`src/tui/`|Board rendering primitives over the host's reactive TUI: `text`, `theme`, `keys`, `format` (vendored), `accent` (vendored), `markdown`, `layout`, `viewport`, `editor`, `form`, `board-node`|
 |`test/`|`bun:test` suite: one file per top-level module, plus `markdown` (tui), `skill`, and `helpers/tui.ts`|
 |`test/helpers/`|`fakeTheme`, `plainMarkdown`, `hostMarkdown` shared board-test fakes|
-|`skills/viboard/`|Agent-facing skill shipped with the plugin; discovered from the package's `skills/` children|
+|`skills/viboard/`, `skills/context-control/`|Agent-facing skills shipped with the plugin; discovered from the package's `skills/` children|
 |`assets/`|README captures: `board.png`, `form.png`, `compact.png`; also tracked but unreferenced `frame-focus.png`|
 |`.omp/`|Clone-local, never shipped: `capture.ts` (README capture pipeline), SVGs, local audit artifacts; ignored via `.git/info/exclude`, not `.gitignore`|
 |`.idea/`, `.swival/`|Local IDE/tool state, ignored via `.git/info/exclude`|
@@ -486,19 +491,21 @@ this host: it replaces the symlink with a package copy.
 
 |File|Role|
 |---|---|
-|`src/extension.ts`|Entry point (`export default viboardExtension(pi, options)`), `viboard` tool (`open`/`post`/`list`/`read`/`close`/`plan`/`propose`), `/viboard` command, lifecycle hooks, queue, deadlines, rename, spend, IRC orchestration, plan protocol, prompt injections. Test seams: `ViboardExtensionOptions` (settings, composer, statusSettings, style, subagents, advisor, activity, agents, awaitJudge, planJudge, ircSession, boardDeps, boardView, shimmer, compact, compactMap)|
+|`src/extension.ts`|Entry point (`export default viboardExtension(pi, options)`), `viboard` tool (`open`/`post`/`list`/`read`/`close`/`plan`/`propose`), `context` tool (`status`/`elide`/`pin`/`restore`/`compact`), `/viboard` command, lifecycle hooks, queue, deadlines, rename, spend, IRC orchestration, plan protocol, prompt injections, context marks/discipline. Test seams: `ViboardExtensionOptions` (settings, composer, statusSettings, style, subagents, advisor, activity, agents, awaitJudge, planJudge, ircSession, boardDeps, boardView, shimmer, compact, compactMap, contextView)|
 |`src/state.ts`|Pure domain: event types/builders/validation, `applyEvent`, `rebuildBoard`, drafts, thread ordering, form detection, queue/composer helpers, await heuristics, limits. Imports nothing|
 |`src/board-view.ts`|Fullscreen board: frame, panes, strips, layout, focus/key/mouse model, cards, conversation, composer (`EditorModel`), `BoardForm`, scrollbars, compaction overlay, render caches. `BoardViewDeps` starts at `:130`; `BoardView` at `:898`|
 |`src/irc.ts`|`IrcThreads`: runtime-only mirror of subagent sessions; lifecycle, labels, caps, streams, unsubscribe, prune|
 |`src/plan.ts`|Plan copy: review form HTML, decision replies, plan prompt/gate/markers, split prompt/parser/result|
 |`src/stream.ts`|`StreamFeed` (text/thinking/tool blocks, budgets) + `TokenRateMeter` delegation + shared tool-row helpers (`toolDetail`, `resultText`, `toolSummary`)|
-|`src/compaction.ts`|Host-free compaction-overlay model: categories, map geometry/allocation, scan/delete timing, result text|
+|`src/compaction.ts`|Host-free compaction-overlay model: categories, map geometry/allocation, scan/delete timing, result text, `formatContextMove`|
+|`src/context-control.ts`|Host-free context-control model: mark types/parse, `applyMarks` request rewrite, turn ledger and misuse trips, prompt/notice text, discipline state|
+|`src/context-snapshot.ts`|Host-free `status` body: anchors, top entries, category totals, marks line, move details|
 |`src/status.ts`|Status-strip settings and segment formatters; inline context gauge; path/git formatters reused by the top border|
 |`src/brand.ts`|`ViBoard` gradient, `gradientWord`, scrollbar paints|
 |`src/style.ts`|`style.yaml` two-level parser, clamps, `frame.focus`, project-then-user file resolution|
 |`src/settings.ts`|`PLUGIN_NAME`, pane layout, `DEFAULT_KNOBS`, `readKnobs` (seconds -> ms, legacy keys, clamps)|
 |`src/composer.ts`|Composer settings + `@file`/`/command`/magic-keyword autocomplete over the host's `fuzzyFind`|
-|`src/host.ts`|Guarded host reads: agent roster, JUDGE-role probes, `tui.mouse` borrow, `/context` compaction map|
+|`src/host.ts`|Guarded host reads: agent roster, JUDGE-role probes, `tui.mouse` borrow, `/context` compaction map and `readContextView` snapshot|
 |`src/tui/text.ts`|Cell-model helpers over the host width engine (`truncateToWidth`, `replaceCells`, `Ellipsis`)|
 |`src/tui/theme.ts`|`BoardTheme`/`StyleFn` aliases, `themeHex`, `blendHex`/`parseHex`/`toHex` hex helpers, `shimmerTiers`|
 |`src/tui/keys.ts`|`decodeInput` re-export + `BoardMouseEvent` mapping|
@@ -510,9 +517,10 @@ this host: it replaces the symlink with a package copy.
 |`src/tui/editor.ts`|`EditorModel`: host `<editor>` node + field widget, undo, history, chip, autocomplete|
 |`src/tui/form.ts`|`BoardForm`: host `parseHtmlForm` AST drawn as rows, cursor, per-field editors, submit|
 |`src/tui/board-node.ts`|`viboard`-role canvas node: painter, one whole-board hit, pointer sink|
-|`package.json`|Manifest: `omp.extensions`, 15 settings knobs, scripts, exact dev pins, `files`|
+|`package.json`|Manifest: `omp.extensions`, 16 settings knobs, scripts, exact dev pins, `files`|
 |`tsconfig.json`|Typecheck only: ES2022, `module: "Preserve"`, `moduleResolution: "bundler"`, `noEmit`, `strict`, `isolatedModules`, `types: ["bun"]`, `include: ["src","test"]`|
 |`skills/viboard/SKILL.md`|Shipped director skill: one thread per topic, operator-only decisions, forms, plan protocol, IRC relay, resume, close discipline|
+|`skills/context-control/SKILL.md`|Shipped context skill: workflow, thrash failure modes, decision table, three stopping rules|
 |`README.md`|Operator manual: quickstart, board, why, tasks, keys, settings, appearance, troubleshooting, internals|
 |`.omp/capture.ts`|Clone-local capture pipeline for the README PNGs (never tracked, never shipped)|
 

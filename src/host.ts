@@ -1,7 +1,9 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { resolveJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import type { computeSessionContextBreakdown as computeContextBreakdownType } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
+import type { ContextBreakdown } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { buildSessionContextView as buildContextViewType } from "@oh-my-pi/pi-coding-agent/session/context-view";
+import type { ContextViewData } from "@oh-my-pi/pi-coding-agent/session/context-view-model";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isAgentViewSession, isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { findScopedSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -213,6 +215,36 @@ function loadContextView(): Promise<ContextViewModules | undefined> {
   return contextViewLoad;
 }
 
+export interface ContextViewSnapshot {
+  breakdown: ContextBreakdown;
+  view: ContextViewData;
+}
+
+/**
+ * The live `/context` snapshot for one agent: the same guarded modules and local-handle check as the
+ * compaction map, plus the per-entry view the `context` tool names anchors from. Undefined on a
+ * failed load, a missing or non-local handle, an unknown window, or any throw.
+ *
+ * shortcut: reading it tokenizes the whole history; the `context` tool calls it only on `status`
+ * and `elide`, never per request — upgrade when the host exposes a cheap incremental view.
+ */
+export async function readContextView(
+  agentId: string,
+  load: () => Promise<ContextViewModules | undefined> = loadContextView,
+): Promise<ContextViewSnapshot | undefined> {
+  try {
+    const modules = await load();
+    if (!modules) return undefined;
+    const handle = AgentRegistry.global().get(agentId)?.session;
+    if (!handle || !isLocalAgentSession(handle)) return undefined;
+    const breakdown = modules.computeSessionContextBreakdown(handle);
+    if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) return undefined;
+    return { breakdown, view: modules.buildSessionContextView(handle, breakdown) };
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The host `/context` map for one agent, taken once at compaction start. Mirrors
  * `command-controller.ts:1023-1056`: `computeSessionContextBreakdown` then
@@ -228,16 +260,7 @@ export async function readCompactionMap(
   agentId: string,
   load: () => Promise<ContextViewModules | undefined> = loadContextView,
 ): Promise<CompactMap | undefined> {
-  try {
-    const modules = await load();
-    if (!modules) return undefined;
-    const handle = AgentRegistry.global().get(agentId)?.session;
-    if (!handle || !isLocalAgentSession(handle)) return undefined;
-    const breakdown = modules.computeSessionContextBreakdown(handle);
-    if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) return undefined;
-    const view = modules.buildSessionContextView(handle, breakdown);
-    return compactMapFromView(view.breakdown, view.categories);
-  } catch {
-    return undefined;
-  }
+  const snapshot = await readContextView(agentId, load);
+  if (snapshot === undefined) return undefined;
+  return compactMapFromView(snapshot.view.breakdown, snapshot.view.categories);
 }

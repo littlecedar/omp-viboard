@@ -38,6 +38,8 @@ describe("settings", () => {
     expect(defaults.successiveReplyDeadlineMode).toBe(DEFAULT_KNOBS.successiveReplyDeadlineMode);
     expect(defaults.awaitNudge).toBe(DEFAULT_KNOBS.awaitNudge);
     expect(defaults.awaitJudgeThreshold).toBe(DEFAULT_KNOBS.awaitJudgeThreshold);
+    expect(defaults.contextTool).toBe(DEFAULT_KNOBS.contextTool);
+    expect(manifest.omp.settings.contextTool).toMatchObject({ type: "boolean", default: true });
     expect(defaults.leftColumnPercent).toBe(DEFAULT_KNOBS.leftColumnPercent);
     expect(defaults.threadsPercent).toBe(DEFAULT_KNOBS.threadsPercent);
     expect(defaults.conversationPercent).toBe(DEFAULT_KNOBS.conversationPercent);
@@ -127,7 +129,7 @@ describe("settings", () => {
 test("the manifest no longer exposes single-deadline key", () => {
     expect(manifest.omp.settings.responseDeadlineMinutes).toBeUndefined();
     expect(manifest.omp.settings.successiveReplyDeadlineMinutes).toBeUndefined();
-    expect(Object.keys(manifest.omp.settings)).toHaveLength(15);
+    expect(Object.keys(manifest.omp.settings)).toHaveLength(16);
   });
 
   test("initialReplyDeadlineSeconds floors, accepts numeric strings, and clamps", () => {
