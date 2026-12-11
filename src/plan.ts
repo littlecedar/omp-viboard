@@ -127,24 +127,37 @@ export function formatQueryRefineReply(
   return `Plan file: ${planPath}\n\nrefine\n\n${pairs.join("\n\n")}\n\nFeedback: ${feedback}\n\nUpdate the plan file, answer or incorporate every Q/A above, then call viboard propose again on thread ${threadId}. Do not implement yet.`;
 }
 
-/** Normalize `propose.query` before anything is written; empty or absent reads as no questions. */
-export function normalizePlanQuery(value: unknown): { ok: true; query: string[] } | { ok: false; error: string } {
+/** The shortest entry that can carry a context sentence and the question; below it the operator answers blind. */
+export const MIN_QUERY_LENGTH = 20;
+
+type PlanQueryFailure = { ok: false; error: string; code: string };
+
+/**
+ * Normalize `propose.query` before anything is written; empty or absent reads as no questions.
+ * `code` is the tool result's `error` token, so a terse entry is refused with its own reason.
+ */
+export function normalizePlanQuery(value: unknown): { ok: true; query: string[] } | PlanQueryFailure {
+  const bad = (error: string): PlanQueryFailure => ({ ok: false, error, code: "bad query" });
   if (value === undefined) return { ok: true, query: [] };
-  if (!Array.isArray(value)) return { ok: false, error: "ViBoard: query must be a list of questions." };
+  if (!Array.isArray(value)) return bad("ViBoard: query must be a list of questions.");
   if (value.length > MAX_PLAN_QUERIES) {
-    return { ok: false, error: `ViBoard: query has too many questions (${value.length} > ${MAX_PLAN_QUERIES}).` };
+    return bad(`ViBoard: query has too many questions (${value.length} > ${MAX_PLAN_QUERIES}).`);
   }
   const query: string[] = [];
   for (const [index, entry] of value.entries()) {
     if (typeof entry !== "string") {
-      return { ok: false, error: `ViBoard: query question ${index + 1} must be text.` };
+      return bad(`ViBoard: query question ${index + 1} must be text.`);
     }
     const text = sanitizeText(entry).replace(/\s+/g, " ").trim();
-    if (text === "") return { ok: false, error: `ViBoard: query question ${index + 1} is empty.` };
+    if (text === "") return bad(`ViBoard: query question ${index + 1} is empty.`);
     if (text.length > MAX_QUERY_LENGTH) {
+      return bad(`ViBoard: query question ${index + 1} is too long (${text.length} > ${MAX_QUERY_LENGTH} characters).`);
+    }
+    if (text.length < MIN_QUERY_LENGTH) {
       return {
         ok: false,
-        error: `ViBoard: query question ${index + 1} is too long (${text.length} > ${MAX_QUERY_LENGTH} characters).`,
+        error: `ViBoard: query question ${index + 1} is too terse to stand alone; each question needs a context sentence plus the question itself. Nothing was written.`,
+        code: "query too terse",
       };
     }
     query.push(text);

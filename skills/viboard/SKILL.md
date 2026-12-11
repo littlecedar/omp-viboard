@@ -106,7 +106,10 @@ drafting with forms, and have a strong worker draft the detailed plan while you 
 
 Then call `propose` with the full plan markdown in `text`. If the plan carries open questions, put
 them in `query` (up to six): the operator gets a question form instead of the decision form, and
-submitting it is a refine, so the answers arrive as a refine instruction. Empty `query` posts the
+submitting it is a refine, so the answers arrive as a refine instruction. Write each question to
+stand alone for someone who has not read the transcript — a short context sentence saying what is
+being decided or what the answer changes, then the question itself, in plain language with no file
+paths or bare nouns; an entry under 20 characters is refused. Empty `query` posts the
 usual decision form. A plan whose markdown asks a question without `query` is refused. Stop after
 the proposal: wait for the operator's decision, do not implement while the review is open. If they
 ask for a refinement, take their feedback, update the brief, and `propose` the revised markdown; do

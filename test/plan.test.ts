@@ -17,6 +17,7 @@ import {
   formatQueryRefineReply,
   formatSplitResult,
   isPlanOfferForm,
+  MIN_QUERY_LENGTH,
   matchPlanMarker,
   normalizePlanQuery,
   parsePlanParts,
@@ -439,17 +440,36 @@ Update the plan file, answer or incorporate every Q/A above, then call viboard p
   test("normalizePlanQuery trims, collapses, and enforces the caps", () => {
     expect(normalizePlanQuery(undefined)).toEqual({ ok: true, query: [] });
     expect(normalizePlanQuery([])).toEqual({ ok: true, query: [] });
-    expect(normalizePlanQuery(["  Which \n tone?  "])).toEqual({ ok: true, query: ["Which tone?"] });
-    const six = Array.from({ length: MAX_PLAN_QUERIES }, (_, index) => `Question ${index + 1}?`);
+    expect(normalizePlanQuery(["  Which \n tone should the form use?  "])).toEqual({
+      ok: true,
+      query: ["Which tone should the form use?"],
+    });
+    const six = Array.from({ length: MAX_PLAN_QUERIES }, (_, index) => `Question ${index + 1}: which tone?`);
     expect(normalizePlanQuery(six)).toEqual({ ok: true, query: six });
     const bad = [
-      [...six, "One more?"],
+      [...six, "One more question for the operator?"],
       [""],
       ["x".repeat(MAX_QUERY_LENGTH + 1)],
       [7],
       "not a list",
     ];
     for (const value of bad) expect(normalizePlanQuery(value).ok).toBe(false);
+  });
+
+  test("normalizePlanQuery refuses an entry too terse to stand alone", () => {
+    expect(normalizePlanQuery(["creds"])).toEqual({
+      ok: false,
+      error: "ViBoard: query question 1 is too terse to stand alone; each question needs a context sentence plus the question itself. Nothing was written.",
+      code: "query too terse",
+    });
+    expect(normalizePlanQuery(["x".repeat(MIN_QUERY_LENGTH - 1)]).ok).toBe(false);
+    expect(normalizePlanQuery(["x".repeat(MIN_QUERY_LENGTH)])).toEqual({
+      ok: true,
+      query: ["x".repeat(MIN_QUERY_LENGTH)],
+    });
+    // A terse entry after a good one still refuses the whole list.
+    const refused = normalizePlanQuery(["Which tone should the form use?", "creds"]);
+    expect(refused).toMatchObject({ ok: false, code: "query too terse" });
   });
 
   test("planAsksQuestion catches wrapped questions and open-question sections", () => {
