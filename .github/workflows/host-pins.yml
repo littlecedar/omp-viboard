@@ -19,7 +19,7 @@ jobs:
       - uses: actions/create-github-app-token@v3
         id: app
         with:
-          app-id: ${{ secrets.HOST_REFRESH_APP_ID }}
+          client-id: ${{ secrets.HOST_REFRESH_CLIENT_ID }}
           private-key: ${{ secrets.HOST_REFRESH_APP_PRIVATE_KEY }}
       - uses: oven-sh/setup-bun@v2
         with:
