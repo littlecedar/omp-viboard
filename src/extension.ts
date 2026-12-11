@@ -8,6 +8,7 @@ import {
   type SubagentLifecyclePayload,
 } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { TurnUsageTally } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
+import type { CompactMode } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ShimmerMode } from "@oh-my-pi/pi-tui/text/shimmer";
 import { signal } from "@oh-my-pi/pi-tui";
@@ -24,6 +25,8 @@ import {
   borrowMouseCaptureFor,
   readAgentNames,
   readCompactionMap,
+  readContextView,
+  type ContextViewSnapshot,
 } from "./host";
 import {
   PLAN_OFFER_TEXT,
@@ -78,6 +81,7 @@ import { DEFAULT_KNOBS, loadRawSettings, readKnobs, type DeadlineMode, type Vibo
 import { DEFAULT_STYLE_SETTINGS, parseStyleYaml, styleFilePaths, styleFrom, type StyleSettings } from "./style";
 import {
   COMPACTION_LABEL,
+  CONTEXT_LABEL,
   DRAFT_TYPE,
   EVENT_TYPE,
   MAX_MESSAGE,
@@ -146,7 +150,7 @@ import {
 import { StreamFeed, toolDetail, toolSummary } from "./stream";
 import { IrcThreads, MAX_IRC_TITLE, type IrcSession } from "./irc";
 import { brandWord } from "./brand";
-import { formatTurnUsage } from "./tui/format";
+import { formatTokenCount, formatTurnUsage } from "./tui/format";
 import {
   COMPACT_FAILED_HOLD_MS,
   COMPACT_REVEAL_MS,
@@ -155,13 +159,61 @@ import {
   compactDismissAt,
   compactSummarizeCategories,
   formatCompactResult,
+  formatContextMove,
   type CompactMap,
   type CompactPhase,
   type CompactRun,
 } from "./compaction";
+import {
+  CONTEXT_DISCIPLINE_TYPE,
+  CONTEXT_ENTRY_TYPE,
+  CONTEXT_SKILL,
+  INITIAL_DISCIPLINE,
+  MAX_MARKS,
+  MAX_PIN_TEXT,
+  MAX_PINS,
+  WARNINGS_BEFORE_REVOKE,
+  anchorKey,
+  applyMarks,
+  contextAvailabilityNote,
+  contextLedger,
+  contextNoticeText,
+  contextWarningNote,
+  elidedAnchorText,
+  noteCompact,
+  noteElide,
+  notePin,
+  noteRestore,
+  noteStatus,
+  parseAnchorKey,
+  rebuildDiscipline,
+  rebuildMarks,
+  tripPhrase,
+  type ContextAnchor,
+  type ContextMark,
+  type ContextTrip,
+  type DisciplineState,
+  type ElideMark,
+  type PinMark,
+  type TurnLedger,
+} from "./context-control";
+import {
+  entriesByAnchor,
+  moveDetail,
+  snapshotText,
+  type SnapshotView,
+} from "./context-snapshot";
 
 const TOOL_NAME = "viboard";
+const CONTEXT_TOOL_NAME = "context";
 const WIDGET_KEY = "omp-viboard";
+
+/** The per-turn block naming whether the context tools exist; the warning block is one-shot. */
+export const CONTEXT_PROMPT_MARKER = "Context control note:";
+export const CONTEXT_WARNING_MARKER = "Context control warning:";
+
+/** One-off compaction methods `/compact` accepts; the tool passes one through untouched. */
+const COMPACT_MODES = ["remote", "snapcompact", "handoff", "soft", "spotlight", "shake", "smolscan"] as const;
 
 export const VIBOARD_PROMPT_MARKER = "`viboard` is active this turn";
 
@@ -512,6 +564,12 @@ function assistantProse(message: unknown): string[] {
   return parts;
 }
 
+/** One queued `context` compaction: the host options the tool lets the model choose. */
+export interface ContextCompactRequest {
+  mode?: CompactMode;
+  focus?: string;
+}
+
 export interface ViboardExtensionOptions {
   settings?: (cwd: string) => Promise<Record<string, unknown>>;
   composer?: (cwd: string) => Promise<ComposerSettings>;
@@ -537,9 +595,11 @@ export interface ViboardExtensionOptions {
   boardView?: (view: BoardView) => void;
   /** The host's shimmer style for this board open; default reads `display.shimmer` and `tui.motion`. */
   shimmer?: (ctx: ExtensionContext) => Promise<ShimmerMode | undefined>;
-  compact?: (ctx: ExtensionContext) => Promise<void>;
+  compact?: (ctx: ExtensionContext, request?: ContextCompactRequest) => Promise<void>;
   /** The `/context` snapshot a board compaction paints; default reads the main session once. */
   compactMap?: () => CompactMap | undefined | Promise<CompactMap | undefined>;
+  /** The `/context` snapshot the `context` tool reads; default reads the main session. */
+  contextView?: () => Promise<ContextViewSnapshot | undefined>;
 }
 
 interface ViboardDetails {
@@ -612,12 +672,29 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let gitInFlight = false;
   let gitPending = false;
   let gitGeneration = 0;
+  // Context control: marks persist per session entry; discipline persists only when it changes.
+  let contextMarks: ContextMark[] = [];
+  let discipline: DisciplineState = INITIAL_DISCIPLINE;
+  /** The effective knob, refreshed wherever settings are read; the `context` hook reads it per request. */
+  let contextKnob = true;
+  let ledger: TurnLedger = contextLedger(0);
+  let ledgerTurn: number | undefined;
+  /** One-shot warning paragraph for the next prompt; revocation rides the availability block. */
+  let pendingContextWarning: string | undefined;
+  /** A compaction the tool queued for the terminal `agent_end` of this turn. */
+  let pendingContextCompact: ContextCompactRequest | undefined;
+  /** Whether the skill is currently hidden, so a steady state never re-announces it. */
+  let contextSkillHidden: boolean | undefined;
+  /** One transcript row per thread, turn and action. */
+  const contextNotices = new Map<string, true>();
   const z = pi.zod;
 
   const rawSettings = options.settings ?? loadRawSettings;
   const knobsFor = async (ctx: ExtensionContext): Promise<ViboardKnobs> => {
     try {
-      return readKnobs(await rawSettings(ctx.cwd));
+      const knobs = readKnobs(await rawSettings(ctx.cwd));
+      contextKnob = knobs.contextTool;
+      return knobs;
     } catch (error) {
       pi.logger.warn(`ViBoard: could not read plugin settings: ${messageOf(error)}`);
       return DEFAULT_KNOBS;
@@ -1360,8 +1437,17 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
   const compactFor =
     options.compact ??
-    (async (ctx: ExtensionContext) => {
-      await ctx.compact();
+    (async (ctx: ExtensionContext, request?: ContextCompactRequest) => {
+      await ctx.compact(
+        request === undefined
+          ? {}
+          : {
+              ...(request.mode === undefined ? {} : { mode: request.mode }),
+              ...(request.focus === undefined || request.focus === "" ? {} : { customInstructions: request.focus }),
+              // The queued drain runs after its own turn ended; nothing should resume it.
+              suppressContinuation: true,
+            },
+      );
     });
 
   const planSlugFor = (raw: string): Validation => {
@@ -1538,6 +1624,404 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     if (!appended) return;
     afterBoardChange(ctx);
+  };
+
+  /**
+   * The transcript mark for a context action: one labelled `Context` notice row in every open
+   * non-IRC thread, deduped per thread, turn and action, so three elides in a turn paint one row.
+   * Failures append nothing and warn; the move itself already happened in the request copy.
+   */
+  const mirrorContextUse = (
+    ctx: ExtensionContext,
+    move: { action: string; beforeTokens?: number; windowTokens?: number; afterTokens?: number; detail: string },
+  ): void => {
+    if (ctx.agent.kind !== "main") return;
+    const turn = turnStartedAt ?? 0;
+    let appended = false;
+    for (const thread of openThreads(board)) {
+      if (thread.kind === "irc") continue;
+      const key = `${thread.id}:${turn}:${move.action}`;
+      if (contextNotices.has(key)) continue;
+      const text =
+        move.beforeTokens !== undefined && move.windowTokens !== undefined && move.windowTokens > 0
+          ? formatContextMove(move.beforeTokens, move.afterTokens, move.windowTokens, move.detail)
+          : `context · ${move.detail}`;
+      const event = buildPostEvent(thread.id, text, undefined, Date.now(), CONTEXT_LABEL, "compaction");
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not record context notice (${messageOf(error)}); row skipped.`);
+        continue;
+      }
+      applyEvent(board, event);
+      contextNotices.set(key, true);
+      appended = true;
+    }
+    if (!appended) return;
+    afterBoardChange(ctx);
+  };
+
+  /** The one Oversight row a discipline offence posts; the operator sees what the model was told. */
+  const postContextNotice = (ctx: ExtensionContext, text: string): void => {
+    const oversight = openThreads(board).find(thread => thread.kind === "oversight");
+    if (oversight === undefined) return;
+    const event = buildPostEvent(oversight.id, text, undefined, Date.now(), CONTEXT_LABEL, "compaction");
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not record context notice (${messageOf(error)}); row skipped.`);
+      return;
+    }
+    applyEvent(board, event);
+    afterBoardChange(ctx);
+  };
+
+  /** Hide or show the skill only on a change: `unhideSkill` mid-session announces the skill again. */
+  const syncContextSkill = (ctx: ExtensionContext, available: boolean): void => {
+    if (ctx.agent.kind !== "main") return;
+    if (contextSkillHidden === !available) return;
+    contextSkillHidden = !available;
+    try {
+      const pending = available ? ctx.unhideSkill(CONTEXT_SKILL) : ctx.hideSkill(CONTEXT_SKILL);
+      void Promise.resolve(pending).catch((error: unknown) => {
+        contextSkillHidden = undefined;
+        pi.logger.warn(
+          `ViBoard: could not ${available ? "show" : "hide"} the ${CONTEXT_SKILL} skill: ${messageOf(error)}`,
+        );
+      });
+    } catch (error) {
+      contextSkillHidden = undefined;
+      pi.logger.warn(`ViBoard: could not ${available ? "show" : "hide"} the ${CONTEXT_SKILL} skill: ${messageOf(error)}`);
+    }
+  };
+
+  /** The effective state the tool, the hook, the skill and the prompt line all read. */
+  const contextAvailable = (): boolean => contextKnob && discipline.revokedAt === undefined;
+
+  /** The turn ledger, recreated whenever a new turn starts; a call outside a turn gets an empty one. */
+  const turnLedger = (): TurnLedger => {
+    if (ledgerTurn !== turnStartedAt) {
+      ledgerTurn = turnStartedAt;
+      ledger = contextLedger(turnStartedAt ?? 0);
+    }
+    return ledger;
+  };
+
+  const persistContextMarks = (): void => {
+    try {
+      pi.appendEntry(CONTEXT_ENTRY_TYPE, { v: 1, marks: contextMarks });
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not save the context marks: ${messageOf(error)}`);
+    }
+  };
+
+  const persistDiscipline = (): void => {
+    try {
+      pi.appendEntry(CONTEXT_DISCIPLINE_TYPE, { v: 1, ...discipline });
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not save the context discipline: ${messageOf(error)}`);
+    }
+  };
+
+  /**
+   * One offence per turn: the first and second warn in the next prompt and on Oversight; the third
+   * revokes the tool and the skill for this session. Judgement runs after the action it judges, so
+   * the call that trips the third warning still completes.
+   */
+  const judgeContextTurn = (ctx: ExtensionContext, trips: readonly ContextTrip[]): void => {
+    if (trips.length === 0 || turnStartedAt === undefined) return;
+    if (discipline.revokedAt !== undefined || ledger.judged) return;
+    ledger.judged = true;
+    const strike = Math.min(WARNINGS_BEFORE_REVOKE, discipline.strikes + 1);
+    discipline =
+      strike >= WARNINGS_BEFORE_REVOKE
+        ? { strikes: strike, revokedAt: Date.now(), reason: tripPhrase(trips) }
+        : { strikes: strike };
+    persistDiscipline();
+    postContextNotice(ctx, contextNoticeText(strike, trips));
+    if (strike >= WARNINGS_BEFORE_REVOKE) {
+      pendingContextWarning = undefined;
+      syncContextSkill(ctx, false);
+    } else {
+      pendingContextWarning = contextWarningNote(strike, trips);
+    }
+  };
+
+  const contextViewFor = options.contextView ?? (() => readContextView(MAIN_AGENT_ID));
+  const readContextSnapshot = async (): Promise<ContextViewSnapshot | undefined> => {
+    try {
+      return await contextViewFor();
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not read the context snapshot: ${messageOf(error)}`);
+      return undefined;
+    }
+  };
+
+  /** Anchor keys resolved against the current view; an unknown key refuses the whole call. */
+  const resolveContextAnchors = (
+    view: SnapshotView,
+    items: readonly string[],
+  ): { known: { key: string; anchor: ContextAnchor; tokens: number }[]; unknown: string[] } => {
+    const byAnchor = entriesByAnchor(view);
+    const known: { key: string; anchor: ContextAnchor; tokens: number }[] = [];
+    const unknown: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of items) {
+      const item = raw.trim();
+      const anchor = parseAnchorKey(item);
+      const key = anchor === undefined ? undefined : anchorKey(anchor);
+      const entry = key === undefined ? undefined : byAnchor.get(key);
+      if (anchor === undefined || key === undefined || entry === undefined) {
+        unknown.push(item);
+        continue;
+      }
+      if (seen.has(key)) continue;
+      seen.add(key);
+      known.push({ key, anchor, tokens: entry.tokens });
+    }
+    return { known, unknown };
+  };
+
+  const noContextSnapshot = (action: string) => ({
+    text: "ViBoard: the host context snapshot is unavailable here; nothing was changed.",
+    details: { action, error: "no context" } as ViboardDetails,
+    trips: [] as ContextTrip[],
+  });
+
+  /**
+   * One `context` action. Returns the text and details the tool hands back plus this turn's trips;
+   * the caller judges them once, after the action persisted. Numbers are host estimates throughout.
+   */
+  const runContextAction = async (
+    ctx: ExtensionContext,
+    params: { action: string; text?: string; items?: string[]; reason?: string; mode?: string; focus?: string },
+  ): Promise<{ text: string; details: ViboardDetails; trips: ContextTrip[] }> => {
+    const current = turnLedger();
+    if (params.action === "status") {
+      const snapshot = await readContextSnapshot();
+      if (snapshot === undefined) return noContextSnapshot("status");
+      const trips = noteStatus(current, {
+        usedTokens: snapshot.breakdown.usedTokens,
+        thresholdTokens: snapshot.breakdown.thresholdTokens,
+      });
+      return {
+        text: snapshotText({ breakdown: snapshot.breakdown, view: snapshot.view, marks: contextMarks }),
+        details: { action: "status" },
+        trips,
+      };
+    }
+    if (params.action === "elide") {
+      const items = params.items ?? [];
+      if (items.length === 0) {
+        return {
+          text: 'ViBoard: elide needs items — pass the anchor lines status printed ("call:…" or "msg:…"). Nothing was elided.',
+          details: { action: "elide", error: "items empty" },
+          trips: [],
+        };
+      }
+      const snapshot = await readContextSnapshot();
+      if (snapshot === undefined) return noContextSnapshot("elide");
+      const { known, unknown } = resolveContextAnchors(snapshot.view, items);
+      if (unknown.length > 0) {
+        return {
+          text: `ViBoard: unknown anchor${unknown.length === 1 ? "" : "s"} ${unknown.join(", ")}; call status for the anchors this session can elide. Nothing was elided.`,
+          details: { action: "elide", error: "unknown anchor" },
+          trips: [],
+        };
+      }
+      const marked = new Set(
+        contextMarks.filter((mark): mark is ElideMark => mark.kind === "elide").map(mark => anchorKey(mark.anchor)),
+      );
+      const fresh = known.filter(item => !marked.has(item.key));
+      if (contextMarks.length + fresh.length > MAX_MARKS) {
+        return {
+          text: `ViBoard: the session holds ${contextMarks.length} context marks, the cap is ${MAX_MARKS}; restore old marks before adding more. Nothing was elided.`,
+          details: { action: "elide", error: "mark limit" },
+          trips: [],
+        };
+      }
+      const now = Date.now();
+      const added: ElideMark[] = fresh.map(item => ({
+        kind: "elide",
+        anchor: item.anchor,
+        tokens: item.tokens,
+        at: now,
+      }));
+      contextMarks = [...contextMarks, ...added].slice(-MAX_MARKS);
+      if (added.length > 0) persistContextMarks();
+      const tokens = fresh.reduce((sum, item) => sum + item.tokens, 0);
+      const before = snapshot.breakdown.usedTokens;
+      const detail =
+        added.length === 0
+          ? "already elided"
+          : `${moveDetail("elide", added.length, tokens)}${params.reason === undefined || params.reason.trim() === "" ? "" : ` · ${params.reason.trim()}`}`;
+      mirrorContextUse(ctx, {
+        action: "elide",
+        beforeTokens: before,
+        windowTokens: snapshot.breakdown.contextWindow,
+        afterTokens: Math.max(0, before - tokens),
+        detail,
+      });
+      const trips: ContextTrip[] = [];
+      const repeated = noteElide(current, known.map(item => item.key));
+      if (repeated !== undefined) trips.push(repeated);
+      if (current.elideCalls >= 3) trips.push("batch-ignored");
+      return {
+        text:
+          added.length === 0
+            ? "ViBoard: those anchors are already elided; the next request keeps their stand-ins."
+            : `ViBoard: elided ${added.length} ${added.length === 1 ? "entry" : "entries"} (~${formatTokenCount(tokens)} tokens) from the next request; the full text stays in history://current/full and action restore brings it back.`,
+        details: { action: "elide" },
+        trips,
+      };
+    }
+    if (params.action === "pin") {
+      const text = (params.text ?? "").trim();
+      if (text === "") {
+        return {
+          text: "ViBoard: pin needs text — the fact that must survive the next summary. Nothing was pinned.",
+          details: { action: "pin", error: "text empty" },
+          trips: [],
+        };
+      }
+      if (text.length > MAX_PIN_TEXT) {
+        return {
+          text: `ViBoard: a pin is at most ${MAX_PIN_TEXT} characters; nothing was pinned.`,
+          details: { action: "pin", error: "text too long" },
+          trips: [],
+        };
+      }
+      const pins = contextMarks.filter(mark => mark.kind === "pin").length;
+      if (pins >= MAX_PINS) {
+        return {
+          text: `ViBoard: the session already carries ${MAX_PINS} pins; restore with no items to clear them before pinning more. Nothing was pinned.`,
+          details: { action: "pin", error: "pin limit" },
+          trips: [],
+        };
+      }
+      contextMarks = [...contextMarks, { kind: "pin", text, at: Date.now() }];
+      persistContextMarks();
+      notePin(current);
+      mirrorContextUse(ctx, { action: "pin", detail: moveDetail("pin", 1, 0) });
+      return {
+        text: "ViBoard: pinned; the next compaction's summary prompt carries it until restore drops it.",
+        details: { action: "pin" },
+        trips: [],
+      };
+    }
+    if (params.action === "restore") {
+      const elides = contextMarks.filter((mark): mark is ElideMark => mark.kind === "elide");
+      const pins = contextMarks.length - elides.length;
+      if (contextMarks.length === 0) {
+        return { text: "ViBoard: no context marks to restore.", details: { action: "restore" }, trips: [] };
+      }
+      const items = (params.items ?? []).map(item => item.trim()).filter(item => item !== "");
+      let removed: ContextMark[];
+      if (items.length === 0) {
+        removed = [...contextMarks];
+      } else {
+        const wanted = new Set<string>();
+        const unknown: string[] = [];
+        for (const item of items) {
+          const anchor = parseAnchorKey(item);
+          if (anchor === undefined) unknown.push(item);
+          else wanted.add(anchorKey(anchor));
+        }
+        const missing = [...wanted].filter(key => !elides.some(mark => anchorKey(mark.anchor) === key));
+        if (unknown.length > 0 || missing.length > 0) {
+          return {
+            text: `ViBoard: no elide mark matches ${[...unknown, ...missing].join(", ")}; call status for the current marks. Nothing was restored.`,
+            details: { action: "restore", error: "unknown anchor" },
+            trips: [],
+          };
+        }
+        removed = elides.filter(mark => wanted.has(anchorKey(mark.anchor)));
+      }
+      const removedSet = new Set(removed);
+      contextMarks = contextMarks.filter(mark => !removedSet.has(mark));
+      persistContextMarks();
+      const elided = removed.filter((mark): mark is ElideMark => mark.kind === "elide");
+      const clearedPins = removed.length - elided.length;
+      const tokens = elided.reduce((sum, mark) => sum + mark.tokens, 0);
+      const snapshot = await readContextSnapshot();
+      const detail = `${moveDetail("restore", elided.length, tokens)}${clearedPins === 0 ? "" : ` · cleared ${clearedPins} ${clearedPins === 1 ? "pin" : "pins"}`}`;
+      if (snapshot === undefined) {
+        mirrorContextUse(ctx, { action: "restore", detail });
+      } else {
+        mirrorContextUse(ctx, {
+          action: "restore",
+          beforeTokens: snapshot.breakdown.usedTokens,
+          windowTokens: snapshot.breakdown.contextWindow,
+          afterTokens: Math.min(
+            snapshot.breakdown.contextWindow,
+            snapshot.breakdown.usedTokens + tokens,
+          ),
+          detail,
+        });
+      }
+      const trips: ContextTrip[] = [];
+      const sameTurn = noteRestore(current, removed.map(mark => mark.at));
+      if (sameTurn !== undefined) trips.push(sameTurn);
+      return {
+        text: `ViBoard: restored ${removed.length} ${removed.length === 1 ? "mark" : "marks"}; their content returns on the next request.`,
+        details: { action: "restore" },
+        trips,
+      };
+    }
+    // compact
+    if (params.action !== "compact") {
+      return {
+        text: "ViBoard: unknown context action.",
+        details: { action: String(params.action), error: "unknown action" },
+        trips: [],
+      };
+    }
+    const mode = (params.mode ?? "").trim();
+    if (mode !== "" && !(COMPACT_MODES as readonly string[]).includes(mode)) {
+      return {
+        text: `ViBoard: ${mode} is not a compaction mode; pick one of ${COMPACT_MODES.join(", ")}. Nothing was queued.`,
+        details: { action: "compact", error: "unknown mode" },
+        trips: [],
+      };
+    }
+    const focus = (params.focus ?? "").trim();
+    if (focus.length > MAX_PIN_TEXT) {
+      return {
+        text: `ViBoard: a compaction focus is at most ${MAX_PIN_TEXT} characters; nothing was queued.`,
+        details: { action: "compact", error: "focus too long" },
+        trips: [],
+      };
+    }
+    pendingContextCompact = {
+      ...(mode === "" ? {} : { mode: mode as CompactMode }),
+      ...(focus === "" ? {} : { focus }),
+    };
+    noteCompact(current);
+    mirrorContextUse(ctx, {
+      action: "compact",
+      detail: `compaction requested${mode === "" ? "" : ` (${mode})`}`,
+    });
+    return {
+      text: "ViBoard: compaction queued for the end of this turn; it runs after you stop, so a foreground abort cannot cut the current work.",
+      details: { action: "compact" },
+      trips: [],
+    };
+  };
+
+  /** Drain the tool's queued compaction at the terminal `agent_end` of the turn that asked. */
+  const drainContextCompact = async (ctx: ExtensionContext): Promise<void> => {
+    const request = pendingContextCompact;
+    pendingContextCompact = undefined;
+    if (request === undefined || ctx.agent.kind !== "main") return;
+    const run = await startBoardCompaction(ctx);
+    if (run === undefined) return;
+    try {
+      await compactFor(ctx, request);
+      finishCompaction(ctx, run, "done");
+    } catch (error) {
+      finishCompaction(ctx, run, "failed", messageOf(error));
+      if (ctx.hasUI) ctx.ui.notify(`ViBoard: compaction failed (${messageOf(error)}).`, "warning");
+    }
   };
 
   /**
@@ -1824,10 +2308,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       return;
     }
     const active = pi.getActiveTools();
-    const has = active.includes(TOOL_NAME);
-    if (vibe !== has) {
+    const owned = new Set([TOOL_NAME, CONTEXT_TOOL_NAME]);
+    const synced = vibe === active.includes(TOOL_NAME) && vibe === active.includes(CONTEXT_TOOL_NAME);
+    if (!synced) {
+      const rest = active.filter(name => !owned.has(name));
       try {
-        await pi.setActiveTools(vibe ? [...active, TOOL_NAME] : active.filter(name => name !== TOOL_NAME));
+        await pi.setActiveTools(vibe ? [...rest, TOOL_NAME, CONTEXT_TOOL_NAME] : rest);
       } catch (error) {
         pi.logger.warn(`ViBoard: could not ${vibe ? "activate" : "deactivate"} tool: ${messageOf(error)}`);
         return;
@@ -2647,6 +3133,82 @@ Worker spend lands on the card named by the brief's first words: start every bri
     },
   });
 
+  const contextParameters = z.object({
+    action: z
+      .enum(["status", "elide", "pin", "restore", "compact"])
+      .describe(
+        "status: the context window, category totals and the elidable entries with their anchors; elide: replace chosen entries with a one-line stand-in in the next request; pin: keep a fact for the next summary; restore: drop elide marks (and, with no items, pins too); compact: queue a compaction for the end of this turn",
+      ),
+    text: z.string().describe("pin: the fact that must survive the next summary (max 2000 characters; empty for other actions)"),
+    items: z
+      .array(z.string())
+      .optional()
+      .describe(
+        "elide/restore: anchor lines copied from status, e.g. call:<id> for a tool result or msg:<timestamp> for a message",
+      ),
+    reason: z.string().optional().describe("elide: a short note for the transcript mark (optional)"),
+    mode: z
+      .string()
+      .optional()
+      .describe("compact: one-off method — remote, snapcompact, handoff, soft, spotlight, shake, or smolscan"),
+    focus: z.string().optional().describe("compact: one or two sentences saying what the summary must keep"),
+  });
+
+  pi.registerTool<typeof contextParameters, ViboardDetails>({
+    name: CONTEXT_TOOL_NAME,
+    label: "Context control",
+    description: `Manage your own context window instead of reacting to one percentage. Every number is the host's own estimate, and the session keeps everything: an elide only rewrites the next request, never history or storage.
+
+- status: window, used, free, the compaction threshold, category totals, and the twelve largest elidable entries, each with its anchor. Reads only; costs one tokenize.
+- elide: pass items (anchors copied from status) to replace those entries with a one-line stand-in in the next request. Tool results keep their call/result pair. Reverse it with restore.
+- pin: pass text; the next compaction's summary prompt carries that fact until restore.
+- restore: drop the elide marks (all of them, or the named anchors). With no items it also clears pins.
+- compact: queue a compaction for the end of this turn; focus is one or two sentences the summary must keep, mode picks a one-off method.
+
+Rules that keep this useful: never elide one anchor twice in a turn — a result restored this turn stays restored for the turn; batch every anchor into one elide call, not several; two edits of one mark per turn is the cap — if an elide had to be restored, compact with a focus instead. A turn that trips these rules gets one warning naming it; the third warning revokes the tools for the rest of the session. Check \`status\` at a heavy task's start, and fold decisions into \`context_notes\` rather than relying on floats in the transcript.`,
+    parameters: contextParameters,
+    strict: true,
+    approval: "read",
+    loadMode: "essential",
+    defaultInactive: true,
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      if (ctx.agent.kind !== "main") {
+        return textResult("ViBoard: the context tool is available only to the top-level session.", {
+          action: String(params.action),
+          error: "subagent",
+        });
+      }
+      if (!ctx.hasUI || ctx.mode !== "tui") {
+        return textResult("ViBoard: the context tool needs the interactive TUI.", {
+          action: String(params.action),
+          error: "no ui",
+        });
+      }
+      if (!vibeActive(ctx)) {
+        return textResult("ViBoard: the context tool is available only in vibe mode.", {
+          action: String(params.action),
+          error: "not vibe",
+        });
+      }
+      const knobs = await knobsFor(ctx);
+      if (!knobs.contextTool) {
+        return textResult("ViBoard: the context tool is disabled (contextTool is off); nothing was changed.", {
+          action: String(params.action),
+          error: "disabled",
+        });
+      }
+      if (discipline.revokedAt !== undefined) {
+        return textResult(
+          `ViBoard: the context tool is revoked for this session after ${WARNINGS_BEFORE_REVOKE}/${WARNINGS_BEFORE_REVOKE} context-control warnings; nothing was changed.`,
+          { action: String(params.action), error: "revoked" },
+        );
+      }
+      const outcome = await runContextAction(ctx, params);
+      judgeContextTurn(ctx, outcome.trips);
+      return textResult(outcome.text, outcome.details);
+    },
+  });
+
   const vibeActive = (ctx: ExtensionContext): boolean => {
     try {
       return ctx.sessionModes?.getState().vibe.status === "active";
@@ -2982,8 +3544,19 @@ Worker spend lands on the card named by the brief's first words: start every bri
 
   const reload = async (ctx: ExtensionContext): Promise<void> => {
     if (ctx.agent.kind !== "main") return;
-    board = rebuildBoard(ctx.sessionManager.getBranch());
-    drafts = rebuildDrafts(ctx.sessionManager.getBranch());
+    const branch = ctx.sessionManager.getBranch();
+    board = rebuildBoard(branch);
+    drafts = rebuildDrafts(branch);
+    // Marks and the warning record live with the session transcript: a reload or resume keeps them.
+    contextMarks = rebuildMarks(branch);
+    discipline = rebuildDiscipline(branch);
+    contextKnob = (await knobsFor(ctx)).contextTool;
+    ledger = contextLedger(0);
+    ledgerTurn = undefined;
+    pendingContextWarning = undefined;
+    pendingContextCompact = undefined;
+    contextSkillHidden = undefined;
+    contextNotices.clear();
     // Read state belongs to the old branch's threads; the new branch baselines on its first render.
     seen.clear();
     feed.clear();
@@ -3088,6 +3661,9 @@ Worker spend lands on the card named by the brief's first words: start every bri
     workingIntent = undefined;
     const now = Date.now();
     turnStartedAt = now;
+    ledger = contextLedger(now);
+    ledgerTurn = now;
+    contextNotices.clear();
     if (ctx.agent.kind === "main") {
       turnProse = [];
       mirroredProse.clear();
@@ -3175,7 +3751,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     // checked here; `renameWhenDue` skips when the same turn's `agent_end` already claimed it.
     void renameWhenDue(ctx, event.message.role === "assistant" && event.message.usage.output > 0);
   });
-  pi.on("agent_end", (_event, ctx) => {
+  pi.on("agent_end", (event, ctx) => {
     // Capture this turn's prose before the turn clock clears; the mirror appends after it, so
     // the new rows never read as the turn's own tool posts and arm no deadline.
     const main = ctx.agent.kind === "main";
@@ -3215,6 +3791,10 @@ Worker spend lands on the card named by the brief's first words: start every bri
     bump();
     armShimmer(ctx);
     void refreshGit(ctx);
+    // The tool's compaction owns the end of the turn that asked; a continuation keeps it queued.
+    if (main && event.willContinue !== true && pendingContextCompact !== undefined) {
+      void drainContextCompact(ctx);
+    }
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -3238,12 +3818,20 @@ Worker spend lands on the card named by the brief's first words: start every bri
   });
   // The host's real summarize set, before its LLM call: a pure observer. Returning nothing leaves
   // the summary prompt, context, and message selection untouched; this only marks the board's map.
+  // A pin is the one thing it adds: one summary-prompt line each, while the tools are available.
   pi.on("session.compacting", (event, ctx) => {
     if (ctx.agent.kind !== "main") return;
     const run = compactRun;
-    if (run === undefined || run.phase !== "running") return;
-    run.summarizing = compactSummarizeCategories(event.messages);
-    run.summarizingAt = Date.now();
+    if (run !== undefined && run.phase === "running") {
+      run.summarizing = compactSummarizeCategories(event.messages);
+      run.summarizingAt = Date.now();
+    }
+    if (!contextAvailable()) return;
+    const pins = contextMarks
+      .filter((mark): mark is PinMark => mark.kind === "pin")
+      .slice(0, MAX_PINS)
+      .map(mark => mark.text);
+    return pins.length === 0 ? undefined : { context: pins };
   });
   // A host auto-compaction covers Input like a board run: the host queues input while it rewrites
   // context. The `/context` map loads off the hook so the host's own compaction is not delayed,
@@ -3312,7 +3900,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
     }
   });
   // Rewrite only the per-request copy: the host keeps its own stored message, and the array is a deep clone.
-  pi.on("context", event => {
+  pi.on("context", (event, ctx) => {
     let changed = false;
     const messages = event.messages.map(message => {
       if (message.role !== "custom" || message.customType !== VIBE_CONTEXT_MESSAGE_TYPE) return message;
@@ -3322,7 +3910,12 @@ Worker spend lands on the card named by the brief's first words: start every bri
       changed = true;
       return { ...message, content: rewritten };
     });
-    return changed ? { messages } : undefined;
+    // Marks are a view of this request only: policy off or revoked means no rewrite at all.
+    if (ctx.agent.kind !== "main" || !contextAvailable() || contextMarks.length === 0) {
+      return changed ? { messages } : undefined;
+    }
+    const marked = applyMarks(messages, contextMarks) as typeof event.messages;
+    return { messages: marked };
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
@@ -3345,6 +3938,13 @@ Worker spend lands on the card named by the brief's first words: start every bri
     const turn = endedTurn;
     endedTurn = undefined;
     const knobs = await knobsFor(ctx);
+    // The effective tool state, read where the tool reads it: a revoked session stays unavailable
+    // even with the knob on, and the skill follows the same answer.
+    const available = knobs.contextTool && discipline.revokedAt === undefined;
+    syncContextSkill(ctx, available);
+    const availabilityState = available ? "on" : knobs.contextTool ? "revoked" : "off";
+    const warning = pendingContextWarning;
+    pendingContextWarning = undefined;
     const remind = turnCount % (knobs.promptNudgeGap + 1) === 0;
     turnCount += 1;
     const ackThreadId = pendingAckThreadId;
@@ -3371,6 +3971,12 @@ Worker spend lands on the card named by the brief's first words: start every bri
     if (toolsetNote !== undefined) additions.push(toolsetNote);
     if (delegateNote !== undefined) additions.push(delegateNote);
     if (peerNote !== undefined) additions.push(peerNote);
+    if (!event.systemPrompt.some(block => block.includes(CONTEXT_PROMPT_MARKER))) {
+      additions.push(contextAvailabilityNote(availabilityState, discipline.reason));
+    }
+    if (warning !== undefined && !event.systemPrompt.some(block => block.includes(CONTEXT_WARNING_MARKER))) {
+      additions.push(warning);
+    }
     if (
       knobs.awaitNudge &&
       turn !== undefined &&

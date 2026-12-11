@@ -199,6 +199,23 @@ checks the last prose line for `?` or an ask phrase. With `judge`, its score mea
 turn stopped and waited. The four hunger levels score 0, 33, 67, and 100, so the default 70 admits
 only a stop. A timeout falls back to the heuristic. `awaitNudge: false` disables it.
 
+### Context control
+
+| Setting | Default | Description |
+| --- | ---: | --- |
+| `contextTool` | `true` | Let the director thin finished tool output and pin facts with the `context` tool. Off refuses every action and hides its skill. |
+
+The `context` tool gives the director its own view of the window. `status` reports used, free and
+compaction-threshold tokens plus the largest elidable entries; `elide` replaces chosen tool output or
+messages with a one-line stand-in in the next request; `pin` carries a fact into the next summary;
+`restore` brings content back; `compact` queues a compaction with an optional focus for the end of
+the turn. Nothing is deleted — history keeps every message, and the marks are a per-request view.
+Every number is the host's own token estimate, never a gateway or a bill; without a priced provider
+the board reports tokens, not currency. Repeated misuse (the same anchor elided twice in a turn,
+elides split across calls, restoring what was just elided, threshold crossings without compacting,
+status loops) earns two warnings and then revokes the tool for the session; a new session starts
+clean.
+
 ### Drafts and session behavior
 
 | Setting | Default | Description |
@@ -330,6 +347,10 @@ The director's prose appears in `Oversight` as each assistant message finishes; 
 there or in the relevant `IRC` card. Advisor and system notices do not count as a speaker or change
 the waiting side. Compaction, status, review, and form notices appear as labelled rules in
 Conversation; a failed send or submit appears as a temporary notice.
+
+Context actions add one labelled `Context` row per action per turn to every open thread
+(`context 62% → 41% · elided 3 results (~24.1k tokens)`); discipline warnings and the revocation land
+in `Oversight`.
 
 ## Development
 

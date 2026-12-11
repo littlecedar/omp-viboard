@@ -115,6 +115,11 @@
         "step": 1,
         "description": "Await judge threshold — with a JUDGE role configured, the 0-100 hunger score at or above which the await nudge fires (70 admits only a turn that stopped to wait)."
       },
+      "contextTool": {
+        "type": "boolean",
+        "default": true,
+        "description": "Context control — the context tool thins chosen tool output and pins facts for the next summary; off refuses every action and hides its skill."
+      },
       "leftColumnPercent": {
         "type": "number",
         "default": 40,

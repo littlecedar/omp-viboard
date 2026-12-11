@@ -18,6 +18,8 @@ export const MAX_QUERY_FEEDBACK = 4_000;
 export const MAX_RUN_ID = 200;
 /** Speaker label of the compaction notice rows; they mark the session and never speak for a side. */
 export const COMPACTION_LABEL = "Compaction";
+/** Speaker label of the context-control notice rows; a mark on the request, never a side's words. */
+export const CONTEXT_LABEL = "Context";
 /** Speaker label of the host advisor's note rows; they never speak for a side either. */
 export const ADVISOR_LABEL = "Advisor";
 export const PLAN_URL = new RegExp(`^local://[A-Za-z0-9_-]{1,${MAX_SLUG}}-plan\\.md$`);
@@ -212,7 +214,7 @@ export type BoardEvent =
 export type Validation = { ok: true; text: string } | { ok: false; error: string };
 export type HtmlValidation = { ok: true; html: string | undefined } | { ok: false; error: string };
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;

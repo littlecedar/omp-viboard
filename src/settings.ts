@@ -33,6 +33,8 @@ export interface ViboardKnobs extends PaneLayout {
   awaitNudge: boolean;
   /** JUDGE-role hunger score (0-100) at or above which the await note fires. */
   awaitJudgeThreshold: number;
+  /** The `context` tool, its skill and its marks; off registers the tool but refuses every action. */
+  contextTool: boolean;
 }
 
 export const DEFAULT_KNOBS: ViboardKnobs = {
@@ -49,6 +51,7 @@ export const DEFAULT_KNOBS: ViboardKnobs = {
   threadSort: "activity",
   awaitNudge: true,
   awaitJudgeThreshold: 70,
+  contextTool: true,
 };
 
 /** Raw merged plugin settings (global + project overrides). */
@@ -103,6 +106,8 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
     raw.threadSort === "created" || raw.threadSort === "activity" ? raw.threadSort : knobs.threadSort;
   if (typeof raw.awaitNudge === "boolean") knobs.awaitNudge = raw.awaitNudge;
   else if (raw.awaitNudge === "true" || raw.awaitNudge === "false") knobs.awaitNudge = raw.awaitNudge === "true";
+  if (typeof raw.contextTool === "boolean") knobs.contextTool = raw.contextTool;
+  else if (raw.contextTool === "true" || raw.contextTool === "false") knobs.contextTool = raw.contextTool === "true";
   const percent = (value: unknown, fallback: number): number => {
     const parsed = numeric(value);
     return parsed === undefined ? fallback : Math.max(20, Math.min(80, Math.floor(parsed)));

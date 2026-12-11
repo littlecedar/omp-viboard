@@ -512,3 +512,15 @@ export function formatCompactResult(
   }
   return `compacted · ${formatTokenCount(before)} tokens before`;
 }
+
+/** `context 62% → 41% · elided 3 results (~24.1k tokens)`; `—` while the result is pending. */
+export function formatContextMove(
+  beforeTokens: number,
+  afterTokens: number | undefined,
+  windowTokens: number,
+  detail: string,
+): string {
+  const before = `${Math.round((100 * beforeTokens) / windowTokens)}%`;
+  const after = afterTokens === undefined ? "—" : `${Math.round((100 * afterTokens) / windowTokens)}%`;
+  return `context ${before} → ${after} · ${detail}`;
+}
