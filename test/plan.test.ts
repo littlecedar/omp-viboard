@@ -437,6 +437,23 @@ Update the plan file, answer or incorporate every Q/A above, then call viboard p
     );
   });
 
+  test("a blank feedback box renders as (none) in the refine reply", () => {
+    expect(
+      formatQueryRefineReply("t1", "local://auth-refresh-plan.md", ["Which border tone?"], ["Match the board."], ""),
+    ).toBe(
+      `Plan file: local://auth-refresh-plan.md
+
+refine
+
+Q: Which border tone?
+A: Match the board.
+
+Feedback: (none)
+
+Update the plan file, answer or incorporate every Q/A above, then call viboard propose again on thread t1. Do not implement yet.`,
+    );
+  });
+
   test("normalizePlanQuery trims, collapses, and enforces the caps", () => {
     expect(normalizePlanQuery(undefined)).toEqual({ ok: true, query: [] });
     expect(normalizePlanQuery([])).toEqual({ ok: true, query: [] });

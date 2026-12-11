@@ -2565,13 +2565,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         };
       }
     }
-    if (decision === "refine" && feedback === "") {
-      return {
-        ok: false,
-        error: isQueryForm
-          ? "ViBoard: refine needs feedback; add a note before submitting."
-          : "ViBoard: refine needs feedback; add a note or pick another option.",
-      };
+    // A query form's answers are the substance, so only the four-choice refine needs a note.
+    if (!isQueryForm && decision === "refine" && feedback === "") {
+      return { ok: false, error: "ViBoard: refine needs feedback; add a note or pick another option." };
     }
     const normalized = normalizeMessage(
       isQueryForm && thread.planPath
