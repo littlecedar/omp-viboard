@@ -17,6 +17,7 @@ import {
   type BoardViewHost,
   type BoardViewResult,
   type PaneFocus,
+  type PendingReply,
   threadTitle,
   threadTitleParts,
   threadCostText,
@@ -183,7 +184,8 @@ interface HarnessOptions {
   sendIrcSteer?: (id: string, text: string) => { ok: true } | { ok: false; error: string };
   sendForm?: (id: string, data: Record<string, unknown>) => Promise<{ ok: true } | { ok: false; error: string }>;
   queueCounts?: () => { oversight: number; queued: number };
-  queuedRows?: () => ReadonlyMap<Message, number>;
+  /** Held replies pending a row, in queue order; they draw below the conversation, muted. */
+  pendingReplies?: () => readonly PendingReply[];
   recallQueued?: (id: string) => string | undefined;
   shipQueued?: (id: string) => Promise<{ ok: true } | { ok: false; error: string } | undefined>;
   queueHint?: (id: string) => "ship" | "recall" | undefined;
@@ -293,7 +295,7 @@ function harness(options: HarnessOptions): Harness {
       return options.sendForm ? options.sendForm(id, data) : Promise.resolve({ ok: true } as const);
     },
     queueCounts: options.queueCounts,
-    queuedRows: options.queuedRows,
+    pendingReplies: options.pendingReplies,
     recallQueued: options.recallQueued,
     shipQueued: options.shipQueued,
     queueHint: options.queueHint,
@@ -8184,28 +8186,29 @@ describe("irc threads", () => {
     expect(rightText(identity.view.render(120))).toContain("Explore · ");
   });
 
-  // Queued rows: italic paint is visible only through a theme that declares the `em` attribute.
+  // Pending rows: italic paint is visible only through a theme that declares the `em` attribute.
   const emTheme = fakeTheme({
     style: (tokens: string | undefined, text: string) => (tokens?.includes("em") ? `\x1b[3m${text}\x1b[23m` : text),
   });
-  const queuedReply = (): { board: BoardState; row: Message } => {
-    const board = createBoard();
-    open(board, "One", "Which store?", 1_000);
-    applyEvent(board, buildReplyEvent("t1", "use sqlite", 5_000));
-    return { board, row: board.threads.get("t1")!.messages.at(-1)! };
-  };
+  const pendingReply = (fields: Partial<PendingReply> = {}): PendingReply => ({
+    threadId: "t1",
+    queuedAt: 5_000,
+    text: "use sqlite",
+    ...fields,
+  });
 
-  test("a queued reply paints muted italic with its age at 85 and 120", () => {
-    const { board, row } = queuedReply();
+  test("a pending reply paints muted italic with its age at 85 and 120", () => {
     vi.useFakeTimers();
     try {
+      const board = createBoard();
+      open(board, "One", "Which store?", 1_000);
       const queuedAt = Date.now() - 12_000;
       for (const width of [85, 120]) {
         const h = harness({
           board,
           theme: emTheme,
           markdown: sgrMarkdown,
-          queuedRows: () => new Map([[row, queuedAt]]),
+          pendingReplies: () => [pendingReply({ queuedAt })],
         });
         const lines = h.view.render(width);
         const text = rightText(lines);
@@ -8219,30 +8222,32 @@ describe("irc threads", () => {
     }
   });
 
-  test("a row that left the queue renders exactly as before the queue held it", () => {
-    const { board } = queuedReply();
+  test("an empty band renders exactly as a conversation without one", () => {
+    const board = createBoard();
+    open(board, "One", "Which store?", 1_000);
     const before = harness({ board, theme: emTheme, markdown: sgrMarkdown }).view.render(120);
     const after = harness({
       board,
       theme: emTheme,
       markdown: sgrMarkdown,
-      queuedRows: () => new Map(),
+      pendingReplies: () => [],
     }).view.render(120);
     expect(after.join("\n")).toBe(before.join("\n"));
     expect(rightText(after)).not.toContain("queued for:");
     expect(after.some(line => line.includes("\x1b[3m"))).toBe(false);
   });
 
-  test("a queued age advances once the second turns", () => {
-    const { board, row } = queuedReply();
+  test("a pending age advances once the second turns", () => {
     vi.useFakeTimers();
     try {
+      const board = createBoard();
+      open(board, "One", "Which store?", 1_000);
       const queuedAt = Date.now() - 12_000;
       const h = harness({
         board,
         theme: emTheme,
         markdown: sgrMarkdown,
-        queuedRows: () => new Map([[row, queuedAt]]),
+        pendingReplies: () => [pendingReply({ queuedAt })],
       });
       expect(rightText(h.view.render(120))).toContain("queued for: 12s");
       vi.advanceTimersByTime(3_000);
@@ -8252,42 +8257,41 @@ describe("irc threads", () => {
     }
   });
 
-  test("the conversation stays cached within the second a queued age is bucketed to", () => {
-    const { board, row } = queuedReply();
+  test("the conversation stays cached within the second a pending age is bucketed to", () => {
     vi.useFakeTimers();
     try {
-      // Land just past a wall-clock second so the advances below straddle one boundary, not two.
+      // Land just past a wall-clock second so the advance below stays inside one bucket.
       vi.advanceTimersByTime(1_000 - (Date.now() % 1_000) + 10);
+      const board = createBoard();
+      open(board, "One", "Which store?", 1_000);
       const queuedAt = Date.now() - 12_000;
-      // Every call reports a later queue time, so any rebuild shows a different age than the cache.
-      let drift = 0;
       const h = harness({
         board,
         theme: emTheme,
         markdown: sgrMarkdown,
-        queuedRows: () => new Map([[row, Date.now() - 12_000 - 5_000 * drift++]]),
+        pendingReplies: () => [pendingReply({ queuedAt })],
       });
-      expect(rightText(h.view.render(120))).toContain("queued for: 12s");
+      const first = h.view.render(120);
+      expect(rightText(first)).toContain("queued for: 12s");
       vi.advanceTimersByTime(500);
-      // Same second: the lines are reused, so the drifted age never lands.
-      expect(rightText(h.view.render(120))).toContain("queued for: 12s");
+      // Same second, same descriptor: the cached lines are reused, age and all.
+      expect(h.view.render(120)).toEqual(first);
       vi.advanceTimersByTime(600);
-      // Next second rebuilds, and the age is read at that render's own clock.
-      expect(rightText(h.view.render(120))).toContain("queued for: 22s");
+      // The next second rebuilds, and the age is read at that render's own clock.
+      expect(rightText(h.view.render(120))).toContain("queued for: 13s");
     } finally {
       vi.useRealTimers();
     }
   });
 
-  test("a queued form answer paints its values dark italic", () => {
+  test("a pending form answer paints its values dark italic", () => {
     const board = createBoard();
     open(board, "One", "Which store?", 1_000);
-    applyEvent(board, buildReplyEvent("t1", "store: redis", 5_000, { store: "redis" }));
-    const row = board.threads.get("t1")!.messages.at(-1)!;
     const lines = harness({
       board,
       theme: emTheme,
-      queuedRows: () => new Map([[row, 8_000]]),
+      markdown: sgrMarkdown,
+      pendingReplies: () => [pendingReply({ queuedAt: 8_000, text: "store: redis", data: { store: "redis" } })],
     }).view.render(120);
     const divider = dividerColumn(lines);
     const right = (needle: string): string | undefined =>
@@ -8296,6 +8300,74 @@ describe("irc threads", () => {
     expect(rightText(lines)).toContain("store: redis");
     expect(right("answers:")).toContain("\x1b[3m");
     expect(right("store: redis")).toContain("\x1b[3m");
+  });
+
+  test("a message delivered after it was queued renders above the pending band", () => {
+    const board = createBoard();
+    open(board, "One", "Which store?", 1_000);
+    post(board, "t1", "landed", 2_000);
+    const h = harness({
+      board,
+      theme: emTheme,
+      markdown: sgrMarkdown,
+      pendingReplies: () => [pendingReply({ queuedAt: 3_000, text: "still waiting" })],
+    });
+    const text = rightText(h.view.render(120));
+    expect(text.indexOf("landed")).toBeGreaterThanOrEqual(0);
+    expect(text.indexOf("landed")).toBeLessThan(text.indexOf("still waiting"));
+  });
+
+  test("a pending review request draws a notice row with its age", () => {
+    vi.useFakeTimers();
+    try {
+      const board = createBoard();
+      open(board, "One", "Which store?", 1_000);
+      const h = harness({
+        board,
+        theme: emTheme,
+        markdown: sgrMarkdown,
+        pendingReplies: () => [pendingReply({ queuedAt: Date.now() - 12_000, text: REVIEW_ROW, notice: "review" })],
+      });
+      expect(rightText(h.view.render(120))).toContain("ⓘ review requested · queued for: 12s");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("the pending band is never a message", () => {
+    const board = createBoard();
+    const id = open(board, "One", "Which store?", 1_000);
+    const h = harness({
+      board,
+      theme: emTheme,
+      markdown: sgrMarkdown,
+      pendingReplies: () => [pendingReply({ queuedAt: 2_000 })],
+    });
+    h.view.render(120);
+    expect(board.threads.get(id)!.messages.map(message => message.text)).toEqual(["Which store?"]);
+    expect(summaryText(board.threads.get(id)!)).toBe("Director: Which store?");
+  });
+
+  test("a plan card still says waiting for you while its decision is pending", () => {
+    const board = createBoard();
+    const opened = buildOpenEvent(board, "Auth refresh", "plan it", undefined, 1_000, {
+      path: "local://Auth-refresh-plan.md",
+    });
+    applyEvent(board, opened);
+    const id = opened.id;
+    applyEvent(board, buildProposeEvent(id, "local://Auth-refresh-plan.md", "Plan: body", planChoiceHtml(), 2_000));
+    const thread = board.threads.get(id)!;
+    expect(thread.planStage).toBe("review");
+    expect(threadStatus(thread, undefined)).toEqual({ text: "waiting for you", live: false, highlight: true });
+    const h = harness({
+      board,
+      theme: emTheme,
+      markdown: sgrMarkdown,
+      initialThreadId: id,
+      pendingReplies: () => [pendingReply({ queuedAt: 3_000, text: "execute the plan", data: { decision: "execute" } })],
+    });
+    expect(plain(h.view.render(120).join("\n"))).toContain("waiting for you");
+    expect(board.threads.get(id)!.messages).toHaveLength(2);
   });
 
   test("a compaction notice draws a labelled rule, not a speaker row", () => {

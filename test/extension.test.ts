@@ -51,6 +51,8 @@ import {
   REVIEW_ROW,
   activeFormMessage,
   buildProposeEvent,
+  formatList,
+  formatReadThread,
   formatReplyMessage,
   rebuildBoard,
   type Thread,
@@ -63,8 +65,10 @@ import {
   formatPromoteReply,
   isPlanOfferForm,
   planChoiceHtml,
+  planGate,
   planOfferHtml,
   planQuestionFormHtml,
+  planStageNote,
 } from "../src/plan";
 
 /** Widget lines carry the brand gradient SGR on the heading; assertions read the text. */
@@ -1434,12 +1438,20 @@ describe("command", () => {
       expect(await deps.sendReply("t1", "hello")).toEqual({ ok: true });
       expect(pi.sent).toHaveLength(0);
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      // A held reply is not a transcript row yet: only the queue and the pending band know it.
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["Storage choice"]);
+      expect(deps.pendingReplies!().map(row => row.text)).toEqual(["hello"]);
       startWait(pi, fake);
       await drain();
       expect(pi.sent).toHaveLength(1);
       expect(pi.sent[0]!.text).toBe("[ViBoard thread t1] Storage choice\n\nhello");
       expect(pi.sent[0]!.options).toBeUndefined();
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+        "Storage choice",
+        "hello",
+      ]);
+      expect(deps.pendingReplies!()).toHaveLength(0);
       await close();
     });
 
@@ -1532,7 +1544,7 @@ describe("command", () => {
       expect(pi.sent).toHaveLength(1);
       expect(pi.sent[0]!.text).toContain("User answers:");
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
-      expect(deps.queuedRows!().size).toBe(0);
+      expect(deps.pendingReplies!()).toHaveLength(0);
       await close();
     });
 
@@ -1600,6 +1612,9 @@ describe("command", () => {
       await deps.sendReply("t1", "later");
       expect(pi.sent).toHaveLength(0);
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      // No row before the send; the band carries it.
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["Storage choice"]);
+      expect(deps.pendingReplies!().map(row => row.text)).toEqual(["later"]);
       view.render(120);
       // Enter focuses Input, the next Enter ships the queue head.
       view.handleInput("\r");
@@ -1613,11 +1628,12 @@ describe("command", () => {
         return data.kind === "recall" ? [data] : [];
       });
       expect(recalls).toHaveLength(0);
-      // The row stays; only its `queued for:` age goes away.
+      // The one row lands at the send, and the band clears with it.
       expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
         "Storage choice",
         "later",
       ]);
+      expect(deps.pendingReplies!()).toHaveLength(0);
       await close();
     });
 
@@ -1667,11 +1683,14 @@ describe("command", () => {
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
       expect(deps.recallQueued!("t1")).toBe("later");
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      // A recall removes only the item: nothing was ever written, so nothing needs erasing.
       const recalls = pi.entries.flatMap((_, index) => {
         const data = stored(pi, index);
         return data.kind === "recall" ? [data] : [];
       });
-      expect(recalls).toHaveLength(1);
+      expect(recalls).toHaveLength(0);
+      expect(deps.pendingReplies!()).toHaveLength(0);
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["Storage choice"]);
       await close();
     });
 
@@ -1686,9 +1705,10 @@ describe("command", () => {
       expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t2] Topic\n\na"]);
       expect(deps.recallQueued!("t2")).toBe("b");
       expect(deps.queueCounts!()).toEqual({ oversight: 1, queued: 0 });
-      // The shipped row stays; the recalled one leaves. t1 is untouched either way.
+      // The shipped row is on the board; the recalled and the still-held ones are not.
       expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).toEqual(["Topic", "a"]);
-      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["General", "over"]);
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["General"]);
+      expect(deps.pendingReplies!().map(row => row.text)).toEqual(["over"]);
       await close();
     });
 
@@ -1702,30 +1722,37 @@ describe("command", () => {
       expect(deps.recallQueued!("t2")).toBe("second");
       expect(deps.recallQueued!("t2")).toBe("first");
       expect(deps.queueCounts!()).toEqual({ oversight: 1, queued: 0 });
-      // Both recall events removed only their own rows; the other thread keeps its row.
-      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["General", "over"]);
+      // Recalls only drop pending items; nothing was written to remove, and the other thread keeps its item.
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["General"]);
       expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).toEqual(["Topic"]);
+      expect(deps.pendingReplies!().map(row => row.text)).toEqual(["over"]);
       const recalls = pi.entries.flatMap((_, index) => {
         const data = stored(pi, index);
         return data.kind === "recall" ? [data] : [];
       });
-      expect(recalls).toHaveLength(2);
+      expect(recalls).toHaveLength(0);
       await close();
     });
 
-    test("a failed recall append still takes the item back", async () => {
+    test("a recall takes the item back without writing an event", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await deps.sendReply("t1", "keep me");
+      // A recall is queue-only, so a failing append store cannot affect it.
       pi.appendError = new Error("disk");
       expect(deps.recallQueued!("t1")).toBe("keep me");
-      expect(pi.logger.warn).toContain("ViBoard: recall could not be saved; the row may return after resume.");
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
-      expect(deps.queuedRows!().size).toBe(0);
+      expect(deps.pendingReplies!()).toHaveLength(0);
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["Storage choice"]);
+      const recalls = pi.entries.flatMap((_, index) => {
+        const data = stored(pi, index);
+        return data.kind === "recall" ? [data] : [];
+      });
+      expect(recalls).toHaveLength(0);
       await close();
     });
 
-    test("a failed ship keeps the item queued in place", async () => {
+    test("a failed ship keeps the row and drops the item with no retry", async () => {
       const { pi, fake, deps, view, close } = await openBoard({ seed: seedTopic });
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await deps.sendReply("t1", "keep me");
@@ -1735,13 +1762,18 @@ describe("command", () => {
       view.handleInput("\r");
       await drain();
       expect(pi.sent).toHaveLength(0);
-      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      // The row landed before the send, so the item is gone: re-queueing it would duplicate the row.
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      expect(deps.pendingReplies!()).toHaveLength(0);
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+        "Storage choice",
+        "keep me",
+      ]);
       expect(plain(view.render(120).join("\n"))).toContain("could not be delivered (boom)");
       pi.sendError = undefined;
       view.handleInput("\r");
       await drain();
-      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nkeep me"]);
-      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      expect(pi.sent).toHaveLength(0);
       await close();
     });
 
@@ -1771,8 +1803,8 @@ describe("command", () => {
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       expect(deps.sendIrcSteer!("t2", "tighten")).toEqual({ ok: true });
       expect(pi.sent).toHaveLength(0);
-      // A steer has no Conversation row, so nothing is painted and the map stays empty.
-      expect(deps.queuedRows!().size).toBe(0);
+      // A steer has no Conversation row, so nothing is painted and the band stays empty.
+      expect(deps.pendingReplies!()).toHaveLength(0);
       startWait(pi, fake);
       await drain();
       expect(pi.sent).toHaveLength(1);
@@ -1794,71 +1826,260 @@ describe("command", () => {
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await deps.sendReply("t1", "gone");
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
-      expect(deps.queuedRows!().size).toBe(1);
+      expect(deps.pendingReplies!()).toHaveLength(1);
       await pi.handlers.get("session_switch")!({}, fake.ctx);
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
-      expect(deps.queuedRows!().size).toBe(0);
+      expect(deps.pendingReplies!()).toHaveLength(0);
       startWait(pi, fake);
       await drain();
       expect(pi.sent).toHaveLength(0);
       await close();
     });
 
-    test("held replies map to their own operator rows, even in one millisecond", async () => {
+    test("held replies are pending descriptors, never rows, even in one millisecond", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       vi.useFakeTimers();
       try {
         await deps.sendReply("t1", "first");
         await deps.sendReply("t1", "second");
-        const rows = deps.queuedRows!();
-        const messages = deps.board().threads.get("t1")!.messages;
-        expect(rows.size).toBe(2);
-        expect([...rows.keys()]).toEqual(messages.slice(-2));
-        expect(new Set(rows.keys()).size).toBe(2);
-        // The frozen clock makes both enqueue stamps identical; identity is what separates them.
-        expect(new Set(rows.values()).size).toBe(1);
+        const pending = deps.pendingReplies!();
+        expect(pending.map(row => row.text)).toEqual(["first", "second"]);
+        // The frozen clock makes both enqueue stamps identical; order is what separates them.
+        expect(new Set(pending.map(row => row.queuedAt)).size).toBe(1);
+        expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["Storage choice"]);
       } finally {
         vi.useRealTimers();
       }
       await close();
     });
 
-    test("recalling a reply clears its row from the map", async () => {
+    test("recalling a reply drops only its pending descriptor", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await deps.sendReply("t1", "first");
       await deps.sendReply("t1", "second");
-      expect(deps.queuedRows!().size).toBe(2);
+      expect(deps.pendingReplies!()).toHaveLength(2);
       // A recall takes the newest one back into the composer.
       expect(deps.recallQueued!("t1")).toBe("second");
-      expect(deps.queuedRows!().size).toBe(1);
+      expect(deps.pendingReplies!()).toHaveLength(1);
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drain();
-      expect(deps.queuedRows!().size).toBe(0);
+      expect(deps.pendingReplies!()).toHaveLength(0);
       expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nfirst"]);
+      // Only the sent item became a row; the recalled one never did.
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+        "Storage choice",
+        "first",
+      ]);
       await close();
     });
 
-    test("a form-held reply keeps its row until its answer ships it", async () => {
+    test("a form answer is pending until its answered flag releases it, then one row lands", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await openFormThread(pi, fake);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await deps.sendReply("t2", "note");
-      expect(deps.queuedRows!().size).toBe(1);
+      expect(deps.pendingReplies!()).toHaveLength(1);
       startWait(pi, fake);
       await drain();
       endWait(pi, fake);
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drain();
-      expect(deps.queuedRows!().size).toBe(1);
+      expect(deps.pendingReplies!()).toHaveLength(1);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await drain();
       expect(await deps.sendForm("t2", { store: "redis" })).toEqual({ ok: true });
-      expect(deps.queuedRows!().size).toBe(2);
+      expect(deps.pendingReplies!()).toHaveLength(2);
+      // The answered form is already inactive; only the queued answer releases the hold.
+      expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).toEqual(["Which store?"]);
       startWait(pi, fake);
       await drain();
-      expect(deps.queuedRows!().size).toBe(0);
+      expect(deps.pendingReplies!()).toHaveLength(0);
+      expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).toHaveLength(3);
+      await close();
+    });
+
+    test("the row lands before the gated send resolves", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      startWait(pi, fake);
+      const gate = Promise.withResolvers<void>();
+      pi.sendGate = gate.promise;
+      expect(await deps.sendReply("t1", "hello")).toEqual({ ok: true });
+      // The send is parked; the row and the band's clear are not.
+      expect(pi.sent).toHaveLength(0);
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+        "Storage choice",
+        "hello",
+      ]);
+      expect(deps.pendingReplies!()).toHaveLength(0);
+      gate.resolve();
+      await drain();
+      expect(pi.sent).toHaveLength(1);
+      await close();
+    });
+
+    test("a flush commits every row in queue order before the first send", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedMixed });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t2", "topic");
+      // Oversight items join the front, so this one flushes first.
+      await deps.sendReply("t1", "over");
+      const gate = Promise.withResolvers<void>();
+      pi.sendGate = gate.promise;
+      startWait(pi, fake);
+      await drain();
+      // Both rows exist while the first send is still parked, and the band is empty.
+      expect(pi.sent).toHaveLength(0);
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["General", "over"]);
+      expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).toEqual(["Topic", "topic"]);
+      expect(deps.pendingReplies!()).toHaveLength(0);
+      gate.resolve();
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual([
+        "[ViBoard thread t1] General\n\nover",
+        "[ViBoard thread t2] Topic\n\ntopic",
+      ]);
+      await close();
+    });
+
+    test("a form answer's pending entry carries its answers and commits one row", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await openFormThread(pi, fake);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendForm("t2", { store: "redis" })).toEqual({ ok: true });
+      const pending = deps.pendingReplies!();
+      expect(pending).toHaveLength(1);
+      expect(pending[0]!.threadId).toBe("t2");
+      expect(pending[0]!.text).toContain("User answers:");
+      expect(pending[0]!.data).toEqual({ store: "redis" });
+      expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).toEqual(["Which store?"]);
+      startWait(pi, fake);
+      await drain();
+      expect(deps.pendingReplies!()).toHaveLength(0);
+      expect(deps.board().threads.get("t2")!.messages.filter(message => message.author === "operator")).toHaveLength(1);
+      await close();
+    });
+
+    test("an execute decision's stage and row wait for delivery", async () => {
+      const { pi, fake, deps, close } = await openBoard({
+        seed: async (pi, fake) => {
+          for (const data of planEvents(planChoiceHtml())) pi.entries.push({ customType: EVENT_TYPE, data });
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendForm("t1", { decision: "execute", feedback: "" })).toEqual({ ok: true });
+      const held = deps.board().threads.get("t1")!;
+      // Nothing about the decision is public until the director can receive it.
+      expect(held.planStage).toBe("review");
+      expect(held.messages.map(message => message.text)).toEqual(["plan it", "Plan: body"]);
+      expect(activeFormMessage(held)).toBeUndefined();
+      expect(planGate([held])).toContain("review: waiting on the operator");
+      expect(planStageNote(held)).toContain("Plan stage: review");
+      expect(deps.pendingReplies!()).toHaveLength(1);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      const delivered = deps.board().threads.get("t1")!;
+      expect(delivered.planStage).toBe("approved");
+      expect(delivered.messages).toHaveLength(3);
+      expect(delivered.messages.at(-1)!.data).toEqual({ decision: "execute", feedback: "" });
+      await close();
+    });
+
+    test("a save decision stores its reply then its close at delivery", async () => {
+      const { pi, fake, deps, close } = await openBoard({
+        seed: async (pi, fake) => {
+          for (const data of planEvents(planChoiceHtml())) pi.entries.push({ customType: EVENT_TYPE, data });
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendForm("t1", { decision: "save", feedback: "" })).toEqual({ ok: true });
+      expect(deps.board().threads.get("t1")!.planStage).toBe("review");
+      expect(deps.board().threads.get("t1")!.messages).toHaveLength(2);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      expect(stored(pi, 2)).toMatchObject({ kind: "reply", data: { decision: "save" } });
+      expect(stored(pi, 3)).toMatchObject({ kind: "close", id: "t1" });
+      const thread = deps.board().threads.get("t1")!;
+      expect(thread.status).toBe("closed");
+      // One row, then the close: the close never adds one.
+      expect(thread.messages).toHaveLength(3);
+      await close();
+    });
+
+    test("a refine decision returns the plan to drafting at delivery", async () => {
+      const { pi, fake, deps, close } = await openBoard({
+        seed: async (pi, fake) => {
+          for (const data of planEvents(planChoiceHtml())) pi.entries.push({ customType: EVENT_TYPE, data });
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendForm("t1", { decision: "refine", feedback: "sharpen it" })).toEqual({ ok: true });
+      expect(deps.board().threads.get("t1")!.planStage).toBe("review");
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      expect(deps.board().threads.get("t1")!.planStage).toBe("drafting");
+      await close();
+    });
+
+    test("a compact decision commits at submit and its later send adds no row", async () => {
+      const { pi, fake, deps, close } = await openBoard({
+        seed: async (pi, fake) => {
+          for (const data of planEvents(
+            '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label></form>',
+          ))
+            pi.entries.push({ customType: EVENT_TYPE, data });
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+        compact: async () => {},
+      });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendForm("t1", { decision: "compact", feedback: "" })).toEqual({ ok: true });
+      // The only submit-time commit: the row is on the board and approved before the send.
+      const thread = deps.board().threads.get("t1")!;
+      expect(thread.planStage).toBe("approved");
+      expect(thread.messages).toHaveLength(3);
+      expect(deps.pendingReplies!()).toHaveLength(0);
+      expect(pi.sent).toHaveLength(0);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      expect(pi.sent).toHaveLength(1);
+      expect(deps.board().threads.get("t1")!.messages).toHaveLength(3);
+      await close();
+    });
+
+    test("an unsent reply never reaches read, list, or the widget", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t1", "secret draft");
+      const thread = deps.board().threads.get("t1")!;
+      expect(formatReadThread(thread)).not.toContain("secret draft");
+      expect(formatList(deps.board())).not.toContain("secret draft");
+      expect((widgetLines(fake) ?? []).join("\n")).not.toContain("secret draft");
+      await close();
+    });
+
+    test("a reload drops pending replies and a queued plan decision", async () => {
+      const { pi, fake, deps, close } = await openBoard({
+        seed: async (pi, fake) => {
+          for (const data of planEvents(planChoiceHtml())) pi.entries.push({ customType: EVENT_TYPE, data });
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendForm("t1", { decision: "execute", feedback: "" })).toEqual({ ok: true });
+      expect(deps.pendingReplies!()).toHaveLength(1);
+      await pi.handlers.get("session_switch")!({}, fake.ctx);
+      expect(deps.pendingReplies!()).toHaveLength(0);
+      const thread = deps.board().threads.get("t1")!;
+      // The decision is lost with the queue; the replayed form and stage ask again.
+      expect(thread.messages.map(message => message.text)).toEqual(["plan it", "Plan: body"]);
+      expect(thread.planStage).toBe("review");
+      expect(activeFormMessage(thread)).toBeDefined();
       await close();
     });
 

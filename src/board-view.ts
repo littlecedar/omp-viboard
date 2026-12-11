@@ -69,6 +69,7 @@ import {
   type BoardState,
   type ConversationSize,
   type Message,
+  type NoticeKind,
   type Thread,
   type ThreadSort,
 } from "./state";
@@ -132,6 +133,15 @@ export interface BoardViewHost {
 /** Rows of a Markdown body at a width; the test seam replaces the host renderer. */
 export type MarkdownFn = (text: string, width: number, theme: Theme, textStyle?: string) => readonly string[];
 
+/** A held item's row, as the view draws it; it is never a `Message` and never reaches state. */
+export interface PendingReply {
+  threadId: string;
+  queuedAt: number;
+  text: string;
+  data?: Record<string, unknown>;
+  notice?: NoticeKind;
+}
+
 export interface BoardViewDeps {
   host: BoardViewHost;
   theme: Theme;
@@ -176,8 +186,8 @@ export interface BoardViewDeps {
   sendForm(threadId: string, data: Record<string, unknown>): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Held operator input: oversight items and every other item, disjoint counts. */
   queueCounts?: () => { oversight: number; queued: number };
-  /** Conversation rows held in the delivery queue, mapped to when they entered it. */
-  queuedRows?: () => ReadonlyMap<Message, number>;
+  /** Held replies pending a row, in queue order; they draw below the conversation, muted. */
+  pendingReplies?: () => readonly PendingReply[];
   /** Take the thread's newest queued prompt back into the composer. */
   recallQueued?: (threadId: string) => string | undefined;
   /** Ship the thread's oldest non-deferred queued prompt as a nudge/steer; undefined when it has none. */
@@ -211,7 +221,7 @@ function nextUpdateLabel(ms: number): string {
   return `${pad2(Math.floor(seconds / 60))}:${pad2(seconds % 60)}`;
 }
 
-/** How long a queued row has waited: `12s`, `1m 05s`, `1h 05m`. */
+/** How long a pending row has waited: `12s`, `1m 05s`, `1h 05m`. */
 function queuedAge(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));
   if (seconds < 60) return `${seconds}s`;
@@ -637,7 +647,7 @@ export function conversationLines(
   render: (text: string, textStyle?: string) => readonly string[],
   now: number,
   theme?: Theme,
-  queued?: ReadonlyMap<Message, number>,
+  pending: readonly PendingReply[] = [],
 ): string[] {
   const lines: string[] = [];
   const start = turnStart(thread);
@@ -664,29 +674,41 @@ export function conversationLines(
     if (!answered && !body && !form && !note) return;
     const name = speakerLabel(message);
     const label = truncateToWidth(name, 32);
-    const queuedAt = queued?.get(message);
-    const held = queuedAt !== undefined;
-    lines.push(
-      `${speakerPaint(label, style, theme)}${style("muted", ` · ${stamp(message.at, now)}`)}${
-        held ? style("muted", ` · queued for: ${queuedAge(now - queuedAt)}`) : ""
-      }`,
-    );
+    lines.push(`${speakerPaint(label, style, theme)}${style("muted", ` · ${stamp(message.at, now)}`)}`);
     if (answered) {
-      lines.push(held ? quiet("  answers:") : style("muted", "  answers:"));
+      lines.push(style("muted", "  answers:"));
       for (const [key, value] of Object.entries(message.data!)) {
         const text = replaceTabs(`${collapse(sanitizeText(key))}: ${formatValue(value)}`);
         // One cell short of the indent plus the bar's blank gap, like the markdown body above.
         for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 5))) {
-          lines.push(held ? quiet(`    ${wrapped}`) : `    ${wrapped}`);
+          lines.push(`    ${wrapped}`);
         }
       }
     } else if (body) {
-      for (const line of render(sanitizeText(body), held ? "muted em" : undefined)) lines.push(`  ${line}`);
+      for (const line of render(sanitizeText(body))) lines.push(`  ${line}`);
     }
-    if (form) lines.push(held ? quiet("  [form]") : style("muted", "  [form]"));
+    if (form) lines.push(style("muted", "  [form]"));
     if (note) lines.push(noticeRow(FORM_OPEN_ROW, width, style, glyph, rule));
     if (index < thread.messages.length - 1) lines.push("");
   });
+  // The pending band: held rows that have no `Message` yet, in queue order below the conversation.
+  for (const row of pending) {
+    lines.push("");
+    if (row.notice !== undefined) {
+      lines.push(noticeRow(`${row.text} · queued for: ${queuedAge(now - row.queuedAt)}`, width, style, glyph, rule));
+      continue;
+    }
+    lines.push(quiet(`Operator · ${stamp(row.queuedAt, now)} · queued for: ${queuedAge(now - row.queuedAt)}`));
+    if (row.data !== undefined) {
+      lines.push(quiet("  answers:"));
+      for (const [key, value] of Object.entries(row.data)) {
+        const text = replaceTabs(`${collapse(sanitizeText(key))}: ${formatValue(value)}`);
+        for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 5))) lines.push(quiet(`    ${wrapped}`));
+      }
+    } else {
+      for (const line of render(sanitizeText(row.text), "muted em")) lines.push(`  ${line}`);
+    }
+  }
   return lines;
 }
 
@@ -2751,12 +2773,12 @@ export class BoardView {
 
   #conversationContent(width: number, thread: Thread): string[] {
     const bodyWidth = Math.max(1, width - 3);
-    // A queued row's age is the only thing in the body that moves without a message: bucket it to
-    // the second, so the cache survives the frames in between and the age still lands on time.
-    const queued = this.#deps.queuedRows?.();
-    const live = queued !== undefined && thread.messages.some(message => queued.has(message));
+    // A band age is the only thing in the body that moves without a message: bucket it to the
+    // second, so the cache survives the frames in between and the age still lands on time.
+    const mine = (this.#deps.pendingReplies?.() ?? []).filter(row => row.threadId === thread.id);
+    const live = mine.length > 0;
     const now = Date.now();
-    const key = `${thread.id}|${turnStart(thread)}|${thread.messages.length}|${thread.messages.at(-1)?.at ?? thread.createdAt}|${width}|${live ? Math.floor(now / 1_000) : ""}`;
+    const key = `${thread.id}|${turnStart(thread)}|${thread.messages.length}|${thread.messages.at(-1)?.at ?? thread.createdAt}|${width}|${live ? Math.floor(now / 1_000) : ""}|${mine.map(row => `${row.queuedAt}:${row.text.length}:${row.data ? 1 : 0}:${row.notice ?? ""}`).join("|")}`;
     const epoch = this.#deps.themeEpoch?.() ?? 0;
     const cache = this.#conversationCache;
     if (cache?.key === key && cache.epoch === epoch) return cache.lines;
@@ -2767,7 +2789,7 @@ export class BoardView {
       (text, textStyle) => this.#markdownRows(text, textStyle, bodyWidth),
       now,
       this.#deps.theme,
-      queued,
+      mine,
     );
     this.#conversationCache = { key, epoch, lines };
     return lines;
@@ -2815,7 +2837,7 @@ export class BoardView {
       (text, textStyle) => this.#markdownRows(text, textStyle, Math.max(1, width - 3)),
       Date.now(),
       this.#deps.theme,
-      this.#deps.queuedRows?.(),
+      (this.#deps.pendingReplies?.() ?? []).filter(row => row.threadId === thread.id),
     );
     return Math.max(0, bodyRows - rows.length);
   }

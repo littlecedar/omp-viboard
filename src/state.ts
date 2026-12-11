@@ -53,6 +53,8 @@ export interface Message {
   /** Speaker override: IRC rows (`<agent> #1`, `Main`) and the `Compaction`/`Advisor` marker rows; topic/plan rows leave it unset. */
   label?: string;
   notice?: NoticeKind;
+  /** Runtime-only: the form's answer is queued, not yet delivered; never persisted or replayed. */
+  answered?: boolean;
 }
 
 export interface Thread {
@@ -1070,6 +1072,8 @@ function scanActiveFormMessage(thread: Thread): Message | undefined {
   for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
     const message = thread.messages[i]!;
     if (message.author !== "director" || !formHtml(message)) continue;
+    // An answered form's answer is queued: the form is off the operator's screen already.
+    if (message.answered) return undefined;
     for (let j = i + 1; j < thread.messages.length; j += 1) {
       const later = thread.messages[j]!;
       if (later.author === "operator" && later.data && Object.keys(later.data).length > 0) return undefined;
@@ -1077,6 +1081,15 @@ function scanActiveFormMessage(thread: Thread): Message | undefined {
     return message;
   }
   return undefined;
+}
+
+/**
+ * A form's answer is submitted and queued: hide the form now, or `formHolds` would hold that very
+ * answer forever. The cache keys on count and stamp, which this does not move, so it is dropped here.
+ */
+export function markFormAnswered(thread: Thread, message: Message): void {
+  message.answered = true;
+  ACTIVE_FORM_CACHE.delete(thread);
 }
 
 export const FORM_INPUT_NOTE =
@@ -1259,9 +1272,15 @@ export interface QueuedInput {
   threadId?: string;
   /** A form answer: it goes ahead of every queued item, oversight ones included. */
   front?: boolean;
-  /** The conversation row the item speaks for; derived, never persisted. */
-  row?: Message;
-  /** When it entered the queue; the row's timer counts from here. */
+  /** The conversation row the item speaks for; committed at delivery, never carried as a message. */
+  rowText?: string;
+  /** The row's `data` (a form's answers or a plan decision); committed at delivery. */
+  data?: Record<string, unknown>;
+  /** The row's notice kind (`review`); committed at delivery. */
+  notice?: NoticeKind;
+  /** The row is already on the board: a `compact` decision commits at submit, before its compaction. */
+  rowCommitted?: boolean;
+  /** When it entered the queue; the pending band's age counts from here. */
   queuedAt?: number;
   /** The composer text it carries, restored by a recall; absent for form answers and steers. */
   text?: string;
