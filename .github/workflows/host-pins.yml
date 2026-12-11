@@ -63,7 +63,8 @@ jobs:
               --jq '.[]|select(.headRefName|startswith("bump-host-pins/"))|.number'); do
             br=$(gh pr view "$pr" --json headRefName --jq .headRefName)
             bad=$(gh pr checks "$pr" --json name,state \
-              --jq '[.[]|select(.state|IN("FAILURE","CANCELLED","TIMED_OUT"))|.name]|join(", ")' || true)
+              --jq '[.[]|select(.state|IN("FAILURE","CANCELLED","TIMED_OUT"))|.name]|join(", ")' \
+              ) || { echo "::error::gh pr checks failed for #$pr"; exit 1; }
             [ -n "$bad" ] || continue
             tools/host-status.sh broken "${br#bump-host-pins/}" "check red on #$pr" "$bad" "$GITHUB_RUN_ID"
             gh pr close "$pr" --delete-branch --comment "check failed; recorded on host-pins/status"
