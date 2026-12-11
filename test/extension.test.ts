@@ -2026,6 +2026,34 @@ describe("command", () => {
       await close();
     });
 
+    test("a decision committed past the review stage moves nothing and acks nothing", async () => {
+      const { pi, fake, deps, close } = await openBoard({
+        seed: async (pi, fake) => {
+          for (const data of planEvents(planChoiceHtml())) pi.entries.push({ customType: EVENT_TYPE, data });
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendForm("t1", { decision: "refine", feedback: "sharpen it" })).toEqual({ ok: true });
+      // The stage a replayed decision already reached: the commit guard must not move it a second time.
+      deps.board().threads.get("t1")!.planStage = "approved";
+      const before = pi.entries.length;
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      const thread = deps.board().threads.get("t1")!;
+      expect(thread.planStage).toBe("approved");
+      // The reply row still lands; only its stage transition and one-shot ack are suppressed.
+      expect(thread.messages).toHaveLength(3);
+      expect(stored(pi, before)).toMatchObject({ kind: "reply", data: { decision: "refine" } });
+      expect(pi.entries).toHaveLength(before + 1);
+      const planned = (await pi.handlers.get("before_agent_start")!(
+        { prompt: "next", systemPrompt: [] },
+        fake.ctx,
+      )) as { systemPrompt: string[] };
+      expect(planned.systemPrompt.join("\n")).not.toContain("the operator wants a refinement");
+      await close();
+    });
+
     test("a compact decision commits at submit and its later send adds no row", async () => {
       const { pi, fake, deps, close } = await openBoard({
         seed: async (pi, fake) => {

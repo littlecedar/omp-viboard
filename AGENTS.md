@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1107 pass / 0
-fail / 11,442 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-11).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1108 pass / 0
+fail / 11,448 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-11).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -592,8 +592,8 @@ this host: it replaces the symlink with a package copy.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-11 with Bun 1.4.5: **1107 pass / 0 fail / 11,442 expect() calls across 17
-  files** (2.9 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-11 with Bun 1.4.5: **1108 pass / 0 fail / 11,448 expect() calls across 17
+  files** (3.4 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -651,7 +651,7 @@ this host: it replaces the symlink with a package copy.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.54.4`; newest tag `v0.52.0` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.54.5`; newest tag `v0.52.0` (annotated). The marketplace catalog pins
   `v0.52.0`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
