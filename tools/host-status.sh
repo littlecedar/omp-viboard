@@ -20,7 +20,10 @@ else
     '{state:$s,version:$v,current:$c,reason:$r,failed_jobs:$j,at:$t,run:$u,excerpt:$x}')
 fi
 blob=$(printf '%s\n' "$json" | git hash-object -w --stdin)
-entries=$(git ls-tree "$parent" 2>/dev/null | sed -E "/\t${file//./\\.}\$/d")
+entries=""
+if [ -n "$parent" ]; then
+  entries=$(git ls-tree "$parent" | sed -E "/\t${file//./\\.}\$/d")
+fi
 tree=$( { [ -n "$entries" ] && printf '%s\n' "$entries"; \
   printf '100644 blob %s\t%s\n' "$blob" "$file"; } | git mktree)
 if [ -n "$parent" ]; then c=$(git commit-tree "$tree" -p "$parent" -m "$state $version")
