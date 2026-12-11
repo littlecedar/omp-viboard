@@ -645,6 +645,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   /** The last main turn's ending prose and whether it touched the board; consumed at the next prompt. */
   let endedTurn: { prose: string; usedBoard: boolean; score?: number } | undefined;
   let turnUsedBoard = false;
+  /** This turn already appended a row to Oversight, so its prose must not be mirrored there again. */
+  let turnPostedOversight = false;
   /** One warn per judge failure streak; reset by the next call that resolves. */
   let judgeFailureLogged = false;
   /** One plan-offer judgement at a time; at most one offer per `agent_end`. */
@@ -1543,6 +1545,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    */
   const mirrorTurnProse = (ctx: ExtensionContext, turnStart: number | undefined, prose: readonly string[]): void => {
     if (ctx.agent.kind !== "main" || turnStart === undefined || prose.length === 0) return;
+    if (turnPostedOversight) return;
     const oversight = openThreads(board).find(thread => thread.kind === "oversight");
     if (oversight === undefined) return;
     const posted = new Set<string>();
@@ -2682,7 +2685,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     label: "ViBoard",
     description: `Run threaded, non-blocking conversations with the operator. Each thread is one topic; open one per topic so several lines of refinement accrue independently. \`open\` starts a topic thread for general conversation and returns immediately; \`post\` adds your follow-up to the same thread; the operator replies when free and each reply arrives as a user message. Never wait, poll, or repeat a question; keep working meanwhile. Use \`list\` to reorient after compaction and \`read\` for a thread's full transcript. \`close\` ends a resolved thread.
 
-A message may carry one HTML form (\`html\`), the same grammar the ask tool uses: named radio/checkbox groups, <select>, text inputs, and <textarea>; checked/selected/value preselect; no <button>, <script>, or <style>. Radio and checkbox groups get a free-text "Other" row automatically. The latest form renders automatically in the Input pane, replacing the composer; the Stream pane keeps running and the operator answers it there. Open one thread per topic or issue so the operator can answer each asynchronously; never bundle unrelated questions. Put status in the thread that owns the topic and questions in a form on that thread, and open a new thread for a separate topic worth tracking. Close a thread with \`close\` as soon as its question is answered or the discussion is settled, and leave no answered or moot threads open. When the operator asks you to review a thread, close it if settled; otherwise post the remaining question. Ask forms open automatically in the Input pane; if the operator types a normal reply while one is open, consider it and update the form with \`post\` plus \`html\` when it changes a question. Keep forms short. Example: <form><p>Storage for the migration?</p><label><input type="radio" name="store" value="sqlite" checked> SQLite</label> <label><input type="radio" name="store" value="redis"> Redis</label></form>
+A message may carry one HTML form (\`html\`), the same grammar the ask tool uses: named radio/checkbox groups, <select>, text inputs, and <textarea>; checked/selected/value preselect; no <button>, <script>, or <style>. Radio and checkbox groups get a free-text "Other" row automatically. The latest form renders automatically in the Input pane, replacing the composer; the Stream pane keeps running and the operator answers it there. Open one thread per topic or issue so the operator can answer each asynchronously; never bundle unrelated questions. Put status in the thread that owns the topic and questions in a form on that thread, and open a new thread for a separate topic worth tracking. Free prose has one home: your final assistant message, which the board records in General. Do not post free prose to General; a turn that posts there (a form or a status) ends without its prose being mirrored. Close a thread with \`close\` as soon as its question is answered or the discussion is settled, and leave no answered or moot threads open. When the operator asks you to review a thread, close it if settled; otherwise post the remaining question. Ask forms open automatically in the Input pane; if the operator types a normal reply while one is open, consider it and update the form with \`post\` plus \`html\` when it changes a question. Keep forms short. Example: <form><p>Storage for the migration?</p><label><input type="radio" name="store" value="sqlite" checked> SQLite</label> <label><input type="radio" name="store" value="redis"> Redis</label></form>
 
 Write every thread message in plain, human language for a non-expert: short sentences, no internal jargon, file paths, symbol names, or tool chatter unless the choice needs them; state the question, the options, and what happens next.
 
@@ -2760,6 +2763,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
           });
         }
         applyEvent(board, event);
+        if (board.threads.get(event.id)?.kind === "oversight") turnPostedOversight = true;
         afterBoardChange(ctx);
         return textResult(
           withPlanStage(board.threads.get(event.id), formatOpenResult(event.id, openThreads(board).length, conversationSize())),
@@ -2829,6 +2833,8 @@ Worker spend lands on the card named by the brief's first words: start every bri
           });
         }
         applyEvent(board, event);
+        // Free prose belongs to the final assistant message; this turn's mirror must not repeat this row.
+        if (thread.kind === "oversight") turnPostedOversight = true;
         afterBoardChange(ctx);
         return textResult(withPlanStage(thread, formatPostResult(threadId, conversationSize())), {
           action: "post",
@@ -3612,6 +3618,7 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
     pendingPlanAck = undefined;
     endedTurn = undefined;
     turnUsedBoard = false;
+    turnPostedOversight = false;
     activeMs = 0;
     activeSince = undefined;
     gitFacts = null;
@@ -3684,6 +3691,7 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
       turnProse = [];
       mirroredProse.clear();
       turnUsedBoard = false;
+      turnPostedOversight = false;
       waitInFlight = false;
       void flushQueued(ctx);
     }
@@ -3803,6 +3811,7 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
       endedTurn = undefined;
     }
     turnUsedBoard = false;
+    turnPostedOversight = false;
     void renameWhenDue(ctx, meaningful);
     bump();
     armShimmer(ctx);

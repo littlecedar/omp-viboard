@@ -70,10 +70,11 @@ their word overrides it. Asking them about every thread before closing it is not
 
 The pinned thread titled `General` is the operator's permanent channel: cross-cutting status
 and questions that do not belong to a single topic live there, and it stays above every other
-card. Post to it when that is the right place, but never close it — the refusal comes back as
-`error: "permanent"`, which means "post to it instead", not "retry" or "open another one".
-Opening a second one is refused for the same reason: a permanent channel only works if there
-is exactly one.
+card. Do not post free prose here: your final message is already recorded in General, and a
+turn that posts to General is not mirrored. Use `post` for a form or a status that must appear
+mid-turn. Never close it — the refusal comes back as `error: "permanent"`, which means "post to
+it instead", not "retry" or "open another one". Opening a second one is refused for the same
+reason: a permanent channel only works if there is exactly one.
 
 ## Review requests
 
