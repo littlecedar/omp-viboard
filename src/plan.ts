@@ -106,7 +106,7 @@ export function planQuestionFormHtml(queries: readonly string[]): string {
     );
   });
   lines.push(
-    `  <label>Feedback for refine <textarea name="feedback" maxlength="${MAX_QUERY_FEEDBACK}"></textarea></label>`,
+    `  <label>Feedback for refine (optional) <textarea name="feedback" maxlength="${MAX_QUERY_FEEDBACK}"></textarea></label>`,
   );
   lines.push("</form>");
   return lines.join("\n");

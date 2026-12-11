@@ -407,7 +407,7 @@ describe("plan query", () => {
   <input type="hidden" name="decision" value="refine">
   <label>Which border tone?<textarea name="q1" maxlength="1000"></textarea></label>
   <label>Keep &quot;tables&quot; &amp; &lt;mermaid&gt;?<textarea name="q2" maxlength="1000"></textarea></label>
-  <label>Feedback for refine <textarea name="feedback" maxlength="4000"></textarea></label>
+  <label>Feedback for refine (optional) <textarea name="feedback" maxlength="4000"></textarea></label>
 </form>`);
   });
 
