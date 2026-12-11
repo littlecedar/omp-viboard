@@ -31,16 +31,20 @@ import {
   formatDecisionReply,
   formatPlanPrompt,
   formatPromoteReply,
+  formatQueryRefineReply,
   formatSplitResult,
   isPlanOfferForm,
   matchPlanMarker,
+  normalizePlanQuery,
   parsePlanParts,
+  planAsksQuestion,
   planChoiceHtml,
   planGate,
   planOfferCandidate,
   planOfferChoice,
   planOfferHtml,
   planOfferTranscript,
+  planQuestionFormHtml,
   planSplitPrompt,
   planStageNote,
   planSubagentPrompt,
@@ -77,6 +81,8 @@ import {
   DRAFT_TYPE,
   EVENT_TYPE,
   MAX_MESSAGE,
+  MAX_QUERY_ANSWER,
+  MAX_QUERY_FEEDBACK,
   MAX_SLUG,
   activeFormMessage,
   advisorNotesOf,
@@ -233,6 +239,14 @@ export const VIBOARD_AWAIT_NOTE = `<system-reminder>\n${VIBOARD_AWAIT_NOTE_MARKE
  */
 export const QUESTION_FORM_ERROR =
   "ViBoard: this message asks a question without a form; re-post it with `html` so the question takes over the Input pane. Nothing was posted.";
+
+/**
+ * Returned instead of proposing a plan whose markdown asks the operator a question with no
+ * `query`: the questions belong on the query form, so the operator actually answers them.
+ */
+export function planQuestionFormError(threadId: string): string {
+  return `ViBoard: this plan asks the operator a question without asking it; re-run propose with \`query\` listing those questions so they arrive as a form (fallback: post a question on thread ${threadId} with \`post\` and \`html\`). Nothing was proposed.`;
+}
 
 export const VIBOARD_IRC_STEER_MARKER = "ViBoard IRC steer:";
 /** A steer note goes to the director only; the worker sees the director's relay. */
@@ -2040,15 +2054,43 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       return { ok: false, error: "ViBoard: pick execute, compact, refine, or save." };
     }
     const feedback = typeof data.feedback === "string" ? data.feedback.trim() : "";
+    const queries = active.query ?? [];
+    const isQueryForm = queries.length > 0;
+    const answers = queries.map((_, index) => {
+      const answer = data[`q${index + 1}`];
+      return typeof answer === "string" ? answer.trim() : "";
+    });
+    if (isQueryForm) {
+      const overlong = answers.findIndex(answer => answer.length > MAX_QUERY_ANSWER);
+      if (overlong >= 0) {
+        return {
+          ok: false,
+          error: `ViBoard: answer ${overlong + 1} is too long (${answers[overlong]!.length} > ${MAX_QUERY_ANSWER} characters); shorten it.`,
+        };
+      }
+      if (feedback.length > MAX_QUERY_FEEDBACK) {
+        return {
+          ok: false,
+          error: `ViBoard: feedback is too long (${feedback.length} > ${MAX_QUERY_FEEDBACK} characters); shorten it.`,
+        };
+      }
+    }
     if (decision === "refine" && feedback === "") {
-      return { ok: false, error: "ViBoard: refine needs feedback; add a note or pick another option." };
+      return {
+        ok: false,
+        error: isQueryForm
+          ? "ViBoard: refine needs feedback; add a note before submitting."
+          : "ViBoard: refine needs feedback; add a note or pick another option.",
+      };
     }
     const normalized = normalizeMessage(
-      isChoice && thread.planPath
-        ? formatDecisionReply(threadId, thread.planPath, decision as PlanDecision, feedback)
-        : promotedPath !== undefined
-          ? formatPromoteReply(threadId, promotedPath)
-          : formatFormAnswer(data),
+      isQueryForm && thread.planPath
+        ? formatQueryRefineReply(threadId, thread.planPath, queries, answers, feedback)
+        : isChoice && thread.planPath
+          ? formatDecisionReply(threadId, thread.planPath, decision as PlanDecision, feedback)
+          : promotedPath !== undefined
+            ? formatPromoteReply(threadId, promotedPath)
+            : formatFormAnswer(data),
     );
     if (!normalized.ok) return { ok: false, error: normalized.error };
     const latest = board.threads.get(threadId);
@@ -2140,6 +2182,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     slug: z.string().optional().describe("Plan slug for plan (letters, numbers, underscores, hyphens; max 64)"),
     text: z.string().describe("Your message for open/post; the full plan markdown for propose; the plan brief for plan (max 20000 characters; may be empty when html carries the question)"),
     html: z.string().optional().describe("Optional one <form> for open/post (max 20000 characters)"),
+    query: z
+      .array(z.string())
+      .optional()
+      .describe(
+        "propose: the plan's open questions, at most 6 of 500 characters each; the operator answers them on a form and the answers arrive as a refine pass",
+      ),
   });
 
   pi.registerTool<typeof parameters, ViboardDetails>({
@@ -2158,7 +2206,7 @@ Actions:
 - read: thread; full transcript, with [form] markers. Omitted, it reads the thread the operator wrote in last.
 - close: thread; removes it from the operator's board. It always needs an explicit id: closing is destructive, so a missing one is refused with the open ids.
 - plan: title + text (+ optional slug); starts a planning thread whose plan file is local://<slug>-plan.md.
-- propose: thread + the full plan markdown in text; ViBoard writes local://<slug>-plan.md and posts it with the execute/compact/refine/save choice form. Without text it posts the file as it stands. A complex plan may come back split into child plan threads instead of a single review.
+- propose: thread + the full plan markdown in text; ViBoard writes local://<slug>-plan.md and posts it with the execute/compact/refine/save choice form. Without text it posts the file as it stands. Pass the plan's open questions in query (at most 6) and the operator gets a question form instead: submitting it is a refine pass, and the answers come back as a refine instruction. A plan whose markdown asks a question is refused unless query carries the questions. A complex plan may come back split into child plan threads instead of a single review.
 
 Planning threads: the worker drafting the plan is read-only and answers only about the plan; other threads, workers, and changes continue normally, that worker is never steered into unrelated work, and nothing is implemented before the operator approves. Brief vibe workers for exploration and for drafting the plan itself — once the scope and the operator's preferences are known, a \`good\` vibe worker drafts it (research, exact files and symbols, ordered steps, Verification, Assumptions, no repo edits) while you keep working; verify its critical claims, then call propose with its markdown in text. On refine, update the brief and re-propose the revised markdown. The operator's decision arrives as a reply, and a plan thread cannot close before it: propose it and let the operator choose Save to close it unexecuted, or ask the operator to abandon the plan.
 
@@ -2384,6 +2432,11 @@ Worker spend lands on the card named by the brief's first words: start every bri
             { action: "propose", id: thread.id, error: "form open", open: open.length },
           );
         }
+        // Validated before the plan file is touched: a bad question list must not rewrite the draft.
+        const query = normalizePlanQuery(params.query);
+        if (!query.ok) {
+          return textResult(query.error, { action: "propose", id: thread.id, error: "bad query", open: open.length });
+        }
         const path = thread.planPath;
         const draft = (params.text ?? "").trim() === "" ? undefined : normalizeMessage(params.text);
         if (draft !== undefined && !draft.ok) {
@@ -2423,13 +2476,25 @@ Worker spend lands on the card named by the brief's first words: start every bri
             open: open.length,
           });
         }
+        // The plan's questions belong on the query form; a buried question would be silently missed.
+        if (query.query.length === 0 && planAsksQuestion(body)) {
+          return textResult(planQuestionFormError(thread.id), {
+            action: "propose",
+            id: thread.id,
+            error: "form required",
+            open: open.length,
+          });
+        }
         // A complex plan may be decomposed into child plan threads; any failure below falls back whole.
+        // A query form never splits: a split closes the parent and would drop the operator's answers.
         let wantsSplit = false;
-        try {
-          const judge = options.planJudge;
-          wantsSplit = (await (judge ? judge(body, thread.title) : askPlanSplit(ctx, body, thread.title))) === true;
-        } catch (error) {
-          pi.logger.warn(`ViBoard: could not judge whether thread ${thread.id} should split: ${messageOf(error)}`);
+        if (query.query.length === 0) {
+          try {
+            const judge = options.planJudge;
+            wantsSplit = (await (judge ? judge(body, thread.title) : askPlanSplit(ctx, body, thread.title))) === true;
+          } catch (error) {
+            pi.logger.warn(`ViBoard: could not judge whether thread ${thread.id} should split: ${messageOf(error)}`);
+          }
         }
         if (wantsSplit) {
           const asked = await splitParts(ctx, thread.title, body);
@@ -2474,12 +2539,12 @@ Worker spend lands on the card named by the brief's first words: start every bri
         const tail = `\n\n… plan truncated; read ${path} for the rest.`;
         const room = MAX_MESSAGE - header.length - tail.length;
         const text = body.length <= room ? header + body : header + body.slice(0, room) + tail;
-        const html = planChoiceHtml();
+        const html = query.query.length > 0 ? planQuestionFormHtml(query.query) : planChoiceHtml();
         const checked = normalizeHtml(html);
         if (!checked.ok) {
           return textResult(checked.error, { action: "propose", id: thread.id, error: checked.error, open: open.length });
         }
-        const event = buildProposeEvent(thread.id, path, text, html, Date.now());
+        const event = buildProposeEvent(thread.id, path, text, html, Date.now(), query.query);
         try {
           pi.appendEntry(EVENT_TYPE, event);
         } catch (error) {
@@ -2495,7 +2560,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         if (openView === undefined) {
           ctx.ui.notify(`ViBoard: plan review waiting on thread ${thread.id}; run /viboard to decide.`, "info");
         }
-        return textResult(withPlanStage(board.threads.get(thread.id), formatProposeResult(thread.id, path)), {
+        return textResult(withPlanStage(board.threads.get(thread.id), formatProposeResult(thread.id, path, query.query.length)), {
           action: "propose",
           id: thread.id,
           open: open.length,

@@ -61,6 +61,7 @@ import {
   isPlanOfferForm,
   planChoiceHtml,
   planOfferHtml,
+  planQuestionFormHtml,
 } from "../src/plan";
 
 /** Widget lines carry the brand gradient SGR on the heading; assertions read the text. */
@@ -80,6 +81,7 @@ interface ViboardParams {
   slug?: string;
   text?: string;
   html?: string;
+  query?: string[];
 }
 
 interface ToolResult {
@@ -136,6 +138,7 @@ const zodStub = {
     return chain();
   },
   enum: () => chain(),
+  array: () => chain(),
   string: () => chain(),
 };
 
@@ -613,6 +616,7 @@ describe("registration", () => {
     expect(zodStub.lastFields?.text).toMatchObject({ __optional: false });
     expect(zodStub.lastFields?.thread).toMatchObject({ __optional: true });
     expect(zodStub.lastFields?.html).toMatchObject({ __optional: true });
+    expect(zodStub.lastFields?.query).toMatchObject({ __optional: true });
   });
 });
 
@@ -6609,6 +6613,225 @@ describe("planning threads", () => {
       expect(read.content[0]!.text).toContain("· drafting");
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("propose without query posts the unchanged four-choice form", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { pi, tool, fake } = setup({ artifactsDir: dir });
+      planWriter(pi);
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      await tool.execute(
+        "2",
+        { action: "propose", thread: "t1", text: "# Plan\n\n1. Add refresh." },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      const propose = pi.entries.map(entry => entry.data as StoredEvent).find(event => event.kind === "propose")!;
+      expect(propose).toMatchObject({ kind: "propose", html: planChoiceHtml(), path: PLAN_PATH });
+      expect("query" in propose).toBe(false);
+      // An explicit empty list is the same standard form.
+      await tool.execute("3", { action: "plan", title: "Second", text: "plan it" }, undefined, undefined, fake.ctx);
+      await tool.execute(
+        "4",
+        { action: "propose", thread: "t2", text: "# Plan\n\n1. Add.", query: [] },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      const second = pi.entries
+        .map(entry => entry.data as StoredEvent)
+        .find(event => event.kind === "propose" && event.id === "t2")!;
+      expect(second).toMatchObject({ html: planChoiceHtml() });
+      expect("query" in second).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a propose query posts the question form and stores the questions", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { pi, tool, fake } = setup({ artifactsDir: dir });
+      planWriter(pi);
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const queries = ["Which border tone?", "Ship tables?"];
+      const proposed = await tool.execute(
+        "2",
+        { action: "propose", thread: "t1", text: "# Plan", query: queries },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(proposed.content[0]!.text).toContain("answers arrive as a refine pass");
+      const propose = pi.entries.map(entry => entry.data as StoredEvent).find(event => event.kind === "propose")!;
+      expect(propose).toMatchObject({ query: queries, html: planQuestionFormHtml(queries) });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("propose refuses a plan that asks a question without query", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { pi, tool, fake } = setup({ artifactsDir: dir });
+      planWriter(pi);
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const body =
+        "# Plan\n\n## Assumptions and open questions\n\n1. Keep the border tone consistent with the board, or match omp.";
+      const refused = await tool.execute(
+        "2",
+        { action: "propose", thread: "t1", text: body },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(refused.details).toMatchObject({ action: "propose", id: "t1", error: "form required" });
+      expect(refused.content[0]!.text).toContain("`query`");
+      expect(pi.entries.some(entry => (entry.data as StoredEvent).kind === "propose")).toBe(false);
+      const asked = await tool.execute(
+        "3",
+        { action: "propose", thread: "t1", text: body, query: ["Match the board, or match omp exactly?"] },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(asked.content[0]!.text).toContain("answers arrive as a refine pass");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a bad propose query is refused before the plan file is written", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { tool, fake } = setup({ artifactsDir: dir });
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const refused = await tool.execute(
+        "2",
+        { action: "propose", thread: "t1", text: "# Plan", query: ["a", "b", "c", "d", "e", "f", "g"] },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(refused.content[0]!.text).toContain("too many questions");
+      expect(refused.details).toMatchObject({ action: "propose", id: "t1", error: "bad query" });
+      expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).exists()).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a query propose never splits the plan", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { pi, tool, fake } = setup({ artifactsDir: dir, planJudge: async () => true });
+      planWriter(pi);
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      await tool.execute(
+        "2",
+        { action: "propose", thread: "t1", text: "# Plan", query: ["Which border tone?"] },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(pi.entries.some(entry => (entry.data as StoredEvent).kind === "split")).toBe(false);
+      const propose = pi.entries.map(entry => entry.data as StoredEvent).find(event => event.kind === "propose")!;
+      expect(propose).toMatchObject({ html: planQuestionFormHtml(["Which border tone?"]) });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the query form draws its questions, hides the refine marker, and submits it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const queries = ["Which border tone should the form use?", "Should the optional table pass be included?"];
+      const { pi, tool, fake, command } = setup({ artifactsDir: dir });
+      planWriter(pi);
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      await tool.execute(
+        "2",
+        { action: "propose", thread: "t1", text: "# Plan", query: queries },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      fake.actions.push(async ({ view }) => {
+        await focusPlanForm(view, queries[0]!);
+        let frame = view.render(120).join("\n");
+        expect(frame).toContain(queries[0]!);
+        expect(frame).not.toContain("Execute the plan now");
+        expect(frame).not.toContain('value="refine"');
+        for (const char of "Match the board.") view.handleInput(char);
+        view.handleInput("\t"); // q1 -> q2
+        frame = view.render(120).join("\n");
+        expect(frame).toContain(queries[1]!);
+        view.handleInput("\t"); // q2 -> feedback
+        frame = view.render(120).join("\n");
+        expect(frame).toContain("Feedback for refine");
+        expect(frame).not.toContain('value="refine"');
+        for (const char of "Keep it small.") view.handleInput(char);
+        view.handleInput("\t"); // feedback -> submit
+        view.handleInput("\r");
+        for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+        return undefined;
+      });
+      await command.handler("", fake.ctx);
+      const reply = stored(pi, 2);
+      expect(reply).toMatchObject({ kind: "reply", data: { decision: "refine", q1: "Match the board." } });
+      expect(reply.text).toContain("A: Match the board.");
+      expect(reply.text).toContain("A: (unanswered)");
+      expect(reply.text).toContain("Feedback: Keep it small.");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a query form submit arrives as refine with every answer and the blank one named", async () => {
+    const queries = ["Which border tone should the form use?", "Should the optional table pass be included?"];
+    const { pi, deps, close } = await boardWith([
+      { v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } },
+      {
+        v: 1,
+        kind: "propose",
+        id: "t1",
+        path: PLAN_PATH,
+        text: "Plan: body",
+        html: planQuestionFormHtml(queries),
+        query: queries,
+        at: 20,
+      },
+    ]);
+    try {
+      expect(await deps.sendForm("t1", { decision: "refine", q1: "Match the board." })).toEqual({
+        ok: false,
+        error: "ViBoard: refine needs feedback; add a note before submitting.",
+      });
+      expect(
+        await deps.sendForm("t1", { decision: "refine", q1: "x".repeat(1001), feedback: "Keep it small." }),
+      ).toEqual({ ok: false, error: "ViBoard: answer 1 is too long (1001 > 1000 characters); shorten it." });
+      expect(
+        await deps.sendForm("t1", { decision: "refine", q1: "Match the board.", feedback: "x".repeat(4001) }),
+      ).toEqual({ ok: false, error: "ViBoard: feedback is too long (4001 > 4000 characters); shorten it." });
+      expect(
+        await deps.sendForm("t1", {
+          decision: "refine",
+          q1: "Match the board.",
+          q2: "",
+          feedback: "Keep it small.",
+        }),
+      ).toEqual({ ok: true });
+      const reply = pi.entries.map(entry => entry.data as StoredEvent).find(event => event.kind === "reply")!;
+      expect(reply.text).toBe(
+        `Plan file: ${PLAN_PATH}\n\nrefine\n\nQ: Which border tone should the form use?\nA: Match the board.\n\nQ: Should the optional table pass be included?\nA: (unanswered)\n\nFeedback: Keep it small.\n\nUpdate the plan file, answer or incorporate every Q/A above, then call viboard propose again on thread t1. Do not implement yet.`,
+      );
+      expect(reply.data).toMatchObject({ decision: "refine", q1: "Match the board.", feedback: "Keep it small." });
+      expect(deps.board().threads.get("t1")!.planStage).toBe("drafting");
+    } finally {
+      await close();
     }
   });
 

@@ -14,16 +14,20 @@ import {
   formatDecisionReply,
   formatPlanPrompt,
   formatPromoteReply,
+  formatQueryRefineReply,
   formatSplitResult,
   isPlanOfferForm,
   matchPlanMarker,
+  normalizePlanQuery,
   parsePlanParts,
+  planAsksQuestion,
   planChoiceHtml,
   planGate,
   planOfferCandidate,
   planOfferChoice,
   planOfferHtml,
   planOfferTranscript,
+  planQuestionFormHtml,
   planSlug,
   planSplitPrompt,
   planStageNote,
@@ -32,6 +36,8 @@ import {
 import {
   MAX_HTML,
   MAX_PLAN_PARTS,
+  MAX_PLAN_QUERIES,
+  MAX_QUERY_LENGTH,
   MAX_TITLE,
   normalizeHtml,
   PLAN_DECISIONS,
@@ -390,5 +396,70 @@ describe("plan split", () => {
     expect(formatSplitResult("t1", children, { width: 90, height: 20 })).toContain(
       "Conversation size: 90 character columns × 20 visible rows",
     );
+  });
+});
+
+describe("plan query", () => {
+  test("the question form hides a refine decision and labels one textarea per question", () => {
+    const html = planQuestionFormHtml(["Which border tone?", 'Keep "tables" & <mermaid>?']);
+    expect(html).toBe(`<form>
+  <input type="hidden" name="decision" value="refine">
+  <label>Which border tone?<textarea name="q1" maxlength="1000"></textarea></label>
+  <label>Keep &quot;tables&quot; &amp; &lt;mermaid&gt;?<textarea name="q2" maxlength="1000"></textarea></label>
+  <label>Feedback for refine <textarea name="feedback" maxlength="4000"></textarea></label>
+</form>`);
+  });
+
+  test("the refine reply pairs every question with its answer and names a blank one", () => {
+    expect(
+      formatQueryRefineReply(
+        "t1",
+        "local://auth-refresh-plan.md",
+        ["Which border tone?", "Ship tables?"],
+        ["Match the board.", ""],
+        "Keep it small.",
+      ),
+    ).toBe(
+      `Plan file: local://auth-refresh-plan.md
+
+refine
+
+Q: Which border tone?
+A: Match the board.
+
+Q: Ship tables?
+A: (unanswered)
+
+Feedback: Keep it small.
+
+Update the plan file, answer or incorporate every Q/A above, then call viboard propose again on thread t1. Do not implement yet.`,
+    );
+  });
+
+  test("normalizePlanQuery trims, collapses, and enforces the caps", () => {
+    expect(normalizePlanQuery(undefined)).toEqual({ ok: true, query: [] });
+    expect(normalizePlanQuery([])).toEqual({ ok: true, query: [] });
+    expect(normalizePlanQuery(["  Which \n tone?  "])).toEqual({ ok: true, query: ["Which tone?"] });
+    const six = Array.from({ length: MAX_PLAN_QUERIES }, (_, index) => `Question ${index + 1}?`);
+    expect(normalizePlanQuery(six)).toEqual({ ok: true, query: six });
+    const bad = [
+      [...six, "One more?"],
+      [""],
+      ["x".repeat(MAX_QUERY_LENGTH + 1)],
+      [7],
+      "not a list",
+    ];
+    for (const value of bad) expect(normalizePlanQuery(value).ok).toBe(false);
+  });
+
+  test("planAsksQuestion catches wrapped questions and open-question sections", () => {
+    expect(planAsksQuestion("# Plan\n\nShould the cache be invalidated?")).toBe(true);
+    expect(planAsksQuestion("# Plan\n\n- Q1: keep the teaser, or drop it to a caption? (recommended: teaser)")).toBe(
+      true,
+    );
+    expect(planAsksQuestion("# Plan\n\n## Assumptions and open questions\n\n1. Keep the border tone.\n")).toBe(true);
+    expect(planAsksQuestion("# Plan\n\n```sh\ncurl 'http://x?y=1'\n```\n")).toBe(false);
+    expect(planAsksQuestion("# Plan\n\n## Open questions\n\nNone.\n\n## Steps\n\n- Add refresh.\n")).toBe(false);
+    expect(planAsksQuestion("# Plan\n\n## Steps\n\n1. Add refresh.\n")).toBe(false);
   });
 });

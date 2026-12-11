@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.49.4`.
+  repository), AGPL-3.0-only, version `0.50.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 24 source files (13 in `src/`, 11 in `src/tui/`), about 12.2k lines; 16 `bun:test` files plus one
@@ -184,11 +184,17 @@ flowchart LR
   prompt and gate take over on the next turn; `keep` is an ordinary reply. While the offer form is
   open the thread's queued replies are held and its deadlines stay off, like any other form.
 - `propose` writes `local://<slug>-plan.md` from its `text` (or posts the existing file), refuses
-  while any form is unanswered (`error: "form open"`), then either splits the plan or posts the
-  review form (Execute / Compact then execute / Refine / Save and stop). Approval never closes the
-  card; `save` closes it. A review landing while its plan thread is selected opens Conversation at
-  the plan's first row; a fresh open, resume or switch baselines at the newest row, and only a new
-  proposal re-anchors — later replies follow the existing tail-distance rule.
+  while any form is unanswered (`error: "form open"`), and refuses a plan whose markdown asks the
+  operator a question unless `query` carries those questions (`error: "form required"`). Non-empty
+  `query` (at most 6 questions of 500 characters; answers capped at 1,000, feedback at 4,000)
+  replaces the review form with a question form whose hidden `decision=refine` makes submitting it
+  a refine pass: the reply is `refine`, one `Q:`/`A:` pair per question (`A: (unanswered)` for a
+  blank answer), and the feedback; the stage returns to `drafting`; no split runs. Empty or absent
+  `query` posts the standard review form byte for byte (Execute / Compact then execute / Refine /
+  Save and stop). Approval never closes the card; `save` closes it. A review landing while its plan
+  thread is selected opens Conversation at the plan's first row; a fresh open, resume or switch
+  baselines at the newest row, and only a new proposal re-anchors — later replies follow the
+  existing tail-distance rule.
 - Split: JUDGE `askPlanSplit` (8 s, confidence >= 0.6, undefined without a `judge` role) -> one side
   turn (`tools:false`, purpose `viboard-plan-split`, 20 s) -> `parsePlanParts` 2..6 -> unique slugs
   against every `planPath` -> one `split` event. Any failure falls back to the single review and
@@ -557,7 +563,7 @@ this host: it replaces the symlink with a package copy.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-10 with Bun 1.4.5: **1036 pass / 0 fail / 11,118 expect() calls across 16
+- Measured on 2026-12-10 with Bun 1.4.5: **1050 pass / 0 fail / 11,182 expect() calls across 16
   files** (2.7 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
@@ -623,7 +629,7 @@ git push origin "v$v"   # tag first: it uploads the release commit
 git push origin main
 ```
 
-- Current state: `main` at `0.49.4`; newest tag `v0.48.5` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.50.0`; newest tag `v0.48.5` (annotated). The marketplace catalog pins
   `v0.48.5`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -662,8 +668,13 @@ Facts an operator or support reader relies on; they have no better home.
 - `ctrl-r` only requests a review; closing stays the director's decision. IRC steering is
   director-routed: no reply event, no form, no review action, no persisted drafts.
 - `propose` without `text` posts the existing plan file; it refuses while a form is open
-  (`error: "form open"`). Its review offers Execute, Compact then execute, Refine, and Save and stop;
-  `save` closes the thread.
+  (`error: "form open"`). Non-empty `query` shows a question form instead of the four choices and
+  submitting it is a refine pass; empty or absent `query` keeps the unchanged four-choice form
+  (Execute, Compact then execute, Refine, Save and stop). A plan whose markdown asks a question
+  with no `query` is refused (`error: "form required"`); `save` closes the thread.
+- A query form's answers are capped (1,000 characters each) and the feedback at 4,000; the refine
+  reply lists every question, with `A: (unanswered)` for a blank answer, and the stage returns to
+  `drafting`. The hidden `decision=refine` is submitted but never drawn.
 - A plan offer is the board's own form on a grown topic: `move` promotes that same thread into a
   plan (id, history, drafts and queue intact), `keep` leaves it a topic. While the offer form is
   open the thread's replies stay queued and its deadline is suppressed, like any other form; an

@@ -100,14 +100,16 @@ draft the plan from that conversation and `propose` it. The worker
 drafting the plan is read-only and answers only about the plan; the rest of the work continues
 normally, but nothing in the plan is implemented before the operator approves it, and that
 worker is never steered into unrelated work — a plan worker steered elsewhere comes back with
-changes nobody approved. Explore enough to be concrete, ask the preference questions that
-change the design with forms, and have a strong worker draft the detailed plan while you keep
-working.
+changes nobody approved. Explore enough to be concrete, ask the preference questions that block
+drafting with forms, and have a strong worker draft the detailed plan while you keep working.
 
-Then call `propose` with the full plan markdown in `text`. That posts it for review and
-presents the decision form. Stop there: wait for the operator's decision, do not implement
-while the review is open. If they ask for a refinement, take their feedback, update the
-brief, and `propose` the revised markdown; do not answer the feedback with a chat summary.
+Then call `propose` with the full plan markdown in `text`. If the plan carries open questions, put
+them in `query` (up to six): the operator gets a question form instead of the decision form, and
+submitting it is a refine, so the answers arrive as a refine instruction. Empty `query` posts the
+usual decision form. A plan whose markdown asks a question without `query` is refused. Stop after
+the proposal: wait for the operator's decision, do not implement while the review is open. If they
+ask for a refinement, take their feedback, update the brief, and `propose` the revised markdown; do
+not answer the feedback with a chat summary.
 A plan thread cannot be closed before the operator decides: if `close` is refused, the plan
 has no decision yet. Propose it so the operator can choose Save and close it unexecuted, or ask
 the operator to abandon the plan; the decision arrives through the form, so do not retry the close.
