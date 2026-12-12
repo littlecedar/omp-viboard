@@ -9,9 +9,9 @@
       "source": {
         "source": "url",
         "url": "https://github.com/littlecedar/omp-viboard.git",
-        "ref": "v0.54.6"
+        "ref": "v0.59.1"
       },
-      "version": "0.54.6",
+      "version": "0.59.1",
       "description": "Threaded, non-blocking question board with HTML forms for omp vibe mode"
     }
   ]
