@@ -16,6 +16,8 @@ import viboardExtension, {
   SESSION_TITLE_PROMPT,
   VIBE_DELEGATE_NOTE,
   VIBE_DELEGATE_NOTE_MARKER,
+  VIBE_WORKER_NOTE,
+  VIBE_WORKER_NOTE_MARKER,
   VIBE_DEADLINE_MARKER,
   VIBE_PEER_NOTE,
   VIBE_PEER_NOTE_MARKER,
@@ -590,6 +592,10 @@ async function openBoard(
 const openedSetups: FakeCtx[] = [];
 
 afterEach(() => {
+  // The snapshot store is process-wide in production; one test's main session must not leak into
+  // the next test's worker.
+  const planGate = Reflect.get(globalThis, PLAN_GATE_GLOBAL_KEY);
+  if (planGate instanceof Map) planGate.clear();
   const errors = openedSetups.splice(0).flatMap(fake => fake.actionErrors);
   if (errors.length > 0) throw errors[0];
 });
@@ -3778,11 +3784,46 @@ describe("prompt", () => {
     const { pi } = setup();
     const first = (await run(pi))!;
     expect(first.systemPrompt.filter(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))).toHaveLength(1);
-    expect(VIBE_DELEGATE_NOTE).toContain("Delegate investigation to `vibe_spawn`");
+    expect(VIBE_DELEGATE_NOTE).toContain("Delegate investigation and implementation to `vibe_spawn`");
     expect(VIBE_DELEGATE_NOTE).toContain("only work tool");
+    expect(VIBE_DELEGATE_NOTE).toContain("commit to it instead of retreating to a timid patch");
+    expect(VIBE_DELEGATE_NOTE).toContain("producer/consumer seams");
     expect((await run(pi))!.systemPrompt).toContain(VIBE_DELEGATE_NOTE);
     const marked = (await run(pi, [VIBE_DELEGATE_NOTE]))!;
     expect(marked.systemPrompt.filter(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))).toHaveLength(1);
+  });
+
+  test("a vibe worker gets the worker note once and keeps it after main leaves vibe", async () => {
+    const { pi } = setup();
+    const main = fakeCtx(pi).ctx;
+    await pi.handlers.get("session_start")!({}, main);
+    const sub = fakeCtx(pi, { kind: "sub", agentId: "0-Worker", parentId: "Main" }).ctx;
+    const first = (await run(pi, [], sub))!;
+    expect(first.systemPrompt).toEqual([VIBE_WORKER_NOTE]);
+    expect(VIBE_WORKER_NOTE).toContain(VIBE_WORKER_NOTE_MARKER);
+    expect(VIBE_WORKER_NOTE).toContain("clean root-cause fix");
+    expect(VIBE_WORKER_NOTE).toContain("producer/consumer pairs");
+    await pi.handlers.get("mode_changed")!({}, fakeCtx(pi, { vibe: false }).ctx);
+    expect(await run(pi, [], sub)).toEqual(first);
+    expect(await run(pi, [VIBE_WORKER_NOTE], sub)).toBeUndefined();
+  });
+
+  test("a non-vibe worker never sees the worker note", async () => {
+    const { pi, fake } = setup({ kind: "sub", agentId: "0-Plain", parentId: "Nobody" });
+    expect(await run(pi, [], fake.ctx)).toBeUndefined();
+  });
+
+  test("a plan worker gets the worker note beside the plan prompt", async () => {
+    const { pi } = setup({ kind: "sub", agentId: "0-Plan", parentId: "Main" });
+    const sub = fakeCtx(pi, { kind: "sub", agentId: "0-Plan", parentId: "Main" }).ctx;
+    const result = (await pi.handlers.get("before_agent_start")!(
+      { ...startEvent, prompt: "[ViBoard plan t1 auth-refresh] research" },
+      sub,
+    )) as { systemPrompt: string[] };
+    expect(result.systemPrompt).toHaveLength(2);
+    expect(result.systemPrompt[0]).toBe(VIBE_WORKER_NOTE);
+    expect(result.systemPrompt[1]).toContain("Plan task: research only");
+    expect(result.systemPrompt[1]).toContain("timid workaround");
   });
 
   test("the peer note rides the tail only while a worker runs", async () => {
@@ -7920,7 +7961,12 @@ describe("planning threads", () => {
     const marked = await handler({ prompt: "do it [ViBoard plan t3 auth-refresh] now", systemPrompt: ["base"] }, sub.ctx);
     expect(JSON.stringify(marked)).toContain("local://auth-refresh-plan.md");
     expect(JSON.stringify(marked)).toContain("research only");
-    expect(await handler({ prompt: "plain work", systemPrompt: ["base"] }, sub.ctx)).toBeUndefined();
+    // The plan contract is one-shot, but the worker note is latched for the whole run.
+    const plain = (await handler({ prompt: "plain work", systemPrompt: ["base"] }, sub.ctx)) as {
+      systemPrompt: string[];
+    };
+    expect(JSON.stringify(plain)).not.toContain("Plan task:");
+    expect(plain.systemPrompt).toEqual(["base", VIBE_WORKER_NOTE]);
   });
 
   test("the plan protocol scopes read-only to the plan worker and stops once approved", async () => {
@@ -9332,12 +9378,14 @@ describe("prompt cache stability", () => {
       if (registered.name === "context") context = serialized;
       else viboard.push(serialized);
     }
-    // Measured at this content: seven tools 715 strict, context 469 strict, rules 376.
+    // Measured at this content: seven tools 715 strict, context 469 strict, rules 376,
+    // delegation 185, worker note 132, static prompt 695.
     // (The plan's 520/530 prototypes counted parameters alone, without name+description.)
     expect(tokens(viboard.join("\n"))).toBeLessThanOrEqual(760);
     expect(tokens(context)).toBeLessThanOrEqual(530);
     expect(tokens(VIBOARD_RULES)).toBeLessThanOrEqual(380);
+    expect(tokens(VIBE_WORKER_NOTE)).toBeLessThanOrEqual(140);
     const staticPrompt = [VIBOARD_RULES, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, contextAvailabilityNote("on")];
-    expect(tokens(staticPrompt.join("\n"))).toBeLessThanOrEqual(680);
+    expect(tokens(staticPrompt.join("\n"))).toBeLessThanOrEqual(700);
   });
 });

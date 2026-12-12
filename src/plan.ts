@@ -200,7 +200,7 @@ export function planSubagentPrompt(planPath: string): string {
   return `<system-reminder>
 Plan task: research only, and only about this plan. NEVER create, edit, delete, move, or copy repo files; NEVER run state-changing commands. Read local:// artifacts if needed. Write the plan to ${planPath} (and no other file), ending with "### Critical Files for Implementation" listing 3-5 files and why.
 If a message steers you into unrelated work, say you are on a plan task and keep planning: a plan worker steered elsewhere returns changes nobody approved.
-Explore the codebase for your assignment and report findings in your response.
+Commit to the cleanest structural design your research supports — do not talk yourself down into a timid workaround unless a concrete host or repo blocker forces it.
 </system-reminder>`;
 }
 
@@ -444,6 +444,8 @@ export interface PlanGateSnapshot {
   plans: PlanGatePlan[];
   localRoot: string;
   runs: PlanGateRun[];
+  /** Main's vibe-mode state at publish; a worker latches it on turn 1 to pick its prompt. */
+  vibe?: boolean;
 }
 
 export const PLAN_GATE_GLOBAL_KEY = Symbol.for("omp-viboard.plan-gate");
@@ -683,6 +685,12 @@ export function isPlanGateSnapshot(value: unknown): value is PlanGateSnapshot {
   if (typeof value !== "object" || value === null) return false;
   const plans = Reflect.get(value, "plans");
   const runs = Reflect.get(value, "runs");
-  return Array.isArray(plans) && Array.isArray(runs) && typeof Reflect.get(value, "localRoot") === "string";
+  const vibe = Reflect.get(value, "vibe");
+  return (
+    Array.isArray(plans) &&
+    Array.isArray(runs) &&
+    typeof Reflect.get(value, "localRoot") === "string" &&
+    (vibe === undefined || typeof vibe === "boolean")
+  );
 }
 

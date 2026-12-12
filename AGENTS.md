@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1130 pass / 0
-fail / 11,755 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-12).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1133 pass / 0
+fail / 11,772 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-12).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.58.0`.
+  repository), AGPL-3.0-only, version `0.59.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 15.1k lines; 17 `bun:test` files plus one
@@ -82,8 +82,9 @@ Seven small tools, one per action, all `strict: true`, `approval: "read"`, `load
 The handlers share one `runTool(action, params, ctx)` body; `VIBOARD_TOOL_NAMES` is the single source
 of the wire names, the active-set sync, and the tool-call feed's skip rule. Descriptions stay one
 line; deeper guidance lives in `VIBOARD_RULES` and `skills/viboard/SKILL.md`. `bun test` pins the
-o200k token budgets (`VIBOARD_RULES` <= 380, the seven tools <= 760 strict, `context` <= 530 strict),
-so a description cannot quietly re-inflate the prompt.
+o200k token budgets (`VIBOARD_RULES` <= 380, the seven tools <= 760 strict, `context` <= 530 strict,
+`VIBE_WORKER_NOTE` <= 140, the four static prompt blocks <= 700), so a description cannot quietly
+re-inflate the prompt.
 
 ### Event-sourced board
 
@@ -265,9 +266,10 @@ so a description cannot quietly re-inflate the prompt.
 ### Prompt injections and lifecycle
 
 - Registered hooks: `session_start`, `session_switch`, `session_branch`, `session_tree`,
-  `agent_start`, `agent_end`, `message_start`, `message_update`, `message_end`,
+  `agent_start`, `agent_end`, `message_start`, `message_update`, `message_end`, `tool_call`,
   `tool_execution_start`, `tool_execution_end`, `turn_end`, `session_compact`, `session.compacting`,
-  `auto_compaction_start`, `auto_compaction_end`, `mode_changed`, `context`, `before_agent_start`.
+  `auto_compaction_start`, `auto_compaction_end`, `mode_changed`, `context`, `before_agent_start`,
+  `session_shutdown`.
 - `message_update` deltas feed `StreamFeed`; `message_end` usage feeds the turn summary. Each
   main-session assistant message's text parts are mirrored into the open Oversight thread at its own
   `message_end`, deduped per turn and by a near-duplicate rule (both bodies >= 120 normalized
@@ -296,6 +298,13 @@ so a description cannot quietly re-inflate the prompt.
   request) and clear at `agent_end`; the tail is skipped for subagents and for the plugin's own
   side turns (an `AsyncLocalStorage` scope around `runEphemeralTurn`), so a judge in flight never
   blanks the main turn's tail.
+- Subagent prompts: a worker appends `VIBE_WORKER_NOTE` (verify real callers before editing, build
+  the clean root-cause fix across every affected file, audit what the suite does not pin) when it is
+  a vibe worker. The decision is latched once on its first `before_agent_start` — from the plan-gate
+  snapshot's `vibe` flag (main publishes it and republishes on a `mode_changed` flip) or a ViBoard
+  plan/thread marker in the brief — so the worker's cached prefix stays byte-identical for the whole
+  run, and a non-vibe subagent (no vibe snapshot, no marker) gets no addition at all. A plan
+  worker's `planSubagentPrompt` is still one-shot and deduped on `Plan task:`.
 - Session rename: every `turn_end`/`agent_end` past `sessionRenameSeconds` runs one ephemeral turn
   for a title, rejects echoes of the current or already-used titles, writes through
   `pi.setSessionName`, and reads back before restarting the clock.
@@ -518,6 +527,44 @@ Live-plugin hazard: `~/.omp/plugins/node_modules/omp-viboard` symlinks to this c
 checked-out branch's version. Use a worktree for experiments. Never run `omp plugin install <url>` on
 this host: it replaces the symlink with a package copy.
 
+## Harness Engineering Principles
+
+These are the rules that keep an async, multi-threaded agent harness honest; a change that breaks one
+is a regression even when the suite is green.
+
+- **Enforce at the capability boundary, not the handoff.** Workflow rules belong on the mutating tools
+  (`edit`, `write`, `ast_edit`), never on `vibe_spawn`/`vibe_send`/`task`: blocking a spawn breaks
+  async multi-thread work and turns attribution markers into permission checks. Check moves, deletes,
+  missing targets, and dangling or live symlinks, and exempt the sandbox (`local://`) by resolving it,
+  not by trusting the string. Every `tool_call` hook fails open (`try/catch` → `undefined`), because
+  the host treats a throw or timeout as a block.
+- **Treat prompt-cache stability as a first-class invariant.** `before_agent_start` additions must be
+  strictly byte-stable in steady state; volatile or one-shot reminders ride one ephemeral `custom`
+  message appended to a shallow copy of `event.messages` in `pi.on("context")`, scoped away from side
+  turns with `AsyncLocalStorage`. Latch a subagent's static additions once on its first turn so the
+  worker prefix never flickers when the director changes mode mid-run.
+- **Design tool surfaces for smaller models under strict schemas.** Test against the real
+  `@oh-my-pi/omptype/zod` plus `toolWireSchema` and `adaptSchemaForStrict`, not only `zodStub`:
+  strict conversion turns optional fields into required `null`s. Prefer small single-purpose tools
+  (0–3 fields) with shared rules consolidated once in static text over flat multiplexed schemas; keep
+  every schema truthful (an optional `text` a file-first call may omit, a `context` required only for
+  `pin`); pin o200k token budgets in tests; drop a disabled or revoked tool from the active set
+  immediately.
+- **Keep durable tool results lean and producer–consumer contracts aligned.** Tool results stay in
+  history forever: no repeated boilerplate, environment metadata only when new or changed, per-item
+  gate blocks deduplicated by stage. A workflow change lands on both sides — director prompt, worker
+  prompt, skill, error strings, replay paths — because a green suite pins only what someone thought
+  to assert.
+- **Prefer public host APIs and isolate host-private seams.** Check whether `ExtensionAPI` already
+  runs in subagents (`pi.on("tool_call")`, `pi.events`) before reading host internals; when an
+  internal is unavoidable, isolate it in `src/host.ts` or `src/tui/board-node.ts` behind a guard,
+  degrade cleanly, mark it with `shortcut:`, and verify it against the running omp bundle.
+- **Commit to the root-cause fix and audit after green.** Once the research points at the clean
+  structural fix, build it instead of retreating to a shim that touches fewer files; narrow scope
+  only for a named blocker. Before landing, audit the seams a suite does not pin: arrays versus
+  `[0]`/first-entry reads, mid-turn state transitions, cross-session shared-global isolation, and
+  teardown on `session_shutdown`.
+
 ## Code Conventions & Common Patterns
 
 - TypeScript `strict` + `isolatedModules`; `import type` for types; extensionless relative imports;
@@ -643,7 +690,7 @@ this host: it replaces the symlink with a package copy.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-12 with Bun 1.4.5: **1130 pass / 0 fail / 11,755 expect() calls across 17
+- Measured on 2026-12-12 with Bun 1.4.5: **1133 pass / 0 fail / 11,772 expect() calls across 17
   files** (2.9 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
@@ -702,7 +749,7 @@ this host: it replaces the symlink with a package copy.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.58.0`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.59.0`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
   `v0.54.6`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
