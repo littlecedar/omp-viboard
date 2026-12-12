@@ -316,7 +316,14 @@ export const VIBE_DELEGATE_NOTE_MARKER = "Vibe delegation:";
 
 /** Vibe's toolset has no `task`, so the director's only work tool is `read`; point work at workers. */
 export const VIBE_DELEGATE_NOTE = `<system-reminder>
-${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool, so every read tempts you to do a worker's job. Delegate investigation to \`vibe_spawn\`: anything beyond a couple of reads, any multi-file question, any audit, and all implementation belongs to a worker briefed with files, constraints, and what to report back. Keep the judgment: what to ask, which worker, reading results, deciding. Read only to verify a claim or answer a fact you already almost have.
+${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool, so every read tempts you to do a worker's job. Delegate investigation and implementation to \`vibe_spawn\`: pack each brief with exact files, constraints, stop lines, and what evidence to report so the worker finishes in one turn. Keep the engineering judgment: check the real bottleneck and layer before planning, and once your reasoning lands on a clean root-cause design, commit to it instead of retreating to a timid patch or half-measure merely to touch fewer files — only narrow scope for a concrete, named blocker. Treat a worker's green test run as a floor, not proof: audit the diff across producer/consumer seams (prompts, error strings, renames, multi-item paths, teardown) before landing. Read only to verify claims, audit diffs, or check a narrow fact.
+</system-reminder>`;
+
+export const VIBE_WORKER_NOTE_MARKER = "Vibe worker:";
+
+/** Appended once to a vibe worker's prompt: verify, build the whole root-cause fix, audit the seams. */
+export const VIBE_WORKER_NOTE = `<system-reminder>
+${VIBE_WORKER_NOTE_MARKER} verify real callers, schemas, and host/library code before editing — never guess from mocks or nearby comments. Once your analysis finds the clean root-cause fix, build it across every affected caller, test, and doc; do not talk yourself into a timid workaround, shim, or partial patch just to touch fewer files. Only narrow scope for a concrete, named blocker, and name it. Before reporting done, audit what the suite does not pin: producer/consumer pairs, multi-item inputs, stale names/errors, and teardown paths. Report exact changes, verification run, and honest limits.
 </system-reminder>`;
 
 export const VIBE_PEER_NOTE_MARKER = "Vibe peer questions:";
@@ -1261,8 +1268,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let planGateLocalRoot: string | undefined;
   let planGateCwd: string | undefined;
   let planGateSignature = "";
+  /** Main's vibe state at the last publish, so a worker can tell whether it is a vibe worker. */
+  let planGateVibe = false;
   let planGateEventSnapshot: PlanGateSnapshot | undefined;
   let planGateQueried = false;
+  /** Turn-1 latch of whether this subagent is a vibe worker; keeps its prompt bytes stable. */
+  let subagentVibeWorker: boolean | undefined;
   const planGateBusUnsubs: Array<() => void> = [];
 
   const localRootFor = (ctx: ExtensionContext): string => resolveLocalRoot(ctx.localProtocolOptions ?? {});
@@ -1374,6 +1385,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       planGateRootId = ctx.agent.id;
       planGateCwd = ctx.cwd;
       planGateLocalRoot = localRootFor(ctx);
+      planGateVibe = vibeActive(ctx);
     }
     if (planGateLocalRoot === undefined) return;
     const snapshot: PlanGateSnapshot = {
@@ -1383,6 +1395,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         const parentRunId = gateParents.get(runId);
         return { runId, threadId, ...(parentRunId === undefined ? {} : { parentRunId }) };
       }),
+      vibe: planGateVibe,
     };
     const signature = JSON.stringify(snapshot);
     if (!force && signature === planGateSignature) return;
@@ -4526,6 +4539,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   });
   pi.on("mode_changed", async (_event, ctx) => {
     await syncTool(ctx);
+    // A flip changes what a new worker's turn-1 latch reads, so the snapshot must follow it.
+    if (ctx.agent.kind === "main" && vibeActive(ctx) !== planGateVibe) publishPlanGate(ctx);
     if (!vibeActive(ctx)) {
       turnCount = 0;
       pendingAckThreadId = undefined;
@@ -4582,8 +4597,21 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     if (ctx.agent.kind === "sub") {
       bindPlanFromText(ctx, event.prompt);
       const marker = matchPlanMarker(event.prompt);
-      if (!marker) return;
-      return { systemPrompt: [...event.systemPrompt, planSubagentPrompt(planFileUrlForSlug(marker.slug))] };
+      // Latch once on turn 1: the worker's cached system prefix then never flickers when main
+      // later leaves vibe mode, and a non-vibe worker is never touched.
+      if (subagentVibeWorker === undefined) {
+        const snapshot = currentPlanGateSnapshot(ctx);
+        subagentVibeWorker =
+          snapshot?.vibe === true || marker !== undefined || matchThreadMarker(event.prompt) !== undefined;
+      }
+      const additions: string[] = [];
+      if (subagentVibeWorker && !event.systemPrompt.some(block => block.includes(VIBE_WORKER_NOTE_MARKER))) {
+        additions.push(VIBE_WORKER_NOTE);
+      }
+      if (marker !== undefined && !event.systemPrompt.some(block => block.includes("Plan task:"))) {
+        additions.push(planSubagentPrompt(planFileUrlForSlug(marker.slug)));
+      }
+      return additions.length === 0 ? undefined : { systemPrompt: [...event.systemPrompt, ...additions] };
     }
     syncPlanGate(ctx);
     await syncTool(ctx);
@@ -4648,6 +4676,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   });
 
   pi.on("session_shutdown", () => {
+    subagentVibeWorker = undefined;
     for (const unsubscribe of gateSubscriptions.values()) unsubscribe();
     gateSubscriptions.clear();
     for (const unsubscribe of planGateBusUnsubs) unsubscribe();

@@ -121,6 +121,24 @@ A plan thread cannot be closed before the operator decides: if `viboard_close` i
 has no decision yet. Propose it so the operator can choose Save and close it unexecuted, or ask
 the operator to abandon the plan; the decision arrives through the form, so do not retry the close.
 
+## Directing workers well
+
+Frame the bottleneck and the layer before you plan or spawn. Read enough to know where the failure
+actually lives — a cache boundary, a schema contract, a capability boundary — because a brief built
+on a wrong premise only produces confident wrong work. Never automate a bad premise.
+
+When the research uncovers the clean structural fix, commit to it. Do not talk yourself down into a
+narrow patch or a shim just because the right fix touches more files; narrow scope only for a real
+blocker you can name.
+
+Pack each brief to finish in one turn: the exact files, the host or library code to verify instead of
+assuming, the stop lines (hold the push until the diff is reviewed), the shortcuts that are forbidden
+by name, and the evidence to return.
+
+A passing test run is a floor, not proof. Before you land a diff, read it across the seams the suite
+does not pin: the director prompt against the worker prompt, the schema against its validation, a
+renamed string across error messages and docs, loops that take more than one item, and teardown.
+
 ## Worker streams are a looking glass
 
 A thread tagged as an IRC mirror is a read-only view of a subagent's conversation, not one of

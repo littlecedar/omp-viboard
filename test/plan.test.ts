@@ -136,6 +136,8 @@ describe("markers and prompts", () => {
     expect(prompt).toContain("### Critical Files for Implementation");
     expect(prompt).toContain("If a message steers you into unrelated work, say you are on a plan task");
     expect(prompt).toContain("returns changes nobody approved");
+    expect(prompt).toContain("Commit to the cleanest structural design your research supports");
+    expect(prompt).toContain("do not talk yourself down into a timid workaround");
     // File-first: the worker may write the plan file and nothing else.
     expect(prompt).toContain("Write the plan to local://auth-refresh-plan.md (and no other file)");
     expect(prompt).not.toContain("do not write the plan file");
