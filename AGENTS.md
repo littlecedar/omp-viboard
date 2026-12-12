@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1114 pass / 0
-fail / 11,618 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-11).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1108 pass / 0
+fail / 11,607 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-12).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.56.0`.
+  repository), AGPL-3.0-only, version `0.56.1`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 12.9k lines; 17 `bun:test` files plus one
@@ -224,15 +224,12 @@ flowchart LR
 - The per-turn `planGate` block names every open plan thread and its stage duty (drafting not
   proposed, review not implementable, approved implement-then-close), deduped on its whole text;
   `PLAN_FORM_SENTENCE` covers an open form. A marked brief's first `edit`/`write` against an
-  unapproved plan appends one `notice:"gate"` row. The host `tool_call` gate refuses
-  `vibe_spawn`, `vibe_send`, and `task` while any open plan is undecided unless every brief
-  carries `[ViBoard plan <id> <slug>]` for one of those plans; the refusal names the open ids and
-  both escapes (call `propose` first, or mark the brief as plan research).
+  unapproved plan appends one `notice:"gate"` row.
 
 ### Prompt injections and lifecycle
 
 - Registered hooks: `session_start`, `session_switch`, `session_branch`, `session_tree`,
-  `agent_start`, `agent_end`, `message_start`, `message_update`, `message_end`, `tool_call`,
+  `agent_start`, `agent_end`, `message_start`, `message_update`, `message_end`,
   `tool_execution_start`, `tool_execution_end`, `turn_end`, `session_compact`, `session.compacting`,
   `auto_compaction_start`, `auto_compaction_end`, `mode_changed`, `context`, `before_agent_start`.
 - `message_update` deltas feed `StreamFeed`; `message_end` usage feeds the turn summary. Each
@@ -660,7 +657,7 @@ this host: it replaces the symlink with a package copy.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.56.0`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.56.1`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
   `v0.54.6`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -720,9 +717,8 @@ Facts an operator or support reader relies on; they have no better home.
   plan (id, history, drafts and queue intact), `keep` leaves it a topic. While the offer form is
   open the thread's replies stay queued and its deadline is suppressed, like any other form; an
   older build replays a promoted thread as a topic.
-- Plan-mode read-only behavior is prompt-enforced, not host-enforced, and scoped to the worker
-  drafting the plan; the director's pre-propose `vibe_spawn`/`vibe_send`/`task` veto is a host
-  `tool_call` block.
+- Plan-mode read-only behavior and the pre-propose gate are prompt-enforced, not host-enforced, and
+  scoped to the worker drafting the plan.
 - While a plan review is open the hints read `ctrl-f plan review` and hide `ctrl-r review & close`.
 - `promptNudgeGap` counts quiet turns: 0 reminds on every turn, 2 on turns 1, 4, 7, ...
 - Settings timing: layout and most knobs apply on the next board open; nudge/await/rename/IRC/deadline
