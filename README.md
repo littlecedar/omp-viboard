@@ -1,172 +1,70 @@
 # ViBoard
 
-**Threaded, non-blocking conversations for omp vibe mode.**
+**asynchronous, threaded, cybernetic harness for oh-my-pi vibe mode.**
 
-The director asks in threads. Answer when it suits you. The work keeps moving.
+Thread your ideas into topics. Refine your noise into plans. Answer when it suits you. One thought or 100, the agent lifts your signal.
 
-A plain vibe session is one stream: every question parks the work until you reply. ViBoard gives
-you four panes, one history per topic, forms for the fiddly questions, and replies that land at the
-next safe handoff.
+`/vibe` sessions are one stream, endless scrolling, impossible focus: questions get lost, ambiguities rot quality, the noise floor ramps.
+
+**ViBoard** untangles your mind. Forms capture thoughts. Threads focus humans. Queues focus agents. And you surf the vibes.
 
 > Public omp extension · AGPL-3.0-only · TypeScript source, no build step
 
-## contents
+![ViBoard at 120 columns. left-right-top-bottom. Threads pane with counts, deadlines, spend. top border with counts, sort, branch, session name. Conversation pane brings discussion. Stream pane with model and token rate,  Input pane with the context gauge, queues, and forms. the active field's block shines](assets/form.png)
 
-- [Quickstart](#quickstart)
-- [The board](#the-board)
-- [Why it feels different](#why-it-feels-different)
-- [Everyday moves](#everyday-moves)
-- [Keys](#keys)
-- [Make it yours](#make-it-yours)
-- [When something feels off](#when-something-feels-off)
-- [How it works](#how-it-works)
-- [Development](#development)
+Four panes, no ceremony:
 
-## Quickstart
+- **Threads** -- type, status, spend. Update deadline counts down.
+- **Conversation** -- thread record, persists across reloads.
+- **Stream** -- model, accessories, token rate.
+- **Input** -- reply, steer, or answer. context gauge and queue.
 
-Add the public marketplace once, then install ViBoard:
+## Get In
+
+1. Add the public marketplace, install ViBoard:
 
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard
 ```
 
-The marketplace is named `viboard`; `omp plugin list` shows `omp-viboard@viboard`. It installs from
-the public repository with no local checkout. Restart omp, enter vibe mode with `/vibe` (or
-`/vibe <prompt>`), then open the board with `/viboard`. A fresh session gets the permanent
-`Oversight` thread, displayed as `General`, with Input focused.
+2. `omp plugin list` shows `omp-viboard@viboard`. 
+3. restart omp.
+4. open the `/viboard`.
 
-Type and press `Enter`. Replies queue while the director works and land at its next `vibe_wait` or
-turn end. `Enter` on an empty composer sends the oldest non-deferred queued prompt; `Ctrl+Up`
-recalls the newest.
+### Unattended Upgrades
 
-`Esc` closes the board; `/viboard` reopens it. Outside, `/viboard <topic>` opens a topic and
-`/viboard plan <topic>` a planning thread; inside, `Ctrl+N` and `Ctrl+P`.
+`omp config set marketplace.autoUpdate auto` refreshes catalogs older than 24 hours at startup and installs newer versions; the default `notify` mode only writes a debug log.
 
-### Other ways in
+## Why it Feels Different
 
-Install a specific release without the marketplace:
+**Asks and Answers never block the board.** Answer the Director's questions whenever you want. Your replies are queued and ship on safe turn boundaries. You can't overload the Director.
 
-```sh
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.54.6
-```
+**Topics incubate plans**. A topic is for yapping, not waiting. As ideas take shape, Director will prompt when it's time to make a plan.
 
-Drop the tag fragment to follow `main`, which may break between releases. Advance with
-`omp plugin marketplace update viboard`, then `omp plugin upgrade omp-viboard`.
-`omp update --plugins --check` reads cached catalogs, so update first; a direct tag install does not
-advance on its own.
+**Plan while the board keeps moving** Plan threads catch ambiguity and contradictions to help you to refine your thoughts. Draft, argue, refine your way to durable specifications. Questions all suck? Tap `Esc` and reply. Director will revise and try again. Tap `Esc` by mistake? All good: your answers were saved. The next form will have them!
 
-Unattended upgrades: `omp config set marketplace.autoUpdate auto` refreshes catalogs older than 24
-hours at startup and installs newer versions; the default `notify` mode only writes a debug log.
+**Workers you can steer, safely.** An `IRC` card mirrors a running subagent. Director relays your steers.
 
-A marketplace install refuses a runtime name another install owns. Remove a direct tag first with
-`omp plugin uninstall omp-viboard`, which also removes ViBoard later.
+A topic that outgrows itself gets a `move` / `keep` form. **Move it into a plan thread** keeps id, history, drafts, and queue while it drafts; **Keep talking here** leaves it a topic. Replies wait while the offer is open.
 
-Linked checkout: `bun install && omp plugin link "$(pwd)"`. One-off run:
-`omp --extension ./src/extension.ts`.
+## Everyday Moves
 
-## The board
-
-![ViBoard at 120 columns: thread cards with counts, deadlines, and spend; the top border with counts, sort, branch, and session name; the Stream strip with the model and token rate; the Input strip with the context gauge; the bottom row with key hints](assets/board.png)
-
-Four panes, no ceremony:
-
-- **Threads** — conversations, type, status, spend. An armed deadline counts down; unread director
-  or advisor rows paint `[t#]` in the accent until selected. `IRC` never flags.
-- **Stream** — model, thinking level, advisor icon, token rate.
-- **Conversation** — the thread record, persisted across reloads.
-- **Input** — reply, steer, or answer; its strip carries the context gauge.
-
-The top border carries open and waiting counts, sort order, cwd, branch, session name.
-
-![An ask form in Input: a radio group with an Other row, a select, a text field, a textarea; the active field's block shines](assets/form.png)
-
-Forms open in Input under a thin rule. Each field gets a framed block, a dim `n/M` counter, and
-chrome ramped from the session accent to the frame's quiet colour. The active block shines
-brightest; the rest start a third of the way in and stay faint. No gold, no theme text.
-
-`Tab`/`Shift+Tab` moves between fields and Submit and wraps. `Enter`/`Space` chooses; `Ctrl+Enter`
-submits. Arrows skip disabled options; tall forms mark hidden rows with `▾ N more`. `Esc` leaves.
-
-## Why it feels different
-
-**Answers never block the work.** Replies queue while the director works and ship at the next
-`vibe_wait` or turn end. A pending reply shows its age.
-
-**Forms, not interrogations.** A form asks once and records the answer. Form answers ask the
-director to respond in that thread. Leave it with `Esc` and reply; the reply asks the director to
-revise the form if the question changed. The form stays open, and switching threads and back keeps
-what you have typed; a replacement form keeps the answers to the questions it still asks.
-
-**Plans while the work continues.** A plan is a proposal and your decision, not a stop sign. Draft
-it, argue, approve; the rest of the board keeps moving.
-
-**Workers you can steer.** An `IRC` card mirrors a running subagent, read-only. Select it, type,
-press `Enter`; the note goes through the director. Mirrors do not survive a resume.
-
-A topic that outgrows itself gets a `move` / `keep` form. **Move it into a plan thread** keeps id,
-history, drafts, and queue while it drafts; **Keep talking here** leaves it a topic. Replies wait
-while the offer is open.
-
-## Everyday moves
+**ViBoard uses the standard omp composer, with some tweaks.**
 
 | Goal | How |
 | --- | --- |
 | Open a thread | `Ctrl+N`, or `/viboard <topic>` outside |
-| Answer a form | Select its thread, answer, submit |
+| Answer a form | Select its thread|
 | Status update | `Ctrl+U` |
-| Request a review | `Ctrl+R`; the director decides whether to close |
+| Review to close | `Ctrl+R`; Director decides when to close a thread|
 | Compact | `Ctrl+K`; the map shows until it settles |
 | Start a plan | `Ctrl+P` or `/viboard plan <topic>` |
-| Move into a plan | Accept the plan offer |
-| Decide a plan | `Plan review`: refine, execute, compact then execute, or save and stop |
 | Steer a worker | Select its `IRC` card, type, press `Enter` |
 | Change thread order | Focus Threads, `Ctrl+S` toggles `activity` / `created` |
 | Resize panes | Drag a divider; the center `┼` moves both splits |
 
-`Ctrl+R` requests a review; it does not close the thread. Plan approval does not close the plan
-thread either: after implementing, the director must close it. **Save and stop** closes a plan
-without implementing it.
-
-## Keys
-
-| Key | Action |
-| --- | --- |
-| `Tab` / `Shift+Tab` | Move focus (panes, form fields) |
-| `Ctrl+F` | Focus the active form |
-| `Ctrl+U` | Status update |
-| `Ctrl+R` | Request a review |
-| `Ctrl+K` | Compact |
-| `Ctrl+N` / `Ctrl+P` | New topic / plan thread |
-| `Ctrl+S` | Toggle `created` / `activity` |
-| `Up` / `Down` (`k` / `j`) | Select, scroll, move form fields |
-| `PgUp` / `PgDn` | Page the focused pane |
-| `Home` / `End` | Jump to start or end |
-| `Enter` | Focus Input; send (empty: recall next queued); choose or advance in a form |
-| `Ctrl+Up` | Recall the newest queued prompt |
-| `Shift+Enter` | Newline |
-| `Ctrl+Enter` | Submit a form |
-| `Esc` | Leave form, then Input, then board |
-
-Typing a letter while Threads has focus moves to Input.
-
-Composer: undo (`Ctrl+Z`), selection, word deletion, yank, and up/down history. `@` mentions and
-`/command` suggestions accept with arrows, `Tab`, or `Enter`, dismiss with `Esc`. A bare `@` shows
-every host scope (files, models, chat, git, MCP, SSH, secrets); `Tab`/`Shift+Tab` walk them, and
-`@` paths quote themselves when they contain spaces. `:smile:` expands to its emoji as you type; a
-description-only `/command` row submits the typed text on `Enter`. A paste over 1,000
-characters or 10 lines shows one `pasted N lines · X.X KB` chip until the next edit; the draft and
-sent message keep the full text. Vim mode is inert: extensions cannot reach it here.
-
-Bottom chrome is three rows. The separator carries `┴` at the divider. The bottom row carries the
-focused pane's keys right-justified in the dimmed-question tone (theme `dim` without an accent).
-The border carries the frame's accent ramp. The run ends at a two-cell blank tail; when full it
-drops whole indicators, and a narrow terminal leaves the row blank. `sending…`/`compacting…` takes
-the row left-justified instead of the hints. Always three rows, so focus and forms never resize.
-Below seven rows the hints and marker return to the bottom border, where only the rule cells ramp
-and the hint glyphs keep their tone.
-
-## Make it yours
+## Make It Yours
 
 Set these in `/settings` → Plugins → omp-viboard, or from the shell:
 
@@ -175,7 +73,7 @@ omp plugin config set omp-viboard <knob> <value>
 omp plugin config get omp-viboard <knob>
 ```
 
-### Layout and thread order
+### Layout and Thread Order
 
 | Setting | Default | Description |
 | --- | ---: | --- |
@@ -202,7 +100,7 @@ checks the last prose line for `?` or an ask phrase. With `judge`, its score mea
 turn stopped and waited. The four hunger levels score 0, 33, 67, and 100, so the default 70 admits
 only a stop. A timeout falls back to the heuristic. `awaitNudge: false` disables it.
 
-### Context control
+### Context Control
 
 | Setting | Default | Description |
 | --- | ---: | --- |
@@ -219,7 +117,7 @@ elides split across calls, restoring what was just elided, threshold crossings w
 status loops) earns two warnings and then revokes the tool for the session; a new session starts
 clean.
 
-### Drafts and session behavior
+### Drafts and Session Behavior
 
 | Setting | Default | Description |
 | --- | ---: | --- |
@@ -267,7 +165,8 @@ Text stays neutral: every form colour comes off the frame's ramp. The only chrom
 corners, counters, section marker, title rule, and the cursor's Submit row. An empty field shows a
 secondary-tone placeholder.
 
-## When something feels off
+
+## When Something Feels Off
 
 - **Mouse input does nothing.** Mouse capture is temporary and restored on close. Check your
   terminal sends mouse reports; tmux forwards the requested modes even with `mouse` off, and
@@ -293,9 +192,9 @@ secondary-tone placeholder.
 - **An idle worker card disappeared.** Yielded `IRC` cards expire after `ircMirrorIdleSeconds`; set
   it to `0` to keep every mirror. Stream redraws use the host's shimmer timer.
 
-## How it works
+## How It Works
 
-### Thread roles
+### Thread Roles
 
 - `TOPIC` — one topic; several can progress in parallel.
 - `PLAN` — a proposal and your decision.
@@ -316,7 +215,7 @@ them. A plan that raises a question without asking it on that form is refused.
 A plan arriving while its thread is open and selected moves Conversation to the top. Opening,
 resuming, or switching to review starts at its newest row. Later replies never jump it back.
 
-### Queue and deferred prompts
+### Queue and Deferred Prompts
 
 - Replies sent while the director works wait for its next `vibe_wait` or turn end; a reply sent
   while a wait runs goes through immediately.
@@ -339,9 +238,7 @@ resuming, or switching to review starts at its newest row. Later replies never j
   queued decision; the form reopens and you decide again.
 - Deadline reminders and `Ctrl+U` status requests are asides; they do not cut into a tool step.
 
-### Compaction and notices
-
-![A compaction mid-run: the context map in Input, categories clearing, the category key at the top of Stream, and the compacting marker](assets/compact.png)
+### Compaction and Notices
 
 A compact decision is recorded before compaction starts. Input shows the context map on the terminal
 background. The grid fills the pane's whole body and shimmers the categories being rewritten. It
@@ -360,6 +257,49 @@ Conversation; a failed send or submit appears as a temporary notice.
 Context actions add one labelled `Context` row per action per turn to every open thread
 (`context 62% → 41% · elided 3 results (~24.1k tokens)`); discipline warnings and the revocation land
 in `Oversight`.
+
+## Other Ways In
+
+#### Specific Release
+
+No marketplace, static, bare install:
+
+```sh
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.52.0
+```
+
+#### Dangerzone
+
+*It will certainly break sometimes.*
+
+Drop the tag fragment to follow `main`:
+```sh
+omp plugin install https://github.com/littlecedar/omp-viboard.git
+omp plugin marketplace update viboard
+omp plugin upgrade omp-viboard
+```
+
+`omp update --plugins --check` reads cached catalogs, so always `omp plugin marketplace update viboard` first. **A direct tag install does not update on its own!**
+
+#### Local Dev Linked Checkout
+
+```sh
+bun install && omp plugin link "$(pwd)"
+```
+
+Or one-off run with:
+
+```sh
+omp --extension ./src/extension.ts
+```
+
+## Get Out
+
+Want to uninstall?
+
+```sh
+omp plugin uninstall omp-viboard
+```
 
 ## Development
 
