@@ -6279,13 +6279,12 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(plain(h.view.render(120).join("\n"))).toContain("x");
   });
 
-  test("submitting compact hides the review form on the same frame and restores it on failure", async () => {
+  test("submitting a decision hides the review form on the same frame and restores it on failure", async () => {
     const board = createBoard();
     const opened = buildOpenEvent(board, "Plan", "plan it", undefined, 10, { path: "local://auth-plan.md" });
     applyEvent(board, opened);
     const t1 = opened.id;
-    const html =
-      '<form><label><input type="radio" name="decision" value="compact"> Compact context, then execute</label></form>';
+    const html = planChoiceHtml();
     applyEvent(board, buildProposeEvent(t1, "local://auth-plan.md", "body", html, 20));
     const deferred = Promise.withResolvers<{ ok: true } | { ok: false; error: string }>();
     let run: CompactRun | undefined = { initiator: "board", phase: "running", startedAt: Date.now() };
@@ -6299,10 +6298,10 @@ test("the input pane leads with context then the large prompt pip; the stream st
     });
     h.view.render(120);
     tabToForm(h.view);
-    clickText(h.view, "Compact context, then execute");
+    clickText(h.view, "Refine the plan");
     clickText(h.view, "Submit");
     const hidden = h.view.render(120);
-    expect(rightText(hidden)).not.toContain("Compact context, then execute");
+    expect(rightText(hidden)).not.toContain("Refine the plan");
     expect(leftText(hidden)).toContain("body");
     expect(footerText(hidden)).toContain("compacting…");
     // The extension clears the run before the submit settles; the form then comes back.
@@ -6311,7 +6310,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     await Promise.resolve();
     await Promise.resolve();
     const restored = h.view.render(120);
-    expect(rightText(restored)).toContain("Compact context, then execute");
+    expect(rightText(restored)).toContain("Refine the plan");
     // The failure is a notice row in the thread's conversation, not the bottom border.
     expect(rightText(restored)).toContain("compaction exploded");
     expect(footerText(restored)).not.toContain("compaction exploded");
@@ -8809,7 +8808,7 @@ test("ask and plan forms walk inside the Input pane at the operator's sizes", ()
   const status = () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" });
   const cases = [
     ["topic", topic, topicId, "answered", ["Which database?", "SQLite", "Postgres", "Other"]],
-    ["plan", plan, planOpen.id, "answered", ["Execute the plan now", "Compact context, then execute", "Refine the plan", "Save the plan and stop", "Other", "Feedback for refine"]],
+    ["plan", plan, planOpen.id, "answered", ["Execute the plan now", "Refine the plan", "Save the plan and stop", "Other", "Feedback for refine"]],
   ] as const;
   for (const [name, board, id, title, controls] of cases) {
     for (const [width, rows] of [[85, 27], [120, 40]] as const) {

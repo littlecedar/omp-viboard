@@ -30,8 +30,11 @@ export type NoticeKind = "compaction" | "update" | "review" | "gate";
 export type ThreadKind = "topic" | "plan" | "irc" | "oversight";
 export type PlanStage = "drafting" | "review" | "approved";
 
-export const PLAN_DECISIONS = ["execute", "compact", "refine", "save"] as const;
+export const PLAN_DECISIONS = ["execute", "refine", "save"] as const;
 export type PlanDecision = (typeof PLAN_DECISIONS)[number];
+
+/** A `compact` decision a pre-three-choice build stored; replayed to its stage, never offered. */
+const LEGACY_PLAN_DECISION = "compact";
 
 export function isPlanDecision(value: unknown): value is PlanDecision {
   return typeof value === "string" && (PLAN_DECISIONS as readonly string[]).includes(value);
@@ -544,8 +547,9 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       ...(event.data ? { data: event.data } : {}),
       ...(event.notice === undefined ? {} : { notice: event.notice }),
     });
-    if (choiceOpen && isPlanDecision(event.data?.decision)) {
-      thread.planStage = event.data.decision === "refine" ? "drafting" : "approved";
+    const decision = event.data?.decision;
+    if (choiceOpen && (isPlanDecision(decision) || decision === LEGACY_PLAN_DECISION)) {
+      thread.planStage = decision === "refine" ? "drafting" : "approved";
     }
     return true;
   }
@@ -1278,8 +1282,6 @@ export interface QueuedInput {
   data?: Record<string, unknown>;
   /** The row's notice kind (`review`); committed at delivery. */
   notice?: NoticeKind;
-  /** The row is already on the board: a `compact` decision commits at submit, before its compaction. */
-  rowCommitted?: boolean;
   /** When it entered the queue; the pending band's age counts from here. */
   queuedAt?: number;
   /** The composer text it carries, restored by a recall; absent for form answers and steers. */

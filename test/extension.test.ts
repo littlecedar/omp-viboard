@@ -2054,29 +2054,26 @@ describe("command", () => {
       await close();
     });
 
-    test("a compact decision commits at submit and its later send adds no row", async () => {
+    test("a compact decision from an older form is refused, never committed at submit", async () => {
       const { pi, fake, deps, close } = await openBoard({
         seed: async (pi, fake) => {
-          for (const data of planEvents(
-            '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label></form>',
-          ))
-            pi.entries.push({ customType: EVENT_TYPE, data });
+          for (const data of planEvents(planChoiceHtml())) pi.entries.push({ customType: EVENT_TYPE, data });
           await pi.handlers.get("session_start")!({}, fake.ctx);
         },
         compact: async () => {},
       });
       await pi.handlers.get("agent_start")!({}, fake.ctx);
-      expect(await deps.sendForm("t1", { decision: "compact", feedback: "" })).toEqual({ ok: true });
-      // The only submit-time commit: the row is on the board and approved before the send.
+      const before = pi.entries.length;
+      expect(await deps.sendForm("t1", { decision: "compact", feedback: "" })).toEqual({
+        ok: false,
+        error: "ViBoard: pick execute, refine, or save.",
+      });
       const thread = deps.board().threads.get("t1")!;
-      expect(thread.planStage).toBe("approved");
-      expect(thread.messages).toHaveLength(3);
+      expect(thread.planStage).toBe("review");
+      expect(thread.messages).toHaveLength(2);
       expect(deps.pendingReplies!()).toHaveLength(0);
+      expect(pi.entries).toHaveLength(before);
       expect(pi.sent).toHaveLength(0);
-      await pi.handlers.get("agent_end")!({}, fake.ctx);
-      await drain();
-      expect(pi.sent).toHaveLength(1);
-      expect(deps.board().threads.get("t1")!.messages).toHaveLength(3);
       await close();
     });
 
@@ -6998,7 +6995,7 @@ describe("planning threads", () => {
     }
   });
 
-  test("propose without query posts the unchanged four-choice form", async () => {
+  test("propose without query posts the unchanged three-choice form", async () => {
     const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
     try {
       const { pi, tool, fake } = setup({ artifactsDir: dir });
@@ -7303,7 +7300,7 @@ describe("planning threads", () => {
     }
   });
 
-  test("the four-choice refine still refuses blank feedback", async () => {
+  test("the three-choice refine still refuses blank feedback", async () => {
     const { deps, close } = await boardWith(planEvents(planChoiceHtml()));
     try {
       expect(await deps.sendForm("t1", { decision: "refine" })).toEqual({
@@ -7679,8 +7676,7 @@ describe("planning threads", () => {
       await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
       fake.actions.push(async ({ view }) => {
         await focusPlanForm(view, "Execute the plan now");
-        view.handleInput("\x1b[B"); // Execute -> Compact
-        view.handleInput("\x1b[B"); // Compact -> Refine
+        view.handleInput("\x1b[B"); // Execute -> Refine
         view.handleInput("\r"); // choose refine, move to feedback
         for (const char of "Add a rollback step.") view.handleInput(char);
         view.handleInput("\t"); // feedback -> submit
@@ -7722,8 +7718,7 @@ describe("planning threads", () => {
       await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
       fake.actions.push(async ({ view }) => {
         await focusPlanForm(view, "Execute the plan now");
-        view.handleInput("\x1b[B"); // Execute -> Compact
-        view.handleInput("\x1b[B"); // Compact -> Refine
+        view.handleInput("\x1b[B"); // Execute -> Refine
         view.handleInput("\r"); // choose refine, move to the feedback field
         for (const char of "Add a rollback step.") view.handleInput(char);
         view.handleInput("\t");
@@ -7775,185 +7770,6 @@ describe("planning threads", () => {
     expect(stored(pi, 2)).toMatchObject({ kind: "reply", id: "t1", data: { decision: "execute" } });
     const read = await tool.execute("9", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
     expect(read.content[0]!.text).toContain("· approved");
-  });
-
-  test("compact runs before the directive", async () => {
-    const order: string[] = [];
-    const { pi, fake, command } = setup({
-      compact: async () => {
-        order.push("compact");
-      },
-    });
-    await seed(
-      pi,
-      fake,
-      planEvents(
-        '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label></form>',
-      ),
-    );
-    fake.actions.push(async ({ view }) => {
-      await focusPlanForm(view, "Compact");
-      view.handleInput("\t");
-      view.handleInput("\r");
-      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
-      return undefined;
-    });
-    const sentBefore = pi.sent.length;
-    await command.handler("", fake.ctx);
-    expect(order).toEqual(["compact"]);
-    expect(sentBefore).toBe(0);
-    expect(pi.sent).toHaveLength(1);
-    expect(pi.sent[0]!.text).toContain("chose to compact first");
-  });
-
-  test("a compact decision records the reply before the compaction row", async () => {
-    const compactEvent = {
-      type: "session_compact",
-      compactionEntry: { type: "compaction", summary: "s", firstKeptEntryId: "x", tokensBefore: 100_000, tokensAfter: 20_000 },
-      fromExtension: false,
-    };
-    const { pi, tool, fake, command } = setup({
-      compact: async () => {
-        pi.handlers.get("session_compact")!(compactEvent, fake.ctx);
-      },
-    });
-    await seed(
-      pi,
-      fake,
-      planEvents(
-        '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label></form>',
-      ),
-    );
-    fake.actions.push(async ({ view }) => {
-      await focusPlanForm(view, "Compact");
-      view.handleInput("\t");
-      view.handleInput("\r");
-      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
-      return undefined;
-    });
-    await command.handler("", fake.ctx);
-    // The operator's answer lands first, then the compaction's own notice row behind it.
-    expect(stored(pi, 2)).toMatchObject({ kind: "reply", id: "t1", data: { decision: "compact" } });
-    expect(stored(pi, 3)).toMatchObject({
-      kind: "post",
-      id: "t1",
-      label: "Compaction",
-      text: "compacted · 100k → 20k tokens",
-    });
-    expect(pi.sent).toHaveLength(1);
-    expect(pi.sent[0]!.text).toContain("chose to compact first");
-    const read = await tool.execute("9", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
-    expect(read.content[0]!.text).toContain("· approved");
-  });
-
-  test("a compact decision runs the overlay through running and done", async () => {
-    vi.useFakeTimers();
-    try {
-      const compactRelease = Promise.withResolvers<void>();
-      const parked = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<void>();
-      const phases: Array<string | undefined> = [];
-      let deps: BoardViewDeps | undefined;
-      const { pi, fake, command } = setup({
-        compactMap: () => undefined,
-        compact: () => compactRelease.promise,
-        boardDeps: value => {
-          deps = value;
-        },
-        actions: [
-          async ({ view }) => {
-            await focusPlanForm(view, "Compact");
-            view.handleInput("\t");
-            view.handleInput("\r");
-            for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
-            parked.resolve();
-            await release.promise;
-            return undefined;
-          },
-        ],
-      });
-      await seed(
-        pi,
-        fake,
-        planEvents(
-          '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label></form>',
-        ),
-      );
-      const opening = command.handler("", fake.ctx);
-      await parked.promise;
-      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
-      phases.push(deps?.compactRun?.()?.phase);
-      // Cross the reveal so the settled result gets its hold instead of the fast-path clear.
-      vi.advanceTimersByTime(200);
-      compactRelease.resolve();
-      for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
-      phases.push(deps?.compactRun?.()?.phase);
-      release.resolve();
-      await opening;
-      expect(phases).toEqual(["running", "done"]);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  test("a stalled compaction leaves the decision reply already recorded", async () => {
-    const stall = Promise.withResolvers<void>();
-    const parked = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const { pi, fake, command } = setup({ compact: () => stall.promise });
-    await seed(
-      pi,
-      fake,
-      planEvents('<form><label><input type="radio" name="decision" value="compact" checked> Compact</label></form>'),
-    );
-    fake.actions.push(async ({ view }) => {
-      await focusPlanForm(view, "Compact");
-      view.handleInput("\t");
-      view.handleInput("\r");
-      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
-      parked.resolve();
-      await release.promise;
-      return undefined;
-    });
-    const opening = command.handler("", fake.ctx);
-    await parked.promise;
-    // The submit is parked inside compactFor: the answer is already in the log, undelivered.
-    expect(pi.entries.map(entry => (entry.data as StoredEvent).kind)).toEqual(["open", "propose", "reply"]);
-    expect(pi.sent).toHaveLength(0);
-    stall.resolve();
-    release.resolve();
-    await opening;
-    expect(pi.sent).toHaveLength(1);
-  });
-
-  test("a failed compaction still delivers the directive", async () => {
-    const { pi, fake, command } = setup({
-      compact: async () => {
-        throw new Error("boom");
-      },
-    });
-    await seed(
-      pi,
-      fake,
-      planEvents(
-        '<form><label><input type="radio" name="decision" value="compact" checked> Compact</label></form>',
-      ),
-    );
-    fake.actions.push(async ({ view }) => {
-      await focusPlanForm(view, "Compact");
-      view.handleInput("\t");
-      view.handleInput("\r");
-      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
-      return undefined;
-    });
-    await command.handler("", fake.ctx);
-    expect(fake.notes).toContainEqual({
-      message: "ViBoard: compaction failed (boom); the plan runs with the current context.",
-      type: "warning",
-    });
-    // The answer was recorded before the throw, and the directive still went out.
-    expect(stored(pi, 2)).toMatchObject({ kind: "reply", id: "t1", data: { decision: "compact" } });
-    expect(pi.sent).toHaveLength(1);
   });
 
   test("refine without feedback is rejected and stores nothing", async () => {
@@ -8025,8 +7841,7 @@ describe("planning threads", () => {
     await seed(pi, fake, planEvents(planChoiceHtml()));
     fake.actions.push(async ({ view }) => {
       await focusPlanForm(view, "Refine the plan");
-      view.handleInput("\x1b[B"); // Execute -> Compact
-      view.handleInput("\x1b[B"); // Compact -> Refine
+      view.handleInput("\x1b[B"); // Execute -> Refine
       view.handleInput("\r");
       for (const char of "Add a rollback step.") view.handleInput(char);
       // Tab reaches Submit; a second Tab would wrap back to the decision field.

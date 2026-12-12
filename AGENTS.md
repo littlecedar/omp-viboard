@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1112 pass / 0
-fail / 11,647 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-11).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1108 pass / 0
+fail / 11,607 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-11).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.55.0`.
+  repository), AGPL-3.0-only, version `0.55.1`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 12.9k lines; 17 `bun:test` files plus one
@@ -103,7 +103,7 @@ flowchart LR
 ### Operator input queue
 
 - `sendReplyToThread`, `sendFormToThread`, and `sendIrcSteer` build the payload and call
-  `enqueueInput`; only a `compact` decision commits at submit. While the main agent has a turn open
+  `enqueueInput`; nothing commits at submit. While the main agent has a turn open
   and no wait is in flight, the item is held in the runtime `queued` array: a form answer unshifts
   to the front, an oversight item joins behind earlier oversight items, everything else is FIFO.
   Held items carry the thread id, the row's `rowText`/`data`/`notice` (committed at delivery, never
@@ -208,12 +208,12 @@ flowchart LR
   4,000) replaces the review form with a question form whose hidden `decision=refine` makes
   submitting it a refine pass: the reply is `refine`, one `Q:`/`A:` pair per question
   (`A: (unanswered)` for a blank answer), and the feedback (`Feedback: (none)` when blank); the
-  stage returns to `drafting`; no split runs. The four-choice form's `refine` still requires
+  stage returns to `drafting`; no split runs. The decision form's `refine` still requires
   feedback. Each question must stand alone for someone who has not read the transcript, so its
   entry gives a short context sentence (what is being decided or what the answer changes) and then
   the question; an entry under 20 characters after trimming is refused with `error: "query too
   terse"` and nothing is written. Empty or absent `query` posts the standard review form byte for
-  byte (Execute / Compact then execute / Refine / Save and stop). Approval never closes the card;
+  byte (Execute / Refine / Save and stop). Approval never closes the card;
   `save` closes it. A review landing while its plan thread is selected opens Conversation at the
   plan's first row; a fresh open, resume or switch baselines at the newest row, and only a new
   proposal re-anchors — later replies follow the existing tail-distance rule.
@@ -598,7 +598,7 @@ this host: it replaces the symlink with a package copy.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-11 with Bun 1.4.5: **1112 pass / 0 fail / 11,647 expect() calls across 17
+- Measured on 2026-12-11 with Bun 1.4.5: **1108 pass / 0 fail / 11,607 expect() calls across 17
   files** (3.4 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
@@ -657,7 +657,7 @@ this host: it replaces the symlink with a package copy.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.55.0`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.55.1`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
   `v0.54.6`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -701,9 +701,9 @@ Facts an operator or support reader relies on; they have no better home.
 - `ctrl-r` only requests a review; closing stays the director's decision. IRC steering is
   director-routed: no reply event, no form, no review action, no persisted drafts.
 - `propose` without `text` posts the existing plan file; it refuses while a form is open
-  (`error: "form open"`). Non-empty `query` shows a question form instead of the four choices and
-  submitting it is a refine pass; empty or absent `query` keeps the unchanged four-choice form
-  (Execute, Compact then execute, Refine, Save and stop). A plan whose markdown asks a question
+  (`error: "form open"`). Non-empty `query` shows a question form instead of the three choices and
+  submitting it is a refine pass; empty or absent `query` keeps the unchanged three-choice form
+  (Execute, Refine, Save and stop). A plan whose markdown asks a question
   with no `query` is refused (`error: "form required"`); `save` closes the thread.
 - Each `query` entry must stand alone on the form: a short context sentence, then the question;
   an entry under 20 characters after trimming is refused (`error: "query too terse"`) before the
@@ -712,7 +712,7 @@ Facts an operator or support reader relies on; they have no better home.
   are the substance, so blank feedback submits and renders as `Feedback: (none)` in the refine
   reply. The reply lists every question, with `A: (unanswered)` for a blank answer, and the stage
   returns to `drafting`. The hidden `decision=refine` is submitted but never drawn. On the
-  four-choice form, `refine` with blank feedback is still refused.
+  decision form, `refine` with blank feedback is still refused.
 - A plan offer is the board's own form on a grown topic: `move` promotes that same thread into a
   plan (id, history, drafts and queue intact), `keep` leaves it a topic. While the offer form is
   open the thread's replies stay queued and its deadline is suppressed, like any other form; an

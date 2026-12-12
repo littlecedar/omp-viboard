@@ -170,20 +170,19 @@ resuming, or switching to review starts at its newest row. Later replies never j
   deferred remain.
 - A queued reply on a thread with an unanswered form waits until the form is answered or the thread
   closes. A queued form answer goes to the front.
-- A plan decision (Execute, Compact, Refine, Save) is queued like any answer: the card and stage keep
-  saying `waiting for you` / review until the director receives it. Only Compact then execute records
-  immediately, before its compaction. Reload or a session switch drops pending text, including a
-  queued decision; the form reopens and you decide again.
+- A plan decision (Execute, Refine, Save) is queued like any answer: the card and stage keep saying
+  `waiting for you` / review until the director receives it. Reload or a session switch drops pending
+  text, including a queued decision; the form reopens and you decide again.
 - Deadline reminders and `Ctrl+U` status requests are asides; they do not cut into a tool step.
 
 ### Compaction and Notices
 
-A compact decision is recorded before compaction starts. Input shows the context map on the terminal
-background. The grid fills the pane's whole body and shimmers the categories being rewritten. It
-clears them one at a time, the freed cells turning into the free padding that squares off the map,
-then erases dropped cells with a fading edge. The header count falls with the cells and lands on the
-committed after count while the final map stays about a second and Input returns. Free space and the
-auto-compact buffer are padding only, never their own bins. The category key names the ten
+Input shows the context map on the terminal background. The grid fills the pane's whole body and
+shimmers the categories being rewritten. It clears them one at a time, the freed cells turning into
+the free padding that squares off the map, then erases dropped cells with a fading edge. The header
+count falls with the cells and lands on the committed after count while the final map stays about a
+second and Input returns. Free space and the auto-compact buffer are padding only, never their own
+bins. The category key names the ten
 categories at the top of Stream above the live feed when there is room. The committed row already in
 every thread carries the result, so no result line or finished card is painted. Clears ride slight
 per-item delays; the commit cuts any unplayed. Foreground only. The host's own auto-compaction paints

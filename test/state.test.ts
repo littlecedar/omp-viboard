@@ -1078,6 +1078,15 @@ describe("plan threads", () => {
     expect(unknown.threads.get("t1")!.planStage).toBe("review");
   });
 
+  test("a compact decision stored by an older build replays to approved", () => {
+    const state = rebuildBoard([
+      entry({ v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: planPath } }),
+      entry({ v: 1, kind: "propose", id: "t1", path: planPath, text: "Plan: body", html: `<form><input name="a"></form>`, at: 20 }),
+      entry({ v: 1, kind: "reply", id: "t1", text: "answer", at: 30, data: { decision: "compact" } }),
+    ]);
+    expect(state.threads.get("t1")!.planStage).toBe("approved");
+  });
+
   test("a close before the decision is refused and after approval it applies", () => {
     const state = createBoard();
     applyEvent(state, buildOpenEvent(state, "Auth refresh", "plan it", undefined, 10, { path: planPath }));
@@ -1347,9 +1356,9 @@ describe("plan threads", () => {
     );
   });
 
-  test("isPlanDecision accepts exactly the four decisions", () => {
-    for (const decision of ["execute", "compact", "refine", "save"]) expect(isPlanDecision(decision)).toBe(true);
-    for (const value of ["", "keep", null, 3, undefined]) expect(isPlanDecision(value)).toBe(false);
+  test("isPlanDecision accepts exactly the three decisions", () => {
+    for (const decision of ["execute", "refine", "save"]) expect(isPlanDecision(decision)).toBe(true);
+    for (const value of ["", "compact", "keep", null, 3, undefined]) expect(isPlanDecision(value)).toBe(false);
   });
 });
 

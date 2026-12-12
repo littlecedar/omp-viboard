@@ -43,7 +43,6 @@ export const PLAN_FORM_SENTENCE =
 
 export const PLAN_CHOICES: ReadonlyArray<{ id: PlanDecision; label: string }> = [
   { id: "execute", label: "Execute the plan now" },
-  { id: "compact", label: "Compact context, then execute" },
   { id: "refine", label: "Refine the plan" },
   { id: "save", label: "Save the plan and stop" },
 ];
@@ -51,7 +50,7 @@ export const PLAN_CHOICES: ReadonlyArray<{ id: PlanDecision; label: string }> = 
 const SLUG = new RegExp(`^local://([A-Za-z0-9_-]{1,${MAX_SLUG}})-plan\\.md$`);
 const MARKER = /\[ViBoard plan (t\d+) ([A-Za-z0-9_-]{1,64})\]/;
 
-/** Plan-review form: the four decisions and the refine feedback box. */
+/** Plan-review form: the three decisions and the refine feedback box. */
 export function planChoiceHtml(): string {
   const lines = ["<form>"];
   PLAN_CHOICES.forEach((choice, index) => {
@@ -75,8 +74,6 @@ export function formatDecisionReply(
   switch (decision) {
     case "execute":
       return `${header}The operator approved the plan. Execute it now: implement every step in the plan file, adapting only where the code contradicts it, and verify the result. Do not re-plan. ${close}`;
-    case "compact":
-      return `${header}The operator approved the plan and chose to compact first; the conversation was compacted before this message, so the plan file is the source of truth. Execute it now: implement every step and verify the result. ${close}`;
     case "refine":
       return `${header}The operator wants the plan refined, not executed.\n\nFeedback: ${feedback}\n\nUpdate the plan file, then call viboard propose again on thread ${threadId}. Do not implement yet.`;
     case "save":
