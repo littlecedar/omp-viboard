@@ -16,6 +16,7 @@ import {
   compactDeleteCells,
   compactDeleteProgress,
   compactDeleteState,
+  compactDisplayUsed,
   compactDismissAt,
   compactLandedMap,
   compactMapCells,
@@ -91,7 +92,20 @@ describe("compact map", () => {
     const row = compactMapCells(map, 10, 1);
     expect(row[4]).toEqual({ id: "system-prompt", full: false });
     expect(row[5]).toEqual({ id: "free", full: true });
-    expect(row[9]).toEqual({ id: "buffer", full: true });
+    // Free and buffer never own cells: the tail is padding only, enough to complete the grid.
+    expect(row[9]).toEqual({ id: "free", full: true });
+    expect(row.some(cell => cell.id === "buffer")).toBe(false);
+  });
+
+  test("padding is sized by the rectangle, not by the free or buffer tokens", () => {
+    const tight = { ...map, free: 1, buffer: 99 };
+    const loose = { ...map, free: 99, buffer: 1 };
+    expect(compactMapCells(tight, 10, 1)).toEqual(compactMapCells(loose, 10, 1));
+    // 46 used of 100 over 10 cells: five category cells, five padding cells.
+    expect(compactMapCells(map, 10, 1).filter(cell => cell.id === "free")).toHaveLength(5);
+    // A map that fills the window has no padding at all.
+    const full = { ...map, used: 100, free: 0, buffer: 0, segments: [{ id: "a", label: "A", tokens: 100 }] };
+    expect(compactMapCells(full, 10, 1).every(cell => cell.id === "a")).toBe(true);
   });
 
   test("full flips at 70%", () => {
@@ -278,6 +292,49 @@ describe("delete sweep", () => {
     // Already at or under the committed after: nothing to clip.
     const tiny = { ...map, used: 1_000, free: 8_000 };
     expect(compactLandedMap(settled({ map: tiny }))).toEqual(tiny);
+  });
+});
+
+describe("display count", () => {
+  const map: CompactMap = {
+    window: 10_000,
+    used: 5_000,
+    free: 4_000,
+    buffer: 1_000,
+    segments: [
+      { id: "system-prompt", label: "System Prompt", tokens: 2_000 },
+      { id: "user-messages", label: "User", tokens: 1_500 },
+      { id: "tool-output", label: "Output", tokens: 1_500 },
+    ],
+  };
+
+  test("follows the running clear schedule before the commit", () => {
+    const clearing = run({ map, summarizing: ["user-messages"], mapAt: 1_000, summarizingAt: 1_000 });
+    expect(compactDisplayUsed(clearing, 1_000 + COMPACT_CLEAR_DELAY_MS - 1)).toBe(5_000);
+    expect(compactDisplayUsed(clearing, 1_000 + COMPACT_CLEAR_DELAY_MS + COMPACT_CLEAR_MS / 2)).toBe(4_250);
+    expect(compactDisplayUsed(clearing, 1_000 + COMPACT_CLEAR_DELAY_MS + COMPACT_CLEAR_MS)).toBe(3_500);
+    // No summarize set: the snapshot count, unmoved.
+    expect(compactDisplayUsed(run({ map }), 9_999)).toBe(5_000);
+  });
+
+  test("walks from the arrangement the grid reached down to the committed after", () => {
+    const committed = run({
+      phase: "settling",
+      map,
+      beforeTokens: 5_000,
+      afterTokens: 2_000,
+      clearedTokens: 1_500,
+      deleteStartedAt: 0,
+      finishedAt: 0,
+    });
+    // The partial clear the commit froze, not the raw host before.
+    expect(compactDisplayUsed(committed, 0)).toBe(3_500);
+    expect(compactDisplayUsed(committed, COMPACT_DELETE_MS / 2)).toBe(2_750);
+    expect(compactDisplayUsed(committed, COMPACT_DELETE_MS)).toBe(2_000);
+    // A settled run with no committed pair keeps the map's own count.
+    expect(compactDisplayUsed(run({ phase: "done", map }), 0)).toBe(5_000);
+    expect(compactDisplayUsed(run(), 0)).toBeUndefined();
+    expect(compactDisplayUsed(undefined, 0)).toBeUndefined();
   });
 });
 

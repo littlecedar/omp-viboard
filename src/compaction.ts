@@ -86,7 +86,6 @@ export const COMPACT_PRESENTATION: Record<string, { color: string; symbol: strin
   "assistant-thinking": { color: "customMessageLabel", symbol: "context.content" },
   "tool-calls": { color: "warning", symbol: "context.content" },
   "tool-output": { color: "muted", symbol: "context.messages" },
-  buffer: { color: "warning", symbol: "context.buffer" },
   free: { color: "dim", symbol: "context.free" },
 };
 
@@ -102,7 +101,6 @@ export const COMPACT_SHORT_LABEL: Record<string, string> = {
   "assistant-thinking": "Thinking",
   "tool-calls": "Calls",
   "tool-output": "Output",
-  buffer: "Buffer",
   free: "Free",
 };
 
@@ -142,8 +140,10 @@ export function compactMapGeometry(
 }
 
 /**
- * One cell per slice of the window, in window order (categories, free, buffer); a cell takes the
- * segment covering most of it and is `full` at 70%. Every cell is returned so rows stay aligned.
+ * One cell per slice of the window, in window order (categories, then one padding run to the
+ * rectangle); a cell takes the range covering most of it and is `full` at 70%. Free and buffer
+ * tokens never own cells: the padding is only what completes the grid. Every cell is returned so
+ * rows stay aligned.
  */
 export function compactMapCells(
   map: CompactMap,
@@ -157,7 +157,11 @@ export function compactMapCells(
     for (let index = 0; index < count; index += 1) cells.push({ id: "free", full: false });
     return cells;
   }
-  const segments = [...map.segments, { id: "free", tokens: map.free }, { id: "buffer", tokens: map.buffer }];
+  const used = map.segments.reduce(
+    (total, segment) => total + (Number.isFinite(segment.tokens) && segment.tokens > 0 ? segment.tokens : 0),
+    0,
+  );
+  const segments = [...map.segments, { id: "free", tokens: Math.max(0, map.window - used) }];
   const perCell = map.window / count;
   const ranges: { id: string; start: number; end: number }[] = [];
   let cursor = 0;
@@ -398,6 +402,23 @@ export function compactDeleteProgress(run: CompactRun | undefined, now: number):
 export function compactDeleteActive(run: CompactRun | undefined, now: number): boolean {
   const progress = compactDeleteProgress(run, now);
   return progress !== undefined && progress < 1;
+}
+
+/**
+ * The `used` count the header paints: the map's own count, following the running clear schedule,
+ * then the committed walk from the arrangement the grid reached (`compactSweepUsed`) down to
+ * `after`. Undefined without a snapshot.
+ */
+export function compactDisplayUsed(run: CompactRun | undefined, now: number): number | undefined {
+  const map = run?.map;
+  if (run === undefined || map === undefined) return undefined;
+  const progress = compactDeleteProgress(run, now);
+  const start = compactSweepUsed(run);
+  const after = run.afterTokens;
+  if (progress !== undefined && start !== undefined && after !== undefined) {
+    return Math.round(start + (after - start) * progress);
+  }
+  return (compactClearedMap(run, now) ?? map).used;
 }
 
 /**
