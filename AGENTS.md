@@ -14,16 +14,16 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.54.6`.
+  repository), AGPL-3.0-only, version `0.54.7`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 12.9k lines; 17 `bun:test` files plus one
   helper, about 21.3k lines.
 - User-visible branding is always `ViBoard`; identifiers stay lowercase (`viboard` tool, `/viboard`
   command, `omp-viboard` package).
-- `README.md` is the operator manual (quickstart, board, tasks, keys, settings, internals,
-  troubleshooting) and links here for architecture and conventions. `AGENTS.md` is this
-  agent-facing guide.
+- `README.md` is the operator manual (quickstart, board, tasks, keys, other install routes,
+  uninstall) and points to `docs/MORE.md` for settings, appearance, troubleshooting, and internals;
+  both link here for architecture and conventions. `AGENTS.md` is this agent-facing guide.
 
 ## Architecture & Data Flow
 
@@ -381,9 +381,9 @@ flowchart LR
 |`hardUpdateDeadlineSeconds`|600|`contextTool`|true|
 
 - Defaults live in three places: `package.json` `omp.settings`, `DEFAULT_KNOBS`/
-  `DEFAULT_PANE_LAYOUT` in `src/settings.ts`, and the README table. `test/settings.test.ts` enforces
-  manifest parity. Three more default constants cover non-manifest settings:
-  `DEFAULT_COMPOSER_SETTINGS`, `DEFAULT_STATUS_SETTINGS`, `DEFAULT_STYLE_SETTINGS`.
+  `DEFAULT_PANE_LAYOUT` in `src/settings.ts`, and the `docs/MORE.md` table.
+  `test/settings.test.ts` enforces manifest parity. Three more default constants cover non-manifest
+  settings: `DEFAULT_COMPOSER_SETTINGS`, `DEFAULT_STATUS_SETTINGS`, `DEFAULT_STYLE_SETTINGS`.
 - Every manifest time knob is seconds; `readKnobs` stores the debounce internally as milliseconds and
   still accepts legacy `draftSaveDelayMs`, `successiveReplyDeadlineMinutes`, and
   `responseDeadlineMinutes`. Selects use `type: "enum"` + `values` (never `enum`).
@@ -410,6 +410,7 @@ same activation set as `viboard`; its own gate is `contextTool && !revoked` insi
 |`test/helpers/`|`fakeTheme`, `plainMarkdown`, `hostMarkdown` shared board-test fakes|
 |`skills/viboard/`, `skills/context-control/`|Agent-facing skills shipped with the plugin; discovered from the package's `skills/` children|
 |`assets/`|README captures: `board.png`, `form.png`, `compact.png`; also tracked but unreferenced `frame-focus.png`|
+|`docs/`|Operator manual detail: `MORE.md` (settings, appearance, troubleshooting, internals, development)|
 |`.omp/`|Clone-local, never shipped: `capture.ts` (README capture pipeline), SVGs, local audit artifacts; ignored via `.git/info/exclude`, not `.gitignore`|
 |`.idea/`, `.swival/`|Local IDE/tool state, ignored via `.git/info/exclude`|
 |root|`README.md` (operator manual), `AGENTS.md` (this file), `package.json`, `tsconfig.json`, `bun.lock`, `.gitignore`, `LICENSE`|
@@ -490,9 +491,9 @@ this host: it replaces the symlink with a package copy.
   references: snapshots copy blocks, formatters return new strings/arrays.
 - Comments: one-line JSDoc on exported domain helpers, invariant comments, and
   `// shortcut: <limit>, <when to upgrade>` for accepted approximations.
-- Settings defaults live in three places (manifest, `DEFAULT_KNOBS`, README); style defaults only in
-  `DEFAULT_STYLE_SETTINGS`. User-visible copy and geometry are contracts pinned by tests: update
-  `test/*.test.ts` and `README.md` in the same change.
+- Settings defaults live in three places (manifest, `DEFAULT_KNOBS`, `docs/MORE.md`); style defaults
+  only in `DEFAULT_STYLE_SETTINGS`. User-visible copy and geometry are contracts pinned by tests:
+  update `test/*.test.ts` and the operator docs (`README.md` or `docs/MORE.md`) in the same change.
 - Vendored host helpers (`src/tui/accent.ts`, `src/tui/format.ts`, `wrapBeside` and `boxRows` in
 - Vendored host helpers (`src/tui/accent.ts`, `src/tui/format.ts`, `wrapBeside` and `boxRows` in
   `src/tui/form.ts`) carry provenance headers and must be re-checked on every host-pin bump. Never
@@ -538,7 +539,8 @@ this host: it replaces the symlink with a package copy.
 |`tsconfig.json`|Typecheck only: ES2022, `module: "Preserve"`, `moduleResolution: "bundler"`, `noEmit`, `strict`, `isolatedModules`, `types: ["bun"]`, `include: ["src","test"]`|
 |`skills/viboard/SKILL.md`|Shipped director skill: one thread per topic, operator-only decisions, forms, plan protocol, IRC relay, resume, close discipline|
 |`skills/context-control/SKILL.md`|Shipped context skill: workflow, thrash failure modes, decision table, three stopping rules|
-|`README.md`|Operator manual: quickstart, board, why, tasks, keys, settings, appearance, troubleshooting, internals|
+|`README.md`|Operator manual: install, why, board moves, keys, other install routes, uninstall; points to `docs/MORE.md`|
+|`docs/MORE.md`|Operator detail moved verbatim from the README: settings, appearance, troubleshooting, internals, development|
 |`.omp/capture.ts`|Clone-local capture pipeline for the README PNGs (never tracked, never shipped)|
 
 ## Runtime/Tooling Preferences
@@ -651,7 +653,7 @@ this host: it replaces the symlink with a package copy.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.54.6`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.54.7`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
   `v0.54.6`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
