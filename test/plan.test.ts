@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import {
   PLAN_CHOICES,
   PLAN_FORM_SENTENCE,
@@ -18,12 +21,17 @@ import {
   formatSplitResult,
   isPlanOfferForm,
   MIN_QUERY_LENGTH,
+  matchPlanAdjacency,
   matchPlanMarker,
+  matchThreadMarker,
   normalizePlanQuery,
   parsePlanParts,
   planAsksQuestion,
   planChoiceHtml,
+  pathInsideLocalRoot,
   planGate,
+  planGateRefusal,
+  planGateWrites,
   planOfferCandidate,
   planOfferChoice,
   planOfferHtml,
@@ -33,6 +41,7 @@ import {
   planSplitPrompt,
   planStageNote,
   planSubagentPrompt,
+  type PlanGatePlan,
 } from "../src/plan";
 import {
   MAX_HTML,
@@ -495,5 +504,87 @@ Update the plan file, answer or incorporate every Q/A above, then call viboard_p
     expect(planAsksQuestion("# Plan\n\n```sh\ncurl 'http://x?y=1'\n```\n")).toBe(false);
     expect(planAsksQuestion("# Plan\n\n## Open questions\n\nNone.\n\n## Steps\n\n- Add refresh.\n")).toBe(false);
     expect(planAsksQuestion("# Plan\n\n## Steps\n\n1. Add refresh.\n")).toBe(false);
+  });
+});
+
+describe("plan workspace isolation", () => {
+  const plan: PlanGatePlan = {
+    id: "t1",
+    slug: "auth-refresh",
+    title: "Auth refresh",
+    planPath: "local://auth-refresh-plan.md",
+    resolvedPlanPath: "/tmp/artifacts/local/auth-refresh-plan.md",
+  };
+
+  test("a marker, thread, plan file, slug, or title names the plan", () => {
+    expect(matchThreadMarker("[ViBoard thread t7] work")).toBe("t7");
+    expect(matchPlanAdjacency("[ViBoard plan t1 auth-refresh] research", [plan])).toBe(plan);
+    expect(matchPlanAdjacency("[ViBoard thread t1] research", [plan])).toBe(plan);
+    expect(matchPlanAdjacency("write local://auth-refresh-plan.md", [plan])).toBe(plan);
+    expect(matchPlanAdjacency("the auth-refresh work", [plan])).toBe(plan);
+    expect(matchPlanAdjacency("the Auth refresh work", [plan])).toBe(plan);
+    expect(matchPlanAdjacency("auth-refreshing is not the same plan", [plan])).toBeUndefined();
+    expect(matchPlanAdjacency("Auth refreshing is not the same plan", [plan])).toBeUndefined();
+    expect(matchPlanAdjacency("t1", [plan])).toBeUndefined();
+  });
+
+  test("writes include edit paths, rename destinations, deletes, and every ast_edit path", () => {
+    expect(planGateWrites("write", { path: "src/a.ts", content: "" })).toEqual([
+      { path: "src/a.ts", kind: "write" },
+    ]);
+    expect(planGateWrites("write", { content: "" })).toEqual([]);
+    expect(
+      planGateWrites("edit", {
+        path: "src/a.ts",
+        edits: [{ old_string: "a", new_string: "b" }, { op: "delete" }],
+        move: "src/b.ts",
+      }),
+    ).toEqual([
+      { path: "src/a.ts", kind: "write" },
+      { path: "src/b.ts", kind: "move" },
+      { path: "src/a.ts", kind: "delete" },
+    ]);
+    expect(
+      planGateWrites("edit", { input: "[src/a.ts#abcd]\nPUT 1\n+hello\nMV src/b.ts\n[src/c.ts#beef]\nREM" }),
+    ).toEqual([
+      { path: "src/a.ts", kind: "write" },
+      { path: "src/b.ts", kind: "move" },
+      { path: "src/c.ts", kind: "write" },
+      { path: "src/c.ts", kind: "delete" },
+    ]);
+    expect(planGateWrites("ast_edit", { ops: [{ pat: "a", out: "b" }], paths: ["src/**/*.ts"] })).toEqual([
+      { path: "src/**/*.ts", kind: "write" },
+    ]);
+    expect(planGateWrites("ast_edit", { ops: [{ pat: "a", out: "b" }] })).toEqual([]);
+    expect(planGateWrites("read", { path: "src/a.ts" })).toBeUndefined();
+  });
+
+  test("the local root rejects traversal and a symlink that points outside it", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "viboard-gate-"));
+    try {
+      const local = path.join(root, "local");
+      const outside = path.join(root, "outside");
+      fs.mkdirSync(local);
+      fs.mkdirSync(outside);
+      fs.symlinkSync(outside, path.join(local, "escape"));
+      fs.symlinkSync(path.join(outside, "new.md"), path.join(local, "dangling.md"));
+      fs.symlinkSync(path.join(local, "new.md"), path.join(local, "inside-dangling.md"));
+      expect(pathInsideLocalRoot(path.join(local, "draft.md"), local)).toBe(true);
+      expect(pathInsideLocalRoot(path.join(local, "nested", "draft.md"), local)).toBe(true);
+      expect(pathInsideLocalRoot(path.join(local, "..", "outside", "draft.md"), local)).toBe(false);
+      expect(pathInsideLocalRoot(path.join(local, "escape", "draft.md"), local)).toBe(false);
+      expect(pathInsideLocalRoot(path.join(local, "dangling.md"), local)).toBe(false);
+      expect(pathInsideLocalRoot(path.join(local, "inside-dangling.md"), local)).toBe(true);
+      expect(pathInsideLocalRoot(path.join(outside, "draft.md"), local)).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("the refusal names the plan and keeps the worker on research", () => {
+    expect(planGateRefusal(plan)).toBe(
+      "ViBoard: plan t1 (auth-refresh) is not approved yet, so this worker is restricted to research and local:// plan files. Do not edit working-tree files; report back to the director to propose the plan and wait for operator approval.",
+    );
+    expect(planGateRefusal({ id: "t2" })).toContain("ViBoard: plan t2 is not approved yet");
   });
 });

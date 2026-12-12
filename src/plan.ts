@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import {
   MAX_MESSAGE,
   MAX_PLAN_PARTS,
@@ -417,5 +419,270 @@ export function planOfferTranscript(thread: Thread): string {
 /** The delivered directive after an accepted offer; the row the operator's answer stores is this text. */
 export function formatPromoteReply(threadId: string, planPath: string): string {
   return `Plan file: ${planPath}\n\nThe operator moved this conversation into a plan thread. Draft the plan from this conversation — use \`viboard_read\` on thread ${threadId} if you need the transcript. Ask remaining preference questions as forms in this thread, then write the plan to its file and call \`viboard_propose\` with the thread. Do not implement the plan before the operator approves it; a pending review is never approval.`;
+}
+
+// ── Workspace isolation ────────────────────────────────────────────────────
+// A plan's workers may research and write local:// plan files, but the working
+// tree stays closed until the operator approves. These helpers are pure so the
+// matcher and path guard can be tested without a host or a board.
+
+export interface PlanGatePlan {
+  id: string;
+  slug: string;
+  title: string;
+  planPath: string;
+  resolvedPlanPath?: string;
+}
+
+export interface PlanGateRun {
+  runId: string;
+  threadId: string;
+  parentRunId?: string;
+}
+
+export interface PlanGateSnapshot {
+  plans: PlanGatePlan[];
+  localRoot: string;
+  runs: PlanGateRun[];
+}
+
+export const PLAN_GATE_GLOBAL_KEY = Symbol.for("omp-viboard.plan-gate");
+export const PLAN_GATE_CHANNEL = "omp-viboard:plan-gate";
+export const PLAN_GATE_QUERY = "omp-viboard:plan-gate-query";
+export const PLAN_GATE_BIND = "omp-viboard:bind";
+export const PLAN_GATE_BLOCK = "omp-viboard:gate-block";
+
+const THREAD_MARKER = /\[ViBoard thread (t\d+)\]/;
+
+/** The board thread a brief names with `[ViBoard thread tN]`. */
+export function matchThreadMarker(text: string): string | undefined {
+  return THREAD_MARKER.exec(text)?.[1];
+}
+
+/** `token` appears with no identifier character touching either end. */
+function containsBoundedToken(text: string, token: string): boolean {
+  const identifier = /^[A-Za-z0-9_-]$/;
+  let from = 0;
+  for (;;) {
+    const at = text.indexOf(token, from);
+    if (at < 0) return false;
+    const before = at === 0 ? "" : (text[at - 1] ?? "");
+    const after = text[at + token.length] ?? "";
+    if (!identifier.test(before) && !identifier.test(after)) return true;
+    from = at + 1;
+  }
+}
+
+/**
+ * Which unapproved plan a piece of text is working on: an explicit thread marker wins, then the
+ * plan file path, a slug of at least four characters at a token boundary, or the exact title.
+ */
+export function matchPlanAdjacency(text: string, plans: readonly PlanGatePlan[]): PlanGatePlan | undefined {
+  const marked = matchPlanMarker(text)?.threadId ?? matchThreadMarker(text);
+  if (marked !== undefined) {
+    const plan = plans.find(candidate => candidate.id === marked);
+    if (plan !== undefined) return plan;
+  }
+  for (const plan of plans) {
+    if (plan.planPath !== "" && text.includes(plan.planPath)) return plan;
+    if (plan.resolvedPlanPath !== undefined && text.includes(plan.resolvedPlanPath)) return plan;
+    if (plan.slug.length >= 4 && containsBoundedToken(text, plan.slug)) return plan;
+    const title = plan.title.trim();
+    if (title.length >= 4 && containsBoundedToken(text.toLowerCase(), title.toLowerCase())) return plan;
+  }
+  return undefined;
+}
+
+export type PlanGateWriteKind = "write" | "move" | "delete";
+
+export interface PlanGateWrite {
+  path: string;
+  kind: PlanGateWriteKind;
+}
+
+function stringField(value: unknown, key: string): string | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const text = Reflect.get(value, key);
+  return typeof text === "string" && text !== "" ? text : undefined;
+}
+
+function arrayField(value: unknown, key: string): unknown[] {
+  if (typeof value !== "object" || value === null) return [];
+  const list = Reflect.get(value, key);
+  return Array.isArray(list) ? list : [];
+}
+
+function stringList(value: unknown, key: string): string[] {
+  const list = arrayField(value, key);
+  return list.filter((item): item is string => typeof item === "string" && item !== "");
+}
+
+/** A `[path#TAG]` (or legacy `¶path#TAG`) hashline header's path, with quotes removed. */
+function hashlineHeaderPath(line: string): string | undefined {
+  let body: string | undefined;
+  const trimmed = line.trimEnd();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    body = trimmed.slice(1, -1);
+  } else {
+    const legacy = trimmed.trimStart();
+    if (legacy.startsWith("¶")) body = legacy.replace(/^¶+/, "");
+  }
+  if (body === undefined) return undefined;
+  const tag = /#[0-9a-fA-F]{4}$/.exec(body);
+  if (tag === null) return undefined;
+  const raw = body.slice(0, tag.index).trim();
+  if (raw.length < 2) return raw.length > 0 ? raw : undefined;
+  const first = raw[0];
+  const last = raw[raw.length - 1];
+  return (first === '"' || first === "'") && first === last ? raw.slice(1, -1) : raw;
+}
+
+/** Paths in a freeform edit payload: hashline headers plus file-level REM/MV and apply_patch rows. */
+function patchPaths(input: string): PlanGateWrite[] {
+  const writes: PlanGateWrite[] = [];
+  let current: string | undefined;
+  for (const rawLine of input.split("\n")) {
+    const line = rawLine.trimEnd();
+    const header = hashlineHeaderPath(line);
+    if (header !== undefined) {
+      current = header;
+      writes.push({ path: header, kind: "write" });
+      continue;
+    }
+    const trimmed = line.trim();
+    if (current !== undefined) {
+      if (trimmed === "REM") writes.push({ path: current, kind: "delete" });
+      else if (trimmed.startsWith("MV ")) writes.push({ path: trimmed.slice(3).trim(), kind: "move" });
+    }
+    const file = /^\*\*\* (?:Update|Add|Delete) File: (.+)$/.exec(trimmed);
+    if (file !== null) writes.push({ path: file[1]!.trim(), kind: "write" });
+    const move = /^\*\*\* Move to: (.+)$/.exec(trimmed);
+    if (move !== null) writes.push({ path: move[1]!.trim(), kind: "move" });
+  }
+  return writes.filter(write => write.path !== "");
+}
+
+/**
+ * The paths a mutating tool call would touch, including rename destinations and deletes.
+ * `undefined` for tools this gate does not police; an empty list means the call named no
+ * explicit target (which the gate refuses rather than assuming the working directory).
+ */
+export function planGateWrites(toolName: string, input: unknown): PlanGateWrite[] | undefined {
+  if (toolName === "write") {
+    const target = stringField(input, "path");
+    return target === undefined ? [] : [{ path: target, kind: "write" }];
+  }
+  if (toolName === "ast_edit") {
+    return stringList(input, "paths").map(target => ({ path: target, kind: "write" as const }));
+  }
+  if (toolName !== "edit") return undefined;
+  const writes: PlanGateWrite[] = [];
+  const source = stringField(input, "path");
+  if (source !== undefined) writes.push({ path: source, kind: "write" });
+  for (const target of stringList(input, "paths")) writes.push({ path: target, kind: "write" });
+  const move = stringField(input, "move") ?? stringField(input, "rename");
+  if (move !== undefined) writes.push({ path: move, kind: "move" });
+  for (const edit of arrayField(input, "edits")) {
+    const rename = stringField(edit, "rename") ?? stringField(edit, "move");
+    if (rename !== undefined) writes.push({ path: rename, kind: "move" });
+    const op = stringField(edit, "op");
+    if (op === "delete" || op === "remove") {
+      const target = stringField(edit, "path") ?? source;
+      if (target !== undefined) writes.push({ path: target, kind: "delete" });
+    }
+  }
+  const raw = stringField(input, "input") ?? stringField(input, "_input");
+  if (raw !== undefined) writes.push(...patchPaths(raw));
+  return writes;
+}
+
+function isWithin(child: string, parent: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+const MAX_SYMLINK_HOPS = 16;
+
+/**
+ * The real path of `target`, including a missing leaf. A dangling symlink is resolved from its
+ * own target and checked again, because `realpathSync` stops at the missing leaf and would
+ * otherwise let a write follow the link out of the sandbox. Undefined means the path cannot be
+ * proved safe (a loop, an unreadable component, or too many hops).
+ */
+function resolvedRealPath(target: string): string | undefined {
+  let current = path.resolve(target);
+  const seen = new Set<string>();
+  for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop += 1) {
+    try {
+      return fs.realpathSync(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+    }
+    let candidate = current;
+    for (;;) {
+      let stat: fs.Stats | undefined;
+      try {
+        stat = fs.lstatSync(candidate);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+      }
+      if (stat !== undefined) {
+        if (!stat.isSymbolicLink()) {
+          try {
+            return path.resolve(fs.realpathSync(candidate), path.relative(candidate, current));
+          } catch {
+            return undefined;
+          }
+        }
+        let link: string;
+        try {
+          link = fs.readlinkSync(candidate);
+        } catch {
+          return undefined;
+        }
+        const resolved = path.resolve(path.dirname(candidate), link);
+        if (seen.has(resolved)) return undefined;
+        seen.add(resolved);
+        current = path.resolve(resolved, path.relative(candidate, current));
+        break;
+      }
+      const parent = path.dirname(candidate);
+      if (parent === candidate) return undefined;
+      candidate = parent;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Whether `target` is inside `localRoot`, lexically and after resolving symlinks along the path,
+ * so a link pointing out of the sandbox cannot carry a write with it. A root that does not exist
+ * yet is a pure lexical check, which keeps synthetic unit-test paths cheap.
+ */
+export function pathInsideLocalRoot(target: string, localRoot: string): boolean {
+  const root = path.resolve(localRoot);
+  const proposed = path.resolve(target);
+  if (!isWithin(proposed, root)) return false;
+  try {
+    if (!fs.existsSync(root)) return true;
+    const realTarget = resolvedRealPath(proposed);
+    return realTarget !== undefined && isWithin(realTarget, fs.realpathSync(root));
+  } catch {
+    return false;
+  }
+}
+
+/** The neutral refusal a bound worker sees instead of a working-tree write. */
+export function planGateRefusal(plan: { id: string; slug?: string }): string {
+  const slug = plan.slug === undefined || plan.slug === "" ? "" : ` (${plan.slug})`;
+  const name = plan.id === "" || plan.id === "?" ? "this plan" : `plan ${plan.id}${slug}`;
+  return `ViBoard: ${name} is not approved yet, so this worker is restricted to research and local:// plan files. Do not edit working-tree files; report back to the director to propose the plan and wait for operator approval.`;
+}
+
+export function isPlanGateSnapshot(value: unknown): value is PlanGateSnapshot {
+  if (typeof value !== "object" || value === null) return false;
+  const plans = Reflect.get(value, "plans");
+  const runs = Reflect.get(value, "runs");
+  return Array.isArray(plans) && Array.isArray(runs) && typeof Reflect.get(value, "localRoot") === "string";
 }
 

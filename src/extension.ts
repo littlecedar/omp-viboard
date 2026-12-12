@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, type ExtensionTheme, onThemeChange } from "@oh-my-pi/pi-coding-agent";
 import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -18,7 +20,10 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgDisplayShimmer, cfgTuiMotion } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { normalizePlanTitle, planFileUrlForSlug } from "@oh-my-pi/pi-coding-agent/plan-mode/approved-plan";
 import { readPlanFile } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
-import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
+import {
+  resolveLocalRoot,
+  resolveLocalUrlToPath,
+} from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { invalidate, readFile } from "@oh-my-pi/pi-coding-agent/capability/fs";
 import {
   askAwaitJudge,
@@ -31,27 +36,42 @@ import {
   type ContextViewSnapshot,
 } from "./host";
 import {
+  PLAN_GATE_BIND,
+  PLAN_GATE_BLOCK,
+  PLAN_GATE_CHANNEL,
+  PLAN_GATE_GLOBAL_KEY,
+  PLAN_GATE_QUERY,
   PLAN_OFFER_TEXT,
   formatDecisionReply,
   formatPlanPrompt,
   formatPromoteReply,
   formatQueryRefineReply,
   formatSplitResult,
+  isPlanGateSnapshot,
   isPlanOfferForm,
+  matchPlanAdjacency,
   matchPlanMarker,
+  matchThreadMarker,
   normalizePlanQuery,
   parsePlanParts,
+  pathInsideLocalRoot,
   planAsksQuestion,
   planChoiceHtml,
   planGate,
+  planGateRefusal,
+  planGateWrites,
   planOfferCandidate,
   planOfferChoice,
   planOfferHtml,
   planOfferTranscript,
   planQuestionFormHtml,
+  planSlug,
   planSplitPrompt,
   planStageNote,
   planSubagentPrompt,
+  type PlanGatePlan,
+  type PlanGateSnapshot,
+  type PlanGateWrite,
   type PlanPart,
 } from "./plan";
 
@@ -632,6 +652,17 @@ interface ViboardDetails {
   error?: string;
 }
 
+type PlanGateGlobal = Map<string, PlanGateSnapshot>;
+
+/** The cross-factory snapshot store a main session publishes and its workers read. */
+function planGateMap(): PlanGateGlobal {
+  const current = Reflect.get(globalThis, PLAN_GATE_GLOBAL_KEY);
+  if (current instanceof Map) return current as PlanGateGlobal;
+  const created: PlanGateGlobal = new Map();
+  Reflect.set(globalThis, PLAN_GATE_GLOBAL_KEY, created);
+  return created;
+}
+
 export default function viboardExtension(pi: ExtensionAPI, options: ViboardExtensionOptions = {}): void {
   pi.setLabel("ViBoard");
   let board: BoardState = createBoard();
@@ -1208,17 +1239,33 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const foldedCost = new Map<string, number>();
   /** Run id → last full spend read for it; keeps the total once the registry drops the run. */
   const runCost = new Map<string, number>();
-  /** Tool call id → the brief that spawned it, from `tool_execution_start` until its result names the run. */
-  const spawnBriefs = new Map<string, string>();
+  /** Tool call id → the briefs that spawned it, paired by index with the result's run ids. */
+  const spawnBriefs = new Map<string, string[]>();
   /** Run id → the unapproved plan thread its marked brief named; that run's own session is watched. */
   const gateRuns = new Map<string, string>();
   /** Runs already recorded for writable activity before the plan decision; one row per run. */
   const gateFlagged = new Set<string>();
   /** Run id → the gate watcher's unsubscribe, dropped on reload or the registry's removal. */
   const gateSubscriptions = new Map<string, () => void>();
+  /** Run id → its spawning run, so a grandchild inherits its ancestor's plan. */
+  const gateParents = new Map<string, string | undefined>();
+  /** Plan bindings a subagent learned locally, before main's snapshot catches up. */
+  const localPlanBindings = new Map<string, string>();
+  /** Plan slugs a worker read before it knew the thread id; the snapshot resolves them. */
+  const localPlanSlugs = new Set<string>();
+  /** `vibe_send` target by tool call id, so its end event can inspect the target transcript. */
+  const sendTargets = new Map<string, string>();
+  /** The main extension owns the published snapshot; worker factories only read it. */
+  let planGateIsMain = false;
+  let planGateRootId: string = MAIN_AGENT_ID;
+  let planGateLocalRoot: string | undefined;
+  let planGateCwd: string | undefined;
+  let planGateSignature = "";
+  let planGateEventSnapshot: PlanGateSnapshot | undefined;
+  let planGateQueried = false;
+  const planGateBusUnsubs: Array<() => void> = [];
 
-  /** Ask and plan briefs open with this, the way plan research briefs carry `[ViBoard plan tN slug]`. */
-  const THREAD_MARKER = /\[ViBoard thread (t\d+)\]/;
+  const localRootFor = (ctx: ExtensionContext): string => resolveLocalRoot(ctx.localProtocolOptions ?? {});
 
   const textField = (value: unknown, key: string): string | undefined => {
     if (typeof value !== "object" || value === null) return undefined;
@@ -1253,29 +1300,41 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
 
   /** The thread a brief serves: its own marker, else the plan marker the plan hook already parses. */
   const briefThread = (brief: string): string | null => {
-    const id = matchPlanMarker(brief)?.threadId ?? THREAD_MARKER.exec(brief)?.[1];
+    const id = matchPlanMarker(brief)?.threadId ?? matchThreadMarker(brief);
     return id !== undefined && board.threads.has(id) ? id : null;
   };
 
-  /** The brief a spawn tool call carries: `vibe_spawn`'s prompt, or a `task` item's task. */
-  const spawnBrief = (toolName: string, args: unknown): string | undefined => {
-    if (toolName === "vibe_spawn") return textField(args, "prompt");
-    if (toolName !== "task") return undefined;
-    const single = textField(args, "task");
-    if (single !== undefined) return single;
+  /** Every brief a spawn call carries, in the order its results name the runs. */
+  const spawnBriefList = (toolName: string, args: unknown): string[] => {
+    if (toolName === "vibe_spawn") {
+      const prompt = textField(args, "prompt");
+      return prompt === undefined ? [] : [prompt];
+    }
+    if (toolName !== "task") return [];
     const tasks = typeof args === "object" && args !== null ? Reflect.get(args, "tasks") : undefined;
-    return Array.isArray(tasks) ? textField(tasks[0], "task") : undefined;
+    if (Array.isArray(tasks)) {
+      return tasks.flatMap(item => {
+        const task = textField(item, "task");
+        return task === undefined ? [] : [task];
+      });
+    }
+    const single = textField(args, "task");
+    return single === undefined ? [] : [single];
   };
 
-  /** The run a spawn result names: `vibe_spawn` reports `details.spawned.id`, `task` its first result. */
-  const spawnRunId = (result: unknown): string | undefined => {
-    if (typeof result !== "object" || result === null) return undefined;
+  /** Every run a spawn result names: `vibe_spawn` reports `details.spawned.id`, `task` its results. */
+  const spawnRunIds = (result: unknown): string[] => {
+    if (typeof result !== "object" || result === null) return [];
     const details = Reflect.get(result, "details");
-    if (typeof details !== "object" || details === null) return undefined;
+    if (typeof details !== "object" || details === null) return [];
     const spawned = textField(Reflect.get(details, "spawned"), "id");
-    if (spawned !== undefined) return spawned;
+    if (spawned !== undefined) return [spawned];
     const results = Reflect.get(details, "results");
-    return Array.isArray(results) ? textField(results[0], "id") : undefined;
+    if (!Array.isArray(results)) return [];
+    return results.flatMap(item => {
+      const id = textField(item, "id");
+      return id === undefined ? [] : [id];
+    });
   };
 
   /** An unapproved, open plan thread on this board, or undefined so nothing is watched. */
@@ -1284,16 +1343,76 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     return thread?.kind === "plan" && thread.status === "open" && thread.planStage !== "approved" ? thread : undefined;
   };
 
-  /**
-   * The gate's enforceable half: the first `edit`/`write` from a run whose marked brief names an
-   * unapproved plan thread becomes one notice row there. Read-only tools never count, and a plan
-   * approved before the write is left alone.
-   */
-  const noteGateWrite = (runId: string, toolName: string): void => {
-    if (toolName !== "edit" && toolName !== "write") return;
+  /** The unapproved plan threads a worker can be matched against. */
+  const planGatePlans = (): PlanGatePlan[] => {
+    if (!planGateIsMain) return [];
+    const plans: PlanGatePlan[] = [];
+    for (const thread of orderedOpenThreads(board)) {
+      if (thread.kind !== "plan" || thread.status !== "open" || thread.planStage === "approved") continue;
+      const planPath = thread.planPath ?? "";
+      const resolved =
+        planPath.startsWith("local://") && planGateLocalRoot !== undefined
+          ? path.resolve(planGateLocalRoot, planPath.slice("local://".length))
+          : undefined;
+      plans.push({
+        id: thread.id,
+        slug: planSlug(planPath) ?? "",
+        title: thread.title,
+        planPath,
+        ...(resolved !== undefined && planGateLocalRoot !== undefined && pathInsideLocalRoot(resolved, planGateLocalRoot)
+          ? { resolvedPlanPath: resolved }
+          : {}),
+      });
+    }
+    return plans;
+  };
+
+  /** Publish the snapshot workers read: plans, their sandbox root, and every bound run. */
+  const publishPlanGate = (ctx?: ExtensionContext, force = false): void => {
+    if (!planGateIsMain) return;
+    if (ctx !== undefined) {
+      planGateRootId = ctx.agent.id;
+      planGateCwd = ctx.cwd;
+      planGateLocalRoot = localRootFor(ctx);
+    }
+    if (planGateLocalRoot === undefined) return;
+    const snapshot: PlanGateSnapshot = {
+      plans: planGatePlans(),
+      localRoot: planGateLocalRoot,
+      runs: [...gateRuns].map(([runId, threadId]) => {
+        const parentRunId = gateParents.get(runId);
+        return { runId, threadId, ...(parentRunId === undefined ? {} : { parentRunId }) };
+      }),
+    };
+    const signature = JSON.stringify(snapshot);
+    if (!force && signature === planGateSignature) return;
+    planGateSignature = signature;
+    planGateMap().set(planGateRootId, snapshot);
+    try {
+      pi.events.emit(PLAN_GATE_CHANNEL, snapshot);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not publish the plan gate snapshot: ${messageOf(error)}`);
+    }
+  };
+
+  /** Drop bindings whose plan was approved or closed, then publish the new snapshot. */
+  const syncPlanGate = (ctx?: ExtensionContext): void => {
+    if (!planGateIsMain) return;
+    for (const [runId, threadId] of [...gateRuns]) {
+      if (unapprovedPlan(threadId) !== undefined) continue;
+      gateSubscriptions.get(runId)?.();
+      gateSubscriptions.delete(runId);
+      gateRuns.delete(runId);
+      gateParents.delete(runId);
+      gateFlagged.delete(runId);
+    }
+    publishPlanGate(ctx);
+  };
+
+  /** One notice row per run, whichever layer saw the write first. */
+  const noteGate = (runId: string, threadId: string): void => {
     if (gateFlagged.has(runId)) return;
-    const threadId = gateRuns.get(runId);
-    if (threadId === undefined || unapprovedPlan(threadId) === undefined) return;
+    if (unapprovedPlan(threadId) === undefined) return;
     gateFlagged.add(runId);
     const who = sanitizeText(runId).replace(/\s+/g, " ").trim() || "a worker";
     const event = buildReplyEvent(threadId, `worker ${who} made changes before the plan decision`, Date.now(), undefined, "gate");
@@ -1306,7 +1425,46 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     bump();
   };
 
-  /** Watch a marked run's own session; a missing, parked, or throwing handle just means no watch. */
+  /** Resolve a write target against the published root; undefined means it could not be proved inside. */
+  const planGateTarget = (raw: string): string | undefined => {
+    if (planGateLocalRoot === undefined || planGateCwd === undefined) return undefined;
+    if (raw.startsWith("local://")) {
+      const target = path.resolve(planGateLocalRoot, raw.slice("local://".length));
+      return pathInsideLocalRoot(target, planGateLocalRoot) ? target : undefined;
+    }
+    if (raw.startsWith("file://")) {
+      try {
+        return fileURLToPath(raw);
+      } catch {
+        return undefined;
+      }
+    }
+    return path.resolve(planGateCwd, raw);
+  };
+
+  const writesOnlyLocal = (writes: readonly PlanGateWrite[]): boolean =>
+    writes.length > 0 &&
+    writes.every(write => {
+      const target = planGateTarget(write.path);
+      return target !== undefined && planGateLocalRoot !== undefined && pathInsideLocalRoot(target, planGateLocalRoot);
+    });
+
+  /**
+   * The gate's notice half: the first working-tree write from a bound run becomes one row.
+   * A plan-file write inside `local://` is drafting, not implementation, so it never counts.
+   */
+  const noteGateWrite = (runId: string, toolName: string, args?: unknown): void => {
+    if (toolName !== "edit" && toolName !== "write" && toolName !== "ast_edit") return;
+    const threadId = gateRuns.get(runId);
+    if (threadId === undefined) return;
+    if (args !== undefined) {
+      const writes = planGateWrites(toolName, args);
+      if (writes !== undefined && writesOnlyLocal(writes)) return;
+    }
+    noteGate(runId, threadId);
+  };
+
+  /** Watch a bound run's own session; a missing, parked, or throwing handle just means no watch. */
   const watchGateRun = (runId: string, threadId: string): void => {
     if (gateRuns.has(runId)) return;
     gateRuns.set(runId, threadId);
@@ -1318,7 +1476,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           if (typeof event !== "object" || event === null) return;
           if (Reflect.get(event, "type") !== "tool_execution_start") return;
           const toolName = Reflect.get(event, "toolName");
-          if (typeof toolName === "string") noteGateWrite(runId, toolName);
+          if (typeof toolName === "string") noteGateWrite(runId, toolName, Reflect.get(event, "args"));
         } catch (error) {
           pi.logger.warn(`ViBoard: could not check run ${runId} against the plan gate: ${messageOf(error)}`);
         }
@@ -1328,6 +1486,287 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       pi.logger.warn(`ViBoard: could not watch run ${runId} for the plan gate: ${messageOf(error)}`);
     }
   };
+
+  /** Bind a run to an unapproved plan; a rebind drops the old watcher first. */
+  const bindPlanRun = (runId: string, threadId: string, parentRunId?: string): void => {
+    if (unapprovedPlan(threadId) === undefined) return;
+    const existing = gateRuns.get(runId);
+    if (existing !== undefined && existing !== threadId) {
+      gateSubscriptions.get(runId)?.();
+      gateSubscriptions.delete(runId);
+      gateRuns.delete(runId);
+      gateFlagged.delete(runId);
+    }
+    watchGateRun(runId, threadId);
+    if (parentRunId === undefined) gateParents.delete(runId);
+    else gateParents.set(runId, parentRunId);
+    publishPlanGate();
+  };
+
+  /** A steered run whose transcript names an unapproved plan is bound even when the send text was vague. */
+  const bindPlanFromSession = (runId: string): void => {
+    const session = AgentRegistry.global().get(runId)?.session;
+    if (session === null || session === undefined) return;
+    const messages = Reflect.get(session, "messages");
+    if (messages === undefined) return;
+    let text: string | undefined;
+    try {
+      text = JSON.stringify(messages);
+    } catch {
+      return;
+    }
+    if (text === undefined) return;
+    for (const plan of planGatePlans()) {
+      if (
+        (plan.planPath !== "" && text.includes(plan.planPath)) ||
+        (plan.resolvedPlanPath !== undefined && text.includes(plan.resolvedPlanPath))
+      ) {
+        bindPlanRun(runId, plan.id);
+        return;
+      }
+    }
+  };
+
+  /** The root agent id a subagent's snapshot is published under. */
+  const gateRootId = (ctx: ExtensionContext): string => {
+    let id = ctx.agent.id;
+    const seen = new Set<string>();
+    for (;;) {
+      if (seen.has(id)) return id;
+      seen.add(id);
+      const parent = AgentRegistry.global().get(id)?.parentId;
+      if (parent === undefined) return id;
+      id = parent;
+    }
+  };
+
+  /**
+   * The snapshot a worker uses: main's global entry, a snapshot naming it or an ancestor, or the
+   * last frame from the event bus. A worker thread asks once when none is visible.
+   */
+  const currentPlanGateSnapshot = (ctx: ExtensionContext): PlanGateSnapshot | undefined => {
+    const rootId = gateRootId(ctx);
+    const global = planGateMap();
+    const direct = global.get(rootId);
+    if (direct !== undefined) return direct;
+    let ancestor = ctx.agent.parentId;
+    const seenAncestors = new Set<string>();
+    while (ancestor !== undefined && !seenAncestors.has(ancestor)) {
+      seenAncestors.add(ancestor);
+      const snapshot = global.get(ancestor);
+      if (snapshot !== undefined) return snapshot;
+      ancestor = AgentRegistry.global().get(ancestor)?.parentId;
+    }
+    const runIds = new Set([ctx.agent.id, ctx.agent.parentId].filter((id): id is string => id !== undefined));
+    for (const snapshot of global.values()) {
+      if (
+        snapshot.runs.some(run => runIds.has(run.runId)) ||
+        snapshot.localRoot === localRootFor(ctx)
+      ) {
+        return snapshot;
+      }
+    }
+    const eventSnapshot = planGateEventSnapshot;
+    if (
+      eventSnapshot !== undefined &&
+      (eventSnapshot.runs.some(run => runIds.has(run.runId)) || eventSnapshot.localRoot === localRootFor(ctx))
+    ) {
+      return eventSnapshot;
+    }
+    if (!planGateQueried) {
+      planGateQueried = true;
+      try {
+        pi.events.emit(PLAN_GATE_QUERY, { rootId });
+      } catch {
+        // A closed bus is not a gate failure; the worker simply keeps its local binding.
+      }
+    }
+    return planGateEventSnapshot;
+  };
+
+  /** Record a binding the worker found itself and tell main, so the watcher and notice exist. */
+  const bindLocalPlan = (ctx: ExtensionContext, plan: { id: string; slug?: string }): void => {
+    if (ctx.agent.kind !== "sub" || localPlanBindings.has(plan.id)) return;
+    localPlanBindings.set(plan.id, plan.slug ?? "");
+    try {
+      pi.events.emit(PLAN_GATE_BIND, {
+        runId: ctx.agent.id,
+        threadId: plan.id,
+        ...(ctx.agent.parentId === undefined ? {} : { parentRunId: ctx.agent.parentId }),
+      });
+    } catch {
+      // The local binding still blocks this worker; main may catch up from its own spawn hook.
+    }
+  };
+
+  const bindPlanFromText = (ctx: ExtensionContext, text: string): void => {
+    if (ctx.agent.kind !== "sub") return;
+    const snapshot = currentPlanGateSnapshot(ctx);
+    if (snapshot !== undefined) {
+      const plan = matchPlanAdjacency(text, snapshot.plans);
+      if (plan !== undefined) bindLocalPlan(ctx, plan);
+      return;
+    }
+    const marker = matchPlanMarker(text);
+    if (marker !== undefined) bindLocalPlan(ctx, { id: marker.threadId, slug: marker.slug });
+  };
+
+  /** The plan file a read names, by its local URL, resolved path, or a marker-bound slug. */
+  const planFileMatches = (ctx: ExtensionContext, target: string, plan: PlanGatePlan): boolean => {
+    for (const candidate of [plan.planPath, plan.resolvedPlanPath]) {
+      if (candidate === undefined || candidate === "") continue;
+      if (target === candidate || target.startsWith(`${candidate}:`) || target.startsWith(`${candidate}#`)) return true;
+    }
+    if (plan.resolvedPlanPath !== undefined) {
+      let resolved: string | undefined;
+      if (target.startsWith("local://") && ctx.localProtocolOptions !== undefined) {
+        try {
+          resolved = resolveLocalUrlToPath(target, ctx.localProtocolOptions);
+        } catch {
+          resolved = undefined;
+        }
+      } else resolved = path.resolve(ctx.cwd, target);
+      if (resolved === plan.resolvedPlanPath) return true;
+    }
+    return false;
+  };
+
+  const planSlugFromTarget = (target: string): string | undefined =>
+    /^local:\/\/([A-Za-z0-9_-]{1,64})-plan\.md(?:[:#].*)?$/.exec(target)?.[1];
+
+  const bindPlanFromRead = (ctx: ExtensionContext, input: unknown): void => {
+    if (ctx.agent.kind !== "sub") return;
+    const target = textField(input, "path");
+    if (target === undefined) return;
+    const snapshot = currentPlanGateSnapshot(ctx);
+    if (snapshot !== undefined) {
+      const plan = snapshot.plans.find(candidate => planFileMatches(ctx, target, candidate));
+      if (plan !== undefined) bindLocalPlan(ctx, plan);
+      return;
+    }
+    const slug = planSlugFromTarget(target);
+    if (slug === undefined) return;
+    localPlanSlugs.add(slug);
+    try {
+      pi.events.emit(PLAN_GATE_BIND, {
+        runId: ctx.agent.id,
+        slug,
+        ...(ctx.agent.parentId === undefined ? {} : { parentRunId: ctx.agent.parentId }),
+      });
+    } catch {
+      // The slug stays local; the next snapshot or edit resolves it.
+    }
+  };
+
+  /** The plan this worker is bound to: its own find, a bound run, or a bound ancestor. */
+  const boundPlan = (ctx: ExtensionContext): { id: string; slug?: string } | undefined => {
+    if (localPlanSlugs.size > 0) {
+      const snapshot = currentPlanGateSnapshot(ctx);
+      for (const slug of [...localPlanSlugs]) {
+        const plan = snapshot?.plans.find(candidate => candidate.slug === slug);
+        if (plan !== undefined) {
+          localPlanBindings.set(plan.id, plan.slug);
+          localPlanSlugs.delete(slug);
+          return plan;
+        }
+        if (snapshot !== undefined) localPlanSlugs.delete(slug);
+        else return { id: "?", slug };
+      }
+    }
+    const localSnapshot = currentPlanGateSnapshot(ctx);
+    for (const [id, slug] of [...localPlanBindings]) {
+      if (localSnapshot !== undefined) {
+        const plan = localSnapshot.plans.find(candidate => candidate.id === id);
+        if (plan !== undefined) return plan;
+        localPlanBindings.delete(id);
+      } else return { id, ...(slug === "" ? {} : { slug }) };
+    }
+    const snapshot = localSnapshot ?? currentPlanGateSnapshot(ctx);
+    if (snapshot === undefined) return undefined;
+    const runIds = [ctx.agent.id, ctx.agent.parentId].filter((id): id is string => id !== undefined);
+    for (const runId of runIds) {
+      const run = snapshot.runs.find(candidate => candidate.runId === runId);
+      if (run === undefined) continue;
+      const plan = snapshot.plans.find(candidate => candidate.id === run.threadId);
+      if (plan !== undefined) return plan;
+    }
+    let parent = ctx.agent.parentId;
+    const seen = new Set<string>();
+    while (parent !== undefined && !seen.has(parent)) {
+      seen.add(parent);
+      const run = snapshot.runs.find(candidate => candidate.runId === parent);
+      if (run !== undefined) {
+        const plan = snapshot.plans.find(candidate => candidate.id === run.threadId);
+        if (plan !== undefined) return plan;
+      }
+      parent = run?.parentRunId ?? AgentRegistry.global().get(parent)?.parentId;
+    }
+    return undefined;
+  };
+
+  const resolveGateTarget = (ctx: ExtensionContext, raw: string): string | undefined => {
+    if (raw.startsWith("local://")) {
+      try {
+        return resolveLocalUrlToPath(raw, ctx.localProtocolOptions ?? {});
+      } catch {
+        return undefined;
+      }
+    }
+    if (raw.startsWith("file://")) {
+      try {
+        return fileURLToPath(raw);
+      } catch {
+        return undefined;
+      }
+    }
+    return path.resolve(ctx.cwd, raw);
+  };
+
+  const writesInsideLocal = (ctx: ExtensionContext, writes: readonly PlanGateWrite[]): boolean => {
+    const root = localRootFor(ctx);
+    return (
+      writes.length > 0 &&
+      writes.every(write => {
+        const target = resolveGateTarget(ctx, write.path);
+        return target !== undefined && pathInsideLocalRoot(target, root);
+      })
+    );
+  };
+
+  // The event bus is the transport between a main session and a worker thread that does not share
+  // its globalThis; the global map above is the same-thread fast path.
+  planGateBusUnsubs.push(
+    pi.events.on(PLAN_GATE_CHANNEL, data => {
+      if (isPlanGateSnapshot(data)) planGateEventSnapshot = data;
+    }),
+    pi.events.on(PLAN_GATE_QUERY, data => {
+      if (!planGateIsMain) return;
+      const rootId = textField(data, "rootId");
+      if (rootId !== undefined && rootId !== planGateRootId) return;
+      publishPlanGate(undefined, true);
+    }),
+    pi.events.on(PLAN_GATE_BIND, data => {
+      if (!planGateIsMain) return;
+      const runId = textField(data, "runId");
+      const slug = textField(data, "slug");
+      const threadId =
+        textField(data, "threadId") ??
+        (slug === undefined ? undefined : planGatePlans().find(plan => plan.slug === slug)?.id);
+      if (runId === undefined || threadId === undefined) return;
+      bindPlanRun(runId, threadId, textField(data, "parentRunId"));
+    }),
+    pi.events.on(PLAN_GATE_BLOCK, data => {
+      if (!planGateIsMain) return;
+      const runId = textField(data, "runId");
+      const threadId = textField(data, "threadId");
+      if (runId === undefined || threadId === undefined || unapprovedPlan(threadId) === undefined) return;
+      watchGateRun(runId, threadId);
+      const parentRunId = textField(data, "parentRunId");
+      if (parentRunId !== undefined) gateParents.set(runId, parentRunId);
+      noteGate(runId, threadId);
+      publishPlanGate();
+    }),
+  );
 
   /**
    * Fold a run's spend into its card. A run whose brief carried no marker — or a thread this board
@@ -1390,6 +1829,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       bump();
       return;
     }
+    // A nested task inherits its parent's boundary even before its own prompt is matched.
+    if (planGateIsMain) {
+      const parentId = AgentRegistry.global().get(payload.id)?.parentId;
+      const threadId = parentId === undefined ? undefined : gateRuns.get(parentId);
+      if (parentId !== undefined && threadId !== undefined) bindPlanRun(payload.id, threadId, parentId);
+    }
     // The run id is the subagent's session name (the `vibe_spawn` name, final before this frame);
     // `payload.agent` is only the definition label (`task`, `sonic`) and rides beside it.
     if (irc.start({ id: payload.id, agent: payload.agent, name: payload.id }, ircSessionFor(payload.id))) {
@@ -1406,6 +1851,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       foldRun(event.ref.id);
       gateSubscriptions.get(event.ref.id)?.();
       gateSubscriptions.delete(event.ref.id);
+      gateRuns.delete(event.ref.id);
+      gateParents.delete(event.ref.id);
+      gateFlagged.delete(event.ref.id);
+      publishPlanGate();
       irc.finish(event.ref.id);
       // The last mirror gone leaves nothing to expire.
       armClock();
@@ -2446,6 +2895,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         }
       }
     } else pendingAckThreadId = item.threadId;
+    syncPlanGate(ctx);
   };
 
   /** Deliver now when idle or already at a yield point; otherwise hold until the next one. */
@@ -3660,6 +4110,10 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
 
   const reload = async (ctx: ExtensionContext): Promise<void> => {
     if (ctx.agent.kind !== "main") return;
+    planGateIsMain = true;
+    planGateRootId = ctx.agent.id;
+    planGateCwd = ctx.cwd;
+    planGateLocalRoot = localRootFor(ctx);
     const branch = ctx.sessionManager.getBranch();
     board = rebuildBoard(branch);
     drafts = rebuildDrafts(branch);
@@ -3689,7 +4143,13 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     for (const unsubscribe of gateSubscriptions.values()) unsubscribe();
     gateSubscriptions.clear();
     gateRuns.clear();
+    gateParents.clear();
     gateFlagged.clear();
+    sendTargets.clear();
+    localPlanBindings.clear();
+    localPlanSlugs.clear();
+    planGateSignature = "";
+    planGateQueried = false;
     if (ircTimer !== undefined && ircCtx !== undefined) ircCtx.clearTimer(ircTimer);
     ircTimer = undefined;
     dropDeadlineTimer();
@@ -3726,9 +4186,40 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     void refreshGit(ctx);
     await reloadDeadlines(ctx);
     armShimmer(ctx);
+    publishPlanGate(ctx, true);
     // The queue emptied above; no queued age needs frames on the new branch.
     armClock(ctx);
   };
+
+  pi.on("tool_call", async (event, ctx) => {
+    try {
+      if (ctx.agent.kind !== "sub") return undefined;
+      if (event.toolName === "read") {
+        bindPlanFromRead(ctx, event.input);
+        return undefined;
+      }
+      if (event.toolName !== "edit" && event.toolName !== "write" && event.toolName !== "ast_edit") {
+        return undefined;
+      }
+      const binding = boundPlan(ctx);
+      if (binding === undefined) return undefined;
+      const writes = planGateWrites(event.toolName, event.input);
+      if (writes !== undefined && writesInsideLocal(ctx, writes)) return undefined;
+      try {
+        pi.events.emit(PLAN_GATE_BLOCK, {
+          runId: ctx.agent.id,
+          threadId: binding.id,
+          ...(ctx.agent.parentId === undefined ? {} : { parentRunId: ctx.agent.parentId }),
+        });
+      } catch {
+        // The refusal below still stands; main's watcher can record the same write.
+      }
+      return { block: true, reason: planGateRefusal(binding) };
+    } catch (error) {
+      pi.logger.warn(`ViBoard: plan workspace gate failed open: ${messageOf(error)}`);
+      return undefined;
+    }
+  });
 
   pi.on("tool_execution_start", (event, ctx) => {
     // A wait is a yield point: the director is blocked, so held operator input goes in now.
@@ -3738,8 +4229,18 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     }
     // The brief is the only place a run says which board thread it serves, and it exists only
     // here and in the child's own first message; park the pairing until its result names the run.
-    const brief = ctx.agent.kind === "main" ? spawnBrief(event.toolName, event.args) : undefined;
-    if (brief !== undefined) spawnBriefs.set(event.toolCallId, brief);
+    const briefs = ctx.agent.kind === "main" ? spawnBriefList(event.toolName, event.args) : [];
+    if (briefs.length > 0) spawnBriefs.set(event.toolCallId, briefs);
+    if (ctx.agent.kind === "main" && event.toolName === "vibe_send") {
+      const target = textField(event.args, "session");
+      const message = textField(event.args, "message");
+      if (target !== undefined) {
+        sendTargets.set(event.toolCallId, target);
+        bindPlanFromSession(target);
+      }
+      const plan = message === undefined ? undefined : matchPlanAdjacency(message, planGatePlans());
+      if (target !== undefined && plan !== undefined) bindPlanRun(target, plan.id);
+    }
     // Same string the host's own working row shows; the registry's activity field is subagent-only.
     const intent = activityFromIntent(event.intent);
     if (intent !== undefined) workingIntent = intent;
@@ -3752,24 +4253,34 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
 
   pi.on("tool_execution_end", (event, ctx) => {
     if (ctx.agent.kind === "main" && QUEUE_YIELD_TOOLS[event.toolName] === true) waitInFlight = false;
-    const brief = spawnBriefs.get(event.toolCallId);
-    if (brief !== undefined) {
+    const briefs = spawnBriefs.get(event.toolCallId);
+    if (briefs !== undefined) {
       spawnBriefs.delete(event.toolCallId);
-      const runId = spawnRunId(event.result);
-      if (runId !== undefined && ctx.agent.kind === "main") {
-        runThread.set(runId, briefThread(brief));
-        // A task spawn settles before its own tool result lands, so its attribution only exists
-        // now; folding here covers it, and covers the partial spend of a run still in flight.
-        foldRun(runId);
-        const marked = matchPlanMarker(brief);
-        if (marked !== undefined && unapprovedPlan(marked.threadId) !== undefined) {
-          watchGateRun(runId, marked.threadId);
-        }
+      if (ctx.agent.kind === "main") {
+        const runIds = spawnRunIds(event.result);
+        briefs.forEach((brief, index) => {
+          const runId = runIds[index];
+          if (runId === undefined) return;
+          runThread.set(runId, briefThread(brief));
+          // A task spawn settles before its own tool result lands, so its attribution only exists
+          // now; folding here covers it, and covers the partial spend of a run still in flight.
+          foldRun(runId);
+          const plan = matchPlanAdjacency(brief, planGatePlans());
+          if (plan !== undefined) bindPlanRun(runId, plan.id);
+        });
       }
+    }
+    const sendTarget = sendTargets.get(event.toolCallId);
+    if (sendTarget !== undefined) {
+      sendTargets.delete(event.toolCallId);
+      if (ctx.agent.kind === "main") bindPlanFromSession(sendTarget);
     }
     // A successful board call anywhere in the turn is the turn asking through the board.
     const boardTool = VIBOARD_TOOLS.includes(event.toolName);
-    if (boardTool && !event.isError && ctx.agent.kind === "main") turnUsedBoard = true;
+    if (boardTool && !event.isError && ctx.agent.kind === "main") {
+      turnUsedBoard = true;
+      syncPlanGate(ctx);
+    }
     if (boardTool) return;
     const id = toolBlocks.get(event.toolCallId);
     if (id === undefined) return;
@@ -4069,10 +4580,12 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
 
   pi.on("before_agent_start", async (event, ctx) => {
     if (ctx.agent.kind === "sub") {
+      bindPlanFromText(ctx, event.prompt);
       const marker = matchPlanMarker(event.prompt);
       if (!marker) return;
       return { systemPrompt: [...event.systemPrompt, planSubagentPrompt(planFileUrlForSlug(marker.slug))] };
     }
+    syncPlanGate(ctx);
     await syncTool(ctx);
     if (!vibeActive(ctx)) return;
     const turn = endedTurn;
@@ -4132,5 +4645,13 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     }
     if (additions.length === 0) return;
     return { systemPrompt: [...event.systemPrompt, ...additions] };
+  });
+
+  pi.on("session_shutdown", () => {
+    for (const unsubscribe of gateSubscriptions.values()) unsubscribe();
+    gateSubscriptions.clear();
+    for (const unsubscribe of planGateBusUnsubs) unsubscribe();
+    planGateBusUnsubs.length = 0;
+    if (planGateIsMain) planGateMap().delete(planGateRootId);
   });
 }
