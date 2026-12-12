@@ -15,6 +15,7 @@ import {
   activeFormMessage,
   advisorNotesOf,
   applyEvent,
+  askPhrase,
   asksQuestion,
   authorLabel,
   awaitingInput,
@@ -1406,6 +1407,12 @@ describe("await heuristics", () => {
       ["", false],
     ];
     for (const [text, expected] of cases) expect(asksQuestion(text)).toBe(expected);
+  });
+
+  test("askPhrase names the ASK_PHRASES entry that matched", () => {
+    expect(askPhrase("The layout is your decision.")).toBe("your decision");
+    expect(askPhrase("Which colour should the header use.")).toBeUndefined();
+    expect(askPhrase("Done.\n```\nyour call\n```")).toBeUndefined();
   });
 
   test("awaitsOperator names the operator's move per kind", () => {

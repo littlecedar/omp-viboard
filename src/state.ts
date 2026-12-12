@@ -960,6 +960,16 @@ export function asksQuestion(text: string): boolean {
   return proseLines(text).some(line => asks(line, true));
 }
 
+/** The first `ASK_PHRASES` entry in the prose, or undefined when only a question mark matched. */
+export function askPhrase(text: string): string | undefined {
+  for (const line of proseLines(text)) {
+    const lower = line.toLowerCase();
+    const phrase = ASK_PHRASES.find(entry => lower.includes(entry));
+    if (phrase !== undefined) return phrase;
+  }
+  return undefined;
+}
+
 /**
  * Whether the operator's move comes next: never on Oversight or an IRC mirror, a plan in review,
  * and on a topic an open form or a director reply whose last prose line asks the operator

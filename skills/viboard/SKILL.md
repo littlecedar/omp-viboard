@@ -88,6 +88,8 @@ When the choice is enumerable (pick one, pick several, rate, choose among named 
 send an HTML form in the message instead of prose. Forms are faster to answer and give you
 structured data. Keep them short and about one decision: a long form turns into a
 questionnaire the operator postpones. Use free-text questions only for open-ended input.
+A formless message is refused when its prose trips the board's ask check — a question mark
+or one of its ask phrases — and the refusal names the phrase.
 
 If their answer changes an earlier question, post a replacement form for the changed part;
 the previous form is already answered and will not come back.
