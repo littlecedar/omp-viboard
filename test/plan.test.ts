@@ -61,10 +61,9 @@ function planThread(id: string, stage: "drafting" | "review" | "approved"): Thre
 }
 
 describe("plan form", () => {
-  test("builds the four decisions and a feedback box", () => {
+  test("builds the three decisions and a feedback box", () => {
     expect(planChoiceHtml()).toBe(`<form>
   <label><input type="radio" name="decision" value="execute" checked> Execute the plan now</label>
-  <label><input type="radio" name="decision" value="compact"> Compact context, then execute</label>
   <label><input type="radio" name="decision" value="refine"> Refine the plan</label>
   <label><input type="radio" name="decision" value="save"> Save the plan and stop</label>
   <label>Feedback for refine <textarea name="feedback"></textarea></label>
@@ -97,11 +96,9 @@ describe("decision replies", () => {
   });
 
   test("an approved decision names the thread to close, and save stays silent about it", () => {
-    for (const decision of ["execute", "compact"] as const) {
-      const text = formatDecisionReply("t3", "local://x-plan.md", decision, "");
-      expect(text).toContain("close thread t3 with `viboard` `close`");
-      expect(text).toContain("it stays open until you do");
-    }
+    const text = formatDecisionReply("t3", "local://x-plan.md", "execute", "");
+    expect(text).toContain("close thread t3 with `viboard` `close`");
+    expect(text).toContain("it stays open until you do");
     expect(formatDecisionReply("t3", "local://x-plan.md", "execute", "")).toContain("Do not re-plan.");
     expect(formatDecisionReply("t3", "local://x-plan.md", "save", "")).not.toContain("close thread t3");
   });

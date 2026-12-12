@@ -367,7 +367,6 @@ function threadAckPrompt(threadId: string): string {
 function planAckPrompt(threadId: string, decision: PlanDecision): string | undefined {
   switch (decision) {
     case "execute":
-    case "compact":
       return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} plan ${threadId} was approved — implement it, then close ${threadId} with \`viboard\` \`close\`; it stays open until you do.\n</system-reminder>`;
     case "refine":
       return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} the operator wants a refinement — update the plan and call \`viboard\` \`propose\` on ${threadId} again.\n</system-reminder>`;
@@ -2350,7 +2349,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    */
   const pendingReplies = (): readonly PendingReply[] =>
     queued.flatMap(item =>
-      item.threadId === undefined || item.queuedAt === undefined || item.rowText === undefined || item.rowCommitted === true
+      item.threadId === undefined || item.queuedAt === undefined || item.rowText === undefined
         ? []
         : [
             {
@@ -2366,10 +2365,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   /**
    * The one place a held row reaches the transcript, always immediately before its send. The plan
    * stage, its one-shot ack and a `save` close happen here too: a decision exists only once the
-   * director can receive it. `compact` alone commits at submit, with `rowCommitted`.
+   * director can receive it.
    */
   const commitQueuedRow = (ctx: ExtensionContext, item: QueuedInput): void => {
-    if (item.rowCommitted === true || item.threadId === undefined || item.rowText === undefined) return;
+    if (item.threadId === undefined || item.rowText === undefined) return;
     const thread = board.threads.get(item.threadId);
     if (thread?.status !== "open") return;
     const event = buildReplyEvent(item.threadId, item.rowText, Date.now(), item.data, item.notice);
@@ -2397,7 +2396,6 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         }
       }
     } else pendingAckThreadId = item.threadId;
-    item.rowCommitted = true;
   };
 
   /** Deliver now when idle or already at a yield point; otherwise hold until the next one. */
@@ -2578,7 +2576,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const isChoice = active.choice === "plan";
     const decision = isChoice ? String(data.decision ?? "").trim() : "";
     if (isChoice && !isPlanDecision(decision)) {
-      return { ok: false, error: "ViBoard: pick execute, compact, refine, or save." };
+      return { ok: false, error: "ViBoard: pick execute, refine, or save." };
     }
     const feedback = typeof data.feedback === "string" ? data.feedback.trim() : "";
     const queries = active.query ?? [];
@@ -2608,7 +2606,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         };
       }
     }
-    // A query form's answers are the substance, so only the four-choice refine needs a note.
+    // A query form's answers are the substance, so only the decision form's refine needs a note.
     if (!isQueryForm && decision === "refine" && feedback === "") {
       return { ok: false, error: "ViBoard: refine needs feedback; add a note or pick another option." };
     }
@@ -2635,27 +2633,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       rowText: normalized.text,
       data,
     };
-    // The one submit-time commit: a `compact` decision runs a synchronous compaction, which must
-    // never swallow the operator's decision, so its row is on the board before that starts.
-    if (decision === "compact") commitQueuedRow(ctx, item);
     refreshWidget(ctx);
     bump();
-    let planCompactRun: CompactRun | undefined;
-    if (decision === "compact") {
-      planCompactRun = await startBoardCompaction(ctx);
-      if (planCompactRun !== undefined) {
-        try {
-          await compactFor(ctx);
-          finishCompaction(ctx, planCompactRun, "settling");
-        } catch (error) {
-          finishCompaction(ctx, planCompactRun, "failed", messageOf(error));
-          ctx.ui.notify(`ViBoard: compaction failed (${messageOf(error)}); the plan runs with the current context.`, "warning");
-        }
-      }
-    }
     enqueueInput(ctx, item, "ViBoard: form answer saved locally but could not be delivered");
-    // Only a settled compaction shows its result; a failed one keeps its error line until its hold.
-    if (planCompactRun?.phase === "settling") finishCompaction(ctx, planCompactRun, "done");
     return { ok: true };
   };
 
