@@ -89,7 +89,7 @@ describe("decision replies", () => {
       "Feedback: tighten step 2",
     );
     expect(formatDecisionReply("t3", "local://x-plan.md", "refine", "tighten step 2")).toContain(
-      "call viboard propose again on thread t3",
+      "call viboard_propose again on thread t3",
     );
     expect(formatDecisionReply("t3", "local://x-plan.md", "refine", "tighten step 2")).toContain("Do not implement yet.");
     expect(formatDecisionReply("t3", "local://x-plan.md", "save", "")).toContain("Do not implement it now.");
@@ -97,7 +97,7 @@ describe("decision replies", () => {
 
   test("an approved decision names the thread to close, and save stays silent about it", () => {
     const text = formatDecisionReply("t3", "local://x-plan.md", "execute", "");
-    expect(text).toContain("close thread t3 with `viboard` `close`");
+    expect(text).toContain("close thread t3 with `viboard_close`");
     expect(text).toContain("it stays open until you do");
     expect(formatDecisionReply("t3", "local://x-plan.md", "execute", "")).toContain("Do not re-plan.");
     expect(formatDecisionReply("t3", "local://x-plan.md", "save", "")).not.toContain("close thread t3");
@@ -127,6 +127,10 @@ describe("markers and prompts", () => {
     expect(prompt).toContain("### Critical Files for Implementation");
     expect(prompt).toContain("If a message steers you into unrelated work, say you are on a plan task");
     expect(prompt).toContain("returns changes nobody approved");
+    // File-first: the worker may write the plan file and nothing else.
+    expect(prompt).toContain("Write the plan to local://auth-refresh-plan.md (and no other file)");
+    expect(prompt).not.toContain("do not write the plan file");
+    expect(prompt).not.toContain("The main agent writes the plan");
   });
 
   test("plan prompt names every thread and scopes read-only to the plan worker", () => {
@@ -135,22 +139,18 @@ describe("markers and prompts", () => {
     expect(prompt).toContain(PLAN_PROMPT_MARKER);
     expect(prompt).toContain("t1 (local://auth-refresh-plan.md, drafting)");
     expect(prompt).toContain("t2 (local://auth-refresh-plan.md, review)");
-    expect(prompt).toContain("only the worker holding the plan task is read-only");
+    expect(prompt).toContain("read-only and answers only about the plan");
     expect(prompt).toContain("other threads, workers, and changes continue normally");
-    expect(prompt).toContain("Never steer that worker into unrelated work");
-    expect(prompt).toContain("returns changes nobody approved");
-    expect(prompt).toContain("do not implement the plan before the operator approves it");
+    expect(prompt).toContain("Never steer it into unrelated work");
+    expect(prompt).toContain("Never implement before the operator approves");
     expect(prompt).toContain("a pending review is never approval");
-    expect(prompt).toContain("brief a `good` vibe worker to draft the plan");
-    expect(prompt).toContain("propose with the returned plan markdown in `text`");
+    expect(prompt).toContain("Brief a `good` vibe worker");
+    expect(prompt).toContain("call viboard_propose with the thread");
     expect(prompt).toContain("A propose may come back split into child plan threads");
-    expect(prompt).toContain("may exchange design notes over omp's IRC bus");
-    expect(prompt).toContain("Never implement a child before its own approval");
     expect(prompt).toContain(`- ${PLAN_FORM_SENTENCE}`);
-    expect(prompt).toContain("update the worker's brief and propose the revised markdown");
+    expect(prompt).toContain("update the brief and re-propose");
     // The spend marker is how a worker's cost reaches its card.
     expect(prompt).toContain("`[ViBoard plan <id> <slug>]`");
-    expect(prompt).toContain("an unmarked brief is counted only in the Oversight total");
     // The plan gate is scoped to the plan worker, never a session-wide freeze.
     expect(prompt).not.toContain("keep the repo read-only");
     expect(prompt).not.toContain("keep the repository read-only");
@@ -163,13 +163,13 @@ describe("markers and prompts", () => {
   test("the gate names the drafting thread, its stage, and the propose step", () => {
     const gate = planGate([planThread("t1", "drafting")]);
     expect(gate).toBe(
-      `<system-reminder>\n${PLAN_GATE_MARKER} t1 ("Auth refresh", local://auth-refresh-plan.md) — drafting: not proposed yet; ${PLAN_GATE_WORKER_SENTENCE}; ${PLAN_GATE_SENTENCE}. ${PLAN_FORM_SENTENCE} Other threads and unrelated work continue normally.\n</system-reminder>`,
+      `<system-reminder>\n${PLAN_GATE_MARKER} drafting: t1 ("Auth refresh", local://auth-refresh-plan.md) — drafting: not proposed yet; ${PLAN_GATE_WORKER_SENTENCE}; ${PLAN_GATE_SENTENCE}. ${PLAN_FORM_SENTENCE} Other threads and unrelated work continue normally.\n</system-reminder>`,
     );
     expect(gate).toContain("do not implement the plan");
     expect(gate).toContain("do not schedule its implementation");
     expect(gate).toContain("waiting on the operator's answer");
     expect(gate).toContain("do not propose or implement it until it is answered");
-    expect(gate).toContain("call `viboard` `propose` with the markdown");
+    expect(gate).toContain("call viboard_propose with the thread");
     expect(gate).toContain("the operator decides from the review form");
     // The explicit spawn/steer sentence covers both unapproved stages.
     expect(gate).toContain("do not spawn or steer implementation workers");
@@ -190,7 +190,7 @@ describe("markers and prompts", () => {
     expect(gate).toContain("t2 (");
     expect(gate).toContain(`review: waiting on the operator's decision; ${PLAN_GATE_WORKER_SENTENCE}`);
     expect(gate).toContain("t3 (");
-    expect(gate).toContain("approved: implement it, then close it with `viboard` `close`");
+    expect(gate).toContain("approved: implement it, then close it with viboard_close");
     // Drafting and review carry the spawn/steer sentence; the approved thread does not.
     expect(gate.match(/do not spawn or steer implementation workers/g)).toHaveLength(2);
     // A title cannot smuggle terminal escapes into the prompt.
@@ -200,12 +200,12 @@ describe("markers and prompts", () => {
 
   test("the stage note tells drafting, review, and approved apart", () => {
     expect(planStageNote(planThread("t1", "drafting"))).toBe(
-      `Plan stage: drafting — not proposed yet; ${PLAN_GATE_SENTENCE}.`,
+      "Plan stage: drafting — not proposed yet; keep working and propose when ready.",
     );
     expect(planStageNote(planThread("t1", "review"))).toContain("Plan stage: review");
-    expect(planStageNote(planThread("t1", "review"))).toContain("do not implement it yet");
+    expect(planStageNote(planThread("t1", "review"))).toContain("do not implement");
     expect(planStageNote(planThread("t1", "approved"))).toBe(
-      "Plan stage: approved — implement it, then close thread t1 with `viboard` `close` when the work lands.",
+      "Plan stage: approved — implement it, then close thread t1 with `viboard_close`.",
     );
     // A legacy plan event without a stage is drafting; any other kind carries no stage.
     const { planStage: _stage, ...legacy } = planThread("t1", "drafting");
@@ -331,8 +331,8 @@ describe("plan offer", () => {
     const text = formatPromoteReply("t1", "local://auth-refresh-plan.md");
     expect(text.startsWith("Plan file: local://auth-refresh-plan.md\n\n")).toBe(true);
     expect(text).toContain("moved this conversation into a plan thread");
-    expect(text).toContain("`viboard` `read` on thread t1");
-    expect(text).toContain("`viboard` `propose`");
+    expect(text).toContain("`viboard_read` on thread t1");
+    expect(text).toContain("`viboard_propose`");
     expect(text).toContain("a pending review is never approval");
   });
 });
@@ -430,7 +430,7 @@ A: (unanswered)
 
 Feedback: Keep it small.
 
-Update the plan file, answer or incorporate every Q/A above, then call viboard propose again on thread t1. Do not implement yet.`,
+Update the plan file, answer or incorporate every Q/A above, then call viboard_propose again on thread t1. Do not implement yet.`,
     );
   });
 
@@ -447,7 +447,7 @@ A: Match the board.
 
 Feedback: (none)
 
-Update the plan file, answer or incorporate every Q/A above, then call viboard propose again on thread t1. Do not implement yet.`,
+Update the plan file, answer or incorporate every Q/A above, then call viboard_propose again on thread t1. Do not implement yet.`,
     );
   });
 

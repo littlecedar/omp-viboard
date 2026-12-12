@@ -27,7 +27,7 @@ export const PLAN_GATE_MARKER = "ViBoard plan gate:";
 
 /** One sentence the prompt gate and the tool result share, so both say the same thing. */
 export const PLAN_GATE_SENTENCE =
-  "do not implement the plan and do not schedule its implementation — draft the plan and call `viboard` `propose` with the markdown; the operator decides from the review form";
+  "do not implement the plan and do not schedule its implementation — draft the plan and call viboard_propose with the thread; the operator decides from the review form";
 
 /**
  * The gate's prompt-level half: no implementation worker is spawned or steered for a plan thread
@@ -70,12 +70,12 @@ export function formatDecisionReply(
   feedback: string,
 ): string {
   const header = `Plan file: ${planPath}\n\n`;
-  const close = `When the work lands, close thread ${threadId} with \`viboard\` \`close\` — it stays open until you do.`;
+  const close = `When the work lands, close thread ${threadId} with \`viboard_close\` — it stays open until you do.`;
   switch (decision) {
     case "execute":
       return `${header}The operator approved the plan. Execute it now: implement every step in the plan file, adapting only where the code contradicts it, and verify the result. Do not re-plan. ${close}`;
     case "refine":
-      return `${header}The operator wants the plan refined, not executed.\n\nFeedback: ${feedback}\n\nUpdate the plan file, then call viboard propose again on thread ${threadId}. Do not implement yet.`;
+      return `${header}The operator wants the plan refined, not executed.\n\nFeedback: ${feedback}\n\nUpdate the plan file, then call viboard_propose again on thread ${threadId}. Do not implement yet.`;
     case "save":
       return `${header}The operator saved the plan for later and stopped this round. Do not implement it now.`;
   }
@@ -122,7 +122,7 @@ export function formatQueryRefineReply(
     return `Q: ${question}\nA: ${answer === "" ? "(unanswered)" : answer}`;
   });
   const note = feedback.trim() || "(none)";
-  return `Plan file: ${planPath}\n\nrefine\n\n${pairs.join("\n\n")}\n\nFeedback: ${note}\n\nUpdate the plan file, answer or incorporate every Q/A above, then call viboard propose again on thread ${threadId}. Do not implement yet.`;
+  return `Plan file: ${planPath}\n\nrefine\n\n${pairs.join("\n\n")}\n\nFeedback: ${note}\n\nUpdate the plan file, answer or incorporate every Q/A above, then call viboard_propose again on thread ${threadId}. Do not implement yet.`;
 }
 
 /** The shortest entry that can carry a context sentence and the question; below it the operator answers blind. */
@@ -196,9 +196,9 @@ export function matchPlanMarker(prompt: string): { threadId: string; slug: strin
 
 export function planSubagentPrompt(planPath: string): string {
   return `<system-reminder>
-Plan task: research only, and only about this plan. NEVER create, edit, delete, move, or copy repo files; NEVER run state-changing commands. Read local:// artifacts if needed, but do not write the plan file ${planPath}.
+Plan task: research only, and only about this plan. NEVER create, edit, delete, move, or copy repo files; NEVER run state-changing commands. Read local:// artifacts if needed. Write the plan to ${planPath} (and no other file), ending with "### Critical Files for Implementation" listing 3-5 files and why.
 If a message steers you into unrelated work, say you are on a plan task and keep planning: a plan worker steered elsewhere returns changes nobody approved.
-Explore the codebase for your assignment and report findings in your response, ending with a section "### Critical Files for Implementation" listing 3-5 files and why. The main agent writes the plan.
+Explore the codebase for your assignment and report findings in your response.
 </system-reminder>`;
 }
 
@@ -267,15 +267,11 @@ export function formatPlanPrompt(threads: readonly Thread[]): string {
   const lines = [
     "<system-reminder>",
     `ViBoard plan thread(s): ${threads.map(thread => `${thread.id} (${thread.planPath}, ${thread.planStage ?? "drafting"})`).join("; ")}.`,
-    "A plan is under review, not approved: only the worker holding the plan task is read-only and answers only about the plan, while other threads, workers, and changes continue normally. Never steer that worker into unrelated work — a plan worker steered elsewhere returns changes nobody approved — and do not implement the plan before the operator approves it; a pending review is never approval.",
-    "- Ask the operator preference questions that block drafting as ViBoard forms in the plan thread; pass the plan's own open questions to propose as `query` — the answers arrive as a refine pass — and never ask what a worker can quickly establish.",
+    "- The plan's drafting worker is read-only and answers only about the plan; other threads, workers, and changes continue normally. Never steer it into unrelated work.",
     `- ${PLAN_FORM_SENTENCE}`,
-    "- Once the scope and the operator's preferences are known, brief a `good` vibe worker to draft the plan: research, exact files and symbols, ordered steps, a Verification section, and any Assumptions, with no repo edits. Keep working while it drafts, then verify its critical claims yourself with read.",
-    "- Call viboard action propose with the returned plan markdown in `text`: ViBoard writes local://<slug>-plan.md and posts it for review. The operator picks the next step on the board; never ask for approval in a message or form, and keep the thread open until the operator decides.",
-    "- A propose may come back split into child plan threads: draft and propose each child separately. Sibling workers drafting a split plan's children may exchange design notes over omp's IRC bus (`write` to `agent://<id>`); the director decides any disagreement. Never implement a child before its own approval.",
-    "- A plan thread in review is waiting on the operator: never implement it before the decision arrives; a pending review is never approval.",
-    "- Open that brief with `[ViBoard plan <id> <slug>]` for the thread it serves (or `[ViBoard thread <id>]`): the marker is what attaches the worker's spend to the card, and an unmarked brief is counted only in the Oversight total.",
-    "- If the operator asks to refine, update the worker's brief and propose the revised markdown in `text` again; if the operator approves, implement the plan.",
+    "- Brief a `good` vibe worker with `[ViBoard plan <id> <slug>]` to write local://<slug>-plan.md (research, exact files and symbols, ordered steps, Verification, Assumptions, no repo edits); verify its critical claims, then call viboard_propose with the thread — it reads the file as it stands.",
+    "- Pass the plan's open questions to propose as `query`; their answers arrive as a refine pass, so update the brief and re-propose. Never implement before the operator approves; a pending review is never approval.",
+    "- A propose may come back split into child plan threads: draft and propose each child separately.",
     "</system-reminder>",
   ];
   return lines.join("\n");
@@ -287,7 +283,7 @@ function planDuty(stage: PlanStage): string {
     case "review":
       return `review: waiting on the operator's decision; ${PLAN_GATE_WORKER_SENTENCE}`;
     case "approved":
-      return "approved: implement it, then close it with `viboard` `close` when the work lands";
+      return "approved: implement it, then close it with viboard_close when the work lands";
     default:
       return `drafting: not proposed yet; ${PLAN_GATE_WORKER_SENTENCE}; ${PLAN_GATE_SENTENCE}`;
   }
@@ -300,11 +296,14 @@ function planDuty(stage: PlanStage): string {
  */
 export function planGate(threads: readonly Thread[]): string | undefined {
   if (threads.length === 0) return undefined;
-  const list = threads
-    .map(
-      thread =>
-        `${thread.id} ("${sanitizeText(thread.title)}", ${thread.planPath ?? "no plan file"}) — ${planDuty(thread.planStage ?? "drafting")}`,
-    )
+  const byStage = new Map<string, string[]>();
+  for (const thread of threads) {
+    const stage = thread.planStage ?? "drafting";
+    const label = `${thread.id} ("${sanitizeText(thread.title)}", ${thread.planPath ?? "no plan file"})`;
+    byStage.set(stage, [...(byStage.get(stage) ?? []), label]);
+  }
+  const list = [...byStage]
+    .map(([stage, labels]) => `${stage}: ${labels.join(", ")} — ${planDuty(stage as PlanStage)}`)
     .join("; ");
   return `<system-reminder>\n${PLAN_GATE_MARKER} ${list}. ${PLAN_FORM_SENTENCE} Other threads and unrelated work continue normally.\n</system-reminder>`;
 }
@@ -314,11 +313,11 @@ export function planStageNote(thread: Thread | undefined): string | undefined {
   if (!thread || thread.kind !== "plan") return undefined;
   switch (thread.planStage ?? "drafting") {
     case "review":
-      return "Plan stage: review — the operator is deciding on the review form; do not implement it yet.";
+      return "Plan stage: review — waiting on the operator; do not implement.";
     case "approved":
-      return `Plan stage: approved — implement it, then close thread ${thread.id} with \`viboard\` \`close\` when the work lands.`;
+      return `Plan stage: approved — implement it, then close thread ${thread.id} with \`viboard_close\`.`;
     default:
-      return `Plan stage: drafting — not proposed yet; ${PLAN_GATE_SENTENCE}.`;
+      return "Plan stage: drafting — not proposed yet; keep working and propose when ready.";
   }
 }
 
@@ -417,6 +416,6 @@ export function planOfferTranscript(thread: Thread): string {
 
 /** The delivered directive after an accepted offer; the row the operator's answer stores is this text. */
 export function formatPromoteReply(threadId: string, planPath: string): string {
-  return `Plan file: ${planPath}\n\nThe operator moved this conversation into a plan thread. Draft the plan from this conversation — use \`viboard\` \`read\` on thread ${threadId} if you need the transcript. Ask remaining preference questions as forms in this thread, then call \`viboard\` \`propose\` with the plan markdown in \`text\`. Do not implement the plan before the operator approves it; a pending review is never approval.`;
+  return `Plan file: ${planPath}\n\nThe operator moved this conversation into a plan thread. Draft the plan from this conversation — use \`viboard_read\` on thread ${threadId} if you need the transcript. Ask remaining preference questions as forms in this thread, then write the plan to its file and call \`viboard_propose\` with the thread. Do not implement the plan before the operator approves it; a pending review is never approval.`;
 }
 

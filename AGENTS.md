@@ -14,12 +14,12 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.56.1`.
+  repository), AGPL-3.0-only, version `0.57.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
-- 26 source files (15 in `src/`, 11 in `src/tui/`), about 12.9k lines; 17 `bun:test` files plus one
-  helper, about 21.3k lines.
-- User-visible branding is always `ViBoard`; identifiers stay lowercase (`viboard` tool, `/viboard`
+- 26 source files (15 in `src/`, 11 in `src/tui/`), about 15.1k lines; 17 `bun:test` files plus one
+  helper, about 24.3k lines.
+- User-visible branding is always `ViBoard`; identifiers stay lowercase (`viboard_*` tools, `/viboard`
   command, `omp-viboard` package).
 - `README.md` is the operator manual (quickstart, board, tasks, keys, other install routes,
   uninstall) and points to `docs/MORE.md` for settings, appearance, troubleshooting, and internals;
@@ -29,7 +29,7 @@ HTML forms, reply deadlines, per-thread spend, plan review, and a compaction ove
 
 ```mermaid
 flowchart LR
-  A["agent: viboard tool / /viboard"] -->|buildCreateEvent, buildOpenEvent, buildPostEvent, buildCloseEvent, buildCostEvent| S[("session entries<br/>type=custom, customType=omp-viboard")]
+  A["agent: viboard_* tools / /viboard"] -->|buildCreateEvent, buildOpenEvent, buildPostEvent, buildCloseEvent, buildCostEvent| S[("session entries<br/>type=custom, customType=omp-viboard")]
   S -->|sessionManager.getBranch + rebuildBoard| B["BoardState (src/state.ts)"]
   B --> V["BoardView (src/board-view.ts)"]
   V -->|sendReply / sendForm / steer| R["buildReplyEvent"]
@@ -63,6 +63,27 @@ flowchart LR
 - One-way direction: extension -> board-view -> {tui/*, state, composer, settings, style, brand,
   status, stream, compaction}; status -> brand -> tui/*; host -> {state, compaction};
   irc -> {state, stream}; plan -> state; compaction -> tui/format.
+
+### Tools
+
+Seven small tools, one per action, all `strict: true`, `approval: "read"`, `loadMode: "essential"`,
+`defaultInactive: true`, registered only in vibe mode next to `context`:
+
+|Tool|Parameters|
+|---|---|
+|`viboard_open`|`title`, `text`, optional `html`|
+|`viboard_post`|`text`, optional `thread`, optional `html`|
+|`viboard_list`|none|
+|`viboard_read`|optional `thread`|
+|`viboard_close`|`thread` (required; closing is destructive)|
+|`viboard_plan`|`title`, `text`, optional `slug`|
+|`viboard_propose`|`thread`, optional `query`, optional `text`|
+
+The handlers share one `runTool(action, params, ctx)` body; `VIBOARD_TOOL_NAMES` is the single source
+of the wire names, the active-set sync, and the tool-call feed's skip rule. Descriptions stay one
+line; deeper guidance lives in `VIBOARD_RULES` and `skills/viboard/SKILL.md`. `bun test` pins the
+o200k token budgets (`VIBOARD_RULES` <= 380, the seven tools <= 760 strict, `context` <= 530 strict),
+so a description cannot quietly re-inflate the prompt.
 
 ### Event-sourced board
 
@@ -190,8 +211,10 @@ flowchart LR
 
 ### Plan protocol
 
-- `plan` opens a plan thread; a `good` vibe worker drafts the plan read-only, briefed with
-  `[ViBoard plan <id> <slug>]`.
+- `viboard_plan` opens a plan thread; a `good` vibe worker drafts the plan, briefed with
+  `[ViBoard plan <id> <slug>]`. The worker is read-only toward the repo but writes the plan file
+  (`local://<slug>-plan.md`) and nothing else; the director verifies it, then posts it with
+  `viboard_propose`.
 - The board offers a plan card itself when a topic outgrows a topic: at `agent_end`, with the board
   open, a topic with >= 10 conversational rows, >= 4 operator rows (notices and the opening title
   excluded), no active form, and never offered or grown 6 messages since its last `plan_offer` form
@@ -201,9 +224,11 @@ flowchart LR
   numeric suffix on collision) and stores the operator row as `formatPromoteReply`, so the plan
   prompt and gate take over on the next turn; `keep` is an ordinary reply. While the offer form is
   open the thread's queued replies are held and its deadlines stay off, like any other form.
-- `propose` writes `local://<slug>-plan.md` from its `text` (or posts the existing file), refuses
-  while any form is unanswered (`error: "form open"`), and refuses a plan whose markdown asks the
-  operator a question unless `query` carries those questions (`error: "form required"`). Non-empty
+- `viboard_propose` is file-first: the drafting worker writes `local://<slug>-plan.md`, the director
+  verifies it with `read`, then calls `viboard_propose` with the thread; `text` is an optional
+  markdown override. It refuses while any form is unanswered (`error: "form open"`), and refuses a
+  plan whose markdown asks the operator a question unless `query` carries those questions
+  (`error: "form required"`). Non-empty
   `query` (at most 6 questions of 500 characters; answers capped at 1,000, optional feedback at
   4,000) replaces the review form with a question form whose hidden `decision=refine` makes
   submitting it a refine pass: the reply is `refine`, one `Q:`/`A:` pair per question
@@ -221,8 +246,8 @@ flowchart LR
   turn (`tools:false`, purpose `viboard-plan-split`, 20 s) -> `parsePlanParts` 2..6 -> unique slugs
   against every `planPath` -> one `split` event. Any failure falls back to the single review and
   restores `board.seq`.
-- The per-turn `planGate` block names every open plan thread and its stage duty (drafting not
-  proposed, review not implementable, approved implement-then-close), deduped on its whole text;
+- The per-stage `planGate` tail block lists every open plan thread grouped by stage and states each
+  stage's duty once (drafting not proposed, review not implementable, approved implement-then-close);
   `PLAN_FORM_SENTENCE` covers an open form. A marked brief's first `edit`/`write` against an
   unapproved plan appends one `notice:"gate"` row.
 
@@ -236,7 +261,8 @@ flowchart LR
   main-session assistant message's text parts are mirrored into the open Oversight thread at its own
   `message_end`, deduped per turn and by a near-duplicate rule (both bodies >= 120 normalized
   characters and >= 0.9 token-set Jaccard similarity); `agent_end` is a backstop and adds no second
-  row. A turn that appended a row to Oversight through the `viboard` tool (`post`, form or text) is
+  row. A turn that appended a row to Oversight through a `viboard_*` tool (`viboard_post`, form or
+  text) is
   not mirrored: the tool row is that turn's General record, and the flag resets with
   `turnUsedBoard`.
 - A committed compaction appends one labelled `Compaction` row to every open non-IRC thread
@@ -245,13 +271,20 @@ flowchart LR
   skips them), and arm no deadline.
 - Advisor notes (`customType:"advisor"`) append one `Advisor` row per note to Oversight. They never
   speak for a side (`lastReplyMessage` skips them), and a `<form>` inside a note is inert.
-- Vibe prompt additions: a fixed `VIBE_TOOLSET_NOTE` (the `context` handler rewrites the host's
-  toolset sentence to the same constant, preserving the provider prompt cache), `VIBE_DELEGATE_NOTE`,
-  `VIBE_PEER_NOTE` when a live peer exists, the plan gate, deadline blocks, the one-shot
-  acknowledgment reminder, the one-shot `VIBOARD_AWAIT_NOTE` (JUDGE hunger score at
-  `awaitJudgeThreshold`, phrase heuristic when no judge role is configured), and the context-control
-  blocks: a per-turn `Context control note` naming whether the tool is available, off, or revoked,
-  and a one-shot `Context control warning` naming a misuse and its strike count.
+- Prompt-cache split: `before_agent_start` returns only byte-stable blocks — `VIBOARD_RULES`
+  (thread discipline, form grammar, General/free-prose rule, spend markers, table guidance; never
+  terminal dimensions), `VIBE_TOOLSET_NOTE` (the `context` handler rewrites the host's toolset
+  sentence to the same constant), `VIBE_DELEGATE_NOTE`, and the `Context control note` whose only
+  variable is availability (on, off, revoked). Every volatile block rides ONE ephemeral `custom`
+  message appended at the tail of `event.messages` in the `context` hook (type `viboard-reminder`,
+  `display:false`; the runner marks it per-call): the plan protocol while drafting/reviewing, the
+  per-stage plan gate, the nudge, the peer note only while a worker runs, the one-shot
+  acknowledgment/plan ack, the one-shot `VIBOARD_AWAIT_NOTE` (JUDGE hunger score at
+  `awaitJudgeThreshold`, phrase heuristic when no judge role is configured), the one-shot context
+  warning, and turn-mode deadline blocks. One-shots latch for the whole turn (every tool-loop
+  request) and clear at `agent_end`; the tail is skipped for subagents and for the plugin's own
+  side turns (an `AsyncLocalStorage` scope around `runEphemeralTurn`), so a judge in flight never
+  blanks the main turn's tail.
 - Session rename: every `turn_end`/`agent_end` past `sessionRenameSeconds` runs one ephemeral turn
   for a title, rejects echoes of the current or already-used titles, writes through
   `pi.setSessionName`, and reads back before restarting the clock.
@@ -402,7 +435,8 @@ flowchart LR
 
 Board mount and tool activation, in order: subagent (`ctx.agent.kind !== "main"`), no UI, not TUI
 mode, vibe not active. The board belongs to the top-level session only. The `context` tool rides the
-same activation set as `viboard`; its own gate is `contextTool && !revoked` inside `execute`.
+same activation set as the `viboard_*` tools, and is removed from the active set when
+`contextTool` is off or the discipline is revoked; its own gate repeats that check inside `execute`.
 
 ## Key Directories
 
@@ -513,7 +547,7 @@ this host: it replaces the symlink with a package copy.
 
 |File|Role|
 |---|---|
-|`src/extension.ts`|Entry point (`export default viboardExtension(pi, options)`), `viboard` tool (`open`/`post`/`list`/`read`/`close`/`plan`/`propose`), `context` tool (`status`/`elide`/`pin`/`restore`/`compact`), `/viboard` command, lifecycle hooks, queue, deadlines, rename, spend, IRC orchestration, plan protocol, prompt injections, context marks/discipline. Test seams: `ViboardExtensionOptions` (settings, composer, statusSettings, style, subagents, advisor, activity, agents, awaitJudge, planJudge, ircSession, boardDeps, boardView, shimmer, compact, compactMap, contextView)|
+|`src/extension.ts`|Entry point (`export default viboardExtension(pi, options)`), the seven `viboard_*` tools (`viboard_open`/`viboard_post`/`viboard_list`/`viboard_read`/`viboard_close`/`viboard_plan`/`viboard_propose`), `context` tool (`status`/`elide`/`pin`/`restore`/`compact`), `/viboard` command, lifecycle hooks, queue, deadlines, rename, spend, IRC orchestration, plan protocol, prompt injections, context marks/discipline. Test seams: `ViboardExtensionOptions` (settings, composer, statusSettings, style, subagents, advisor, activity, agents, awaitJudge, planJudge, ircSession, boardDeps, boardView, shimmer, compact, compactMap, contextView)|
 |`src/state.ts`|Pure domain: event types/builders/validation, `applyEvent`, `rebuildBoard`, drafts, thread ordering, form detection, queue/composer helpers, await heuristics, limits. Imports nothing|
 |`src/board-view.ts`|Fullscreen board: frame, panes, strips, layout, focus/key/mouse model, cards, conversation, composer (`EditorModel`), `BoardForm`, scrollbars, compaction overlay, render caches. `BoardViewDeps` starts at `:130`; `BoardView` at `:898`|
 |`src/irc.ts`|`IrcThreads`: runtime-only mirror of subagent sessions; lifecycle, labels, caps, streams, unsubscribe, prune|
@@ -598,7 +632,7 @@ this host: it replaces the symlink with a package copy.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-11 with Bun 1.4.5: **1108 pass / 0 fail / 11,607 expect() calls across 17
+- Measured on 2026-12-12 with Bun 1.4.5: **1108 pass / 0 fail / 11,694 expect() calls across 17
   files** (3.4 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
@@ -657,7 +691,7 @@ this host: it replaces the symlink with a package copy.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.56.1`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.57.0`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
   `v0.54.6`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -730,6 +764,6 @@ Facts an operator or support reader relies on; they have no better home.
   Out-of-range values clamp; unknown keys are ignored.
 - The permanent thread is created as `Oversight`, displayed as `General`, and pinned above every
   other card. Closing refuses with `error: "permanent"`; opening a second one is refused too.
-- Free prose's one home is the final assistant message, which is mirrored to General. The `viboard`
-  tool is for forms and mid-turn status; a turn that posts to General (form or text) is not mirrored,
+- Free prose's one home is the final assistant message, which is mirrored to General. The `viboard_*`
+  tools are for forms and mid-turn status; a turn that posts to General (form or text) is not mirrored,
   so its prose is not repeated there.
