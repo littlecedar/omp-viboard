@@ -75,7 +75,7 @@ Settings, appearance, troubleshooting, how it works, and development live in [do
 No marketplace, static, bare install:
 
 ```sh
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.52.0
+omp plugin install https://github.com/littlecedar/omp-viboard.git#some.ver.sion
 ```
 
 #### Dangerzone

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Release ViBoard after a host-pin bump: advance the package version, the
-# marketplace catalog, the README fallback tag and the AGENTS release anchors
+# marketplace catalog and the AGENTS release anchors
 # together, gate the edited tree, publish through a PR squashed by the merge
 # queue, and tag the squashed origin/main commit. Repairs a merged release
 # that lost its tag; no-ops when the tag exists. A bare run or --dry-run
@@ -127,15 +127,6 @@ rewrite() {
     '.plugins[0].version == $v and .plugins[0].source.ref == $ref' \
     "$wt/.omp-plugin/marketplace.json" >/dev/null || die "catalog did not update"
 
-  # The installed URL may use either the old `viboard` name (which GitHub
-  # redirects) or `omp-viboard`; the fallback tag must exist exactly once.
-  readme_ref='(omp-)?viboard\.git#v[0-9]+\.[0-9]+\.[0-9]+'
-  [ "$(grep -cE "$readme_ref" "$wt/README.md")" -eq 1 ] \
-    || die "README fallback tag not found exactly once"
-  sed -i -E "s|((omp-)?viboard\.git#)v[0-9]+\.[0-9]+\.[0-9]+|\1v$next|" "$wt/README.md"
-  grep -qE "(omp-)?viboard\.git#v$next" "$wt/README.md" \
-    || die "README fallback tag did not update"
-
   awk -v v="$pin" -v n="$next" '
     /^- Current pin state:/ {
       print "- Current pin state: all four host packages pinned `" v "` (newest upstream omp). Pins are exact,"
@@ -151,8 +142,6 @@ rewrite() {
         sub(/`main` at `[0-9]+\.[0-9]+\.[0-9]+`/, "`main` at `" n "`")
         sub(/newest tag `v[0-9]+\.[0-9]+\.[0-9]+`/, "newest tag `v" n "`")
         found_state = 1
-      } else if ($0 ~ /^  `v[0-9]+\.[0-9]+\.[0-9]+`; the README/) {
-        sub(/^  `v[0-9]+\.[0-9]+\.[0-9]+`/, "  `v" n "`")
       } else if ($0 ~ /AGPL-3\.0-only, version `[0-9]+\.[0-9]+\.[0-9]+`/) {
         sub(/version `[0-9]+\.[0-9]+\.[0-9]+`/, "version `" n "`")
         found_version = 1
@@ -166,8 +155,6 @@ rewrite() {
     || die "AGENTS pin line did not update"
   grep -q "^- Current state: \`main\` at \`$next\`; newest tag \`v$next\`" "$wt/AGENTS.md" \
     || die "AGENTS current-state line did not update"
-  grep -q "^  \`v$next\`; the README's" "$wt/AGENTS.md" \
-    || die "AGENTS catalog pin did not update"
   grep -q "AGPL-3.0-only, version \`$next\`" "$wt/AGENTS.md" \
     || die "AGENTS package version did not update"
   # The newest-tag install example carries a literal tag; move it with the release.
@@ -186,7 +173,7 @@ gate() {
 
 rewrite
 changed=$(git -C "$wt" diff --name-only | LC_ALL=C sort | tr '\n' ' ')
-[ "$changed" = ".omp-plugin/marketplace.json AGENTS.md README.md package.json " ] \
+[ "$changed" = ".omp-plugin/marketplace.json AGENTS.md package.json " ] \
   || die "unexpected changed files: $changed"
 gate
 
@@ -221,15 +208,14 @@ pr_url=$(gh -R "$slug" pr create --base main --head "$branch" --title "$subject"
   --body "Automated release choreography from tools/release.sh.") || die "PR create failed"
 pr=${pr_url##*/}
 
-git -C "$wt" add package.json README.md AGENTS.md .omp-plugin/marketplace.json
+git -C "$wt" add package.json AGENTS.md .omp-plugin/marketplace.json
 git -C "$wt" commit --quiet -F - <<EOF
 Release $next for omp $pin
 
 The host pins on main moved to $pin; this release advances the package
-version, the marketplace catalog, the README fallback tag and the AGENTS
-release anchors together. The gate ran green on the edited tree in a
-throwaway worktree of origin/main. The tag names the squashed merge, not
-the branch.
+version, the marketplace catalog and the AGENTS release anchors together.
+The gate ran green on the edited tree in a throwaway worktree of
+origin/main. The tag names the squashed merge, not the branch.
 EOF
 git -C "$wt" push origin "$branch" || die "release push failed"
 gh -R "$slug" pr merge "$pr" --auto --squash || die "auto-merge not enabled"
