@@ -40,6 +40,7 @@ import {
   compactClearedMap,
   compactDeleteProgress,
   compactDeleteState,
+  compactDisplayUsed,
   compactLandedMap,
   compactMapCells,
   compactMapGeometry,
@@ -2345,18 +2346,9 @@ export class BoardView {
     const label =
       gradientWord(this.#deps.theme, "Compacting context", "accent", "border") ??
       this.#style("accent", "Compacting context");
-    // While the erase runs the header count walks the committed pair down to `after`; at its end the
-    // clamped progress keeps the number on `after` through the landing instead of falling back to
-    // the map's used count.
-    const progress = compactDeleteProgress(run, now);
-    const before = run.beforeTokens;
-    const after = run.afterTokens;
-    const used =
-      map === undefined
-        ? undefined
-        : progress !== undefined && before !== undefined && after !== undefined
-          ? Math.round(before + (after - before) * progress)
-          : map.used;
+    // The count follows the map the grid paints: the running clear schedule, then the committed
+    // walk from the arrangement the grid reached to `after`, which the landing frame keeps.
+    const used = compactDisplayUsed(run, now);
     const numbers =
       map === undefined || used === undefined
         ? ""
@@ -2412,9 +2404,12 @@ export class BoardView {
     const order = new Map<string, number>();
     if (cascade) {
       for (const segment of paintedMap.segments) if (!order.has(segment.id)) order.set(segment.id, order.size);
-      for (const id of ["buffer", "free"]) if (!order.has(id)) order.set(id, order.size);
+      if (!order.has("free")) order.set("free", order.size);
     }
     const grid: string[] = [];
+    // A cleared or not-yet-revealed cell is padding: the same free glyph and dim paint, so the
+    // block never opens a hole.
+    const fillerPaint = this.#style(this.#compactColor("free"), this.#compactSymbol("free"));
     for (let row = 0; row < geometry.rows; row += 1) {
       const painted: string[] = [];
       for (let col = 0; col < geometry.columns; col += 1) {
@@ -2440,7 +2435,7 @@ export class BoardView {
             : undefined;
         painted.push(
           hidden || gone
-            ? " "
+            ? fillerPaint
             : leading
               ? this.#deps.theme.style(`strong ${color}`, glyph)
               : isSummarized
@@ -2490,21 +2485,16 @@ export class BoardView {
     const facts = this.#status();
     const used = facts.contextPercent;
     if (typeof used !== "number" || !Number.isFinite(used)) return undefined;
-    const threshold = facts.compactionPercent;
     const cells = Math.max(1, Math.min(40, width - 4));
     const usedPaint = `faint ${this.#compactColor("system-prompt")}`;
-    const bufferPaint = `faint ${this.#compactColor("buffer")}`;
     const freePaint = `faint ${this.#compactColor("free")}`;
     const usedGlyph = this.#compactSymbol("system-prompt");
-    const bufferGlyph = this.#compactSymbol("buffer");
     const freeGlyph = this.#compactSymbol("free");
     let bar = "";
     for (let index = 0; index < cells; index += 1) {
       const percent = ((index + 0.5) / cells) * 100;
       if (percent <= used) bar += this.#deps.theme.style(usedPaint, usedGlyph);
-      else if (threshold !== undefined && Number.isFinite(threshold) && percent >= threshold) {
-        bar += this.#deps.theme.style(bufferPaint, bufferGlyph);
-      } else bar += this.#deps.theme.style(freePaint, freeGlyph);
+      else bar += this.#deps.theme.style(freePaint, freeGlyph);
     }
     return bar;
   }
@@ -2517,11 +2507,7 @@ export class BoardView {
   #compactLegendRows(run: CompactRun, width: number, budget: number): string[] {
     const map = run.map;
     if (map === undefined || budget < 1) return [];
-    const segments = [
-      ...map.segments,
-      { id: "buffer", label: "Auto-Compact Buffer", tokens: map.buffer },
-      { id: "free", label: "Free Space", tokens: map.free },
-    ].filter(segment => segment.tokens > 0);
+    const segments = map.segments.filter(segment => segment.tokens > 0);
     if (segments.length === 0) return [];
     const full = segments.map(
       segment =>

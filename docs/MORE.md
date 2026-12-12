@@ -180,12 +180,14 @@ resuming, or switching to review starts at its newest row. Later replies never j
 
 A compact decision is recorded before compaction starts. Input shows the context map on the terminal
 background. The grid fills the pane's whole body and shimmers the categories being rewritten. It
-clears them one at a time while free space takes their tokens, then erases dropped cells with a
-fading edge. A countdown header holds on the committed after count while the final map stays about a
-second and Input returns. The category key names the same categories at the top of Stream above the
-live feed when there is room. The committed row already in every thread carries the result, so no
-result line or finished card is painted. Clears ride slight per-item delays; the commit cuts any
-unplayed. Foreground only. The host's own auto-compaction paints the same overlay.
+clears them one at a time, the freed cells turning into the free padding that squares off the map,
+then erases dropped cells with a fading edge. The header count falls with the cells and lands on the
+committed after count while the final map stays about a second and Input returns. Free space and the
+auto-compact buffer are padding only, never their own bins. The category key names the ten
+categories at the top of Stream above the live feed when there is room. The committed row already in
+every thread carries the result, so no result line or finished card is painted. Clears ride slight
+per-item delays; the commit cuts any unplayed. Foreground only. The host's own auto-compaction paints
+the same overlay.
 
 The director's prose appears in `Oversight` as each assistant message finishes; advisor notes appear
 there or in the relevant `IRC` card. Advisor and system notices do not count as a speaker or change

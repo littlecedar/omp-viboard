@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1108 pass / 0
-fail / 11,448 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-11).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1112 pass / 0
+fail / 11,647 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-11).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.54.7`.
+  repository), AGPL-3.0-only, version `0.55.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 12.9k lines; 17 `bun:test` files plus one
@@ -344,26 +344,30 @@ flowchart LR
   space gap on wide panes, one per body cell without it on narrow ones; only a parity cell is left
   free), one gradient header row above it. It runs a 3-cell/120 ms
   scan, a comet tail behind it (off during the erase), and a 3,000 ms delete sweep whose edge fades
-  behind a strong leading cell. The category key is painted by the Stream pane
-  (`#compactStreamLegend`), at the top of its body: whole entries packed into one row per line,
-  full labels + counts, then short labels + counts, short names, then `+N more`, packed into the
-  rows left above `COMPACT_LEGEND_MIN_STREAM_ROWS` (3) of the live feed; a pane too short for both
-  gives the key the whole body for those seconds. A running map cascades
+  behind a strong leading cell. Free space and the auto-compact buffer own no cells: the grid ends
+  in the padding that completes the rectangle, painted as the free glyph, and a cleared or
+  not-yet-revealed cell becomes that padding at once, so the block never opens a hole. The category
+  key is painted by the Stream pane (`#compactStreamLegend`), at the top of its body: the ten
+  categories only, whole entries packed into one row per line, full labels + counts, then short
+  labels + counts, short names, then `+N more`, packed into the rows left above
+  `COMPACT_LEGEND_MIN_STREAM_ROWS` (3) of the live feed; a pane too short for both gives the key
+  the whole body for those seconds. A running map cascades
   categories in one 36 ms step at a time, then clears the categories the host's summarize set names:
   each one loses its cells over its own 480 ms window, one item every 220 ms after the cascade's
-  360 ms lead, and free takes the tokens up so the used run compacts left. The host exposes no
-  per-item progress, so the summarize set and the map are real and the pace is the model; every
-  pending clear is cut at the commit, where the snapshot's cleared total starts the delete sweep
+  360 ms lead, the freed cells becoming padding so the used run compacts left. The host exposes no
+  per-item progress, so the summarize set and the map are real and the pace is the model, and the
+  header count falls with the cleared cells; every pending clear is cut at the commit, where the
+  snapshot's cleared total starts the delete sweep
   from the arrangement the run reached (the committed before -> after is the landing truth).
-  The gradient header walks the committed total down during the erase and stays on the committed
-  after through the landing. The final map is clipped to the committed after, holds for 1,000 ms
+  The gradient header then walks that arrangement down to the committed after and stays on it
+  through the landing. The final map is clipped to the committed after, holds for 1,000 ms
   past the sweep, then the overlay is gone: no result text is painted, because the committed row in
-  every open thread already carries the result. A run with no map paints the bands until its own
-  finish, and a failed run keeps its error card for 2,500 ms. `compactDismissAt` is the single
-  deadline and `compactRunPainted` gates the board, so the overlay is gone the moment the run
+  every open thread already carries the result. A run with no map paints a used-to-free bar until
+  its own finish, and a failed run keeps its error card for 2,500 ms. `compactDismissAt` is the
+  single deadline and `compactRunPainted` gates the board, so the overlay is gone the moment the run
   retires.
   Board runs and the host's own auto-compaction both cover; the
-  auto-compaction starts with no map and paints the bands until the snapshot load lands. Keys,
+  auto-compaction starts with no map and paints the bar until the snapshot load lands. Keys,
   paste, and Input clicks are swallowed except `escape`. A failed host-module load degrades to
   status bands.
 
@@ -594,7 +598,7 @@ this host: it replaces the symlink with a package copy.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-11 with Bun 1.4.5: **1108 pass / 0 fail / 11,448 expect() calls across 17
+- Measured on 2026-12-11 with Bun 1.4.5: **1112 pass / 0 fail / 11,647 expect() calls across 17
   files** (3.4 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
@@ -653,7 +657,7 @@ this host: it replaces the symlink with a package copy.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.54.7`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.55.0`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
   `v0.54.6`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

@@ -514,8 +514,6 @@ const COMPACT_KEY_NAMES = [
   "Thinking",
   "Calls",
   "Output",
-  "Buffer",
-  "Free",
 ];
 
 /** The overlay's map block: every Input body row below the header, to the pane's bottom frame. */
@@ -6629,9 +6627,11 @@ test("the input pane leads with context then the large prompt pip; the stream st
         expect(text).toMatch(new RegExp(`(^|[^A-Za-z])${name}([^A-Za-z/]|$)`));
       }
       expect(text).not.toContain("more");
-      // The roomier column keeps the counts with the short labels; the narrower one drops them.
-      if (width >= 120) expect(text).toMatch(/\d+(\.\d+)?k/);
-      else expect(text).not.toMatch(/\d+k/);
+      // Free and the auto-compact buffer are padding, not key entries.
+      expect(text).not.toContain("Buffer");
+      expect(text).not.toContain("Free");
+      // Ten entries fit the counts tier at both widths; twelve used to drop them at 80.
+      expect(text).toMatch(/\d+(\.\d+)?k/);
       // Input is the map alone: no category name lands in the right column.
       const right = rightText(lines);
       for (const name of COMPACT_KEY_NAMES) expect(right).not.toContain(name);
@@ -6764,8 +6764,14 @@ test("the input pane leads with context then the large prompt pip; the stream st
       expect(first).toBeGreaterThan(0);
       expect(mid).toBeLessThan(first);
       expect(cleared).toBeLessThan(mid);
-      // The header keeps the real window reading: only the map's arrangement is modelled.
-      expect(rightText(h.view.render(120))).toContain("55k of 100k");
+      // The header follows the painted map: it falls with the cells, then lands on the committed
+      // after instead of holding the snapshot reading.
+      run = { ...run, startedAt: now - 500 };
+      expect(rightText(h.view.render(120))).toContain("52.7k of 100k");
+      run = { ...run, startedAt: now - 1_000 };
+      expect(rightText(h.view.render(120))).toContain("27k of 100k");
+      run = { ...run, startedAt: now - 10_000 };
+      expect(rightText(h.view.render(120))).toContain("14.5k of 100k");
       expectMapFillsPane(h.view.render(120));
       // Reduced motion holds the same snapshot at both elapsed times.
       const reduced = harness({
@@ -6785,6 +6791,51 @@ test("the input pane leads with context then the large prompt pip; the stream st
         shimmer: () => undefined,
       });
       expect(usedMapCells(reducedLater.view.render(120))).toBe(staticMid);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("cleared and erased cells become padding, so the block stays a solid rectangle", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      // Mid-clear: the summarize sweep has taken cells; each one is padding now.
+      let run: CompactRun = {
+        initiator: "board",
+        phase: "running",
+        startedAt: now - 1_000,
+        map: compactCategoryMap(),
+        summarizing: ["user-messages", "assistant-messages", "assistant-thinking", "tool-calls", "tool-output"],
+        mapAt: now - 1_000,
+        summarizingAt: now - 1_000,
+      };
+      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+      const clearing = h.view.render(120);
+      expect(compactMapRows(clearing).every(row => row.trim() !== "")).toBe(true);
+      expect(clearing.join("\n")).not.toContain("⛝");
+      expectMapFillsPane(clearing);
+      // Mid-erase: the swept cells are padding too, never blanks, and the tail keeps no buffer run.
+      run = {
+        initiator: "board",
+        phase: "done",
+        startedAt: now - 5_000,
+        finishedAt: now,
+        deleteStartedAt: now,
+        map: compactCategoryMap(),
+        beforeTokens: 55_000,
+        afterTokens: 20_000,
+      };
+      const start = usedMapCells(h.view.render(120));
+      run = { ...run, deleteStartedAt: now - COMPACT_DELETE_MS / 2 };
+      const erasing = h.view.render(120);
+      expect(compactMapRows(erasing).every(row => row.trim() !== "")).toBe(true);
+      expect(erasing.join("\n")).not.toContain("⛝");
+      expectMapFillsPane(erasing);
+      // The erase takes category cells, and the erased ones read as padding.
+      expect(usedMapCells(erasing)).toBeLessThan(start);
     } finally {
       clock.mockRestore();
     }
@@ -6938,7 +6989,10 @@ test("the input pane leads with context then the large prompt pip; the stream st
       const early = mapRows();
       expect(early.length).toBeGreaterThan(1);
       expect(early[0]!.trim()).not.toBe("");
-      expect(early.at(-1)!.trim()).toBe("");
+      // A not-yet-revealed cell is padding, not a blank: the block never opens a hole.
+      expect(early.at(-1)!.trim()).not.toBe("");
+      expect(early.at(-1)).not.toMatch(/[⛁⛃]/);
+      expectMapFillsPane(h.view.render(120));
       run = { ...run, startedAt: now - 500 };
       expect(mapRows().every(row => row.trim() !== "")).toBe(true);
     } finally {
