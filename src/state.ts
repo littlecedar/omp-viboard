@@ -1097,7 +1097,7 @@ export function markFormAnswered(thread: Thread, message: Message): void {
 }
 
 export const FORM_INPUT_NOTE =
-  "The operator typed this while the ask form is still open. Consider it; if it changes any asked question or option, update the form with `viboard` `post` and `html`; otherwise treat it as the reply.";
+  "The operator typed this while the ask form is still open. Consider it; if it changes any asked question or option, update the form with viboard_post and html; otherwise treat it as the reply.";
 
 /** A normal Input-pane reply with the form-open instruction appended. */
 export function formatFormInput(text: string): string {
@@ -1200,11 +1200,11 @@ export function conversationHint(size: ConversationSize | undefined): string {
 }
 
 export function formatOpenResult(id: string, open: number, size?: ConversationSize): string {
-  return `Opened ViBoard thread ${id} (${plural(open, "thread")} open). Keep working; operator replies arrive as user messages. Do not poll; use post to continue this thread.${conversationHint(size)}`;
+  return `Opened ViBoard thread ${id} (${plural(open, "thread")} open). Post follow-ups with viboard_post; do not poll.${conversationHint(size)}`;
 }
 
 export function formatPostResult(id: string, size?: ConversationSize): string {
-  return `Posted to ViBoard thread ${id}. Keep working; operator replies arrive as user messages.${conversationHint(size)}`;
+  return `Posted to ViBoard thread ${id}.${conversationHint(size)}`;
 }
 
 export function formatCloseResult(id: string): string {
@@ -1212,14 +1212,14 @@ export function formatCloseResult(id: string): string {
 }
 
 export function formatPlanOpenResult(id: string, path: string, open: number, size?: ConversationSize): string {
-  return `Opened ViBoard plan thread ${id} (${plural(open, "thread")}). Plan file: ${path}. The worker drafting the plan is read-only and answers only about the plan; other work continues normally. Once the scope and the operator's preferences are known, brief a \`good\` vibe worker to draft the plan, verify its critical claims, and call viboard propose with its markdown in text so ViBoard writes the file and posts the review. The thread cannot be closed until the operator approves the plan.${conversationHint(size)}`;
+  return `Opened ViBoard plan thread ${id} (${plural(open, "thread")}); plan file ${path}; stage drafting — a worker writes it, then viboard_propose posts it for the operator's decision.${conversationHint(size)}`;
 }
 
 export function formatProposeResult(id: string, path: string, queryCount = 0): string {
   if (queryCount > 0) {
     return `Plan ${id} is in review on the board (${path}); the operator answers your ${plural(queryCount, "question")} on the form and the answers arrive as a refine pass. Do not implement or close the thread until the refined plan is approved.`;
   }
-  return `Plan ${id} is in review on the board (${path}), written from the text you proposed. Wait for the operator's decision; do not implement or close the thread until it arrives.`;
+  return `Plan ${id} is in review on the board (${path}) from the plan file. Wait for the operator's decision; do not implement or close the thread until it arrives.`;
 }
 
 export function sanitizeText(value: string): string {

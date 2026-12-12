@@ -1,4 +1,5 @@
-import { type ExtensionAPI, type ExtensionContext, onThemeChange } from "@oh-my-pi/pi-coding-agent";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { type ExtensionAPI, type ExtensionContext, type ExtensionTheme, onThemeChange } from "@oh-my-pi/pi-coding-agent";
 import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isAgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
@@ -31,7 +32,6 @@ import {
 } from "./host";
 import {
   PLAN_OFFER_TEXT,
-  PLAN_PROMPT_MARKER,
   formatDecisionReply,
   formatPlanPrompt,
   formatPromoteReply,
@@ -61,9 +61,9 @@ function withPlanStage(thread: Thread | undefined, text: string): string {
   return note === undefined ? text : `${text} ${note}`;
 }
 
-function toolCallSummary(args: { action?: string; title?: string; thread?: string; html?: string }): string {
+function toolCallSummary(action: string, args: { title?: string; thread?: string; html?: string }): string {
   const target = args.thread ?? args.title;
-  const summary = [args.action ?? "open", target ? sanitizeText(target).replace(/\s+/g, " ").trim() : undefined]
+  const summary = [action, target ? sanitizeText(target).replace(/\s+/g, " ").trim() : undefined]
     .filter(Boolean)
     .join(" ");
   return `${summary}${args.html === undefined ? "" : " [form]"}`;
@@ -205,28 +205,45 @@ import {
   type SnapshotView,
 } from "./context-snapshot";
 
-const TOOL_NAME = "viboard";
+/** One tool per action, so each call shape is exact and small models cannot cross-wire parameters. */
+export const VIBOARD_TOOL_NAMES = {
+  open: "viboard_open",
+  post: "viboard_post",
+  list: "viboard_list",
+  read: "viboard_read",
+  close: "viboard_close",
+  plan: "viboard_plan",
+  propose: "viboard_propose",
+} as const;
+export type ViboardAction = keyof typeof VIBOARD_TOOL_NAMES;
+const VIBOARD_TOOLS: readonly string[] = Object.values(VIBOARD_TOOL_NAMES);
 const CONTEXT_TOOL_NAME = "context";
 const WIDGET_KEY = "omp-viboard";
 
 /** The per-turn block naming whether the context tools exist; the warning block is one-shot. */
 export const CONTEXT_PROMPT_MARKER = "Context control note:";
 export const CONTEXT_WARNING_MARKER = "Context control warning:";
+/** Custom message type carrying the volatile reminders on the per-request tail. */
+export const VIBOARD_REMINDER_TYPE = "viboard-reminder";
 
 /** One-off compaction methods `/compact` accepts; the tool passes one through untouched. */
 const COMPACT_MODES = ["remote", "snapcompact", "handoff", "soft", "spotlight", "shake", "smolscan"] as const;
 
-export const VIBOARD_PROMPT_MARKER = "`viboard` is active this turn";
+export const VIBOARD_RULES_MARKER = "ViBoard rules:";
 
-export const VIBOARD_PROMPT = `<system-reminder>
-Vibe mode: ${VIBOARD_PROMPT_MARKER}. It gives threaded, non-blocking conversations with the operator; each thread is one topic and several refine in parallel while you keep working.
+/** Byte-stable rules for vibe mode. Never embed turn state or terminal dimensions here. */
+export const VIBOARD_RULES = `<system-reminder>
+${VIBOARD_RULES_MARKER} threaded conversations with the operator. Each thread is one topic; open one per topic, never bundle unrelated questions, and keep working — replies arrive as user messages, so never wait or poll. Put status and questions in the thread that owns the topic; close a thread once it is settled; when asked to review a thread, close it if settled, otherwise post the remaining question. Use viboard_list/read to reorient. Write plainly for a non-expert: short sentences, no jargon, file paths, or tool chatter; state the question, options, and next step. Free prose belongs only in your final assistant message (General); a turn that posts to General (a form or a status) is not mirrored.
 
-Open a new \`viboard\` thread with \`open\` for each topic or issue as soon as it arises — a decision, preference, or missing fact that genuinely changes the work — so the operator can answer each one asynchronously; never bundle unrelated questions in one thread. Never ask the operator what a worker can quickly establish. When the operator asks for a plan, open a planning thread with action \`plan\` and follow the plan-thread protocol instead. After \`open\`, keep working; do not wait or poll — operator replies are queued while you work and arrive when you call \`vibe_wait\` or your turn ends. Continue the same topic with \`post\`, and close a thread with \`close\` as soon as its question is answered or the discussion is settled; do not leave answered or moot threads open. When the operator asks you to review a thread, close it if it is settled, otherwise post the remaining question and keep it open. Ask forms open automatically in the Input pane, replacing the composer; the Stream pane keeps running and the operator answers them there. If the operator types a normal reply while a form is open, consider the new input and update the form with \`post\` plus \`html\` when it changes a question or option; otherwise use it as the reply. Use \`list\`/\`read\` to reorient after compaction. A message may carry one short HTML form for structured choices.
+Forms: one <form> per message: named radio/checkbox groups, <select>, text inputs, <textarea>; checked/selected preselect; no button/script/style; choice groups get a free-text "Other" row. The latest form renders in the Input pane; keep it short. If the operator replies while a form is open, update it with viboard_post plus html when the answer changes a question.
 
-Check the open threads with \`list\` or \`read\` before posting. Put status and questions in the thread that owns the topic; never report another thread's work here. Open a new thread for a separate topic worth tracking, and keep only trivial or cross-cutting notes in a topic thread.
+Plans: a drafting worker is read-only and answers only about the plan; nothing is implemented before the operator approves. The drafting worker writes local://<slug>-plan.md; verify with read, then call viboard_propose with the thread (query for open questions, at most 6 of 500 characters). A plan whose markdown asks a question is refused without query. The thread cannot close before the decision; Save closes it unexecuted. Start every worker brief with \`[ViBoard thread <id>]\` (plan research may use \`[ViBoard plan <id> <slug>]\`) so spend lands on the card.
 
-Write every thread message in plain, human language for a non-expert: short sentences, no internal jargon, file paths, symbol names, or tool chatter unless the choice needs them. State the question, the options, and what you will do with the answer.
+Keep tables narrow; prefer lists.
 </system-reminder>`;
+
+/** A short periodic nudge on the ephemeral context tail; never part of the cached system prompt. */
+export const VIBOARD_NUDGE = `<system-reminder>\nViBoard reminder: keep each topic in its own thread, check open threads with viboard_list before posting, and close settled threads.\n</system-reminder>`;
 
 export const VIBOARD_ACK_PROMPT_MARKER = "The operator messaged ViBoard";
 
@@ -239,7 +256,13 @@ export const VIBE_TOOLSET_NOTE_MARKER = "Vibe toolset note:";
  * toolset needs this list updated.
  */
 export const VIBE_TOOLSET_TOOLS = [
-  "viboard",
+  "viboard_open",
+  "viboard_post",
+  "viboard_list",
+  "viboard_read",
+  "viboard_close",
+  "viboard_plan",
+  "viboard_propose",
   "read",
   "todo",
   "vibe_spawn",
@@ -273,7 +296,7 @@ export const VIBE_DELEGATE_NOTE_MARKER = "Vibe delegation:";
 
 /** Vibe's toolset has no `task`, so the director's only work tool is `read`; point work at workers. */
 export const VIBE_DELEGATE_NOTE = `<system-reminder>
-${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool, so every read tempts you to do a worker's job. Delegate investigation to \`vibe_spawn\`: anything needing more than a couple of reads, any multi-file or "how does X work" question, any audit, and all implementation belongs to a worker briefed with files, constraints, and what to report back. Keep the judgment: what to ask the operator, which worker, reading results, deciding. Read to verify a claim or answer a fact you already almost have; never page through files to answer a question a worker could. Open every brief with the board thread it serves, \`[ViBoard thread <id>]\` (a plan research brief may carry \`[ViBoard plan <id> <slug>]\` instead): that marker is what puts the worker's spend on the card, and an unmarked brief lands only in the Oversight total.
+${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool, so every read tempts you to do a worker's job. Delegate investigation to \`vibe_spawn\`: anything beyond a couple of reads, any multi-file question, any audit, and all implementation belongs to a worker briefed with files, constraints, and what to report back. Keep the judgment: what to ask, which worker, reading results, deciding. Read only to verify a claim or answer a fact you already almost have.
 </system-reminder>`;
 
 export const VIBE_PEER_NOTE_MARKER = "Vibe peer questions:";
@@ -284,7 +307,7 @@ export const VIBE_PEER_NOTE = `<system-reminder>\n${VIBE_PEER_NOTE_MARKER} a bri
 export const VIBOARD_AWAIT_NOTE_MARKER = "Vibe await note:";
 
 /** One-shot reminder after a turn that asked the operator in prose without touching the board. */
-export const VIBOARD_AWAIT_NOTE = `<system-reminder>\n${VIBOARD_AWAIT_NOTE_MARKER} your last turn ended by asking the operator something in prose, but the operator answers in the board. Put the question in the thread that owns it with \`viboard\` \`open\` (new topic) or \`post\` (add \`html\` when there is a choice to make); do not wait in prose.\n</system-reminder>`;
+export const VIBOARD_AWAIT_NOTE = `<system-reminder>\n${VIBOARD_AWAIT_NOTE_MARKER} your last turn ended by asking the operator something in prose, but the operator answers in the board. Put the question in the thread that owns it with viboard_open (new topic) or viboard_post (add html when there is a choice to make); do not wait in prose.\n</system-reminder>`;
 
 /**
  * Returned instead of appending an open/post whose text asks a question with no form: the operator
@@ -298,7 +321,7 @@ export const QUESTION_FORM_ERROR =
  * `query`: the questions belong on the query form, so the operator actually answers them.
  */
 export function planQuestionFormError(threadId: string): string {
-  return `ViBoard: this plan asks the operator a question without asking it; re-run propose with \`query\` listing those questions so they arrive as a form (fallback: post a question on thread ${threadId} with \`post\` and \`html\`). Nothing was proposed.`;
+  return `ViBoard: this plan asks the operator a question without asking it; re-run \`viboard_propose\` with \`query\` listing those questions so they arrive as a form (fallback: call \`viboard_post\` on thread ${threadId} with \`html\`). Nothing was proposed.`;
 }
 
 export const VIBOARD_IRC_STEER_MARKER = "ViBoard IRC steer:";
@@ -329,7 +352,7 @@ export function deadlinePrompt(overdue: readonly DeadlineItem[]): string {
     )
     .join(", ");
   const one = overdue.length === 1;
-  return `<system-reminder>\n${VIBE_DEADLINE_MARKER} ${list} ${one ? "has" : "have"} not been updated by the agent for the time shown. Post an update now ${one ? "in that thread" : "in each thread"} with \`viboard\` \`post\` (or \`viboard\` \`close\` if it is settled); this reminder repeats until ${one ? "the thread has" : "each thread has"} an agent update.\n</system-reminder>`;
+  return `<system-reminder>\n${VIBE_DEADLINE_MARKER} ${list} ${one ? "has" : "have"} not been updated by the agent for the time shown. Post an update now ${one ? "in that thread" : "in each thread"} with \`viboard_post\` (or \`viboard_close\` if it is settled); this reminder repeats until ${one ? "the thread has" : "each thread has"} an agent update.\n</system-reminder>`;
 }
 /** Two deadlines per operator message, each with its own delivery mode, plus a hard backstop. */
 export interface DeadlineConfig {
@@ -356,20 +379,20 @@ export const UPDATE_REQUEST_ROW = "status update requested";
 
 /** `ctrl-u`: one aside asking the director for a short status update on a thread the operator watches. */
 export function updateRequestPrompt(thread: { id: string; title: string }): string {
-  return `<system-reminder>\n${VIBOARD_UPDATE_MARKER} thread ${sanitizeText(thread.id)} "${sanitizeText(thread.title)}". Post a short status update now with \`viboard\` \`post\` (or \`viboard\` \`close\` if it is settled).\n</system-reminder>`;
+  return `<system-reminder>\n${VIBOARD_UPDATE_MARKER} thread ${sanitizeText(thread.id)} "${sanitizeText(thread.title)}". Post a short status update now with \`viboard_post\` (or \`viboard_close\` if it is settled).\n</system-reminder>`;
 }
 
 function threadAckPrompt(threadId: string): string {
-  return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} thread ${threadId}. Answer that thread by posting with the \`viboard\` tool: the operator reads threads, not your stream.\n</system-reminder>`;
+  return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} thread ${threadId}. Answer that thread by posting with \`viboard_post\`: the operator reads threads, not your stream.\n</system-reminder>`;
 }
 
 /** A plan decision is a choice, so it carries its own one-shot reminder; Save closes, so it has none. */
 function planAckPrompt(threadId: string, decision: PlanDecision): string | undefined {
   switch (decision) {
     case "execute":
-      return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} plan ${threadId} was approved — implement it, then close ${threadId} with \`viboard\` \`close\`; it stays open until you do.\n</system-reminder>`;
+      return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} plan ${threadId} was approved — implement it, then close it with \`viboard_close\`; it stays open until you do.\n</system-reminder>`;
     case "refine":
-      return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} the operator wants a refinement — update the plan and call \`viboard\` \`propose\` on ${threadId} again.\n</system-reminder>`;
+      return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} the operator wants a refinement — update the plan and call \`viboard_propose\` on ${threadId} again.\n</system-reminder>`;
     default:
       return undefined;
   }
@@ -685,6 +708,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let pendingContextWarning: string | undefined;
   /** A compaction the tool queued for the terminal `agent_end` of this turn. */
   let pendingContextCompact: ContextCompactRequest | undefined;
+  /** The volatile context tail's blocks, latched for the current turn and cleared at its end. */
+  let turnReminders: string[] = [];
+  /** Set while an ephemeral side turn runs; those requests must not carry the tail. */
+  const sideTurnScope = new AsyncLocalStorage<true>();
+  /** Board conversation size last reported to the model; a repeat size stays silent. */
+  let lastReportedSize: { width: number; height: number } | undefined;
+  /** Run one ephemeral side turn with the main-turn context tail suppressed. */
+  const runSideTurn = <T>(run: () => Promise<T>): Promise<T> => sideTurnScope.run(true, run);
   /** Whether the skill is currently hidden, so a steady state never re-announces it. */
   let contextSkillHidden: boolean | undefined;
   /** One transcript row per thread, turn and action. */
@@ -711,7 +742,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     try {
       const { awaitNudge } = await knobsFor(ctx);
       if (!awaitNudge) return;
-      const score = await awaitJudgeFor(ctx, turn.prose);
+      const score = await runSideTurn(() => awaitJudgeFor(ctx, turn.prose));
       judgeFailureLogged = false;
       if (endedTurn === turn) turn.score = score;
     } catch (error) {
@@ -1029,7 +1060,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const sideTurn = ircCtx?.runEphemeralTurn;
     if (!sideTurn) return undefined;
     try {
-      const { replyText } = await sideTurn({ promptText: ircTitlePrompt(briefing) });
+      const { replyText } = await runSideTurn(() => sideTurn({ promptText: ircTitlePrompt(briefing) }));
       const title = ircTitleFrom(replyText);
       if (title !== undefined) ircNameFailureLogged = false;
       return title;
@@ -1415,12 +1446,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const sideTurn = ctx.runEphemeralTurn;
     if (!sideTurn) return undefined;
     try {
-      const { replyText } = await sideTurn({
-        promptText: planSplitPrompt(title, plan),
-        tools: false,
-        purpose: "viboard-plan-split",
-        signal: AbortSignal.timeout(20_000),
-      });
+      const { replyText } = await runSideTurn(() =>
+        sideTurn({
+          promptText: planSplitPrompt(title, plan),
+          tools: false,
+          purpose: "viboard-plan-split",
+          signal: AbortSignal.timeout(20_000),
+        }),
+      );
       return parsePlanParts(replyText);
     } catch (error) {
       pi.logger.warn(`ViBoard: could not split the plan into parts: ${messageOf(error)}`);
@@ -1506,6 +1539,15 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       if (live) return live;
     }
     return usableSize(lastConversationSize);
+  };
+
+  /** The size hint only when the board's reported geometry changed; a repeat costs tokens for nothing. */
+  const sizeHint = (): { width: number; height: number } | undefined => {
+    const size = conversationSize();
+    if (!size) return undefined;
+    if (lastReportedSize?.width === size.width && lastReportedSize.height === size.height) return undefined;
+    lastReportedSize = size;
+    return size;
   };
 
   const textResult = (text: string, details: ViboardDetails) => ({
@@ -1745,6 +1787,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (strike >= WARNINGS_BEFORE_REVOKE) {
       pendingContextWarning = undefined;
       syncContextSkill(ctx, false);
+      // The active-set drop must land now, not at the next turn: this turn's remaining tool-loop
+      // requests would otherwise still offer a revoked tool.
+      void syncTool(ctx);
     } else {
       pendingContextWarning = contextWarningNote(strike, trips);
     }
@@ -2049,7 +2094,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       try {
         verdict = judge
           ? await judge(candidate.title, transcript)
-          : await askPlanCandidate(ctx, candidate.title, transcript);
+          : await runSideTurn(() => askPlanCandidate(ctx, candidate.title, transcript));
       } catch (error) {
         // A judge failure is no vote; the heuristic alone decides, like the await nudge.
         pi.logger.warn(`ViBoard: could not judge whether ${snapshot.id} should be offered a plan: ${messageOf(error)}`);
@@ -2310,13 +2355,18 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     } catch {
       return;
     }
+    // The context tool rides the same answer the handler and the skill read: knob on and not revoked.
+    const knobs = await knobsFor(ctx);
+    const wanted = new Set<string>(
+      vibe ? [...VIBOARD_TOOLS, ...(knobs.contextTool && discipline.revokedAt === undefined ? [CONTEXT_TOOL_NAME] : [])] : [],
+    );
     const active = pi.getActiveTools();
-    const owned = new Set([TOOL_NAME, CONTEXT_TOOL_NAME]);
-    const synced = vibe === active.includes(TOOL_NAME) && vibe === active.includes(CONTEXT_TOOL_NAME);
+    const owned = new Set<string>([...VIBOARD_TOOLS, CONTEXT_TOOL_NAME]);
+    const synced = [...owned].every(name => wanted.has(name) === active.includes(name));
     if (!synced) {
       const rest = active.filter(name => !owned.has(name));
       try {
-        await pi.setActiveTools(vibe ? [...rest, TOOL_NAME, CONTEXT_TOOL_NAME] : rest);
+        await pi.setActiveTools([...rest, ...wanted]);
       } catch (error) {
         pi.logger.warn(`ViBoard: could not ${vibe ? "activate" : "deactivate"} tool: ${messageOf(error)}`);
         return;
@@ -2659,76 +2709,58 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     return found?.id ?? "";
   };
 
-  const parameters = z.object({
-    action: z
-      .enum(["open", "post", "list", "read", "close", "plan", "propose"])
-      .describe(
-        "open: start a topic thread for general conversation; post: add a follow-up; list: show open threads; read: full transcript; close: end a thread; plan: start a planning thread; propose: post the plan file for the operator's decision",
-      ),
-    title: z.string().optional().describe("One-line topic for open/plan (max 120 characters)"),
-    thread: z
-      .string()
-      .optional()
-      .describe(
-        "Thread id for post/read/close/propose, e.g. t1. Omitting it on post/read uses the thread the operator wrote in last; close always needs an explicit id",
-      ),
-    slug: z.string().optional().describe("Plan slug for plan (letters, numbers, underscores, hyphens; max 64)"),
-    text: z.string().describe("Your message for open/post; the full plan markdown for propose; the plan brief for plan (max 20000 characters; may be empty when html carries the question)"),
-    html: z.string().optional().describe("Optional one <form> for open/post (max 20000 characters)"),
-    query: z
-      .array(z.string())
-      .optional()
-      .describe(
-        "propose: the plan's open questions, at most 6 of 500 characters each; the operator answers them on a form and the answers arrive as a refine pass. Each entry is one self-contained question for someone who has not read the transcript: a short context sentence saying what is being decided or what the answer changes, then the question itself. Plain language, no jargon, no file paths, no bare nouns; an entry under 20 characters is refused",
-      ),
+  const openParameters = z.object({
+    title: z.string().describe("Topic (max 120 characters)"),
+    text: z.string().describe("First message (may be empty with html; max 20000 characters)"),
+    html: z.string().optional().describe("One <form> (max 20000 characters)"),
+  });
+  const postParameters = z.object({
+    text: z.string().describe("Follow-up (may be empty with html; max 20000 characters)"),
+    thread: z.string().optional().describe("Thread id; defaults to the last the operator wrote in or the only open thread"),
+    html: z.string().optional().describe("One <form> replacing the current form (max 20000 characters)"),
+  });
+  const listParameters = z.object({});
+  const readParameters = z.object({
+    thread: z.string().optional().describe("Thread id (default: the last the operator wrote in)"),
+  });
+  const closeParameters = z.object({
+    thread: z.string().describe("Thread id (required)"),
+  });
+  const planParameters = z.object({
+    title: z.string().describe("Topic (max 120 characters)"),
+    text: z.string().describe("Plan brief: scope and constraints (max 20000 characters)"),
+    slug: z.string().optional().describe("Slug (letters, digits, _ or -; max 64)"),
+  });
+  const proposeParameters = z.object({
+    thread: z.string().describe("Plan thread id"),
+    query: z.array(z.string()).optional().describe("Open questions, max 6 of 500 characters each, self-contained for a reader new to the transcript"),
+    text: z.string().optional().describe("Markdown override; omit to post the plan file as it stands"),
   });
 
-  pi.registerTool<typeof parameters, ViboardDetails>({
-    name: TOOL_NAME,
-    label: "ViBoard",
-    description: `Run threaded, non-blocking conversations with the operator. Each thread is one topic; open one per topic so several lines of refinement accrue independently. \`open\` starts a topic thread for general conversation and returns immediately; \`post\` adds your follow-up to the same thread; the operator replies when free and each reply arrives as a user message. Never wait, poll, or repeat a question; keep working meanwhile. Use \`list\` to reorient after compaction and \`read\` for a thread's full transcript. \`close\` ends a resolved thread.
+  type ViboardParams = {
+    title?: string;
+    text?: string;
+    thread?: string;
+    slug?: string;
+    html?: string;
+    query?: string[];
+  };
 
-A message may carry one HTML form (\`html\`), the same grammar the ask tool uses: named radio/checkbox groups, <select>, text inputs, and <textarea>; checked/selected/value preselect; no <button>, <script>, or <style>. Radio and checkbox groups get a free-text "Other" row automatically. The latest form renders automatically in the Input pane, replacing the composer; the Stream pane keeps running and the operator answers it there. Open one thread per topic or issue so the operator can answer each asynchronously; never bundle unrelated questions. Put status in the thread that owns the topic and questions in a form on that thread, and open a new thread for a separate topic worth tracking. Free prose has one home: your final assistant message, which the board records in General. Do not post free prose to General; a turn that posts there (a form or a status) ends without its prose being mirrored. Close a thread with \`close\` as soon as its question is answered or the discussion is settled, and leave no answered or moot threads open. When the operator asks you to review a thread, close it if settled; otherwise post the remaining question. Ask forms open automatically in the Input pane; if the operator types a normal reply while one is open, consider it and update the form with \`post\` plus \`html\` when it changes a question. Keep forms short. Example: <form><p>Storage for the migration?</p><label><input type="radio" name="store" value="sqlite" checked> SQLite</label> <label><input type="radio" name="store" value="redis"> Redis</label></form>
-
-Write every thread message in plain, human language for a non-expert: short sentences, no internal jargon, file paths, symbol names, or tool chatter unless the choice needs them; state the question, the options, and what happens next.
-
-Actions:
-- open: title + text (+ optional html); starts thread tN with your first message.
-- post: thread + text (+ optional html); thread may be omitted — it defaults to the thread the operator wrote in last, or the only open thread; text may be empty when html carries the question.
-- list: open threads with id, title, message count, and last message.
-- read: thread; full transcript, with [form] markers. Omitted, it reads the thread the operator wrote in last.
-- close: thread; removes it from the operator's board. It always needs an explicit id: closing is destructive, so a missing one is refused with the open ids.
-- plan: title + text (+ optional slug); starts a planning thread whose plan file is local://<slug>-plan.md.
-- propose: thread + the full plan markdown in text; ViBoard writes local://<slug>-plan.md and posts it with the execute/compact/refine/save choice form. Without text it posts the file as it stands. Pass the plan's open questions in query (at most 6) and the operator gets a question form instead: submitting it is a refine pass, and the answers come back as a refine instruction. A plan whose markdown asks a question is refused unless query carries the questions. A complex plan may come back split into child plan threads instead of a single review.
-
-Planning threads: the worker drafting the plan is read-only and answers only about the plan; other threads, workers, and changes continue normally, that worker is never steered into unrelated work, and nothing is implemented before the operator approves. Brief vibe workers for exploration and for drafting the plan itself — once the scope and the operator's preferences are known, a \`good\` vibe worker drafts it (research, exact files and symbols, ordered steps, Verification, Assumptions, no repo edits) while you keep working; verify its critical claims, then call propose with its markdown in text. On refine, update the brief and re-propose the revised markdown. The operator's decision arrives as a reply, and a plan thread cannot close before it: propose it and let the operator choose Save to close it unexecuted, or ask the operator to abandon the plan.
-
-Worker spend lands on the card named by the brief's first words: start every brief with \`[ViBoard thread <id>]\` (for example \`[ViBoard thread t2] Fix the pane gap …\`) naming the thread that worker serves, and a plan research brief may instead carry the plan marker \`[ViBoard plan <id> <slug>]\`. Cards show what their own workers cost, and the Oversight total carries everything else; a brief with no marker is counted only in Oversight, never on a thread card.`,
-    renderCall(args, _options, theme) {
-      const line = `${theme.fg("toolTitle", theme.bold("ViBoard"))} ${theme.fg("muted", toolCallSummary(args))}`;
-      return { render: () => [line] };
-    },
-    parameters,
-
-    strict: true,
-    approval: "read",
-    loadMode: "essential",
-    defaultInactive: true,
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+  const runTool = async (action: ViboardAction, params: ViboardParams, ctx: ExtensionContext) => {
       if (ctx.agent.kind !== "main") {
-        return textResult("ViBoard is available only to the top-level session.", { action: params.action, error: "subagent" });
+        return textResult("ViBoard is available only to the top-level session.", { action, error: "subagent" });
       }
       if (!ctx.hasUI) {
-        return textResult("ViBoard needs the interactive TUI.", { action: params.action, error: "no ui" });
+        return textResult("ViBoard needs the interactive TUI.", { action, error: "no ui" });
       }
       if (!vibeActive(ctx)) {
         return textResult("ViBoard is available only in vibe mode. Put open questions in your final answer instead.", {
-          action: params.action,
+          action,
           error: "not vibe",
         });
       }
 
-      if (params.action === "open") {
+      if (action === "open") {
         const title = normalizeTitle(params.title);
         if (!title.ok) {
           return textResult(title.error, { action: "open", error: title.error, open: openThreads(board).length });
@@ -2744,7 +2776,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
           const body =
             (params.text ?? "").trim() === ""
               ? "ViBoard: nothing was posted — text is empty and no html form was sent. " +
-                `Call viboard again with action "open", title "${title.text}", and text, an <form> in html, or both.`
+                `Call viboard_open with title "${title.text}" and text, an <form> in html, or both.`
               : text.error;
           return textResult(body, { action: "open", error: text.error, open: openThreads(board).length });
         }
@@ -2769,7 +2801,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         if (board.threads.get(event.id)?.kind === "oversight") turnPostedOversight = true;
         afterBoardChange(ctx);
         return textResult(
-          withPlanStage(board.threads.get(event.id), formatOpenResult(event.id, openThreads(board).length, conversationSize())),
+          withPlanStage(board.threads.get(event.id), formatOpenResult(event.id, openThreads(board).length, sizeHint())),
           {
             action: "open",
             id: event.id,
@@ -2778,7 +2810,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         );
       }
 
-      if (params.action === "post") {
+      if (action === "post") {
         const requested = (params.thread ?? "").trim();
         const open = openThreads(board);
         const threadId = requested || lastOperatorThread() || (open.length === 1 ? open[0]!.id : "");
@@ -2804,7 +2836,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
           const body =
             (params.text ?? "").trim() === ""
               ? "ViBoard: nothing was posted — text is empty and no html form was sent. " +
-                `Call viboard again with action "post", thread "${threadId}", and text, an <form> in html, or both.`
+                `Call viboard_post with thread "${threadId}" and text, an <form> in html, or both.`
               : text.error;
           return textResult(body, { action: "post", id: threadId, error: text.error, open: open.length });
         }
@@ -2820,7 +2852,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         // A post carrying a form always appends: the form is the content, and skipping it would drop it.
         if (thread.kind === "oversight" && html.html === undefined && text.ok && alreadyMirrored(text.text)) {
           return textResult(
-            `${formatPostResult(threadId, conversationSize())} Already recorded in Oversight by this turn's prose mirror; not posted again.`,
+            `${formatPostResult(threadId, sizeHint())} Already recorded in Oversight by this turn's prose mirror; not posted again.`,
             { action: "post", id: threadId, open: open.length },
           );
         }
@@ -2839,14 +2871,14 @@ Worker spend lands on the card named by the brief's first words: start every bri
         // Free prose belongs to the final assistant message; this turn's mirror must not repeat this row.
         if (thread.kind === "oversight") turnPostedOversight = true;
         afterBoardChange(ctx);
-        return textResult(withPlanStage(thread, formatPostResult(threadId, conversationSize())), {
+        return textResult(withPlanStage(thread, formatPostResult(threadId, sizeHint())), {
           action: "post",
           id: threadId,
           open: open.length,
         });
       }
 
-      if (params.action === "plan") {
+      if (action === "plan") {
         const title = normalizeTitle(params.title);
         if (!title.ok) {
           return textResult(title.error, { action: "plan", error: title.error, open: openThreads(board).length });
@@ -2886,14 +2918,14 @@ Worker spend lands on the card named by the brief's first words: start every bri
         applyEvent(board, event);
         afterBoardChange(ctx);
         await refreshAgents(ctx);
-        return textResult(withPlanStage(board.threads.get(event.id), formatPlanOpenResult(event.id, path, openThreads(board).length, conversationSize())), {
+        return textResult(withPlanStage(board.threads.get(event.id), formatPlanOpenResult(event.id, path, openThreads(board).length, sizeHint())), {
           action: "plan",
           id: event.id,
           open: openThreads(board).length,
         });
       }
 
-      if (params.action === "propose") {
+      if (action === "propose") {
         const requested = (params.thread ?? "").trim();
         const open = openThreads(board);
         const threadId = requested || (open.length === 1 ? open[0]!.id : "");
@@ -2913,7 +2945,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
           });
         }
         if (thread.kind !== "plan" || !thread.planPath) {
-          return textResult(`ViBoard: thread ${thread.id} is not a plan thread; open one with action plan.`, {
+          return textResult(`ViBoard: thread ${thread.id} is not a plan thread; open one with viboard_plan.`, {
             action: "propose",
             id: thread.id,
             error: "not a plan thread",
@@ -2987,7 +3019,9 @@ Worker spend lands on the card named by the brief's first words: start every bri
         if (query.query.length === 0) {
           try {
             const judge = options.planJudge;
-            wantsSplit = (await (judge ? judge(body, thread.title) : askPlanSplit(ctx, body, thread.title))) === true;
+            wantsSplit = (await runSideTurn(() =>
+              judge ? judge(body, thread.title) : askPlanSplit(ctx, body, thread.title),
+            )) === true;
           } catch (error) {
             pi.logger.warn(`ViBoard: could not judge whether thread ${thread.id} should split: ${messageOf(error)}`);
           }
@@ -3021,7 +3055,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
               }
               applyEvent(board, event);
               afterBoardChange(ctx);
-              return textResult(formatSplitResult(thread.id, children, conversationSize()), {
+              return textResult(formatSplitResult(thread.id, children, sizeHint()), {
                 action: "propose",
                 id: thread.id,
                 open: openThreads(board).length,
@@ -3063,14 +3097,14 @@ Worker spend lands on the card named by the brief's first words: start every bri
         });
       }
 
-      if (params.action === "list") {
+      if (action === "list") {
         return textResult(formatList(board, (await knobsFor(ctx)).threadSort), {
           action: "list",
           open: openThreads(board).length,
         });
       }
 
-      if (params.action === "read") {
+      if (action === "read") {
         const threadId = (params.thread ?? "").trim() || lastOperatorThread();
         const thread = board.threads.get(threadId);
         if (!thread) {
@@ -3086,7 +3120,7 @@ Worker spend lands on the card named by the brief's first words: start every bri
         });
       }
 
-      if (params.action === "close") {
+      if (action === "close") {
         // Closing is destructive, so a dropped argument must not pick a thread: the error names the ids.
         const threadId = (params.thread ?? "").trim();
         const thread = board.threads.get(threadId);
@@ -3136,46 +3170,103 @@ Worker spend lands on the card named by the brief's first words: start every bri
       }
 
       return textResult("ViBoard: unknown action.", {
-        action: String(params.action),
+        action,
         open: openThreads(board).length,
         error: "unknown action",
       });
-    },
+    };
+
+  const toolFlags = { strict: true, approval: "read" as const, loadMode: "essential" as const, defaultInactive: true };
+  const renderTool = (action: string) =>
+    function renderCall(args: { title?: string; thread?: string; html?: string }, _options: unknown, theme: ExtensionTheme) {
+      const line = `${theme.fg("toolTitle", theme.bold("ViBoard"))} ${theme.fg("muted", toolCallSummary(action, args))}`;
+      return { render: () => [line] };
+    };
+
+  pi.registerTool<typeof openParameters, ViboardDetails>({
+    name: VIBOARD_TOOL_NAMES.open,
+    label: "ViBoard open",
+    description: "Open a ViBoard thread: one topic per thread, returns immediately; the operator replies as a user message when free.",
+    ...toolFlags,
+    renderCall: renderTool("open"),
+    parameters: openParameters,
+    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("open", params, ctx),
+  });
+  pi.registerTool<typeof postParameters, ViboardDetails>({
+    name: VIBOARD_TOOL_NAMES.post,
+    label: "ViBoard post",
+    description: "Post a follow-up to a ViBoard thread, or replace its form.",
+    ...toolFlags,
+    renderCall: renderTool("post"),
+    parameters: postParameters,
+    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("post", params, ctx),
+  });
+  pi.registerTool<typeof listParameters, ViboardDetails>({
+    name: VIBOARD_TOOL_NAMES.list,
+    label: "ViBoard list",
+    description: "List open ViBoard threads with id, title, message count, and last message.",
+    ...toolFlags,
+    renderCall: renderTool("list"),
+    parameters: listParameters,
+    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("list", params, ctx),
+  });
+  pi.registerTool<typeof readParameters, ViboardDetails>({
+    name: VIBOARD_TOOL_NAMES.read,
+    label: "ViBoard read",
+    description: "Read one ViBoard thread's full transcript, with [form] markers.",
+    ...toolFlags,
+    renderCall: renderTool("read"),
+    parameters: readParameters,
+    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("read", params, ctx),
+  });
+  pi.registerTool<typeof closeParameters, ViboardDetails>({
+    name: VIBOARD_TOOL_NAMES.close,
+    label: "ViBoard close",
+    description: "Close a settled ViBoard thread by id; closing is destructive, so the id is required.",
+    ...toolFlags,
+    renderCall: renderTool("close"),
+    parameters: closeParameters,
+    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("close", params, ctx),
+  });
+  pi.registerTool<typeof planParameters, ViboardDetails>({
+    name: VIBOARD_TOOL_NAMES.plan,
+    label: "ViBoard plan",
+    description: "Start a ViBoard planning thread whose plan file is local://<slug>-plan.md.",
+    ...toolFlags,
+    renderCall: renderTool("plan"),
+    parameters: planParameters,
+    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("plan", params, ctx),
+  });
+  pi.registerTool<typeof proposeParameters, ViboardDetails>({
+    name: VIBOARD_TOOL_NAMES.propose,
+    label: "ViBoard propose",
+    description: "Post a plan for the operator's decision; reads the plan file when text is omitted.",
+    ...toolFlags,
+    renderCall: renderTool("propose"),
+    parameters: proposeParameters,
+    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("propose", params, ctx),
   });
 
   const contextParameters = z.object({
     action: z
       .enum(["status", "elide", "pin", "restore", "compact"])
-      .describe(
-        "status: the context window, category totals and the elidable entries with their anchors; elide: replace chosen entries with a one-line stand-in in the next request; pin: keep a fact for the next summary; restore: drop elide marks (and, with no items, pins too); compact: queue a compaction for the end of this turn",
-      ),
-    text: z.string().describe("pin: the fact that must survive the next summary (max 2000 characters; empty for other actions)"),
-    items: z
-      .array(z.string())
-      .optional()
-      .describe(
-        "elide/restore: anchor lines copied from status, e.g. call:<id> for a tool result or msg:<timestamp> for a message",
-      ),
-    reason: z.string().optional().describe("elide: a short note for the transcript mark (optional)"),
-    mode: z
-      .string()
-      .optional()
-      .describe("compact: one-off method — remote, snapcompact, handoff, soft, spotlight, shake, or smolscan"),
-    focus: z.string().optional().describe("compact: one or two sentences saying what the summary must keep"),
+      .describe("status: window, totals, anchors; elide: one-line stand-ins; pin: keep a fact; restore: drop marks; compact: queue one"),
+    text: z.string().optional().describe("pin: the fact to keep (max 2000 characters)"),
+    items: z.array(z.string()).optional().describe("elide/restore: anchor lines from status, e.g. call:<id> or msg:<timestamp>"),
+    reason: z.string().optional().describe("elide: short note for the transcript mark"),
+    mode: z.string().optional().describe("compact: remote, snapcompact, handoff, soft, spotlight, shake, or smolscan"),
+    focus: z.string().optional().describe("compact: one or two sentences the summary must keep"),
   });
 
   pi.registerTool<typeof contextParameters, ViboardDetails>({
     name: CONTEXT_TOOL_NAME,
     label: "Context control",
-    description: `Manage your own context window instead of reacting to one percentage. Every number is the host's own estimate, and the session keeps everything: an elide only rewrites the next request, never history or storage.
-
-- status: window, used, free, the compaction threshold, category totals, and the twelve largest elidable entries, each with its anchor. Reads only; costs one tokenize.
-- elide: pass items (anchors copied from status) to replace those entries with a one-line stand-in in the next request. Tool results keep their call/result pair. Reverse it with restore.
-- pin: pass text; the next compaction's summary prompt carries that fact until restore.
-- restore: drop the elide marks (all of them, or the named anchors). With no items it also clears pins.
-- compact: queue a compaction for the end of this turn; focus is one or two sentences the summary must keep, mode picks a one-off method.
-
-Rules that keep this useful: never elide one anchor twice in a turn — a result restored this turn stays restored for the turn; batch every anchor into one elide call, not several; two edits of one mark per turn is the cap — if an elide had to be restored, compact with a focus instead. A turn that trips these rules gets one warning naming it; the third warning revokes the tools for the rest of the session. Check \`status\` at a heavy task's start, and fold decisions into \`context_notes\` rather than relying on floats in the transcript.`,
+    description: `Manage your own context window. Every number is the host's estimate; an elide only rewrites the next request, never history or storage.
+- status: window, used, free, threshold, category totals, and the twelve largest elidable entries with anchors. Read-only; costs one tokenize.
+- elide: items (anchors from status) replace those entries with a one-line stand-in in the next request; restore reverses it.
+- pin: text keeps a fact for the next summary until restore; restore with no items also clears pins.
+- compact: queue a compaction for the end of the turn; focus says what the summary must keep, mode picks a one-off method.
+Rules: never elide one anchor twice in a turn, batch anchors into one elide call, and at most two edits of one mark; a tripping turn gets a warning, and the third revokes the tools for the session. Deeper guidance is in the context-control skill.`,
     parameters: contextParameters,
     strict: true,
     approval: "read",
@@ -3501,7 +3592,7 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
         recentSessionWindow(ctx.sessionManager.getBranch(), renameRejections > 0),
         avoid,
       );
-      const { replyText } = await sideTurn({ promptText });
+      const { replyText } = await runSideTurn(() => sideTurn({ promptText }));
       const title = sessionTitleFrom(replyText);
       if (title === undefined) return false;
       renameFailureLogged = false;
@@ -3580,6 +3671,8 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
     ledgerTurn = undefined;
     pendingContextWarning = undefined;
     pendingContextCompact = undefined;
+    turnReminders = [];
+    lastReportedSize = undefined;
     contextSkillHidden = undefined;
     contextNotices.clear();
     // Read state belongs to the old branch's threads; the new branch baselines on its first render.
@@ -3650,7 +3743,7 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
     // Same string the host's own working row shows; the registry's activity field is subagent-only.
     const intent = activityFromIntent(event.intent);
     if (intent !== undefined) workingIntent = intent;
-    if (event.toolName === TOOL_NAME) return;
+    if (VIBOARD_TOOLS.includes(event.toolName)) return;
     const id = feed.tool(event.toolName, toolDetail(event.args));
     if (id === undefined) return;
     toolBlocks.set(event.toolCallId, id);
@@ -3675,8 +3768,9 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
       }
     }
     // A successful board call anywhere in the turn is the turn asking through the board.
-    if (event.toolName === TOOL_NAME && !event.isError && ctx.agent.kind === "main") turnUsedBoard = true;
-    if (event.toolName === TOOL_NAME) return;
+    const boardTool = VIBOARD_TOOLS.includes(event.toolName);
+    if (boardTool && !event.isError && ctx.agent.kind === "main") turnUsedBoard = true;
+    if (boardTool) return;
     const id = toolBlocks.get(event.toolCallId);
     if (id === undefined) return;
     toolBlocks.delete(event.toolCallId);
@@ -3815,6 +3909,8 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
     }
     turnUsedBoard = false;
     turnPostedOversight = false;
+    // The tail is per-turn: its one-shots die with the turn they were latched for.
+    turnReminders = [];
     void renameWhenDue(ctx, meaningful);
     bump();
     armShimmer(ctx);
@@ -3925,12 +4021,13 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
       pendingPlanAck = undefined;
       endedTurn = undefined;
       turnUsedBoard = false;
+      turnReminders = [];
     }
   });
   // Rewrite only the per-request copy: the host keeps its own stored message, and the array is a deep clone.
   pi.on("context", (event, ctx) => {
     let changed = false;
-    const messages = event.messages.map(message => {
+    let messages = event.messages.map(message => {
       if (message.role !== "custom" || message.customType !== VIBE_CONTEXT_MESSAGE_TYPE) return message;
       if (typeof message.content !== "string") return message;
       const rewritten = rewriteVibeToolset(message.content);
@@ -3938,6 +4035,30 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
       changed = true;
       return { ...message, content: rewritten };
     });
+    // Volatile reminders ride one ephemeral custom message at the tail: never stored, never in the
+    // cached system prompt, and skipped for subagents and the plugin's own side turns.
+    if (ctx.agent.kind === "main" && sideTurnScope.getStore() !== true && vibeActive(ctx)) {
+      const plans = orderedOpenThreads(board).filter(thread => thread.kind === "plan");
+      // The plan protocol is the drafting/review contract; an approved plan is done with it.
+      const planThreads = plans.filter(thread => thread.planStage !== "approved");
+      const blocks: string[] = [];
+      if (planThreads.length > 0) blocks.push(formatPlanPrompt(planThreads));
+      const gate = planGate(plans);
+      if (gate !== undefined) blocks.push(gate);
+      blocks.push(...turnReminders);
+      if (blocks.length > 0) {
+        const reminder = {
+          role: "custom" as const,
+          customType: VIBOARD_REMINDER_TYPE,
+          content: blocks.join("\n\n"),
+          display: false,
+          attribution: "agent" as const,
+          timestamp: Date.now(),
+        };
+        messages = [...messages, reminder] as typeof event.messages;
+        changed = true;
+      }
+    }
     // Marks are a view of this request only: policy off or revoked means no rewrite at all.
     if (ctx.agent.kind !== "main" || !contextAvailable() || contextMarks.length === 0) {
       return changed ? { messages } : undefined;
@@ -3954,15 +4075,6 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
     }
     await syncTool(ctx);
     if (!vibeActive(ctx)) return;
-    const toolsetNote = event.systemPrompt.some(block => block.includes(VIBE_TOOLSET_NOTE_MARKER))
-      ? undefined
-      : VIBE_TOOLSET_NOTE;
-    const delegateNote = event.systemPrompt.some(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))
-      ? undefined
-      : VIBE_DELEGATE_NOTE;
-    const peerNote = event.systemPrompt.some(block => block.includes(VIBE_PEER_NOTE_MARKER))
-      ? undefined
-      : VIBE_PEER_NOTE;
     const turn = endedTurn;
     endedTurn = undefined;
     const knobs = await knobsFor(ctx);
@@ -3979,40 +4091,20 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
     const planAck = pendingPlanAck;
     pendingAckThreadId = undefined;
     pendingPlanAck = undefined;
-    const additions: string[] = [];
-    const openPlans = orderedOpenThreads(board).filter(thread => thread.kind === "plan");
-    // The plan protocol is the drafting/review contract; an approved plan is done with it.
-    const planThreads = openPlans.filter(thread => thread.planStage !== "approved");
-    if (planThreads.length > 0 && !event.systemPrompt.some(block => block.includes(PLAN_PROMPT_MARKER))) {
-      additions.push(formatPlanPrompt(planThreads));
-    }
-    // Full gate text, not its marker: a stage or thread change must emit a new block, a repeat must not.
-    const gate = planGate(openPlans);
-    if (gate !== undefined && !event.systemPrompt.some(block => block.includes(gate))) {
-      additions.push(gate);
-    }
-    if (remind && !event.systemPrompt.some(block => block.includes(VIBOARD_PROMPT_MARKER))) {
-      additions.push(VIBOARD_PROMPT);
-    }
-    if (ackThreadId !== undefined) additions.push(threadAckPrompt(ackThreadId));
-    if (planAck !== undefined) additions.push(planAck);
-    if (toolsetNote !== undefined) additions.push(toolsetNote);
-    if (delegateNote !== undefined) additions.push(delegateNote);
-    if (peerNote !== undefined) additions.push(peerNote);
-    if (!event.systemPrompt.some(block => block.includes(CONTEXT_PROMPT_MARKER))) {
-      additions.push(contextAvailabilityNote(availabilityState, discipline.reason));
-    }
-    if (warning !== undefined && !event.systemPrompt.some(block => block.includes(CONTEXT_WARNING_MARKER))) {
-      additions.push(warning);
-    }
+    // Volatile blocks ride one ephemeral tail message, so the cached system prompt never moves.
+    turnReminders = [];
+    if (remind) turnReminders.push(VIBOARD_NUDGE);
+    if (ackThreadId !== undefined) turnReminders.push(threadAckPrompt(ackThreadId));
+    if (planAck !== undefined) turnReminders.push(planAck);
+    if (getRunningSubagentBadgeAgentIds(AgentRegistry.global()).length > 0) turnReminders.push(VIBE_PEER_NOTE);
+    if (warning !== undefined) turnReminders.push(warning);
     if (
       knobs.awaitNudge &&
       turn !== undefined &&
       !turn.usedBoard &&
-      (turn.score !== undefined ? turn.score >= knobs.awaitJudgeThreshold : awaitingInput(turn.prose)) &&
-      !event.systemPrompt.some(block => block.includes(VIBOARD_AWAIT_NOTE_MARKER))
+      (turn.score !== undefined ? turn.score >= knobs.awaitJudgeThreshold : awaitingInput(turn.prose))
     ) {
-      additions.push(VIBOARD_AWAIT_NOTE);
+      turnReminders.push(VIBOARD_AWAIT_NOTE);
     }
     // Turn-mode deadlines only surface at a boundary; the hard backstop still rides its own timer.
     const config = deadlineConfigFor(knobs);
@@ -4024,10 +4116,19 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
       state.hardAt = config.hardMs > 0 ? now + config.hardMs : Number.POSITIVE_INFINITY;
     }
     armDeadlines(config);
-    if (boundaryDue.length > 0 && !event.systemPrompt.some(block => block.includes(VIBE_DEADLINE_MARKER))) {
-      additions.push(
+    if (boundaryDue.length > 0) {
+      turnReminders.push(
         deadlinePrompt(boundaryDue.map(({ thread, state }) => deadlineItem(thread, now - state.anchorAt))),
       );
+    }
+    // The static blocks are byte-identical every turn: the base prompt is rebuilt per turn, so each
+    // is re-appended once and the cached prefix never moves.
+    const additions: string[] = [];
+    if (!event.systemPrompt.some(block => block.includes(VIBOARD_RULES_MARKER))) additions.push(VIBOARD_RULES);
+    if (!event.systemPrompt.some(block => block.includes(VIBE_TOOLSET_NOTE_MARKER))) additions.push(VIBE_TOOLSET_NOTE);
+    if (!event.systemPrompt.some(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))) additions.push(VIBE_DELEGATE_NOTE);
+    if (!event.systemPrompt.some(block => block.includes(CONTEXT_PROMPT_MARKER))) {
+      additions.push(contextAvailabilityNote(availabilityState, discipline.reason));
     }
     if (additions.length === 0) return;
     return { systemPrompt: [...event.systemPrompt, ...additions] };

@@ -421,7 +421,7 @@ describe("events", () => {
     const body = formatFormInput("use sqlite");
     expect(body).toContain("use sqlite");
     expect(body).toContain("update the form");
-    expect(body).toContain("`viboard` `post`");
+    expect(body).toContain("viboard_post");
     expect(REVIEW_REQUEST).toContain("close it if you agree it can be closed");
   });
 
@@ -713,22 +713,18 @@ describe("ordering and formats", () => {
 
   test("result strings are exact", () => {
     expect(formatOpenResult("t1", 1)).toBe(
-      "Opened ViBoard thread t1 (1 thread open). Keep working; operator replies arrive as user messages. Do not poll; use post to continue this thread.",
+      "Opened ViBoard thread t1 (1 thread open). Post follow-ups with viboard_post; do not poll.",
     );
     expect(formatOpenResult("t2", 2)).toContain("(2 threads open)");
-    expect(formatPostResult("t1")).toBe(
-      "Posted to ViBoard thread t1. Keep working; operator replies arrive as user messages.",
-    );
+    expect(formatPostResult("t1")).toBe("Posted to ViBoard thread t1.");
     expect(formatCloseResult("t1")).toBe("Closed ViBoard thread t1.");
     const size = { width: 68, height: 26 };
     const hint =
       " Conversation size: 68 character columns × 26 visible rows (terminal cells). Avoid tables wider than 68 columns; prefer lists.";
     expect(formatOpenResult("t1", 1, size)).toBe(
-      `Opened ViBoard thread t1 (1 thread open). Keep working; operator replies arrive as user messages. Do not poll; use post to continue this thread.${hint}`,
+      `Opened ViBoard thread t1 (1 thread open). Post follow-ups with viboard_post; do not poll.${hint}`,
     );
-    expect(formatPostResult("t1", size)).toBe(
-      `Posted to ViBoard thread t1. Keep working; operator replies arrive as user messages.${hint}`,
-    );
+    expect(formatPostResult("t1", size)).toBe(`Posted to ViBoard thread t1.${hint}`);
   });
 });
 
@@ -1349,10 +1345,10 @@ describe("plan threads", () => {
 
   test("plan result strings name the worker briefing and the decision wait", () => {
     expect(formatPlanOpenResult("t1", planPath, 1)).toBe(
-      `Opened ViBoard plan thread t1 (1 thread). Plan file: ${planPath}. The worker drafting the plan is read-only and answers only about the plan; other work continues normally. Once the scope and the operator's preferences are known, brief a \`good\` vibe worker to draft the plan, verify its critical claims, and call viboard propose with its markdown in text so ViBoard writes the file and posts the review. The thread cannot be closed until the operator approves the plan.`,
+      `Opened ViBoard plan thread t1 (1 thread); plan file ${planPath}; stage drafting — a worker writes it, then viboard_propose posts it for the operator's decision.`,
     );
     expect(formatProposeResult("t1", planPath)).toBe(
-      `Plan t1 is in review on the board (${planPath}), written from the text you proposed. Wait for the operator's decision; do not implement or close the thread until it arrives.`,
+      `Plan t1 is in review on the board (${planPath}) from the plan file. Wait for the operator's decision; do not implement or close the thread until it arrives.`,
     );
   });
 

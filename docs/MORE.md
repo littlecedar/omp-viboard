@@ -144,7 +144,8 @@ secondary-tone placeholder.
 An undecided plan is not approval. While drafting or in review, the director will not start or steer
 implementation workers. A marked worker that edits before approval adds a notice to the plan thread.
 Undecided plans cannot close directly: ask the director to propose and choose **Save and stop**, or
-abandon the plan. An unanswered form also blocks `propose`.
+abandon the plan. An unanswered form also blocks a proposal. The drafting worker writes the plan to
+a file; the director checks that file, then posts it for your decision.
 
 A proposal can bring its open questions with it. When it does, the form asks them instead of
 offering execute, refine, and save; submitting your answers is a refine, and the next draft settles
