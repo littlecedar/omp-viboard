@@ -318,8 +318,10 @@ re-inflate the prompt.
 - Four panes: Threads/Stream on the left, Conversation/Input on the right. Default 40/60 and 70/30
   splits. Both strips share a row, so a `┼` sits at the divider. Panes are titleless; Conversation,
   Input, and Stream inset content one cell; Conversation and Stream own a scrollbar in the last
-  column. Every pane reserves one blank row above its bottom edge; the Input pane drops it while a
-  form or the compaction overlay fills the body, so those run to the last body row.
+  column. Stream is the last stop in the Tab cycle (`threads → conversation → input → stream`), and
+  a click on its body focuses it. Every pane reserves one blank row above its bottom edge; the Input
+  pane drops it while a form or the compaction overlay fills the body, so those run to the last body
+  row.
 - Cards are exactly four content rows plus a blank row (stride 5). Title:
   `[t#] mm:ss $spend TYPE [IRC session flavor] subject ... stamp`. TYPE tokens: `TOPIC`
   (`customMessageLabel`), `PLAN` (`accent`), `IRC` (`success`), `OVERSIGHT` (`warning`). Only the
@@ -388,8 +390,11 @@ re-inflate the prompt.
 - `StreamFeed` is an in-memory tail (24 blocks, 8,000 chars per block, 24,000 total) of text,
   thinking, and tool blocks. A tool call is one dim row (`▸ name detail`) with a ` · 3 lines` or
   ` · ✗ exit 1` result tail. The pane keeps earlier turns; only the live rate and turn summary
-  restart per turn. A running compaction's category key takes the body's top rows (see the
-  compaction overlay bullet), the feed getting the rest.
+  restart per turn. With Stream focused, Up/Down/j/k, PageUp/PageDown and Home/End scroll the pane;
+  any manual scroll (wheel, bar drag, or key) detaches it from the tail, new blocks leave the window
+  where it is, and End or scrolling back to the tail re-arms the follow. A running compaction's
+  category key takes the body's top rows (see the compaction overlay bullet), the feed getting the
+  rest.
 - Timers: one contained 66 ms shimmer tick while any activity row or a drafting plan card is live;
   one 1 s countdown tick while a deadline or parked mirror counts down; the IRC expiry clock;
   compaction holds. The draft-save debounce is the one plain `setTimeout`, owned and cancelled by
@@ -694,8 +699,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-12 with Bun 1.4.5: **1136 pass / 0 fail / 11,787 expect() calls across 17
-  files** (4.1 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-12 with Bun 1.4.5: **1141 pass / 0 fail / 11,817 expect() calls across 17
+  files** (3.7 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;

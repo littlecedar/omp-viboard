@@ -529,6 +529,11 @@ function streamBodyRows(lines: readonly string[]): string[] {
   return first < 0 ? [] : left.slice(first + 1, second);
 }
 
+/** One-line text blocks that overflow the Stream pane at the default 40 rows. */
+function streamBlocks(count = 24): Array<{ id: number; kind: "text"; text: string }> {
+  return Array.from({ length: count }, (_, index) => ({ id: index + 1, kind: "text", text: `block ${index}` }));
+}
+
 /** The compaction key at the Stream body's top: its leading rows that name a category. */
 function compactKeyRows(lines: readonly string[]): string[] {
   const key: string[] = [];
@@ -4018,6 +4023,8 @@ test("row 0 puts path in the right segment after muted counts", () => {
     h.view.render(120);
     expect(h.view.focus).toBe("input");
     h.view.handleInput("\t");
+    expect(h.view.focus).toBe("stream");
+    h.view.handleInput("\t");
     expect(h.view.focus).toBe("threads");
     h.view.handleInput("\t");
     expect(h.view.focus).toBe("conversation");
@@ -4035,8 +4042,10 @@ test("row 0 puts path in the right segment after muted counts", () => {
     const h = harness({ board, initialFocus: "input" });
     h.view.render(120);
     h.view.handleInput("\t");
-    expect(h.view.focus).toBe("threads");
+    expect(h.view.focus).toBe("stream");
     h.view.handleInput("\t");
+    h.view.handleInput("\t");
+    expect(h.view.focus).toBe("conversation");
     h.view.handleInput("\t");
     expect(h.view.focus).toBe("input");
     h.view.handleInput("reply");
@@ -5285,6 +5294,131 @@ test("the input pane leads with context then the large prompt pip; the stream st
     const top = leftText(h.view.render(120));
     expect(top).toContain("block 0");
     expect(top).not.toContain("block 23");
+  });
+
+  test("stream is the last focus stop and advertises its scroll keys", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: id });
+    h.view.render(120);
+    expect(h.view.focus).toBe("threads");
+    // Appended last: after the three existing stops, not inserted between them.
+    for (let step = 0; step < 3; step += 1) h.view.handleInput("\t");
+    expect(h.view.focus).toBe("stream");
+    const footer = footerText(h.view.render(120));
+    for (const hint of ["↑/↓ scroll", "tab pane", "pgup/pgdn page", "home/end"]) expect(footer).toContain(hint);
+    h.view.handleInput("\t");
+    expect(h.view.focus).toBe("threads");
+    // Shift+Tab from the head reaches the appended tail.
+    h.view.handleInput("\x1b[Z");
+    expect(h.view.focus).toBe("stream");
+  });
+
+  test("arrows, page keys and home/end scroll the focused stream", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const blocks = streamBlocks();
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "stream",
+      stream: () => ({ blocks, active: false, updatedAt: undefined }),
+    });
+    const tail = streamBodyRows(h.view.render(120)).join("\n");
+    expect(tail).toContain("block 23");
+    h.view.handleInput("\x1b[A");
+    const afterUp = streamBodyRows(h.view.render(120)).join("\n");
+    expect(afterUp).not.toBe(tail);
+    h.view.handleInput("\x1b[5~");
+    const afterPage = streamBodyRows(h.view.render(120)).join("\n");
+    expect(afterPage).not.toBe(afterUp);
+    h.view.handleInput("\x1b[H");
+    const top = leftText(h.view.render(120));
+    expect(top).toContain("block 0");
+    expect(top).not.toContain("block 23");
+    // Paging up at the top clamps; it never wraps.
+    h.view.handleInput("\x1b[5~");
+    expect(leftText(h.view.render(120))).toContain("block 0");
+    h.view.handleInput("\x1b[F");
+    const bottom = leftText(h.view.render(120));
+    expect(bottom).toContain("block 23");
+    expect(bottom).not.toContain("block 0");
+    h.view.handleInput("\x1b[6~");
+    expect(leftText(h.view.render(120))).toContain("block 23");
+  });
+
+  test("a new block leaves a scrolled stream where it is, and End re-arms the tail", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const blocks = streamBlocks();
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "stream",
+      stream: () => ({ blocks, active: false, updatedAt: undefined }),
+    });
+    h.view.render(120);
+    h.view.handleInput("\x1b[5~");
+    const held = streamBodyRows(h.view.render(120)).join("\n");
+    expect(held).not.toContain("block 23");
+    // The live feed grows under a reader who scrolled away: the window must not move.
+    blocks.push({ id: 25, kind: "text", text: "block 24" });
+    const after = streamBodyRows(h.view.render(120)).join("\n");
+    expect(after).toBe(held);
+    expect(after).not.toContain("block 24");
+    h.view.handleInput("\x1b[F");
+    expect(leftText(h.view.render(120))).toContain("block 24");
+    // Back at the tail, the next block follows without another key.
+    blocks.push({ id: 26, kind: "text", text: "block 25" });
+    expect(leftText(h.view.render(120))).toContain("block 25");
+  });
+
+  test("clicking the stream body focuses it without changing the thread", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    open(board, "Two", "second", 11);
+    const blocks = streamBlocks();
+    const h = harness({
+      board,
+      initialThreadId: id,
+      stream: () => ({ blocks, active: false, updatedAt: undefined }),
+    });
+    const lines = h.view.render(120);
+    expect(h.view.focus).toBe("threads");
+    const row = lines.findIndex(line => plain(line).includes("block 23"));
+    expect(row).toBeGreaterThan(0);
+    h.view.handleInput(`\x1b[<0;4;${row + 1}M`);
+    expect(h.view.focus).toBe("stream");
+    expect(h.view.selectedThreadId).toBe(id);
+  });
+
+  test("stream focus lights its own pane boundary instead of Input", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const blocks = streamBlocks(1);
+    const status = () => ({ cwd: "/tmp/viboard", sessionName: ACCENT_NAME });
+    const stream = () => ({ blocks, active: false, updatedAt: undefined });
+    const muted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
+    const ramp = /^\x1b\[38;2;[\d;]+m$/;
+    const streamFocus = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "stream",
+      theme: frameTheme,
+      status,
+      stream,
+    }).view.render(120);
+    const inputFocus = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      theme: frameTheme,
+      status,
+      stream,
+    }).view.render(120);
+    const row = stripRows(streamFocus)[0]! + 2;
+    expect(sgrAt(streamFocus[row]!, 0)).toMatch(ramp);
+    expect(sgrAt(inputFocus[row]!, 0)).toBe(muted);
   });
 
   test("markdown renders, labels stay human, and answers replace raw JSON", () => {
@@ -8651,13 +8785,13 @@ describe("irc threads", () => {
     h.view.handleInput("\r");
     expect(h.view.focus).toBe("input");
     h.view.handleInput("\t");
+    expect(h.view.focus).toBe("stream");
+    h.view.handleInput("\t");
     expect(h.view.focus).toBe("threads");
     h.view.handleInput("\t");
     expect(h.view.focus).toBe("conversation");
     h.view.handleInput("\t");
     expect(h.view.focus).toBe("input");
-    h.view.handleInput("\t");
-    expect(h.view.focus).toBe("threads");
   });
 
   test("ctrl-r is inert and a removed IRC thread reselects a board thread", async () => {

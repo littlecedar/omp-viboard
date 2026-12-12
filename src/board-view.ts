@@ -96,7 +96,7 @@ import type { StreamSnapshot } from "./stream";
 
 export type { StyleFn };
 
-export type PaneFocus = "threads" | "conversation" | "input" | "form";
+export type PaneFocus = "threads" | "conversation" | "input" | "stream" | "form";
 export type BoardViewResult = { kind: "close" };
 
 /** Cells the frame's `─ ` prefix and ` ─` suffix take from the top border's inner width (corners excluded). */
@@ -1436,9 +1436,11 @@ export class BoardView {
     light(
       this.#focus === "threads"
         ? this.#paneRect(this.#left, 0, true, width)
-        : this.#focus === "conversation"
-          ? this.#paneRect(this.#right, 0, false, width)
-          : this.#paneRect(this.#right, 2, false, width), // input, and the form drawn in it
+        : this.#focus === "stream"
+          ? this.#paneRect(this.#left, 2, true, width)
+          : this.#focus === "conversation"
+            ? this.#paneRect(this.#right, 0, false, width)
+            : this.#paneRect(this.#right, 2, false, width), // input, and the form drawn in it
     );
     // Stream is the left column's lower pane; `live` lights it only while its feed is producing.
     if (focus === "always" || this.#streamSnapshot().active) {
@@ -1767,18 +1769,25 @@ export class BoardView {
     }
     if (key.id === "pageUp") {
       if (this.#focus === "threads") this.#threadsView.page(-1);
+      else if (this.#focus === "stream") this.#streamView.page(-1);
       else this.#conversationView.scroll(-this.#conversationHeight);
       this.#deps.host.requestRender();
       return true;
     }
     if (key.id === "pageDown") {
       if (this.#focus === "threads") this.#threadsView.page(1);
+      else if (this.#focus === "stream") this.#streamView.page(1);
       else this.#conversationView.scroll(this.#conversationHeight);
       this.#deps.host.requestRender();
       return true;
     }
-    if (this.#focus === "threads" || this.#focus === "conversation") {
-      const view = this.#focus === "threads" ? this.#threadsView : this.#conversationView;
+    if (this.#focus === "threads" || this.#focus === "conversation" || this.#focus === "stream") {
+      const view =
+        this.#focus === "threads"
+          ? this.#threadsView
+          : this.#focus === "stream"
+            ? this.#streamView
+            : this.#conversationView;
       if (key.id === "home") {
         view.scrollToTop();
         this.#deps.host.requestRender();
@@ -1852,7 +1861,7 @@ export class BoardView {
   }
 
   #focusOrder(): PaneFocus[] {
-    const order: PaneFocus[] = ["threads", "conversation", "input"];
+    const order: PaneFocus[] = ["threads", "conversation", "input", "stream"];
     if (!this.#readOnly() && this.#form) order.push("form");
     return order;
   }
@@ -1942,6 +1951,8 @@ export class BoardView {
     this.#loadText(id === undefined ? "" : (this.#deps.drafts().get(id) ?? ""));
     // A new selection starts at its newest message; streamed updates never set this themselves.
     this.#pendingScroll = "bottom";
+    // The feed resumes at its tail too; the next frame's lines re-arm followTail from this offset.
+    this.#streamView.scrollToBottom();
     this.#revealSelection();
     if (requestRender) this.#deps.host.requestRender();
   }
@@ -2598,7 +2609,8 @@ export class BoardView {
       this.#selectIndex(Math.max(0, this.#indexOfSelected()) + delta);
       return;
     }
-    this.#conversationView.scroll(delta);
+    if (this.#focus === "stream") this.#streamView.scroll(delta);
+    else this.#conversationView.scroll(delta);
     this.#deps.host.requestRender();
   }
 
@@ -2629,7 +2641,13 @@ export class BoardView {
     // A running compaction's key owns the stream body's top rows; the bar's own rows sit below it.
     const offset = view === this.#streamView ? this.#streamLegendRows : 0;
     if (line < offset) return false;
-    return this.#scrollbarPress(view, event, line - offset, col, width);
+    if (this.#scrollbarPress(view, event, line - offset, col, width)) return true;
+    if (event.leftClick) {
+      this.#focus = "stream";
+      this.#deps.host.requestRender();
+      return true;
+    }
+    return false;
   }
 
   #conversationMouse(event: BoardMouseEvent, line: number, col: number, width: number): boolean {
@@ -3398,7 +3416,7 @@ export class BoardView {
         ? this.#readOnly()
           ? ["↑/↓ select", "tab pane", update, "enter or type to steer", ...actions, "esc exit", "ctrl-s sort"]
           : ["↑/↓ select", "tab pane", update, "enter or type to reply", ...actions, "esc exit", "ctrl-s sort"]
-        : this.#focus === "conversation"
+        : this.#focus === "conversation" || this.#focus === "stream"
           ? ["↑/↓ scroll", "tab pane", update, ...actions, "esc exit", "pgup/pgdn page", "home/end"]
           : this.#focus === "form"
             ? ["↑/↓ move", "tab fields", update, "enter submit", ...actions, "esc back", "space pick"]
