@@ -321,9 +321,9 @@ ${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool, so every read tempt
 
 export const VIBE_WORKER_NOTE_MARKER = "Vibe worker:";
 
-/** Appended once to a vibe worker's prompt: verify, build the whole root-cause fix, audit the seams. */
+/** Appended once to a vibe worker's prompt: verify before acting, commit to the root-cause design, audit the seams. */
 export const VIBE_WORKER_NOTE = `<system-reminder>
-${VIBE_WORKER_NOTE_MARKER} verify real callers, schemas, and host/library code before editing — never guess from mocks or nearby comments. Once your analysis finds the clean root-cause fix, build it across every affected caller, test, and doc; do not talk yourself into a timid workaround, shim, or partial patch just to touch fewer files. Only narrow scope for a concrete, named blocker, and name it. Before reporting done, audit what the suite does not pin: producer/consumer pairs, multi-item inputs, stale names/errors, and teardown paths. Report exact changes, verification run, and honest limits.
+${VIBE_WORKER_NOTE_MARKER} verify real callers, schemas, and host/library code before acting — never guess from mocks or nearby comments. Once your analysis finds the clean root-cause design, commit to it, not a timid workaround, shim, or partial patch to touch fewer files; when your brief includes implementation, carry that fix across every affected caller, test, and doc. Narrow scope only for a concrete, named blocker, and name it. Before reporting done, audit what the suite does not pin: producer/consumer pairs, multi-item inputs, stale names/errors, and teardown paths. Report exact findings or changes, verification run, and honest limits.
 </system-reminder>`;
 
 export const VIBE_PEER_NOTE_MARKER = "Vibe peer questions:";
@@ -4599,10 +4599,12 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       const marker = matchPlanMarker(event.prompt);
       // Latch once on turn 1: the worker's cached system prefix then never flickers when main
       // later leaves vibe mode, and a non-vibe worker is never touched.
+      // A plan worker gets planSubagentPrompt alone: that contract already carries the design
+      // commitment, and VIBE_WORKER_NOTE's implementation scope would contradict its research-only brief.
       if (subagentVibeWorker === undefined) {
         const snapshot = currentPlanGateSnapshot(ctx);
         subagentVibeWorker =
-          snapshot?.vibe === true || marker !== undefined || matchThreadMarker(event.prompt) !== undefined;
+          marker === undefined && (snapshot?.vibe === true || matchThreadMarker(event.prompt) !== undefined);
       }
       const additions: string[] = [];
       if (subagentVibeWorker && !event.systemPrompt.some(block => block.includes(VIBE_WORKER_NOTE_MARKER))) {

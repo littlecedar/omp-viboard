@@ -3801,7 +3801,7 @@ describe("prompt", () => {
     const first = (await run(pi, [], sub))!;
     expect(first.systemPrompt).toEqual([VIBE_WORKER_NOTE]);
     expect(VIBE_WORKER_NOTE).toContain(VIBE_WORKER_NOTE_MARKER);
-    expect(VIBE_WORKER_NOTE).toContain("clean root-cause fix");
+    expect(VIBE_WORKER_NOTE).toContain("clean root-cause design");
     expect(VIBE_WORKER_NOTE).toContain("producer/consumer pairs");
     await pi.handlers.get("mode_changed")!({}, fakeCtx(pi, { vibe: false }).ctx);
     expect(await run(pi, [], sub)).toEqual(first);
@@ -3813,17 +3813,43 @@ describe("prompt", () => {
     expect(await run(pi, [], fake.ctx)).toBeUndefined();
   });
 
-  test("a plan worker gets the worker note beside the plan prompt", async () => {
+  test("a plan worker gets the plan prompt alone, even when main is in vibe", async () => {
     const { pi } = setup({ kind: "sub", agentId: "0-Plan", parentId: "Main" });
-    const sub = fakeCtx(pi, { kind: "sub", agentId: "0-Plan", parentId: "Main" }).ctx;
-    const result = (await pi.handlers.get("before_agent_start")!(
-      { ...startEvent, prompt: "[ViBoard plan t1 auth-refresh] research" },
-      sub,
-    )) as { systemPrompt: string[] };
-    expect(result.systemPrompt).toHaveLength(2);
-    expect(result.systemPrompt[0]).toBe(VIBE_WORKER_NOTE);
-    expect(result.systemPrompt[1]).toContain("Plan task: research only");
-    expect(result.systemPrompt[1]).toContain("timid workaround");
+    const snapshots = Reflect.get(globalThis, PLAN_GATE_GLOBAL_KEY);
+    const map: Map<string, PlanGateSnapshot> =
+      snapshots instanceof Map ? (snapshots as Map<string, PlanGateSnapshot>) : new Map();
+    Reflect.set(globalThis, PLAN_GATE_GLOBAL_KEY, map);
+    map.set("0-Plan", { plans: [], localRoot: "/tmp/viboard", runs: [], vibe: true });
+    try {
+      const sub = fakeCtx(pi, { kind: "sub", agentId: "0-Plan", parentId: "Main" }).ctx;
+      const handler = pi.handlers.get("before_agent_start")!;
+      const first = (await handler({ ...startEvent, prompt: "[ViBoard plan t1 auth-refresh] research" }, sub)) as {
+        systemPrompt: string[];
+      };
+      expect(first.systemPrompt).toHaveLength(1);
+      expect(first.systemPrompt[0]).toContain("Plan task: research only");
+      expect(first.systemPrompt[0]).toContain("timid workaround");
+      expect(first.systemPrompt[0]).not.toContain(VIBE_WORKER_NOTE_MARKER);
+      // The latch is settled on turn 1, so a later plain turn never flips to the worker note.
+      const plain = (await handler({ ...startEvent, prompt: "plain work" }, sub)) as
+        | { systemPrompt: string[] }
+        | undefined;
+      expect(JSON.stringify(plain ?? [])).not.toContain(VIBE_WORKER_NOTE_MARKER);
+    } finally {
+      map.delete("0-Plan");
+    }
+  });
+
+  test("a thread-marker worker still latches the worker note", async () => {
+    const { pi } = setup({ kind: "sub", agentId: "0-Thread", parentId: "Main" });
+    const sub = fakeCtx(pi, { kind: "sub", agentId: "0-Thread", parentId: "Main" }).ctx;
+    const handler = pi.handlers.get("before_agent_start")!;
+    const first = (await handler({ ...startEvent, prompt: "[ViBoard thread t2] implement" }, sub)) as {
+      systemPrompt: string[];
+    };
+    expect(first.systemPrompt).toEqual([VIBE_WORKER_NOTE]);
+    const plain = (await handler({ ...startEvent, prompt: "more work" }, sub)) as { systemPrompt: string[] };
+    expect(plain.systemPrompt).toEqual([VIBE_WORKER_NOTE]);
   });
 
   test("the peer note rides the tail only while a worker runs", async () => {
@@ -7961,12 +7987,12 @@ describe("planning threads", () => {
     const marked = await handler({ prompt: "do it [ViBoard plan t3 auth-refresh] now", systemPrompt: ["base"] }, sub.ctx);
     expect(JSON.stringify(marked)).toContain("local://auth-refresh-plan.md");
     expect(JSON.stringify(marked)).toContain("research only");
-    // The plan contract is one-shot, but the worker note is latched for the whole run.
+    // Both blocks are one-shot, and a plan worker never latches the worker note on later turns.
     const plain = (await handler({ prompt: "plain work", systemPrompt: ["base"] }, sub.ctx)) as {
       systemPrompt: string[];
-    };
-    expect(JSON.stringify(plain)).not.toContain("Plan task:");
-    expect(plain.systemPrompt).toEqual(["base", VIBE_WORKER_NOTE]);
+    } | undefined;
+    expect(JSON.stringify(plain ?? [])).not.toContain("Plan task:");
+    expect(JSON.stringify(plain ?? [])).not.toContain(VIBE_WORKER_NOTE_MARKER);
   });
 
   test("the plan protocol scopes read-only to the plan worker and stops once approved", async () => {
@@ -9379,7 +9405,7 @@ describe("prompt cache stability", () => {
       else viboard.push(serialized);
     }
     // Measured at this content: seven tools 715 strict, context 469 strict, rules 376,
-    // delegation 185, worker note 132, static prompt 695.
+    // delegation 185, worker note 140, static prompt 695.
     // (The plan's 520/530 prototypes counted parameters alone, without name+description.)
     expect(tokens(viboard.join("\n"))).toBeLessThanOrEqual(760);
     expect(tokens(context)).toBeLessThanOrEqual(530);
