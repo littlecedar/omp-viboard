@@ -48,7 +48,7 @@ recalls the newest.
 Install a specific release without the marketplace:
 
 ```sh
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.52.0
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.54.6
 ```
 
 Drop the tag fragment to follow `main`, which may break between releases. Advance with
