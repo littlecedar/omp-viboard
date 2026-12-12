@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1133 pass / 0
-fail / 11,772 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-12).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1134 pass / 0
+fail / 11,775 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-12).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.59.0`.
+  repository), AGPL-3.0-only, version `0.59.1`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 15.1k lines; 17 `bun:test` files plus one
@@ -298,13 +298,17 @@ re-inflate the prompt.
   request) and clear at `agent_end`; the tail is skipped for subagents and for the plugin's own
   side turns (an `AsyncLocalStorage` scope around `runEphemeralTurn`), so a judge in flight never
   blanks the main turn's tail.
-- Subagent prompts: a worker appends `VIBE_WORKER_NOTE` (verify real callers before editing, build
-  the clean root-cause fix across every affected file, audit what the suite does not pin) when it is
-  a vibe worker. The decision is latched once on its first `before_agent_start` — from the plan-gate
+- Subagent prompts: a worker appends `VIBE_WORKER_NOTE` (verify real callers before acting, commit
+  to the clean root-cause design instead of a timid patch, audit what the suite does not pin) when it
+  is a vibe worker. The decision is latched once on its first `before_agent_start` — from the plan-gate
   snapshot's `vibe` flag (main publishes it and republishes on a `mode_changed` flip) or a ViBoard
-  plan/thread marker in the brief — so the worker's cached prefix stays byte-identical for the whole
-  run, and a non-vibe subagent (no vibe snapshot, no marker) gets no addition at all. A plan
-  worker's `planSubagentPrompt` is still one-shot and deduped on `Plan task:`.
+  thread marker in the brief — so the worker's cached prefix stays byte-identical for the whole run,
+  and a non-vibe subagent (no vibe snapshot, no marker) gets no addition at all. `VIBE_WORKER_NOTE`
+  scopes its edit instructions to implementation briefs ("when your brief includes implementation"),
+  so a read-only research worker is not told to edit. A plan-marker worker is excluded from the latch
+  entirely: it gets `planSubagentPrompt` alone, which already carries the structural-design
+  commitment, and never flips to the worker note on a later turn; that plan prompt is itself one-shot
+  and deduped on `Plan task:`.
 - Session rename: every `turn_end`/`agent_end` past `sessionRenameSeconds` runs one ephemeral turn
   for a title, rejects echoes of the current or already-used titles, writes through
   `pi.setSessionName`, and reads back before restarting the clock.
@@ -690,8 +694,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-12 with Bun 1.4.5: **1133 pass / 0 fail / 11,772 expect() calls across 17
-  files** (2.9 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-12 with Bun 1.4.5: **1134 pass / 0 fail / 11,775 expect() calls across 17
+  files** (3.1 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -749,7 +753,7 @@ is a regression even when the suite is green.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.59.0`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.59.1`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
   `v0.54.6`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
