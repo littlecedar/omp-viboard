@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.54.4`.
+  repository), AGPL-3.0-only, version `0.54.6`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 12.9k lines; 17 `bun:test` files plus one
@@ -434,7 +434,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.52.0  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.54.6  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -550,7 +550,7 @@ this host: it replaces the symlink with a package copy.
 - No runtime dependencies, no peer dependencies, no `engines`, no `packageManager`, and no npm
   lockfile. Dev dependencies: four exact `@oh-my-pi/*` pins plus `@types/bun ^1.3.0` and
   `typescript ^5.9.0`.
-- Current pin state: all four host packages pinned `19.4.11` (newest upstream omp). Pins are exact,
+- Current pin state: all four host packages pinned `19.5.1` (newest upstream omp). Pins are exact,
   never caret ranges.
 - No build/bundle/emit; `omp.extensions` points at `./src/extension.ts`. Never add a `dist/` pipeline
   without changing the manifest.
@@ -651,8 +651,8 @@ this host: it replaces the symlink with a package copy.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.54.5`; newest tag `v0.52.0` (annotated). The marketplace catalog pins
-  `v0.52.0`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
+- Current state: `main` at `0.54.6`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
+  `v0.54.6`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
   bodies are prose wrapped at <=72 columns. Include the version bump in the same commit.
