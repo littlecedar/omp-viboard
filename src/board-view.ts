@@ -2277,10 +2277,8 @@ export class BoardView {
     const threadId = this.#formThreadId;
     if (threadId === undefined || this.#busy) return;
     const refocusForm = this.#focus === "form";
-    // A plan review's compact decision waits on the host's compaction: the extension's run covers
-    // the pane. Every other submit keeps its own sending marker.
-    this.#progress = this.#formMessage?.choice === "plan" && data.decision === "compact" ? undefined : "sending…";
-    // The decision is submitted: take the form off screen now, not after the host's compaction delay.
+    this.#progress = "sending…";
+    // The decision is submitted: take the form off screen now.
     this.#formVisible = false;
     if (refocusForm) this.#focus = "input";
     this.#deps.host.requestRender();
