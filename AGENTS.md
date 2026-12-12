@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.59.1`.
+  repository), AGPL-3.0-only, version `0.59.2`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 15.1k lines; 17 `bun:test` files plus one
@@ -511,8 +511,8 @@ omp plugin config set omp-viboard promptNudgeGap 2   # or /settings -> Plugins -
 
 - `bun run release` runs `tools/release.sh`, the release half: it reads `origin/main` and no-ops
   when version, catalog and tag agree, repairs a missing tag, refuses a catalog that disagrees with
-  the package version, or choreographs the next patch release — version, catalog, README fallback tag
-  and the AGENTS release anchors together — in a throwaway worktree, gates the edited tree, pushes a
+  the package version, or choreographs the next patch release — version, catalog and the AGENTS
+  release anchors together — in a throwaway worktree, gates the edited tree, pushes a
   `release/vX.Y.Z` branch, opens a PR, waits for the merge queue, and tags the squashed `origin/main`
   commit. A bare run or `--dry-run` rehearses: edits, gates, prints the diff, publishes nothing.
 - A direct git install stays on the ref it recorded: `omp plugin upgrade` re-installs that ref and
@@ -639,7 +639,7 @@ is a regression even when the suite is green.
 |`tsconfig.json`|Typecheck only: ES2022, `module: "Preserve"`, `moduleResolution: "bundler"`, `noEmit`, `strict`, `isolatedModules`, `types: ["bun"]`, `include: ["src","test"]`|
 |`skills/viboard/SKILL.md`|Shipped director skill: one thread per topic, operator-only decisions, forms, plan protocol, IRC relay, resume, close discipline|
 |`skills/context-control/SKILL.md`|Shipped context skill: workflow, thrash failure modes, decision table, three stopping rules|
-|`README.md`|Operator manual: install, why, board moves, keys, other install routes, uninstall; points to `docs/MORE.md`|
+|`README.md`|Operator manual: install, why, board moves, keys, other install routes, uninstall; its bare-install example is a non-tag placeholder the release script leaves alone; points to `docs/MORE.md`|
 |`docs/MORE.md`|Operator detail moved verbatim from the README: settings, appearance, troubleshooting, internals, development|
 |`.omp/capture.ts`|Clone-local capture pipeline for the README PNGs (never tracked, never shipped)|
 
@@ -695,7 +695,7 @@ is a regression even when the suite is green.
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
 - Measured on 2026-12-12 with Bun 1.4.5: **1134 pass / 0 fail / 11,775 expect() calls across 17
-  files** (3.1 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+  files** (3.2 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -747,15 +747,13 @@ is a regression even when the suite is green.
   lags `package.json` between releases.
 - `.github/workflows/release.yml` runs `tools/release.sh --release` on every push to `main`. With the
   pins already anchored it repairs a missing tag; with merged pins ahead of the anchors it advances
-  `package.json`, the catalog (`version` and `source.ref`), the README fallback tag and the AGENTS
-  release anchors in one commit, gates the edited tree in a throwaway worktree, publishes it through
-  a `release/vX.Y.Z` PR squashed by the queue, and tags the squashed `origin/main` commit. The
-  README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
-  pass, or the gate fails before anything is pushed.
+  `package.json`, the catalog (`version` and `source.ref`) and the AGENTS release anchors in one
+  commit, gates the edited tree in a throwaway worktree, publishes it through a `release/vX.Y.Z` PR
+  squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
+  must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.59.1`; newest tag `v0.59.1` (annotated). The marketplace catalog pins
-  `v0.59.1`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
-  may run ahead between releases.
+- Current state: `main` at `0.59.2`; newest tag `v0.59.2` (annotated). The marketplace catalog pins
+  `v0.59.1`; docs describe `main`, which may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
   bodies are prose wrapped at <=72 columns. Include the version bump in the same commit.
 
