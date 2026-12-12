@@ -497,7 +497,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.54.6  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.59.1  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -753,8 +753,8 @@ is a regression even when the suite is green.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.59.1`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
-  `v0.54.6`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
+- Current state: `main` at `0.59.1`; newest tag `v0.59.1` (annotated). The marketplace catalog pins
+  `v0.59.1`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
   bodies are prose wrapped at <=72 columns. Include the version bump in the same commit.
