@@ -112,6 +112,7 @@ import {
   activeFormMessage,
   advisorNotesOf,
   applyEvent,
+  askPhrase,
   asksQuestion,
   awaitingInput,
   buildAdvisorEvent,
@@ -337,11 +338,22 @@ export const VIBOARD_AWAIT_NOTE_MARKER = "Vibe await note:";
 export const VIBOARD_AWAIT_NOTE = `<system-reminder>\n${VIBOARD_AWAIT_NOTE_MARKER} your last turn ended by asking the operator something in prose, but the operator answers in the board. Put the question in the thread that owns it with viboard_open (new topic) or viboard_post (add html when there is a choice to make); do not wait in prose.\n</system-reminder>`;
 
 /**
- * Returned instead of appending an open/post whose text asks a question with no form: the operator
- * answers forms in the Input pane, so formless prose would be silently missed.
+ * Returned instead of appending an open/post whose text has a question mark with no form: the
+ * operator answers forms in the Input pane, so formless prose would be silently missed.
  */
 export const QUESTION_FORM_ERROR =
-  "ViBoard: this message asks a question without a form; re-post it with `html` so the question takes over the Input pane. Nothing was posted.";
+  "ViBoard: that text has a question mark and no form; re-post it with `html` so the question takes over the Input pane. Nothing was posted.";
+
+/**
+ * The refusal for an open/post whose prose asks the operator something with no form. A matched
+ * `ASK_PHRASES` entry is named so the next attempt knows exactly what tripped the rule.
+ */
+export function questionFormError(text: string): string {
+  const phrase = askPhrase(text);
+  return phrase === undefined
+    ? QUESTION_FORM_ERROR
+    : `ViBoard: that text contains the ask phrase "${phrase}" from ASK_PHRASES; re-post it with \`html\` so the question takes over the Input pane, or drop the phrase. Nothing was posted.`;
+}
 
 /**
  * Returned instead of proposing a plan whose markdown asks the operator a question with no
@@ -3244,7 +3256,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           return textResult(body, { action: "open", error: text.error, open: openThreads(board).length });
         }
         if (html.html === undefined && text.ok && asksQuestion(text.text)) {
-          return textResult(QUESTION_FORM_ERROR, {
+          return textResult(questionFormError(text.text), {
             action: "open",
             error: "form required",
             open: openThreads(board).length,
@@ -3304,7 +3316,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           return textResult(body, { action: "post", id: threadId, error: text.error, open: open.length });
         }
         if (html.html === undefined && text.ok && asksQuestion(text.text)) {
-          return textResult(QUESTION_FORM_ERROR, {
+          return textResult(questionFormError(text.text), {
             action: "post",
             id: threadId,
             error: "form required",

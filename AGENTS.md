@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1134 pass / 0
-fail / 11,775 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-12).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1136 pass / 0
+fail / 11,787 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-12).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.59.2`.
+  repository), AGPL-3.0-only, version `0.59.3`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 15.1k lines; 17 `bun:test` files plus one
@@ -694,8 +694,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-12 with Bun 1.4.5: **1134 pass / 0 fail / 11,775 expect() calls across 17
-  files** (3.2 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-12 with Bun 1.4.5: **1136 pass / 0 fail / 11,787 expect() calls across 17
+  files** (4.1 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -722,8 +722,9 @@ is a regression even when the suite is green.
   title template and drop ladder, strip segments and budget drop order, notice rows, form semantics
   (`Other` row, select wrap, paging, field blocks, no background, counters, placeholders, the
   overflow marker, Enter-advances and Tab wrap), deadline gates, IRC titles/steering, plan split,
-  frame chrome/junctions/footer hints, prompt markers, `QUESTION_FORM_ERROR`/`error: "form required"`,
-  `error: "undecided"`, manifest parity, and skill packaging.
+  frame chrome/junctions/footer hints, prompt markers, `questionFormError` naming the matched
+  `ASK_PHRASES` entry, `error: "form required"`, `error: "undecided"`, manifest parity, and
+  skill packaging.
 - Known gaps with no direct assertions: `stamp`; `session_tree`; `loadRawSettings`;
   `readComposerSettings`; direct tests of `src/tui/{board-node,editor,form,format,keys,layout,text,
   theme,viewport}.ts` (indirect only; `accent` is covered directly by `brand.test.ts`); unused helper
@@ -752,8 +753,9 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.59.2`; newest tag `v0.59.2` (annotated). The marketplace catalog pins
-  `v0.59.1`; docs describe `main`, which may run ahead between releases.
+- Current state: `main` at `0.59.3`; newest tag `v0.59.2` (annotated). The marketplace catalog pins
+  the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
+  may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
   bodies are prose wrapped at <=72 columns. Include the version bump in the same commit.
 
@@ -780,6 +782,10 @@ Facts an operator or support reader relies on; they have no better home.
   `<textarea>`; `checked`/`selected`/`value` preselect; no buttons, scripts, or styles; every radio
   and checkbox group gets an automatic free-text `Other` row. The first named `<form>` is extracted
   and surrounding prose stays readable; a form-only `open`/`post` may carry empty text.
+- A `post` or `open` whose prose trips the ask check with no `html` is refused
+  (`error: "form required"`): a question mark, or an `ASK_PHRASES` phrase such as "your
+  decision"; the refusal names the matched phrase. Behavior is unchanged — a statement
+  containing an ask phrase is still refused — only the notice names the trigger.
 - Keys go to a visible form even while focus is `input`; `Esc` returns the pane to the composer.
   Board action keys are matched before editor dispatch, so `ctrl+k` (compact) and `ctrl+u` (update
   request) run the board action, not the editor motion.

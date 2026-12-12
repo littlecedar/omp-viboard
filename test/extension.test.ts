@@ -34,6 +34,7 @@ import viboardExtension, {
   VIBOARD_REMINDER_TYPE,
   VIBOARD_NUDGE,
   QUESTION_FORM_ERROR,
+  questionFormError,
   recentSessionWindow,
   sessionTitlePrompt,
   UPDATE_REQUEST_ROW,
@@ -945,9 +946,27 @@ describe("tool actions", () => {
       undefined,
       fake.ctx,
     );
-    expect(refusedPost.content[0].text).toBe(QUESTION_FORM_ERROR);
+    expect(refusedPost.content[0].text).toBe(questionFormError("Pick one: dark or light?"));
+    expect(refusedPost.content[0].text).toContain('"pick one"');
     expect(refusedPost.details).toMatchObject({ action: "post", id: "t1", error: "form required", open: 1 });
     expect(pi.entries).toHaveLength(1);
+  });
+
+  test("an ask phrase in a statement is named in the refusal", async () => {
+    const { pi, tool, fake } = setup();
+    const refused = await tool.execute(
+      "1",
+      { action: "open", title: "Layout", text: "The storage layout is your decision." },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(refused.content[0].text).toContain("ASK_PHRASES");
+    expect(refused.content[0].text).toContain('"your decision"');
+    expect(refused.content[0].text).not.toContain("asks a question");
+    expect(refused.details).toMatchObject({ action: "open", error: "form required", open: 0 });
+    expect(pi.entries).toHaveLength(0);
+    expect(questionFormError("would you like me to").length).toBeLessThan(240);
   });
 
   test("a mid-message question with a statement last line is refused", async () => {
@@ -963,7 +982,10 @@ describe("tool actions", () => {
       undefined,
       fake.ctx,
     );
-    expect(refusedOpen.content[0].text).toBe(QUESTION_FORM_ERROR);
+    expect(refusedOpen.content[0].text).toBe(
+      questionFormError("Do you want a fresh session? Or should I resize the images."),
+    );
+    expect(refusedOpen.content[0].text).toContain('"should i"');
     expect(refusedOpen.details).toMatchObject({ action: "open", error: "form required", open: 0 });
     expect(pi.entries).toHaveLength(0);
     await tool.execute("2", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
@@ -978,7 +1000,10 @@ describe("tool actions", () => {
       undefined,
       fake.ctx,
     );
-    expect(refusedPost.content[0].text).toBe(QUESTION_FORM_ERROR);
+    expect(refusedPost.content[0].text).toBe(
+      questionFormError("Should I keep the cache? I left the setting alone."),
+    );
+    expect(refusedPost.content[0].text).toContain('"should i"');
     expect(refusedPost.details).toMatchObject({ action: "post", id: "t1", error: "form required", open: 1 });
     expect(pi.entries).toHaveLength(1);
   });
