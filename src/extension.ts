@@ -255,9 +255,6 @@ export const VIBE_TOOLSET_NOTE = `<system-reminder>\n${VIBE_TOOLSET_NOTE_MARKER}
 /** Tool names that park the director at a yield point, where held operator input is delivered. */
 export const QUEUE_YIELD_TOOLS: Readonly<Record<string, true>> = { vibe_wait: true, wait: true };
 
-/** Tools that hand work to another agent; the plan gate refuses them before the operator decides. */
-const PLAN_HANDOFF_TOOLS: Readonly<Record<string, true>> = { task: true, vibe_send: true, vibe_spawn: true };
-
 /** The host's own vibe directive (`vibe-mode-active.md`); its toolset sentence predates this tool. */
 export const VIBE_CONTEXT_MESSAGE_TYPE = "vibe-mode-context";
 
@@ -1237,15 +1234,6 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (single !== undefined) return single;
     const tasks = typeof args === "object" && args !== null ? Reflect.get(args, "tasks") : undefined;
     return Array.isArray(tasks) ? textField(tasks[0], "task") : undefined;
-  };
-
-  /** Every brief a handoff tool carries: one for a spawn/send, one per task item. */
-  const handoffBriefs = (toolName: string, args: unknown): string[] => {
-    if (toolName === "vibe_send") return [textField(args, "message") ?? ""];
-    if (toolName === "vibe_spawn") return [textField(args, "prompt") ?? ""];
-    const tasks = typeof args === "object" && args !== null ? Reflect.get(args, "tasks") : undefined;
-    const items = Array.isArray(tasks) ? tasks : [args];
-    return items.map(item => textField(item, "task") ?? "");
   };
 
   /** The run a spawn result names: `vibe_spawn` reports `details.spawned.id`, `task` its first result. */
@@ -3648,33 +3636,6 @@ Rules that keep this useful: never elide one anchor twice in a turn — a result
     // The queue emptied above; no queued age needs frames on the new branch.
     armClock(ctx);
   };
-
-  /**
-   * The gate's host-enforced half: while any open plan is undecided, a handoff tool must carry the
-   * plan marker for one of those plans. A throw here fails the host closed (every tool blocked),
-   * so an internal error returns no opinion instead.
-   */
-  pi.on("tool_call", (event, ctx) => {
-    try {
-      if (ctx.agent.kind !== "main" || PLAN_HANDOFF_TOOLS[event.toolName] !== true) return;
-      const open = orderedOpenThreads(board).filter(
-        thread => thread.kind === "plan" && thread.planStage !== "approved",
-      );
-      if (open.length === 0) return;
-      const research = handoffBriefs(event.toolName, event.input).every(brief => {
-        const marker = matchPlanMarker(brief);
-        return marker !== undefined && open.some(thread => thread.id === marker.threadId);
-      });
-      if (research) return;
-      const ids = open.map(thread => thread.id).join(", ");
-      return {
-        block: true,
-        reason: `ViBoard: plan ${ids} ${open.length === 1 ? "is" : "are"} not approved; call \`viboard\` \`propose\` for the operator's decision first, or mark the brief as plan research with [ViBoard plan ${open[0]!.id} <slug>].`,
-      };
-    } catch {
-      return;
-    }
-  });
 
   pi.on("tool_execution_start", (event, ctx) => {
     // A wait is a yield point: the director is blocked, so held operator input goes in now.

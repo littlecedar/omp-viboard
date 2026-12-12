@@ -141,10 +141,8 @@ secondary-tone placeholder.
 
 ### Plans
 
-An undecided plan is not approval. While drafting or in review, ViBoard refuses the director's
-`vibe_spawn`, `vibe_send`, and `task` calls unless the brief is marked as plan research with
-`[ViBoard plan <id> <slug>]`; call `propose` first. A marked worker that edits before approval adds a
-notice to the plan thread.
+An undecided plan is not approval. While drafting or in review, the director will not start or steer
+implementation workers. A marked worker that edits before approval adds a notice to the plan thread.
 Undecided plans cannot close directly: ask the director to propose and choose **Save and stop**, or
 abandon the plan. An unanswered form also blocks `propose`.
 

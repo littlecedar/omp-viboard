@@ -101,9 +101,7 @@ draft the plan from that conversation and `propose` it. The worker
 drafting the plan is read-only and answers only about the plan; the rest of the work continues
 normally, but nothing in the plan is implemented before the operator approves it, and that
 worker is never steered into unrelated work — a plan worker steered elsewhere comes back with
-changes nobody approved. ViBoard refuses `vibe_spawn`, `vibe_send`, and `task` while a plan is
-undecided unless the brief carries `[ViBoard plan <id> <slug>]` for that plan; call `propose` first.
-Explore enough to be concrete, ask the preference questions that block
+changes nobody approved. Explore enough to be concrete, ask the preference questions that block
 drafting with forms, and have a strong worker draft the detailed plan while you keep working.
 
 Then call `propose` with the full plan markdown in `text`. If the plan carries open questions, put
