@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1108 pass / 0
-fail / 11,607 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-12).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1130 pass / 0
+fail / 11,755 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-12).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.57.0`.
+  repository), AGPL-3.0-only, version `0.58.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 15.1k lines; 17 `bun:test` files plus one
@@ -248,8 +248,19 @@ so a description cannot quietly re-inflate the prompt.
   restores `board.seq`.
 - The per-stage `planGate` tail block lists every open plan thread grouped by stage and states each
   stage's duty once (drafting not proposed, review not implementable, approved implement-then-close);
-  `PLAN_FORM_SENTENCE` covers an open form. A marked brief's first `edit`/`write` against an
-  unapproved plan appends one `notice:"gate"` row.
+  `PLAN_FORM_SENTENCE` covers an open form. A bound run's first `edit`/`write`/`ast_edit` against
+  an unapproved plan appends one `notice:"gate"` row.
+- Workspace isolation is the enforceable half: a worker bound to an unapproved plan gets a public
+  `tool_call` refusal for `edit`/`write`/`ast_edit` whose targets leave the session `local://` root.
+  `planGateWrites` extracts every target (edit paths, `paths`, `move`/`rename` destinations, deletes,
+  hashline/apply_patch headers, `ast_edit.paths`); a call with no explicit target is refused, and
+  `pathInsideLocalRoot` rejects `..` and symlink escapes via the nearest existing ancestor's real
+  path. Binding comes from the spawn/task brief paired by result index, `vibe_send` text or target
+  transcript, a worker's opening prompt or plan-file `read`, and ancestor runs; main publishes
+  `{plans, localRoot, runs}` on `globalThis[Symbol.for("omp-viboard.plan-gate")]` and the
+  `omp-viboard:plan-gate` event bus (`-query`, `bind`, `gate-block`). Approval or close drops the
+  bindings; Layer 1 and the session watcher share one `gateFlagged` row per run; `local://` writes
+  are drafting, not implementation. The handler fails open on an internal error.
 
 ### Prompt injections and lifecycle
 
@@ -632,8 +643,8 @@ this host: it replaces the symlink with a package copy.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-12 with Bun 1.4.5: **1108 pass / 0 fail / 11,694 expect() calls across 17
-  files** (3.4 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-12 with Bun 1.4.5: **1130 pass / 0 fail / 11,755 expect() calls across 17
+  files** (2.9 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -691,7 +702,7 @@ this host: it replaces the symlink with a package copy.
   README fallback tag must appear exactly once (`grep -cE`) and the marketplace parity test must
   pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.57.0`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.58.0`; newest tag `v0.54.6` (annotated). The marketplace catalog pins
   `v0.54.6`; the README's direct-install fallback pins the newest tag. Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

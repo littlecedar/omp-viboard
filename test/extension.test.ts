@@ -63,6 +63,7 @@ import {
   type Thread,
 } from "../src/state";
 import {
+  PLAN_GATE_GLOBAL_KEY,
   PLAN_GATE_MARKER,
   PLAN_OFFER_TEXT,
   PLAN_PROMPT_MARKER,
@@ -74,6 +75,7 @@ import {
   planOfferHtml,
   planQuestionFormHtml,
   planStageNote,
+  type PlanGateSnapshot,
 } from "../src/plan";
 
 /** Widget lines carry the brand gradient SGR on the heading; assertions read the text. */
@@ -174,7 +176,10 @@ interface FakePi {
   exec?: (command: string, args: string[]) => Promise<{ stdout: string; stderr: string; code: number; killed: boolean }>;
   logger: { warn: string[]; debug: string[] };
   /** Extension event bus; tests emit lifecycle frames through `emit`. */
-  events: { on(channel: string, listener: (data: unknown) => void): () => void };
+  events: {
+    on(channel: string, listener: (data: unknown) => void): () => void;
+    emit(channel: string, data: unknown): void;
+  };
   emit(channel: string, data: unknown): void;
   appendError?: Error;
   sendError?: Error;
@@ -189,14 +194,15 @@ interface FakePi {
 
 function fakePi(): FakePi {
   const listeners = new Map<string, Array<(data: unknown) => void>>();
+  const emit = (channel: string, data: unknown): void => {
+    for (const listener of [...(listeners.get(channel) ?? [])]) listener(data);
+  };
   const events = {
     on: (channel: string, listener: (data: unknown) => void): (() => void) => {
       listeners.set(channel, [...(listeners.get(channel) ?? []), listener]);
       return () => listeners.set(channel, (listeners.get(channel) ?? []).filter(entry => entry !== listener));
     },
-  };
-  const emit = (channel: string, data: unknown): void => {
-    for (const listener of [...(listeners.get(channel) ?? [])]) listener(data);
+    emit,
   };
   const fake: FakePi = {
     tools: [],
@@ -301,6 +307,8 @@ type CustomAction = BoardViewResult | undefined | ((driven: Driven) => Promise<B
 
 interface FakeCtxOptions {
   kind?: "main" | "sub";
+  agentId?: string;
+  parentId?: string;
   hasUI?: boolean;
   mode?: "tui" | "rpc";
   vibe?: boolean;
@@ -471,7 +479,11 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
   } as unknown as ExtensionUIContext;
   pi.sessionName = options.sessionName;
   const ctx = {
-    agent: { kind: options.kind ?? "main", id: "Main" },
+    agent: {
+      kind: options.kind ?? "main",
+      id: options.agentId ?? "Main",
+      ...(options.parentId === undefined ? {} : { parentId: options.parentId }),
+    },
     hasUI: options.hasUI ?? true,
     mode: options.mode ?? "tui",
     cwd: "/tmp/viboard",
@@ -8384,11 +8396,11 @@ describe("plan gate record", () => {
     };
   }
 
-  const toolStart = (toolName: string, callId = "tool-1"): unknown => ({
+  const toolStart = (toolName: string, callId = "tool-1", args: unknown = {}): unknown => ({
     type: "tool_execution_start",
     toolName,
     toolCallId: callId,
-    args: {},
+    args,
   });
 
   /** Drive one spawn through both hooks, the way the director's turn does. */
@@ -8511,6 +8523,354 @@ describe("plan gate record", () => {
     } finally {
       registry.unregister("0-Gate-Gone");
     }
+  });
+
+  test("a local:// plan-file write is drafting, not a gate row", async () => {
+    const run = gateSession();
+    const { pi, fake } = setup({ ircSession: () => run.session, artifactsDir: "/tmp/viboard-artifacts" });
+    await seed(pi, fake, DRAFTING_PLAN);
+    spawnMarked(pi, fake, "0-Plan", MARKED);
+    run.send(toolStart("write", "tool-1", { path: "local://auth-refresh-plan.md", content: "# Plan" }));
+    expect(gateRows(pi)).toHaveLength(0);
+    run.send(toolStart("edit", "tool-2", { path: "src/auth.ts" }));
+    expect(gateRows(pi)).toHaveLength(1);
+  });
+
+  test("ast_edit is a writable tool for the gate", async () => {
+    const run = gateSession();
+    const { pi, fake } = setup({ ircSession: () => run.session, artifactsDir: "/tmp/viboard-artifacts" });
+    await seed(pi, fake, DRAFTING_PLAN);
+    spawnMarked(pi, fake, "0-Ast", MARKED);
+    run.send(toolStart("ast_edit", "tool-1", { paths: ["src/auth.ts"] }));
+    expect(gateRows(pi).map(row => row.text)).toEqual(["worker 0-Ast made changes before the plan decision"]);
+  });
+
+  test("a thread marker arms the watcher as well as a plan marker", async () => {
+    const run = gateSession();
+    const { pi, fake } = setup({ ircSession: () => run.session, artifactsDir: "/tmp/viboard-artifacts" });
+    await seed(pi, fake, DRAFTING_PLAN);
+    spawnMarked(pi, fake, "0-Thread", "[ViBoard thread t1] research");
+    expect(run.listeners()).toBe(1);
+    run.send(toolStart("edit", "tool-1", { path: "src/auth.ts" }));
+    expect(gateRows(pi)).toHaveLength(1);
+  });
+
+  test("a plan-bound send arms the target's watcher", async () => {
+    const run = gateSession();
+    const { pi, fake } = setup({ ircSession: () => run.session, artifactsDir: "/tmp/viboard-artifacts" });
+    await seed(pi, fake, DRAFTING_PLAN);
+    pi.handlers.get("tool_execution_start")!(
+      {
+        type: "tool_execution_start",
+        toolCallId: "send",
+        toolName: "vibe_send",
+        args: { session: "0-Hot", message: PLAN_PATH },
+      },
+      fake.ctx,
+    );
+    expect(run.listeners()).toBe(1);
+    pi.handlers.get("tool_execution_end")!(
+      { type: "tool_execution_end", toolCallId: "send", toolName: "vibe_send", result: {}, isError: false },
+      fake.ctx,
+    );
+  });
+
+  test("layer 1 and layer 2 share one notice row per run", async () => {
+    const run = gateSession();
+    const { pi, fake } = setup({ ircSession: () => run.session, artifactsDir: "/tmp/viboard-artifacts" });
+    await seed(pi, fake, DRAFTING_PLAN);
+    spawnMarked(pi, fake, "0-Plan", MARKED);
+    pi.emit("omp-viboard:gate-block", { runId: "0-Plan", threadId: "t1" });
+    run.send(toolStart("edit", "tool-2", { path: "src/auth.ts" }));
+    expect(gateRows(pi)).toHaveLength(1);
+  });
+});
+
+describe("plan workspace isolation", () => {
+  const artifacts = "/tmp/viboard-t40-artifacts";
+  const snapshots = (): Map<string, PlanGateSnapshot> => {
+    const map = Reflect.get(globalThis, PLAN_GATE_GLOBAL_KEY);
+    return map instanceof Map ? (map as Map<string, PlanGateSnapshot>) : new Map();
+  };
+  const snapshotRuns = (): string[] =>
+    [...snapshots().values()].flatMap(snapshot => snapshot.runs.map(run => run.runId));
+
+  beforeEach(() => snapshots().clear());
+  afterEach(() => snapshots().clear());
+
+  const spawn = (
+    pi: FakePi,
+    fake: FakeCtx,
+    toolName: string,
+    args: unknown,
+    result: unknown,
+  ): void => {
+    pi.handlers.get("tool_execution_start")!(
+      { type: "tool_execution_start", toolCallId: "spawn", toolName, args },
+      fake.ctx,
+    );
+    pi.handlers.get("tool_execution_end")!(
+      { type: "tool_execution_end", toolCallId: "spawn", toolName, result, isError: false },
+      fake.ctx,
+    );
+  };
+
+  const callTool = async (
+    worker: { pi: FakePi; fake: FakeCtx },
+    toolName: string,
+    input: unknown,
+  ): Promise<{ block?: boolean; reason?: string } | undefined> =>
+    (await worker.pi.handlers.get("tool_call")!({ type: "tool_call", toolName, input }, worker.fake.ctx)) as
+      | { block?: boolean; reason?: string }
+      | undefined;
+
+  test("a marker-bound worker may write its plan file but not the working tree", async () => {
+    const worker = setup({ kind: "sub", agentId: "0-Plan", parentId: "Main", artifactsDir: artifacts });
+    await worker.pi.handlers.get("before_agent_start")!(
+      { ...startEvent, prompt: "[ViBoard plan t1 auth-refresh] research" },
+      worker.fake.ctx,
+    );
+    const blocked = await callTool(worker, "write", { path: "src/auth.ts", content: "" });
+    expect(blocked).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("ViBoard: plan t1 (auth-refresh) is not approved yet"),
+    });
+    expect(await callTool(worker, "write", { path: "local://auth-refresh-plan.md", content: "# Plan" })).toBeUndefined();
+    expect(await callTool(worker, "write", { path: "local://notes.md", content: "# Notes" })).toBeUndefined();
+    expect(
+      await callTool(worker, "edit", { path: "local://notes.md", edits: [{ old_string: "a", new_string: "b" }] }),
+    ).toBeUndefined();
+    expect(
+      await callTool(worker, "write", { path: `${artifacts}/local/draft.md`, content: "# Draft" }),
+    ).toBeUndefined();
+    expect(await callTool(worker, "write", { path: "local://../src/auth.ts", content: "" })).toMatchObject({
+      block: true,
+    });
+    expect(
+      await callTool(worker, "edit", { path: "local://auth-refresh-plan.md", move: "/tmp/elsewhere.md" }),
+    ).toMatchObject({ block: true });
+    expect(await callTool(worker, "ast_edit", { ops: [{ pat: "a", out: "b" }] })).toMatchObject({ block: true });
+    expect(
+      await callTool(worker, "ast_edit", { ops: [{ pat: "a", out: "b" }], paths: ["src/auth.ts"] }),
+    ).toMatchObject({ block: true });
+    expect(
+      await callTool(worker, "ast_edit", { ops: [{ pat: "a", out: "b" }], paths: ["local://notes.md"] }),
+    ).toBeUndefined();
+  });
+
+  test("a plan-file read binds a worker that had no snapshot yet", async () => {
+    const worker = setup({ kind: "sub", agentId: "0-Reader", parentId: "Main", artifactsDir: artifacts });
+    expect(await callTool(worker, "read", { path: "local://Auth-refresh-plan.md" })).toBeUndefined();
+    expect(await callTool(worker, "write", { path: "src/auth.ts", content: "" })).toMatchObject({ block: true });
+  });
+
+  test("a worker-thread snapshot on the event bus enforces the same block", async () => {
+    const worker = setup({ kind: "sub", agentId: "0-Worker", parentId: "Main", artifactsDir: artifacts });
+    worker.pi.emit("omp-viboard:plan-gate", {
+      plans: [
+        {
+          id: "t1",
+          slug: "Auth-refresh",
+          title: "Auth refresh",
+          planPath: PLAN_PATH,
+          resolvedPlanPath: `${artifacts}/local/Auth-refresh-plan.md`,
+        },
+      ],
+      localRoot: `${artifacts}/local`,
+      runs: [{ runId: "0-Worker", threadId: "t1" }],
+    });
+    expect(await callTool(worker, "write", { path: "src/auth.ts", content: "" })).toMatchObject({ block: true });
+    expect(await callTool(worker, "write", { path: "local://notes.md", content: "" })).toBeUndefined();
+  });
+
+  test("a throwing path getter fails open", async () => {
+    const worker = setup({ kind: "sub", agentId: "0-Throw", parentId: "Main", artifactsDir: artifacts });
+    await worker.pi.handlers.get("before_agent_start")!(
+      { ...startEvent, prompt: "[ViBoard plan t1 auth-refresh] research" },
+      worker.fake.ctx,
+    );
+    const input = {
+      get path(): string {
+        throw new Error("boom");
+      },
+      content: "",
+    };
+    expect(await callTool(worker, "write", input)).toBeUndefined();
+  });
+
+  test("every local binding is checked, not just the first", async () => {
+    const second = {
+      v: 1,
+      kind: "open",
+      id: "t2",
+      title: "Billing",
+      text: "plan billing",
+      at: 11,
+      plan: { path: "local://Billing-plan.md" },
+    };
+    const main = setup({ artifactsDir: artifacts });
+    await seed(main.pi, main.fake, [...DRAFTING_PLAN, second]);
+    const worker = setup({ kind: "sub", agentId: "0-Two", parentId: "Main", artifactsDir: artifacts });
+    await callTool(worker, "read", { path: PLAN_PATH });
+    await callTool(worker, "read", { path: "local://Billing-plan.md" });
+    await seed(main.pi, main.fake, [
+      ...DRAFTING_PLAN,
+      second,
+      ...planEvents(planChoiceHtml()).slice(1),
+      { v: 1, kind: "reply", id: "t1", text: "go", data: { decision: "execute" }, at: 40 },
+    ]);
+    expect(await callTool(worker, "write", { path: "src/auth.ts", content: "" })).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("plan t2 (Billing)"),
+    });
+  });
+
+  test("a worker-thread ancestor chain advances through snapshot parents", async () => {
+    const worker = setup({ kind: "sub", agentId: "0-Grand", parentId: "0-Mid", artifactsDir: artifacts });
+    worker.pi.emit("omp-viboard:plan-gate", {
+      plans: [
+        {
+          id: "t1",
+          slug: "Auth-refresh",
+          title: "Auth refresh",
+          planPath: PLAN_PATH,
+          resolvedPlanPath: `${artifacts}/local/Auth-refresh-plan.md`,
+        },
+      ],
+      localRoot: `${artifacts}/local`,
+      runs: [
+        { runId: "0-Top", threadId: "t1" },
+        { runId: "0-Mid", threadId: "t2", parentRunId: "0-Top" },
+      ],
+    });
+    expect(await callTool(worker, "write", { path: "src/auth.ts", content: "" })).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("plan t1 (Auth-refresh)"),
+    });
+  });
+
+  test("an approved plan never binds a marker prompt or a plan-file read", async () => {
+    const main = setup({ artifactsDir: artifacts });
+    await seed(main.pi, main.fake, [
+      ...DRAFTING_PLAN,
+      ...planEvents(planChoiceHtml()).slice(1),
+      { v: 1, kind: "reply", id: "t1", text: "go", data: { decision: "execute" }, at: 40 },
+    ]);
+    const worker = setup({ kind: "sub", agentId: "0-Approved", parentId: "Main", artifactsDir: artifacts });
+    let binds = 0;
+    worker.pi.events.on("omp-viboard:bind", () => {
+      binds += 1;
+    });
+    await worker.pi.handlers.get("before_agent_start")!(
+      { ...startEvent, prompt: "[ViBoard plan t1 auth-refresh] implement" },
+      worker.fake.ctx,
+    );
+    await callTool(worker, "read", { path: PLAN_PATH });
+    expect(binds).toBe(0);
+    expect(await callTool(worker, "write", { path: "src/auth.ts", content: "" })).toBeUndefined();
+  });
+
+  test("an unbound worker is left alone while another plan drafts", async () => {
+    const main = setup({ artifactsDir: artifacts });
+    await seed(main.pi, main.fake, DRAFTING_PLAN);
+    const worker = setup({ kind: "sub", agentId: "0-Free", parentId: "Main", artifactsDir: artifacts });
+    expect(await callTool(worker, "write", { path: "src/auth.ts", content: "" })).toBeUndefined();
+  });
+
+  test("a spawn brief without a marker binds by the plan slug and publishes the run", async () => {
+    const main = setup({ artifactsDir: artifacts });
+    await seed(main.pi, main.fake, DRAFTING_PLAN);
+    spawn(main.pi, main.fake, "vibe_spawn", { prompt: "research Auth-refresh" }, {
+      details: { spawned: { id: "0-Plan" } },
+    });
+    expect(snapshotRuns()).toEqual(["0-Plan"]);
+    const child = setup({ kind: "sub", agentId: "0-Child", parentId: "0-Plan", artifactsDir: artifacts });
+    expect(await callTool(child, "write", { path: "src/auth.ts", content: "" })).toMatchObject({ block: true });
+  });
+
+  test("a task batch pairs every brief with its own run", async () => {
+    const main = setup({ artifactsDir: artifacts });
+    await seed(main.pi, main.fake, DRAFTING_PLAN);
+    spawn(
+      main.pi,
+      main.fake,
+      "task",
+      { tasks: [{ task: "unrelated chore" }, { task: "Auth-refresh" }] },
+      { details: { results: [{ id: "0-A" }, { id: "0-B" }] } },
+    );
+    expect(snapshotRuns()).toEqual(["0-B"]);
+  });
+
+  test("a vibe_send naming the plan binds its target", async () => {
+    const main = setup({ artifactsDir: artifacts });
+    await seed(main.pi, main.fake, DRAFTING_PLAN);
+    main.pi.handlers.get("tool_execution_start")!(
+      {
+        type: "tool_execution_start",
+        toolCallId: "send",
+        toolName: "vibe_send",
+        args: { session: "0-Steer", message: `continue ${PLAN_PATH}` },
+      },
+      main.fake.ctx,
+    );
+    main.pi.handlers.get("tool_execution_end")!(
+      { type: "tool_execution_end", toolCallId: "send", toolName: "vibe_send", result: {}, isError: false },
+      main.fake.ctx,
+    );
+    expect(snapshotRuns()).toEqual(["0-Steer"]);
+  });
+
+  test("a vibe_send binds by the target transcript even when the message is vague", async () => {
+    const registry = AgentRegistry.global();
+    registry.register({
+      id: "0-Hot",
+      displayName: "0-Hot",
+      kind: "sub",
+      status: "running",
+      session: { messages: [{ role: "user", content: `work ${PLAN_PATH}` }] } as never,
+    });
+    try {
+      const main = setup({ artifactsDir: artifacts });
+      await seed(main.pi, main.fake, DRAFTING_PLAN);
+      main.pi.handlers.get("tool_execution_start")!(
+        {
+          type: "tool_execution_start",
+          toolCallId: "send",
+          toolName: "vibe_send",
+          args: { session: "0-Hot", message: "continue" },
+        },
+        main.fake.ctx,
+      );
+      main.pi.handlers.get("tool_execution_end")!(
+        { type: "tool_execution_end", toolCallId: "send", toolName: "vibe_send", result: {}, isError: false },
+        main.fake.ctx,
+      );
+      expect(snapshotRuns()).toEqual(["0-Hot"]);
+    } finally {
+      registry.unregister("0-Hot");
+    }
+  });
+
+  test("approving the plan unpublishes its bound runs and releases the worker", async () => {
+    const main = setup({ artifactsDir: artifacts });
+    await seed(main.pi, main.fake, DRAFTING_PLAN);
+    spawn(main.pi, main.fake, "vibe_spawn", { prompt: "Auth-refresh" }, {
+      details: { spawned: { id: "0-Plan" } },
+    });
+    expect(snapshotRuns()).toEqual(["0-Plan"]);
+    const worker = setup({ kind: "sub", agentId: "0-Plan", parentId: "Main", artifactsDir: artifacts });
+    await worker.pi.handlers.get("before_agent_start")!(
+      { ...startEvent, prompt: "[ViBoard plan t1 auth-refresh] research" },
+      worker.fake.ctx,
+    );
+    expect(await callTool(worker, "write", { path: "src/auth.ts", content: "" })).toMatchObject({ block: true });
+    await seed(main.pi, main.fake, [
+      ...DRAFTING_PLAN,
+      ...planEvents(planChoiceHtml()).slice(1),
+      { v: 1, kind: "reply", id: "t1", text: "go", data: { decision: "execute" }, at: 40 },
+    ]);
+    expect(snapshotRuns()).toEqual([]);
+    expect(await callTool(worker, "write", { path: "src/auth.ts", content: "" })).toBeUndefined();
   });
 });
 

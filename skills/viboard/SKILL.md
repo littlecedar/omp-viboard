@@ -101,8 +101,10 @@ draft the plan from that conversation and propose it. The worker
 drafting the plan is read-only and answers only about the plan; the rest of the work continues
 normally, but nothing in the plan is implemented before the operator approves it, and that
 worker is never steered into unrelated work — a plan worker steered elsewhere comes back with
-changes nobody approved. Explore enough to be concrete, ask the preference questions that block
-drafting with forms, and have a strong worker draft the detailed plan while you keep working.
+changes nobody approved. The board enforces it: a worker bound to the plan may write only inside
+`local://` (its `local://<slug>-plan.md` and scratch notes); a working-tree edit is refused before
+it runs. Explore enough to be concrete, ask the preference questions that block drafting with
+forms, and have a strong worker draft the detailed plan while you keep working.
 
 The drafting worker writes the plan to `local://<slug>-plan.md`. Verify its critical claims with
 `read`, then call `viboard_propose` with the thread; it reads the file as it stands. If the plan carries open questions, put
