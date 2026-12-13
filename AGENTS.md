@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1170 pass / 0
-fail / 11,918 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-13).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1174 pass / 0
+fail / 11,937 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-13).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.60.5`.
+  repository), AGPL-3.0-only, version `0.60.6`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 15.1k lines; 17 `bun:test` files plus one
@@ -165,7 +165,8 @@ re-inflate the prompt.
 - The queue is runtime-only: `reload` clears it, nothing persists it, and pending text is lost,
   including a queued plan decision (its form replays active and the stage is still `review`, so the
   operator decides again). A failed delivery keeps the row (already committed) and drops the item;
-  there is no retry.
+  there is no retry. A held reply whose thread closes before delivery is refused with an error
+  notice naming the thread: its row can no longer be stored, so the text is never shipped rowless.
 
 ### Reply deadlines
 
@@ -181,6 +182,9 @@ re-inflate the prompt.
 - One contained timer schedules the earliest nudge or hard backstop, bound to the arming context and
   retired by a generation counter; delivery restarts both clocks. `ctrl-u` appends an `update` notice
   row, sends an aside, re-anchors, and restarts both clocks.
+- Closing a thread forgets every obligation it owns: a pending acknowledgment, an ack or deadline
+  block already materialized on the turn's tail, and its deadline anchor. A later request in the
+  same turn carries none of them, so a closed thread is never named again.
 
 ### Thread spend
 
@@ -305,9 +309,10 @@ re-inflate the prompt.
   acknowledgment/plan ack, the one-shot `VIBOARD_AWAIT_NOTE` (JUDGE hunger score at
   `awaitJudgeThreshold`, phrase heuristic when no judge role is configured), the one-shot context
   warning, and turn-mode deadline blocks. One-shots latch for the whole turn (every tool-loop
-  request) and clear at `agent_end`; the tail is skipped for subagents and for the plugin's own
-  side turns (an `AsyncLocalStorage` scope around `runEphemeralTurn`), so a judge in flight never
-  blanks the main turn's tail.
+  request) and clear at `agent_end`; closing a thread drops its ack and rebuilds the deadline block
+  without it, so the rest of the turn never names a closed thread. The tail is skipped for subagents
+  and for the plugin's own side turns (an `AsyncLocalStorage` scope around `runEphemeralTurn`), so a
+  judge in flight never blanks the main turn's tail.
 - Subagent prompts: a worker appends `VIBE_WORKER_NOTE` (verify real callers before acting, commit
   to the clean root-cause design instead of a timid patch, audit what the suite does not pin) when it
   is a vibe worker. The decision is latched once on its first `before_agent_start` — from the plan-gate
@@ -711,8 +716,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-13 with Bun 1.4.5: **1170 pass / 0 fail / 11,918 expect() calls across 17
-  files** (4.43 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-13 with Bun 1.4.5: **1174 pass / 0 fail / 11,937 expect() calls across 17
+  files** (2.99 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -769,7 +774,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.60.5`; newest tag `v0.59.1` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.60.6`; newest tag `v0.59.1` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

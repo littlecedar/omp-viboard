@@ -2098,7 +2098,7 @@ describe("command", () => {
       await close();
     });
 
-    test("a superseded form releases the hold", async () => {
+    test("a closed form thread refuses its held reply instead of shipping it rowless", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await openFormThread(pi, fake);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
@@ -2107,11 +2107,16 @@ describe("command", () => {
       await drain();
       expect(pi.sent).toHaveLength(0);
       endWait(pi, fake);
-      // Closing the thread supersedes its form, so nothing holds the reply any more.
+      // Closing the thread supersedes its form; the held reply can no longer be stored, so it is refused.
       await viboardTool(pi).execute("c", { action: "close", thread: "t2" }, undefined, undefined, fake.ctx);
       startWait(pi, fake);
       await drain();
-      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t2] Migration\n\nlate"]);
+      expect(pi.sent).toHaveLength(0);
+      expect(fake.notes).toContainEqual({
+        message: "ViBoard: thread t2 is closed; the reply was not sent.",
+        type: "error",
+      });
+      expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).not.toContain("late");
       await close();
     });
 
@@ -4168,6 +4173,75 @@ describe("prompt", () => {
     expect(await tail(pi, fake.ctx)).not.toContain(VIBOARD_ACK_PROMPT_MARKER);
   });
 
+  test("closing a thread after an operator reply clears its pending ack", async () => {
+    const { pi, tool, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          view.handleInput("ack me");
+          view.handleInput("\r");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          return undefined;
+        },
+      ],
+    });
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    await command.handler("", fake.ctx);
+    expect(pi.sent.map(message => message.text)).toEqual(["[ViBoard thread t1] One\n\nack me"]);
+    await tool.execute("2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(await run(pi)).toEqual({ systemPrompt: STATIC });
+    expect(await tail(pi, fake.ctx)).not.toContain(VIBOARD_ACK_PROMPT_MARKER);
+  });
+
+  test("a reply to a closed thread is refused with a notice and stores no row", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "open", id: "t1", title: "One", text: "first", at: Date.now() },
+        });
+        pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "close", id: "t1", at: Date.now() } });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    expect(await deps.sendReply("t1", "late reply")).toEqual({
+      ok: false,
+      error: "ViBoard: thread t1 is closed.",
+    });
+    expect(pi.entries.filter(entry => (entry.data as StoredEvent).kind === "reply")).toHaveLength(0);
+    expect(pi.sent).toHaveLength(0);
+    await close();
+  });
+
+  test("a held reply whose thread closes before delivery is refused, not sent without a row", async () => {
+    const { pi, tool, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          view.handleInput("held reply");
+          view.handleInput("\r");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          return undefined;
+        },
+      ],
+    });
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await command.handler("", fake.ctx);
+    // In flight, so the reply is held rather than stored.
+    expect(pi.sent).toHaveLength(0);
+    expect(pi.entries.filter(entry => (entry.data as StoredEvent).kind === "reply")).toHaveLength(0);
+    await tool.execute("2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    expect(fake.notes).toContainEqual({
+      message: "ViBoard: thread t1 is closed; the reply was not sent.",
+      type: "error",
+    });
+    expect(pi.sent).toHaveLength(0);
+    expect(pi.entries.filter(entry => (entry.data as StoredEvent).kind === "reply")).toHaveLength(0);
+  });
+
   test("a pending form answer appends the ack reminder to the tail", async () => {
     const { pi, tool, fake, command } = setup({
       actions: [
@@ -5482,6 +5556,47 @@ describe("deadline", () => {
     await tick(10 * 60_000);
     expect(nudges(pi)).toHaveLength(0);
     expect(fake.timers.size).toBe(0);
+  });
+
+  test("closing a thread mid-turn clears its ack and its deadline", async () => {
+    const { pi, tool, fake, command } = setup({
+      settings: async () => ({
+        initialReplyDeadlineMode: "turn",
+        successiveReplyDeadlineMode: "turn",
+        hardUpdateDeadlineSeconds: 0,
+      }),
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          view.handleInput("ack me");
+          view.handleInput("\r");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          return undefined;
+        },
+      ],
+    });
+    const tail = async (): Promise<string> => {
+      const result = (await pi.handlers.get("context")!({ type: "context", messages: [] }, fake.ctx)) as
+        | { messages: Array<{ content?: unknown }> }
+        | undefined;
+      return (result?.messages.at(-1)?.content as string | undefined) ?? "";
+    };
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    await command.handler("", fake.ctx);
+    // The reply's ack is materialized for this turn.
+    await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, fake.ctx);
+    expect(await tail()).toContain(VIBOARD_ACK_PROMPT_MARKER);
+    await tick(30_000);
+    // While open, the reply's turn-mode deadline is due at this boundary.
+    expect(await deadlineBlocks(pi, fake.ctx)).toHaveLength(1);
+    // Closing mid-turn must drop the ack already riding the tail and the armed deadline.
+    await tool.execute("2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    const after = await tail();
+    expect(after).not.toContain(VIBOARD_ACK_PROMPT_MARKER);
+    expect(after).not.toContain("t1");
+    expect(await deadlineBlocks(pi, fake.ctx)).toHaveLength(0);
+    await tick(10 * 60_000);
+    expect(nudges(pi)).toHaveLength(0);
   });
 
   test("the hard deadline nudges a turn-mode thread when no turn starts", async () => {

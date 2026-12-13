@@ -771,6 +771,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let pendingContextCompact: ContextCompactRequest | undefined;
   /** The volatile context tail's blocks, latched for the current turn and cleared at its end. */
   let turnReminders: string[] = [];
+  /** The threads named by this turn's deadline block, so a close can rebuild it without them. */
+  let turnDeadlines: DeadlineItem[] = [];
   /** Set while an ephemeral side turn runs; those requests must not carry the tail. */
   const sideTurnScope = new AsyncLocalStorage<true>();
   /** Board conversation size last reported to the model; a repeat size stays silent. */
@@ -1106,6 +1108,27 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       ctx,
     };
   };
+  /**
+   * A closed thread owes nothing: drop its one-shot ack, a plan ack already materialized for it, and
+   * its deadline anchor. The caller's reload re-arms the timer.
+   */
+  const forgetClosedThread = (threadId: string): void => {
+    if (pendingAckThreadId === threadId) pendingAckThreadId = undefined;
+    const stale = new Set<string | undefined>([
+      threadAckPrompt(threadId),
+      planAckPrompt(threadId, "execute"),
+      planAckPrompt(threadId, "refine"),
+    ]);
+    if (pendingPlanAck !== undefined && stale.has(pendingPlanAck)) pendingPlanAck = undefined;
+    // The deadline block is one string naming several threads: rebuild it from the surviving items.
+    turnReminders = turnReminders.filter(
+      reminder => !stale.has(reminder) && !reminder.startsWith(`<system-reminder>\n${VIBE_DEADLINE_MARKER}`),
+    );
+    turnDeadlines = turnDeadlines.filter(item => item.id !== threadId);
+    if (turnDeadlines.length > 0) turnReminders.push(deadlinePrompt(turnDeadlines));
+    deadlineState.delete(threadId);
+  };
+
   /** Read the knobs, then recompute; every board or turn change goes through here. */
   const reloadDeadlines = async (ctx: ExtensionContext): Promise<void> => {
     if (ctx.agent.kind !== "main") return;
@@ -2924,7 +2947,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         const close = buildCloseEvent(item.threadId, Date.now());
         try {
           pi.appendEntry(EVENT_TYPE, close);
-          applyEvent(board, close);
+          if (applyEvent(board, close)) forgetClosedThread(item.threadId);
         } catch (error) {
           pi.logger.warn(`ViBoard: could not close plan thread ${item.threadId}: ${messageOf(error)}`);
           ctx.ui.notify("ViBoard: the decision was saved but the thread could not be closed.", "warning");
@@ -2968,14 +2991,23 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     for (const item of queued) (formHolds(item) ? held : items).push(item);
     if (items.length === 0) return;
     queued.splice(0, queued.length, ...held);
+    const sendable: QueuedInput[] = [];
+    for (const item of items) {
+      // A held row whose thread closed can never be stored, so it must not ship silently.
+      if (item.threadId !== undefined && item.rowText !== undefined && board.threads.get(item.threadId)?.status !== "open") {
+        ctx.ui.notify(`ViBoard: thread ${item.threadId} is closed; the reply was not sent.`, "error");
+        continue;
+      }
+      sendable.push(item);
+    }
     // Every row exists before its own send, in queue order, so one repaint clears the whole band.
-    for (const item of items) commitQueuedRow(ctx, item);
+    for (const item of sendable) commitQueuedRow(ctx, item);
     bump();
     // A splice changes which rows are queued; the clock follows its new work.
     armClock(ctx);
     void reloadDeadlines(ctx);
     refreshWidget(ctx);
-    for (const item of items) {
+    for (const item of sendable) {
       try {
         await pi.sendUserMessage(item.message);
       } catch (error) {
@@ -3006,6 +3038,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (item === undefined) return undefined;
     // Take it out before the await: a second Enter must not pick the same item while it ships.
     queued.splice(index, 1);
+    if (item.rowText !== undefined && board.threads.get(threadId)?.status !== "open") {
+      bump();
+      armClock(ctx);
+      refreshWidget(ctx);
+      return { ok: false, error: `ViBoard: thread ${threadId} is closed; the reply was not sent.` };
+    }
     // The row is already recorded at this point, so a failed send drops the item, never re-queues it.
     commitQueuedRow(ctx, item);
     bump();
@@ -3568,6 +3606,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
                 });
               }
               applyEvent(board, event);
+              if (board.threads.get(thread.id)?.status === "closed") forgetClosedThread(thread.id);
               afterBoardChange(ctx);
               return textResult(formatSplitResult(thread.id, children, sizeHint()), {
                 action: "propose",
@@ -3675,7 +3714,15 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
             open: openThreads(board).length,
           });
         }
-        applyEvent(board, event);
+        if (!applyEvent(board, event)) {
+          return textResult(`ViBoard: could not close thread ${threadId}; thread unchanged.`, {
+            action: "close",
+            id: threadId,
+            error: "apply failed",
+            open: openThreads(board).length,
+          });
+        }
+        forgetClosedThread(threadId);
         afterBoardChange(ctx);
         return textResult(formatCloseResult(threadId), { action: "close", id: threadId, open: openThreads(board).length });
       }
@@ -4190,7 +4237,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
           const closed = buildCloseEvent(openedId, Date.now());
           try {
             pi.appendEntry(EVENT_TYPE, closed);
-            applyEvent(board, closed);
+            if (applyEvent(board, closed)) forgetClosedThread(openedId);
             void reloadDeadlines(ctx);
           } catch (closeError) {
             pi.logger.warn(`ViBoard: could not close thread ${openedId} after the board failed to open: ${messageOf(closeError)}`);
@@ -4374,6 +4421,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     pendingContextWarning = undefined;
     pendingContextCompact = undefined;
     turnReminders = [];
+    turnDeadlines = [];
     lastReportedSize = undefined;
     contextSkillHidden = undefined;
     contextNotices.clear();
@@ -4685,6 +4733,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     turnPostedOversight = false;
     // The tail is per-turn: its one-shots die with the turn they were latched for.
     turnReminders = [];
+    turnDeadlines = [];
     void renameWhenDue(ctx, meaningful);
     bump();
     armShimmer(ctx);
@@ -4807,6 +4856,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       endedTurn = undefined;
       turnUsedBoard = false;
       turnReminders = [];
+      turnDeadlines = [];
     }
     if (ctx.agent.kind === "main") returnAfterHandoff(ctx);
   });
@@ -4899,8 +4949,11 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     pendingPlanAck = undefined;
     // Volatile blocks ride one ephemeral tail message, so the cached system prompt never moves.
     turnReminders = [];
+    turnDeadlines = [];
     if (remind) turnReminders.push(VIBOARD_NUDGE);
-    if (ackThreadId !== undefined) turnReminders.push(threadAckPrompt(ackThreadId));
+    if (ackThreadId !== undefined && board.threads.get(ackThreadId)?.status === "open") {
+      turnReminders.push(threadAckPrompt(ackThreadId));
+    }
     if (planAck !== undefined) turnReminders.push(planAck);
     if (getRunningSubagentBadgeAgentIds(AgentRegistry.global()).length > 0) turnReminders.push(VIBE_PEER_NOTE);
     if (warning !== undefined) turnReminders.push(warning);
@@ -4923,9 +4976,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     }
     armDeadlines(config);
     if (boundaryDue.length > 0) {
-      turnReminders.push(
-        deadlinePrompt(boundaryDue.map(({ thread, state }) => deadlineItem(thread, now - state.anchorAt))),
-      );
+      turnDeadlines = boundaryDue.map(({ thread, state }) => deadlineItem(thread, now - state.anchorAt));
+      turnReminders.push(deadlinePrompt(turnDeadlines));
     }
     // The static blocks are byte-identical every turn: the base prompt is rebuilt per turn, so each
     // is re-appended once and the cached prefix never moves.
