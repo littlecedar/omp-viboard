@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1151 pass / 0
-fail / 11,872 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-12).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1167 pass / 0
+fail / 11,913 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-13).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.60.3`.
+  repository), AGPL-3.0-only, version `0.60.4`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 15.1k lines; 17 `bun:test` files plus one
@@ -103,8 +103,9 @@ re-inflate the prompt.
 - Thread ordering groups oversight -> plan -> topic -> irc (topic is the catch-all rank), then sorts
   within a group oldest-created or newest-activity first, with an id tiebreak. The board's list
   merges board threads with live IRC mirrors through `orderedThreads([...board, ...mirrors], sort)`.
-- Drafts are a second entry family (`omp-viboard-draft`): per-thread composer text persists through
-  a debounce (`draftSaveDelaySeconds`) and is replayed with the board; a send or recall clears it.
+- Drafts are a second entry family (`omp-viboard-draft`): per-thread composer text is saved when
+  the composer closes, the thread switches, or a turn boundary arrives, and is replayed with the
+  board; a send or recall clears it. The old `draftSaveDelaySeconds` key is accepted but ignored.
 - Form answers are view state (`#formAnswers`), keyed by thread and field name: `#releaseForm`
   stashes the outgoing form's `answers()` and a rebuild passes them back, so a thread switch keeps
   them; a replacement form keeps only names it still asks with the same kind, matched by option
@@ -409,8 +410,7 @@ re-inflate the prompt.
   rest.
 - Timers: one contained 66 ms shimmer tick while any activity row or a drafting plan card is live;
   one 1 s countdown tick while a deadline or parked mirror counts down; the IRC expiry clock;
-  compaction holds. The draft-save debounce is the one plain `setTimeout`, owned and cancelled by
-  `BoardView`.
+  compaction holds.
 - Compaction overlay: while a compaction covers Input (past a 150 ms reveal), the host `/context`
   map is painted on the terminal background — no panel tint, foreground colors only — with ten
   categories, largest-remainder allocation, and a grid
@@ -449,7 +449,7 @@ re-inflate the prompt.
 
 |Key|Default|Key|Default|
 |---|---|---|---|
-|`draftSaveDelaySeconds`|0.8|`awaitNudge`|true|
+|`draftSaveDelaySeconds`|0.8 (deprecated, ignored)|`awaitNudge`|true|
 |`promptNudgeGap`|0|`awaitJudgeThreshold`|70|
 |`sessionRenameSeconds`|300|`threadSort`|`activity`|
 |`ircMirrorIdleSeconds`|300|`leftColumnPercent`|40|
@@ -462,9 +462,10 @@ re-inflate the prompt.
   `DEFAULT_PANE_LAYOUT` in `src/settings.ts`, and the `docs/MORE.md` table.
   `test/settings.test.ts` enforces manifest parity. Three more default constants cover non-manifest
   settings: `DEFAULT_COMPOSER_SETTINGS`, `DEFAULT_STATUS_SETTINGS`, `DEFAULT_STYLE_SETTINGS`.
-- Every manifest time knob is seconds; `readKnobs` stores the debounce internally as milliseconds and
-  still accepts legacy `draftSaveDelayMs`, `successiveReplyDeadlineMinutes`, and
-  `responseDeadlineMinutes`. Selects use `type: "enum"` + `values` (never `enum`).
+- Every manifest time knob is seconds. `readKnobs` still parses the deprecated
+  `draftSaveDelaySeconds` and legacy `draftSaveDelayMs` so old configs load unchanged, and still
+  accepts legacy `successiveReplyDeadlineMinutes` and `responseDeadlineMinutes`. Selects use
+  `type: "enum"` + `values` (never `enum`).
 - `style.yaml` is read when a session loads, from project `.omp/omp-viboard/style.yaml` then user
   `~/.omp/agent/omp-viboard/style.yaml`. Two-level YAML subset; `brand.capBoost` 0-1, `glow.cells`
   0-12, `frame.focus` `off|always|live`; junk falls back to `DEFAULT_STYLE_SETTINGS`.
@@ -601,8 +602,7 @@ is a regression even when the suite is green.
   Never construct a `UiNode` in a render path: build under a detached `createRoot`/`runWithOwner(null)`
   and retire that owner with the object (the form does this).
 - Timers are host-contained (`ctx.setTimeout`/`ctx.clearTimer`) and stored beside the context that
-  armed them. The draft-save debounce is the one plain `setTimeout`, owned by `BoardView` and
-  cancelled on dispose.
+  armed them.
 - Naming: `#field` private state, module helpers above the class that uses them, `SCREAMING_SNAKE`
   constants, `build*Event` builders, `has*/is*/awaits*` predicates. Readers never get internal
   references: snapshots copy blocks, formatters return new strings/arrays.
@@ -728,10 +728,9 @@ is a regression even when the suite is green.
   handler returns, never inside an action: the mount catch swallows action errors, and the file-level
   `openedSetups` afterEach rethrows the first one.
 - Determinism: explicit clocks (`buildOpenEvent(..., at)`, `feed.snapshot(now)`), microtask drains
-  instead of sleeps, id tie-break for same-millisecond threads. `vi.useFakeTimers()` appears in 14
-  describes (board draft debounce and queued ages; extension input delivery, queued input, stream
-  pane, Oversight mirror, advisor notes, compaction notice, deadlines, rename, mirror
-  activity/expiry, planning).
+  instead of sleeps, id tie-break for same-millisecond threads. `vi.useFakeTimers()` appears in 12
+  describes (board view, IRC threads; extension input delivery, queued input, stream pane, Oversight
+  mirror, advisor notes, compaction notice, deadlines, rename, mirror activity/expiry).
 - Shared globals: tests mutate the real `AgentRegistry.global()` and `currentTheme()` and restore
   them in hooks; a leaked ref or theme is possible only via a skipped hook.
 - Contracts pinned by tests (do not break): the widget line, `formatList`/`formatReadThread`/
@@ -770,7 +769,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.60.3`; newest tag `v0.59.1` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.60.4`; newest tag `v0.59.1` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

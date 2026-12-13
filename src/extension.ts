@@ -4161,7 +4161,6 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               done: closeBoard,
               initialThreadId,
               initialFocus,
-              saveDelayMs: knobs.draftSaveDelayMs,
               onConversationSizeChange: size => {
                 const valid = usableSize(size);
                 if (valid) lastConversationSize = valid;
@@ -4545,6 +4544,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     ledgerTurn = now;
     contextNotices.clear();
     if (ctx.agent.kind === "main") {
+      openView?.flushDraft();
       turnProse = [];
       mirroredProse.clear();
       turnUsedBoard = false;
@@ -4656,6 +4656,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     workingIntent = undefined;
     // The turn is over: a held reply starts the next one instead of waiting for another turn.
     if (main) {
+      openView?.flushDraft();
       waitInFlight = false;
       void flushQueued(ctx);
     }

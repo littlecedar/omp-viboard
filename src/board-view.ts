@@ -231,7 +231,6 @@ export interface BoardViewDeps {
   done(result: BoardViewResult): void;
   initialThreadId?: string;
   initialFocus?: PaneFocus;
-  saveDelayMs?: number;
   onConversationSizeChange?: (size: ConversationSize) => void;
 }
 
@@ -960,7 +959,6 @@ export class BoardView {
 
   readonly #deps: BoardViewDeps;
   readonly #style: StyleFn;
-  readonly #saveDelayMs: number;
   readonly #markdown: MarkdownFn;
   /** Read for the settings contract; the board's own editor draws none of it (see `composer.ts`). */
   readonly #settings: ComposerSettings;
@@ -1009,7 +1007,6 @@ export class BoardView {
   #titlePrompt: "topic" | "plan" | false = false;
   #titleError: string | undefined;
   #titleFocus: PaneFocus | undefined;
-  #saveTimer: Timer | undefined;
   #dirtyText: string | undefined;
   #loadingDraft = false;
   #conversationHeight = 1;
@@ -1044,7 +1041,6 @@ export class BoardView {
   constructor(deps: BoardViewDeps) {
     this.#deps = deps;
     this.#style = (color, text) => deps.theme.fg(color, text);
-    this.#saveDelayMs = Math.max(0, Math.floor(deps.saveDelayMs ?? 800));
     this.#sort = deps.threadSort ?? "activity";
     this.#markdown = deps.markdown ?? markdownRows;
     this.#settings = deps.composer ?? DEFAULT_COMPOSER_SETTINGS;
@@ -1064,7 +1060,6 @@ export class BoardView {
       onChange: () => {
         if (this.#loadingDraft) return;
         this.#dirtyText = this.#editor.text();
-        this.#scheduleDraftSave();
         this.#deps.onComposerChange?.();
       },
       onSubmit: text => {
@@ -1545,7 +1540,6 @@ export class BoardView {
     if (this.#disposed) return;
     this.#disposed = true;
     this.#flushDraft();
-    this.#cancelSave();
     this.#releaseForm();
     this.#titlePrompt = false;
     this.#titleError = undefined;
@@ -2031,29 +2025,12 @@ export class BoardView {
     this.#dirtyText = undefined;
   }
 
-  #scheduleDraftSave(): void {
-    // Mirrors never persist drafts: their text is a steer note, not a board reply.
-    if (this.#readOnly()) return;
-    this.#cancelSave();
-    if (this.#saveDelayMs <= 0) {
-      this.#flushDraft();
-      return;
-    }
-    this.#saveTimer = setTimeout(() => {
-      this.#saveTimer = undefined;
-      this.#flushDraft();
-    }, this.#saveDelayMs);
-  }
-
-  #cancelSave(): void {
-    if (this.#saveTimer !== undefined) {
-      clearTimeout(this.#saveTimer);
-      this.#saveTimer = undefined;
-    }
+  /** Persist the composer's unsaved text now: the extension calls this at turn boundaries. */
+  flushDraft(): void {
+    this.#flushDraft();
   }
 
   #flushDraft(): void {
-    this.#cancelSave();
     const text = this.#dirtyText;
     if (text === undefined) return;
     this.#dirtyText = undefined;
@@ -2123,7 +2100,6 @@ export class BoardView {
     }
     this.#progress = undefined;
     this.#dirtyText = undefined;
-    this.#cancelSave();
     this.#deps.saveDraft(threadId, "");
     this.#deps.host.requestRender();
   }
@@ -2158,7 +2134,6 @@ export class BoardView {
   /** A command consumed in place or handed off: save the now-empty draft. */
   #finishSlash(threadId: string): void {
     this.#dirtyText = undefined;
-    this.#cancelSave();
     this.#deps.saveDraft(threadId, "");
     this.#deps.host.requestRender();
   }
@@ -2199,7 +2174,6 @@ export class BoardView {
     this.#progress = undefined;
     if (result.ok) {
       this.#dirtyText = undefined;
-      this.#cancelSave();
       this.#deps.saveDraft(threadId, "");
       this.#notice = undefined;
     } else {
@@ -2221,7 +2195,6 @@ export class BoardView {
     this.#progress = undefined;
     if (result.ok) {
       this.#dirtyText = undefined;
-      this.#cancelSave();
       this.#notice = undefined;
     } else {
       this.#loadText(text);
@@ -2362,6 +2335,7 @@ export class BoardView {
   async #submitForm(data: HtmlFormData): Promise<void> {
     const threadId = this.#formThreadId;
     if (threadId === undefined || this.#busy) return;
+    this.#flushDraft();
     const refocusForm = this.#focus === "form";
     this.#progress = "sending…";
     // The decision is submitted: take the form off screen now.

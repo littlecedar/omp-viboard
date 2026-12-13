@@ -938,6 +938,48 @@ describe("oversight thread", () => {
     expect(already.threads.get("t1")!.title).toBe("General");
   });
 
+  test("a live-applied board equals a replay of the same entries", () => {
+    const planner = createBoard();
+    const events: BoardEvent[] = [];
+    const add = (event: BoardEvent): void => {
+      events.push(event);
+      applyEvent(planner, event);
+    };
+    add(buildCreateEvent(planner, "General", 10, undefined, true));
+    add(buildOpenEvent(planner, "Storage", "first", undefined, 20));
+    add(buildPostEvent("t2", "second", undefined, 30));
+    add(buildReplyEvent("t2", "third", 40));
+    add(buildAdvisorEvent("t2", "watch this", 50));
+    add(buildOpenEvent(planner, "Plan", "draft", undefined, 60, { path: "local://demo-plan.md" }));
+    add(
+      buildProposeEvent(
+        "t3",
+        "local://demo-plan.md",
+        "Plan: local://demo-plan.md\n\nbody",
+        '<form><button name="decision" value="execute">Execute</button></form>',
+        70,
+      ),
+    );
+    add(buildCostEvent("t2", "run-1", 0.25, 80));
+    add(buildCloseEvent("t2", 90));
+    const live = createBoard();
+    for (const event of events) applyEvent(live, event);
+    const replayed = rebuildBoard(events.map(event => entry(event)));
+    expect(
+      JSON.stringify({
+        seq: replayed.seq,
+        threads: [...replayed.threads.values()],
+        costs: [...replayed.costs.entries()].sort(),
+      }),
+    ).toBe(
+      JSON.stringify({
+        seq: live.seq,
+        threads: [...live.threads.values()],
+        costs: [...live.costs.entries()].sort(),
+      }),
+    );
+  });
+
   test("an Oversight-titled topic thread that is not pinned keeps its title", () => {
     const rebuilt = rebuildBoard([
       entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10 }),

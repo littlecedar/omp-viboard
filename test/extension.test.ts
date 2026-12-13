@@ -1727,6 +1727,22 @@ describe("command", () => {
       );
     };
 
+    test("a turn boundary saves the composer draft, and typing alone saves nothing", async () => {
+      const { pi, fake, view, close } = await openBoard({ seed: seedTopic });
+      view.render(120);
+      for (let step = 0; step < 4 && view.focus !== "input"; step += 1) view.handleInput("\t");
+      view.handleInput("half");
+      expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE)).toHaveLength(0);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE)).toHaveLength(1);
+      expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE)[0]!.data).toMatchObject({ id: "t1", text: "half" });
+      view.handleInput("!");
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE)).toHaveLength(2);
+      expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE)[1]!.data).toMatchObject({ id: "t1", text: "half!" });
+      await close();
+    });
+
     test("a reply during a turn is held, then sent at a wait with no options", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await pi.handlers.get("agent_start")!({}, fake.ctx);

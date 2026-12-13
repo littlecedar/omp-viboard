@@ -59,10 +59,12 @@ clean.
 
 | Setting | Default | Description |
 | --- | ---: | --- |
-| `draftSaveDelaySeconds` | 0.8 | Typing pause before the draft saves. `0` every keystroke. |
+| `draftSaveDelaySeconds` | 0.8 | Deprecated and ignored; drafts now save when the composer closes, the thread switches, or a turn boundary arrives. Removal is deferred. |
 | `sessionRenameSeconds` | 300 | Seconds between session-title updates. `0` stops renaming. |
 | `ircMirrorIdleSeconds` | 300 | How long a yielded worker's `IRC` card stays. `0` keeps all. |
 
+A reply draft is saved when the composer closes, the thread switches, or a turn boundary arrives;
+typing itself writes nothing. The old delay setting is still accepted so existing configs load.
 Renaming happens at a turn boundary after the interval, only when the turn produced assistant
 output. ViBoard asks the session's model and can overwrite `/rename`. `sessionRenameSeconds: 0`
 stops future writes but does not restore omp's automatic naming in this session; set `0` and start
