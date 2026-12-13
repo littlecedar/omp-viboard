@@ -14,6 +14,7 @@ import {
   PLAN_OFFER_TEXT,
   PLAN_OFFER_TRANSCRIPT_MAX,
   PLAN_PROMPT_MARKER,
+  PLAN_SOFT_TARGET,
   formatDecisionReply,
   formatPlanPrompt,
   formatPromoteReply,
@@ -138,6 +139,9 @@ describe("markers and prompts", () => {
     expect(prompt).toContain("returns changes nobody approved");
     expect(prompt).toContain("Commit to the cleanest structural design your research supports");
     expect(prompt).toContain("do not talk yourself down into a timid workaround");
+    // The size rule: a soft drafting target, with the review cap as the only enforced number.
+    expect(prompt).toContain(`aim for about ${PLAN_SOFT_TARGET} characters`);
+    expect(prompt).toContain("only the cap is enforced");
     // File-first: the worker may write the plan file and nothing else.
     expect(prompt).toContain("Write the plan to local://auth-refresh-plan.md (and no other file)");
     expect(prompt).not.toContain("do not write the plan file");

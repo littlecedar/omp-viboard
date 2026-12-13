@@ -109,9 +109,12 @@ it runs. Explore enough to be concrete, ask the preference questions that block 
 forms, and have a strong worker draft the detailed plan while you keep working.
 
 The drafting worker writes the plan to `local://<slug>-plan.md`. Verify its critical claims with
-`read`, then call `viboard_propose` with the thread; it reads the file as it stands. If the plan carries open questions, put
-them in `query` (up to six): the operator gets a question form instead of the decision form, and
-submitting it is a refine, so the answers arrive as a refine instruction. Write each question to
+`read`, then call `viboard_propose` with the thread; it reads the file as it stands. Aim well under
+the 20,000-character review cap — about 15,000 — and open child plan threads with `viboard_plan`
+rather than approach it; the target is guidance, the cap is enforced. If the plan carries open
+questions, put them in `query` (up to six): the operator gets a question form instead of the
+decision form, and submitting it is a refine, so the answers arrive as a refine instruction. Write
+each question to
 stand alone for someone who has not read the transcript — a short context sentence saying what is
 being decided or what the answer changes, then the question itself, in plain language with no file
 paths or bare nouns; an entry under 20 characters is refused. Empty `query` posts the

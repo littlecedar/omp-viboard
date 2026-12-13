@@ -35,12 +35,13 @@ import viboardExtension, {
   VIBOARD_NUDGE,
   QUESTION_FORM_ERROR,
   questionFormError,
+  planTooLargeError,
   recentSessionWindow,
   sessionTitlePrompt,
   UPDATE_REQUEST_ROW,
   VIBOARD_UPDATE_MARKER,
 } from "../src/extension";
-import { summaryText, type BoardView, type BoardViewDeps, type BoardViewResult } from "../src/board-view";
+import { conversationLines, summaryText, type BoardView, type BoardViewDeps, type BoardViewResult } from "../src/board-view";
 import { CONTEXT_PROMPT_MARKER, CONTEXT_WARNING_MARKER } from "../src/extension";
 import { CONTEXT_DISCIPLINE_TYPE, CONTEXT_ENTRY_TYPE, contextAvailabilityNote } from "../src/context-control";
 import type { ContextViewSnapshot } from "../src/host";
@@ -55,6 +56,7 @@ import type { IrcSession } from "../src/irc";
 import {
   DRAFT_TYPE,
   EVENT_TYPE,
+  MAX_MESSAGE,
   REVIEW_REQUEST,
   REVIEW_ROW,
   activeFormMessage,
@@ -7786,6 +7788,86 @@ describe("planning threads", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("a plan too large for one review is refused and nothing is appended", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      await mkdir(join(dir, "local"), { recursive: true });
+      await writeFile(join(dir, "local", "Auth-refresh-plan.md"), "x".repeat(MAX_MESSAGE + 1));
+      const { pi, tool, fake } = setup({ artifactsDir: dir });
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const result = await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(result.content[0]!.text).toBe(planTooLargeError(MAX_MESSAGE + 1));
+      expect(result.details).toMatchObject({ action: "propose", id: "t1", error: "plan too large" });
+      expect(pi.entries).toHaveLength(1);
+      const thread = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t1")!;
+      expect(thread.planStage).toBe("drafting");
+      expect(thread.messages.map(message => message.text)).toEqual(["plan it"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a plan just under the review cap is proposed and replayed whole", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      await mkdir(join(dir, "local"), { recursive: true });
+      const header = `Plan: ${PLAN_PATH}\n\n`;
+      const last = "LAST LINE OF THE PLAN";
+      const room = MAX_MESSAGE - header.length;
+      const body = `# Plan\n\n${"step\n\n".repeat(Math.floor((room - 8 - last.length) / 6))}${last}`;
+      expect(body.length).toBeLessThanOrEqual(room);
+      await writeFile(join(dir, "local", "Auth-refresh-plan.md"), body);
+      const { pi, tool, fake } = setup({ artifactsDir: dir });
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const result = await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(result.content[0]!.text).toContain("is in review");
+      const propose = stored(pi, 1);
+      expect(propose.text?.endsWith(last)).toBe(true);
+      expect(propose.text).not.toContain("plan truncated");
+      const thread = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t1")!;
+      expect(thread.messages.at(-1)!.text.endsWith(last)).toBe(true);
+      const rows = conversationLines(thread, 80, identityTheme.fg, text => text.split("\n"), Date.now(), identityTheme);
+      expect(rows.join("\n")).toContain(last);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an inline plan too large for one review gets the plan error and writes nothing", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      const { pi, tool, fake } = setup({ artifactsDir: dir });
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const result = await tool.execute(
+        "2",
+        { action: "propose", thread: "t1", text: "x".repeat(MAX_MESSAGE + 1) },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(result.content[0]!.text).toBe(planTooLargeError(MAX_MESSAGE + 1));
+      expect(result.content[0]!.text).not.toContain("message is too long");
+      expect(await Bun.file(join(dir, "local", "Auth-refresh-plan.md")).exists()).toBe(false);
+      expect(pi.entries).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a post over the message cap keeps the generic message error", async () => {
+    const { pi, tool, fake } = setup();
+    await tool.execute("1", { action: "open", title: "Storage", text: "first" }, undefined, undefined, fake.ctx);
+    const result = await tool.execute(
+      "2",
+      { action: "post", thread: "t1", text: "x".repeat(MAX_MESSAGE + 1) },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(result.content[0]!.text).toBe("ViBoard: message is too long (20001 > 20000 characters).");
+    expect(pi.entries).toHaveLength(1);
   });
 
   test("refine returns the thread to drafting and a second propose reviews the rewritten plan", async () => {

@@ -150,6 +150,7 @@ import {
   sanitizeText,
   normalizeHtml,
   normalizeMessage,
+  normalizePlanText,
   normalizeTitle,
   openThreads,
   orderedOpenThreads,
@@ -361,6 +362,14 @@ export function questionFormError(text: string): string {
  */
 export function planQuestionFormError(threadId: string): string {
   return `ViBoard: this plan asks the operator a question without asking it; re-run \`viboard_propose\` with \`query\` listing those questions so they arrive as a form (fallback: call \`viboard_post\` on thread ${threadId} with \`html\`). Nothing was proposed.`;
+}
+
+/**
+ * Returned instead of proposing a plan too large for one review: the scope is the problem, so the
+ * next step is child plan threads, never a longer review or a truncated one.
+ */
+export function planTooLargeError(size: number): string {
+  return `ViBoard: this plan is ${size} characters; one review carries at most ${MAX_MESSAGE} including the plan header, so it is too large for one review. Nothing was proposed — split it into child plans with viboard_plan and propose each one.`;
 }
 
 export const VIBOARD_IRC_STEER_MARKER = "ViBoard IRC steer:";
@@ -3441,9 +3450,19 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           return textResult(query.error, { action: "propose", id: thread.id, error: query.code, open: open.length });
         }
         const path = thread.planPath;
-        const draft = (params.text ?? "").trim() === "" ? undefined : normalizeMessage(params.text);
+        const header = `Plan: ${path}\n\n`;
+        const draft = (params.text ?? "").trim() === "" ? undefined : normalizePlanText(params.text);
         if (draft !== undefined && !draft.ok) {
           return textResult(draft.error, { action: "propose", id: thread.id, error: draft.error, open: open.length });
+        }
+        // Refused before the file is touched: an over-cap draft would only be written and read back to fail.
+        if (draft !== undefined && header.length + draft.text.length > MAX_MESSAGE) {
+          return textResult(planTooLargeError(draft.text.length), {
+            action: "propose",
+            id: thread.id,
+            error: "plan too large",
+            open: open.length,
+          });
         }
         if (draft !== undefined) {
           const written = await writePlanFile(ctx, path, draft.text);
@@ -3476,6 +3495,15 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
             action: "propose",
             id: thread.id,
             error: "empty plan file",
+            open: open.length,
+          });
+        }
+        // Refuse, never truncate: the event text must survive parseEvent on replay.
+        if (header.length + body.length > MAX_MESSAGE) {
+          return textResult(planTooLargeError(body.length), {
+            action: "propose",
+            id: thread.id,
+            error: "plan too large",
             open: open.length,
           });
         }
@@ -3540,10 +3568,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
             board.seq = seqBefore;
           }
         }
-        const header = `Plan: ${path}\n\n`;
-        const tail = `\n\n… plan truncated; read ${path} for the rest.`;
-        const room = MAX_MESSAGE - header.length - tail.length;
-        const text = body.length <= room ? header + body : header + body.slice(0, room) + tail;
+        const text = header + body;
         const html = query.query.length > 0 ? planQuestionFormHtml(query.query) : planChoiceHtml();
         const checked = normalizeHtml(html);
         if (!checked.ok) {
