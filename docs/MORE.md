@@ -38,6 +38,10 @@ checks the last prose line for `?` or an ask phrase. With `judge`, its score mea
 turn stopped and waited. The four hunger levels score 0, 33, 67, and 100, so the default 70 admits
 only a stop. A timeout falls back to the heuristic. `awaitNudge: false` disables it.
 
+Closing a thread clears its reminders: the rest of that turn no longer acknowledges it, its deadline
+stops counting, and a reply held for delivery is refused with an error notice naming the thread
+instead of being sent without a row.
+
 ### Context Control
 
 | Setting | Default | Description |
