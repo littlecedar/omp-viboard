@@ -1070,6 +1070,48 @@ describe("tool actions", () => {
     expect(closed.details).toMatchObject({ action: "close", error: "unknown thread", open: 2 });
   });
 
+  test("list, read, and post ignore an operator draft until the first message", async () => {
+    const { pi, tool, fake, command } = setup();
+    await command.handler("Fresh topic", fake.ctx);
+    expect(stored(pi, 0)).toMatchObject({ kind: "create", id: "t1", title: "Fresh topic" });
+
+    const draftList = await tool.execute("1", { action: "list" }, undefined, undefined, fake.ctx);
+    expect(draftList.content[0].text).toBe(
+      "No open ViBoard threads you can answer yet (1 thread awaiting the operator's first message).",
+    );
+    // Neither implicit default may land on the draft.
+    const draftRead = await tool.execute("2", { action: "read" }, undefined, undefined, fake.ctx);
+    expect(draftRead.details).toMatchObject({ action: "read", error: "unknown thread" });
+    expect(draftRead.content[0].text).not.toContain("Fresh topic");
+    const draftPost = await tool.execute("3", { action: "post", text: "third" }, undefined, undefined, fake.ctx);
+    expect(draftPost.details).toMatchObject({ action: "post", error: "unknown thread" });
+    expect(pi.entries).toHaveLength(1);
+
+    // The operator's first message publishes it to the agent.
+    pi.entries.push({
+      customType: EVENT_TYPE,
+      data: { v: 1, kind: "reply", id: "t1", text: "the real brief", at: Date.now() },
+    });
+    await pi.handlers.get("session_start")!({}, fakeCtx(pi).ctx);
+    const list = await tool.execute("4", { action: "list" }, undefined, undefined, fake.ctx);
+    expect(list.content[0].text).toContain('- t1 "Fresh topic" · 2 messages · last: Operator · "the real brief"');
+    const read = await tool.execute("5", { action: "read" }, undefined, undefined, fake.ctx);
+    expect(read.details).toMatchObject({ action: "read", id: "t1" });
+    const post = await tool.execute("6", { action: "post", text: "third" }, undefined, undefined, fake.ctx);
+    expect(post.details).toMatchObject({ action: "post", id: "t1" });
+  });
+
+  test("post without a thread skips the draft for the one visible thread", async () => {
+    const { pi, tool, fake, command } = setup();
+    await command.handler("Draft", fake.ctx);
+    expect(stored(pi, 0)).toMatchObject({ kind: "create", id: "t1", title: "Draft" });
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    // Two open threads, but only one the agent can see: the single-thread fallback takes it, not the draft.
+    const result = await tool.execute("2", { action: "post", text: "third" }, undefined, undefined, fake.ctx);
+    expect(result.details).toMatchObject({ action: "post", id: "t2" });
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t2", text: "third" });
+  });
+
   test("a notice row does not move the default thread", async () => {
     const { pi, tool, fake } = setup();
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);

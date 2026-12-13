@@ -128,6 +128,7 @@ import {
   buildSplitEvent,
   createBoard,
   allocateThreadId,
+  awaitingOperator,
   enqueueQueued,
   formatAdvisorNotes,
   formatCloseResult,
@@ -3175,16 +3176,23 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
 
   /** Result text for an id the board does not know, listing what is open. */
   const missingThread = (threadId: string): string =>
-    `No ViBoard thread ${threadId || "(missing thread)"}. Pass thread with one of the open ids: ${openThreads(board).map(item => item.id).join(", ") || "none"}.`;
+    `No ViBoard thread ${threadId || "(missing thread)"}. Pass thread with one of the open ids: ${
+      openThreads(board)
+        .filter(thread => !awaitingOperator(thread))
+        .map(item => item.id)
+        .join(", ") || "none"
+    }.`;
 
   /**
    * The thread the operator last wrote in: a post/read/close whose `thread` argument was dropped
    * lands there instead of failing. Gate rows speak for the plan, not the operator, so they are skipped.
+   * A draft the operator has not written in yet is skipped too: its only row is the title echo.
    */
   const lastOperatorThread = (): string => {
     let found: { id: string; at: number } | undefined;
     for (const thread of board.threads.values()) {
       if (thread.status !== "open") continue;
+      if (awaitingOperator(thread)) continue;
       for (const message of thread.messages) {
         if (message.author !== "operator" || message.notice !== undefined) continue;
         if (found === undefined || message.at > found.at) found = { id: thread.id, at: message.at };
@@ -3297,7 +3305,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       if (action === "post") {
         const requested = (params.thread ?? "").trim();
         const open = openThreads(board);
-        const threadId = requested || lastOperatorThread() || (open.length === 1 ? open[0]!.id : "");
+        // The agent's board view: a draft the operator has not written in is not a candidate.
+        const visible = open.filter(thread => !awaitingOperator(thread));
+        const threadId = requested || lastOperatorThread() || (visible.length === 1 ? visible[0]!.id : "");
         const thread = board.threads.get(threadId);
         if (!thread) {
           return textResult(missingThread(threadId), { action: "post", error: "unknown thread", open: open.length });
