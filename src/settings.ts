@@ -18,7 +18,7 @@ export const DEFAULT_PANE_LAYOUT: PaneLayout = {
 /** How a reply deadline reaches the director: mid-turn aside, or the next turn's prompt. */
 export type DeadlineMode = "nudge" | "turn";
 export interface ViboardKnobs extends PaneLayout {
-  /** Operator-facing `draftSaveDelaySeconds` is read as seconds; the board's debounce stays in ms. */
+  /** Deprecated: `draftSaveDelaySeconds` is still parsed so old configs load, but nothing reads it. */
   draftSaveDelayMs: number;
   promptNudgeGap: number;
   sessionRenameSeconds: number;

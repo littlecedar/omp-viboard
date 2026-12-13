@@ -178,7 +178,6 @@ interface HarnessOptions {
   drafts?: Map<string, string>;
   initialThreadId?: string;
   initialFocus?: PaneFocus;
-  saveDelayMs?: number;
   sendReply?: (id: string, text: string, deferred?: boolean) => Promise<{ ok: true } | { ok: false; error: string }>;
   autocomplete?: BoardViewDeps["autocomplete"];
   viBoardCommand?: (text: string) => Promise<boolean> | boolean;
@@ -355,7 +354,6 @@ function harness(options: HarnessOptions): Harness {
     done: result => results.push(result),
     initialThreadId: options.initialThreadId,
     initialFocus: options.initialFocus,
-    saveDelayMs: options.saveDelayMs,
     markdown: options.markdown ?? hostMarkdown,
     themeEpoch:
       options.themeEpoch ??
@@ -1227,7 +1225,7 @@ describe("board view", () => {
       [t1, "draft one"],
       [t2, "draft two"],
     ]);
-    const h = harness({ board, drafts, initialThreadId: t2, initialFocus: "input", saveDelayMs: 100_000 });
+    const h = harness({ board, drafts, initialThreadId: t2, initialFocus: "input" });
     expect(h.view.render(120).join("\n")).toContain("draft two");
     h.view.handleInput("!");
     h.view.handleInput("\x1b");
@@ -2645,7 +2643,7 @@ describe("board view", () => {
   test("an empty composer recalls history and down restores it", async () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
-    const h = harness({ board, initialThreadId: t1, initialFocus: "input", saveDelayMs: 0 });
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
     h.view.render(120);
     h.view.handleInput("hello");
     h.view.handleInput("\r");
@@ -2659,7 +2657,7 @@ describe("board view", () => {
   test("a typed draft keeps up/down for the caret", async () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
-    const h = harness({ board, initialThreadId: t1, initialFocus: "input", saveDelayMs: 0 });
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
     h.view.render(120);
     h.view.handleInput("hello");
     h.view.handleInput("\r");
@@ -2672,7 +2670,7 @@ describe("board view", () => {
   test("editing a recalled entry then up keeps the edit", async () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
-    const h = harness({ board, initialThreadId: t1, initialFocus: "input", saveDelayMs: 0 });
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input" });
     h.view.render(120);
     h.view.handleInput("hello");
     h.view.handleInput("\r");
@@ -4187,13 +4185,15 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(full).not.toContain("staged:");
   });
 
-  test("a paste saves its expanded text as the draft", () => {
+  test("a paste writes no draft until a flush", () => {
     const board = createBoard();
     const id = create(board, "Fresh", 10);
-    const h = harness({ board, initialThreadId: id, initialFocus: "input", saveDelayMs: 0 });
+    const h = harness({ board, initialThreadId: id, initialFocus: "input" });
     h.view.render(120);
     const paste = `\x1b[200~${Array.from({ length: 12 }, (_, index) => `line ${index}`).join("\n")}\x1b[201~`;
     h.view.handleInput(paste);
+    expect(h.saved).toHaveLength(0);
+    h.view.flushDraft();
     expect(h.saved.at(-1)?.[0]).toBe(id);
     expect(h.saved.at(-1)?.[1]).toContain("line 11");
   });
@@ -4291,7 +4291,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
   test("Enter splits a mixed composer into one reply and deferred prompts in line order", async () => {
     const board = createBoard();
     const id = create(board, "Fresh", 10);
-    const h = harness({ board, initialThreadId: id, initialFocus: "input", saveDelayMs: 0 });
+    const h = harness({ board, initialThreadId: id, initialFocus: "input" });
     h.view.render(120);
     h.view.handleInput("intro");
     h.view.handleInput("\x1b[13;2u");
@@ -4315,7 +4315,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
   test("a bare marker refuses the composer and keeps its text", () => {
     const board = createBoard();
     const id = create(board, "Fresh", 10);
-    const h = harness({ board, initialThreadId: id, initialFocus: "input", saveDelayMs: 0 });
+    const h = harness({ board, initialThreadId: id, initialFocus: "input" });
     h.view.render(120);
     h.view.handleInput("intro");
     h.view.handleInput("\x1b[13;2u");
@@ -5643,26 +5643,27 @@ test("the input pane leads with context then the large prompt pip; the stream st
     const board = createBoard();
     const id = open(board, "One", "first", 10);
     const drafts = new Map([[id, "start"]]);
-    const h = harness({ board, drafts, initialThreadId: id, initialFocus: "input", saveDelayMs: 100_000 });
+    const h = harness({ board, drafts, initialThreadId: id, initialFocus: "input" });
     h.view.render(120);
     h.view.handleInput("!");
-    h.view.dispose();
+    h.view.flushDraft();
     expect(h.saved).toEqual([[id, "start!"]]);
+    h.view.flushDraft();
     h.view.dispose();
     expect(h.saved).toHaveLength(1);
   });
 
-  test("the draft debounce saves after the configured pause", () => {
+  test("typing writes no draft, even after every timer runs", () => {
     vi.useFakeTimers();
     try {
       const board = createBoard();
       const id = open(board, "One", "first", 10);
-      const h = harness({ board, initialThreadId: id, initialFocus: "input", saveDelayMs: 100 });
+      const h = harness({ board, initialThreadId: id, initialFocus: "input" });
       h.view.render(120);
       h.view.handleInput("x");
-      vi.advanceTimersByTime(99);
+      vi.advanceTimersByTime(100_000);
       expect(h.saved).toHaveLength(0);
-      vi.advanceTimersByTime(1);
+      h.view.flushDraft();
       expect(h.saved).toEqual([[id, "x"]]);
     } finally {
       vi.useRealTimers();
@@ -5677,7 +5678,6 @@ test("the input pane leads with context then the large prompt pip; the stream st
       board,
       initialThreadId: id,
       initialFocus: "input",
-      saveDelayMs: 100_000,
       sendReply: () => pending,
     });
     h.view.render(120);
@@ -5712,7 +5712,6 @@ test("the input pane leads with context then the large prompt pip; the stream st
       board,
       initialThreadId: id,
       initialFocus: "input",
-      saveDelayMs: 100_000,
       sendReply: () => pending,
     });
     h.view.render(120);
