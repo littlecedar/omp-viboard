@@ -184,6 +184,7 @@ interface HarnessOptions {
   sendIrcSteer?: (id: string, text: string) => { ok: true } | { ok: false; error: string };
   sendForm?: (id: string, data: Record<string, unknown>) => Promise<{ ok: true } | { ok: false; error: string }>;
   queueCounts?: () => { oversight: number; queued: number };
+  queuedReplies?: BoardViewDeps["queuedReplies"];
   /** Held replies pending a row, in queue order; they draw below the conversation, muted. */
   pendingReplies?: () => readonly PendingReply[];
   recallQueued?: (id: string) => string | undefined;
@@ -295,6 +296,7 @@ function harness(options: HarnessOptions): Harness {
       return options.sendForm ? options.sendForm(id, data) : Promise.resolve({ ok: true } as const);
     },
     queueCounts: options.queueCounts,
+    queuedReplies: options.queuedReplies,
     pendingReplies: options.pendingReplies,
     recallQueued: options.recallQueued,
     shipQueued: options.shipQueued,
@@ -7729,6 +7731,42 @@ describe("card status row", () => {
     expect(threadStatus(thread("plan"), "Working…")).toEqual({ text: "waiting for you", live: false, highlight: true });
     // Collapse keeps a host intent on one row.
     expect(threadStatus(thread("irc"), "  running \n read  ").text).toBe("running read");
+  });
+
+  test("a held reply outranks every waiting word, and an IRC mirror never queues", () => {
+    expect(threadStatus(thread("topic"), undefined, 0).text).toBe("waiting for you");
+    expect(threadStatus(thread("topic"), undefined, 1)).toEqual({ text: "1 response queued", live: false });
+    expect(threadStatus(thread("topic"), undefined, 2).text).toBe("2 responses queued");
+    // A plan in review has no decision until the queued one lands.
+    expect(threadStatus(thread("plan"), undefined, 1).text).toBe("1 response queued");
+    // An open form still waits on the queued answer.
+    const formBoard = createBoard();
+    const formId = open(formBoard, "Deploy", "Which?", 10, FORM_HTML);
+    expect(threadStatus(formBoard.threads.get(formId)!, undefined, 1).text).toBe("1 response queued");
+    // The Oversight card's idle fallback yields too.
+    expect(threadStatus(thread("oversight"), undefined, 1).text).toBe("1 response queued");
+    // An IRC mirror is steered, never replied to.
+    expect(threadStatus(thread("irc"), "running read", 2)).toEqual({ text: "running read", live: true });
+  });
+
+  test("a queued reply reads the same on a selected and an unselected card", () => {
+    const board = createBoard();
+    const first = open(board, "One", "first", 10);
+    open(board, "Two", "second", 20);
+    const h = harness({ board, queuedReplies: id => (id === "t1" || id === "t2" ? 2 : 0), initialThreadId: first });
+    const statusOf = (id: string): string => {
+      const lines = h.view.render(120);
+      const title = lines.findIndex(line => plain(line).includes(`[${id}]`));
+      expect(title).toBeGreaterThanOrEqual(0);
+      return plain(lines[title + 3]!);
+    };
+    expect(statusOf("t1")).toContain("2 responses queued");
+    expect(statusOf("t2")).toContain("2 responses queued");
+    const title = h.view.render(120).findIndex(line => plain(line).includes("[t2]"));
+    h.view.handleInput(`\x1b[<0;4;${title + 3 + 1}M`);
+    expect(h.view.selectedThreadId).toBe("t2");
+    expect(statusOf("t1")).toContain("2 responses queued");
+    expect(statusOf("t2")).toContain("2 responses queued");
   });
 
   test("a topic card names the side it waits on, and an open form blocks the director", () => {

@@ -1573,6 +1573,16 @@ describe("command", () => {
       await close();
     });
 
+    test("a reply queued mid-turn makes the card report it", async () => {
+      const { pi, fake, deps, view, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(plain(view.render(120).join("\n"))).toContain("waiting for agent");
+      expect(await deps.sendReply("t1", "hello")).toEqual({ ok: true });
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      expect(plain(view.render(120).join("\n"))).toContain("1 response queued");
+      await close();
+    });
+
     test("a held reply is sent when the turn ends", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await pi.handlers.get("agent_start")!({}, fake.ctx);
