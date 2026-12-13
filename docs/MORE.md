@@ -176,9 +176,9 @@ resuming, or switching to review starts at its newest row. Later replies never j
   deferred remain.
 - A queued reply on a thread with an unanswered form waits until the form is answered or the thread
   closes. A queued form answer goes to the front.
-- A plan decision (Execute, Refine, Save) is queued like any answer: the card and stage keep saying
-  `waiting for you` / review until the director receives it. Reload or a session switch drops pending
-  text, including a queued decision; the form reopens and you decide again.
+- A plan decision (Execute, Refine, Save) is queued like any answer: the card says
+  `1 response queued` and the stage stays review until the director receives it. Reload or a session
+  switch drops pending text, including a queued decision; the form reopens and you decide again.
 - Deadline reminders and `Ctrl+U` status requests are asides; they do not cut into a tool step.
 
 ### Compaction and Notices

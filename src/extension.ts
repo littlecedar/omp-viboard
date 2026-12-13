@@ -3997,6 +3997,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               sendIrcSteer: (id, text) => sendIrcSteer(ctx, id, text),
               sendForm: (id, data) => sendFormToThread(ctx, id, data),
               queueCounts: () => queueCounts(queued),
+              queuedReplies: id => queued.filter(item => item.threadId === id).length,
               pendingReplies,
               recallQueued: id => recallQueued(ctx, id),
               shipQueued: id => shipQueued(ctx, id),

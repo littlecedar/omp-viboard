@@ -187,6 +187,8 @@ export interface BoardViewDeps {
   sendForm(threadId: string, data: Record<string, unknown>): Promise<{ ok: true } | { ok: false; error: string }>;
   /** Held operator input: oversight items and every other item, disjoint counts. */
   queueCounts?: () => { oversight: number; queued: number };
+  /** How many of a thread's replies are held in the delivery queue; absent counts zero. */
+  queuedReplies?: (threadId: string) => number;
   /** Held replies pending a row, in queue order; they draw below the conversation, muted. */
   pendingReplies?: () => readonly PendingReply[];
   /** Take the thread's newest queued prompt back into the composer. */
@@ -439,10 +441,16 @@ export interface ThreadStatus {
 }
 
 /**
- * What a thread's fourth row says, with no model calls: the Oversight card and an IRC mirror show
- * their own owner's activity (or `idle`), a plan card its stage, and a topic card who it waits on.
+ * What a thread's fourth row says, with no model calls: a reply still held in the delivery queue
+ * says `N responses queued` and outranks everything below; otherwise the Oversight card and an IRC
+ * mirror show their own owner's activity (or `idle`), a plan card its stage, and a topic card who it
+ * waits on.
  */
-export function threadStatus(thread: Thread, activity: string | undefined): ThreadStatus {
+export function threadStatus(thread: Thread, activity: string | undefined, queued = 0): ThreadStatus {
+  // The operator already answered, so their words outrank every waiting word; an IRC mirror
+  // never queues (it is steered, not replied to).
+  if (thread.kind !== "irc" && queued > 0)
+    return { text: queued === 1 ? "1 response queued" : `${queued} responses queued`, live: false };
   if (thread.kind === "oversight" || thread.kind === "irc") {
     const text = activity === undefined ? "" : collapse(sanitizeText(activity));
     return text === "" ? { text: "idle", live: false } : { text, live: true };
@@ -2708,7 +2716,7 @@ export class BoardView {
           now,
           threadCostText(this.#deps.threadCost?.(thread.id), this.#deps.theme),
           countdown,
-          threadStatus(thread, activity),
+          threadStatus(thread, activity, this.#deps.queuedReplies?.(thread.id) ?? 0),
           text => this.#workingText(text),
           this.#deps.theme,
           threadsFocus,
