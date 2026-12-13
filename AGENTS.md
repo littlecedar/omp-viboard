@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1167 pass / 0
-fail / 11,913 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-13).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1170 pass / 0
+fail / 11,918 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-13).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.60.4`.
+  repository), AGPL-3.0-only, version `0.60.5`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 15.1k lines; 17 `bun:test` files plus one
@@ -711,8 +711,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-13 with Bun 1.4.5: **1165 pass / 0 fail / 11,906 expect() calls across 17
-  files** (3.96 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-13 with Bun 1.4.5: **1170 pass / 0 fail / 11,918 expect() calls across 17
+  files** (4.43 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -769,7 +769,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.60.4`; newest tag `v0.59.1` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.60.5`; newest tag `v0.59.1` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -799,7 +799,9 @@ Facts an operator or support reader relies on; they have no better home.
 - Form grammar is the `ask` tool's: named radio/checkbox groups, `<select>`, text inputs and
   `<textarea>`; `checked`/`selected`/`value` preselect; no buttons, scripts, or styles; every radio
   and checkbox group gets an automatic free-text `Other` row. The first named `<form>` is extracted
-  and surrounding prose stays readable; a form-only `open`/`post` may carry empty text.
+  and surrounding prose stays readable; a form-only `open`/`post` may carry empty text. Forms the
+  board authors for a plan (the review decision, the offer) opt out of `Other`: their answers are a
+  closed set, so a typed decision could never be read.
 - A `post` or `open` whose prose trips the ask check with no `html` is refused
   (`error: "form required"`): a question mark, or an `ASK_PHRASES` phrase such as "your
   decision"; the refusal names the matched phrase. Behavior is unchanged — a statement

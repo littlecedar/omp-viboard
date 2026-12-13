@@ -156,7 +156,8 @@ split into child plans.
 
 A proposal can bring its open questions with it. When it does, the form asks them instead of
 offering execute, refine, and save; submitting your answers is a refine, and the next draft settles
-them. A plan that raises a question without asking it on that form is refused.
+them. A plan that raises a question without asking it on that form is refused. The review and offer
+forms take no typed answer: execute, refine, and save (or move and keep) are the whole choice.
 
 A plan arriving while its thread is open and selected moves Conversation to the top. Opening,
 resuming, or switching to review starts at its newest row. Later replies never jump it back.

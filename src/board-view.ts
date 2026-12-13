@@ -78,6 +78,7 @@ import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "./composer";
 import { DEFAULT_PANE_LAYOUT, type PaneLayout } from "./settings";
 import { DEFAULT_FRAME_FOCUS, DEFAULT_STYLE_SETTINGS, type StyleSettings } from "./style";
 import { brandWord, gradientWord, scrollbarPaints } from "./brand";
+import { isPlanOfferForm } from "./plan";
 import {
   DEFAULT_STATUS_SETTINGS,
   inlineContextText,
@@ -2301,6 +2302,7 @@ export class BoardView {
         this.#formRoot = dispose;
         return new BoardForm(parseHtmlForm(html), {
           title: message.choice === "plan" ? "Plan review" : "Form",
+          otherRow: message.choice !== "plan" && !isPlanOfferForm(html),
           answers: this.#formAnswers.get(thread.id),
           theme: this.#deps.theme,
           accent: () => this.#accent,
