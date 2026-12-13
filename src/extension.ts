@@ -4698,6 +4698,10 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   pi.on("session_start", async (_event, ctx) => {
     await reload(ctx);
   });
+  pi.on("session_clear", async (_event, ctx) => {
+    await reload(ctx);
+    if (ctx.agent.kind === "main") returnAfterHandoff(ctx);
+  });
   pi.on("session_switch", async (_event, ctx) => {
     await reload(ctx);
     if (ctx.agent.kind === "main") returnAfterHandoff(ctx);
