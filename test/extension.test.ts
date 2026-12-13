@@ -194,6 +194,8 @@ interface FakePi {
   sessionRenames: string[];
   /** Conversation rows the branch reports as `message` entries, for the rename window. */
   transcript: Array<{ role: "user" | "assistant"; text: string }>;
+  /** Extension, prompt and skill command names `pi.getCommands()` reports. */
+  hostCommands: string[];
   api: ExtensionAPI;
 }
 
@@ -223,6 +225,7 @@ function fakePi(): FakePi {
     emit,
     sessionRenames: [],
     transcript: [],
+    hostCommands: [],
     api: {} as ExtensionAPI,
   };
   const api = {
@@ -260,6 +263,7 @@ function fakePi(): FakePi {
       fake.sent.push({ text, options });
     },
     getSessionName: () => fake.sessionName,
+    getCommands: () => fake.hostCommands.map(name => ({ name, source: "extension" })),
     setSessionName: async (name: string) => {
       fake.sessionName = name;
       fake.sessionRenames.push(name);
@@ -385,6 +389,10 @@ interface FakeCtx {
   autocompleteProvider: unknown;
   /** Live `ctx.isIdle()` value, so a test can flip a missed run-end to idle. */
   idle: boolean;
+  /** The host composer text the extension prefilled, when it handed a command off. */
+  editorText?: string;
+  /** The one-shot composer key handler the handoff armed, when present. */
+  composerKeyHandler?: (key: unknown) => boolean;
 }
 
 const ZERO_USAGE: BoardUsage = {
@@ -435,6 +443,17 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
       result.widget.push({ content, options: widgetOptions });
     },
     notify: (message: string, type?: string) => result.notes.push({ message, type }),
+    setEditorText: (text: string) => {
+      result.editorText = text;
+    },
+    composer: {
+      addKeyHandler: (handler: (key: unknown) => boolean) => {
+        result.composerKeyHandler = handler;
+        return () => {
+          if (result.composerKeyHandler === handler) result.composerKeyHandler = undefined;
+        };
+      },
+    },
     addAutocompleteProvider: (factory: (current: unknown) => unknown) => {
       result.autocompleteRegistrations += 1;
       result.autocompleteProvider = factory(result.autocompleteProvider);
@@ -1554,6 +1573,122 @@ describe("command", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  describe("composer slash commands", () => {
+    const settle = async (): Promise<void> => {
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    };
+    const typeThenEnter = (view: BoardView, line: string): void => {
+      view.render(120);
+      view.handleInput(line);
+      view.handleInput("\r");
+    };
+
+    test("a known host command hands off to the host composer and closes", async () => {
+      const { pi, fake, command } = setup({
+        actions: [
+          async ({ view }) => {
+            typeThenEnter(view, "/git");
+            return undefined;
+          },
+        ],
+      });
+      await command.handler("Fresh topic", fake.ctx);
+      expect(fake.editorText).toBe("/git");
+      expect(pi.sent).toEqual([]);
+      expect(fake.notes.some(note => note.message.includes("runs in the host composer"))).toBe(true);
+    });
+
+    test("an armed agent_end reopens the board once", async () => {
+      const { pi, fake, command } = setup({
+        actions: [
+          async ({ view }) => {
+            typeThenEnter(view, "/git");
+            return undefined;
+          },
+          { kind: "close" },
+        ],
+      });
+      await command.handler("Fresh topic", fake.ctx);
+      expect(fake.customCalls).toBe(1);
+      pi.handlers.get("input")!({ text: "/git", source: "interactive" }, fake.ctx);
+      pi.handlers.get("agent_end")!({}, fake.ctx);
+      await settle();
+      expect(fake.customCalls).toBe(2);
+    });
+
+    test("the composer key fallback reopens and consumes the key", async () => {
+      const { pi, fake, command } = setup({
+        actions: [
+          async ({ view }) => {
+            typeThenEnter(view, "/git");
+            return undefined;
+          },
+          { kind: "close" },
+        ],
+      });
+      await command.handler("Fresh topic", fake.ctx);
+      pi.handlers.get("input")!({ text: "/git", source: "interactive" }, fake.ctx);
+      expect(fake.composerKeyHandler).toBeDefined();
+      expect(fake.composerKeyHandler!({})).toBe(true);
+      await settle();
+      expect(fake.customCalls).toBe(2);
+      expect(fake.composerKeyHandler).toBeUndefined();
+    });
+
+    test("an unarmed event does not reopen", async () => {
+      const { pi, fake, command } = setup({
+        actions: [
+          async ({ view }) => {
+            typeThenEnter(view, "/git");
+            return undefined;
+          },
+        ],
+      });
+      await command.handler("Fresh topic", fake.ctx);
+      pi.handlers.get("agent_end")!({}, fake.ctx);
+      await settle();
+      expect(fake.customCalls).toBe(1);
+    });
+
+    test("a different submission disarms the return", async () => {
+      const { pi, fake, command } = setup({
+        actions: [
+          async ({ view }) => {
+            typeThenEnter(view, "/git");
+            return undefined;
+          },
+        ],
+      });
+      await command.handler("Fresh topic", fake.ctx);
+      pi.handlers.get("input")!({ text: "hello", source: "interactive" }, fake.ctx);
+      expect(fake.composerKeyHandler).toBeUndefined();
+      pi.handlers.get("agent_end")!({}, fake.ctx);
+      await settle();
+      expect(fake.customCalls).toBe(1);
+    });
+
+    test("/viboard stays in ViBoard even when the host lists it", async () => {
+      const { pi, fake, command } = setup({
+        actions: [
+          async ({ view }) => {
+            typeThenEnter(view, "/viboard plan auth token refresh");
+            await settle();
+            return { kind: "close" };
+          },
+        ],
+      });
+      pi.hostCommands = ["viboard"];
+      await command.handler("Fresh topic", fake.ctx);
+      expect(pi.sent).toEqual([]);
+      expect(
+        pi.entries.some(entry => {
+          const data = entry.data as { kind?: string; title?: string };
+          return data.kind === "create" && data.title === "auth token refresh";
+        }),
+      ).toBe(true);
     });
   });
 

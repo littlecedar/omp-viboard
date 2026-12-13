@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, type ExtensionTheme, onThemeChange } from "@oh-my-pi/pi-coding-agent";
 import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isAgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { getSessionCompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
@@ -3870,60 +3871,182 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   let hostProvider: AutocompleteProvider | undefined;
   let hostProviderRegistered = false;
 
-  pi.registerCommand("viboard", {
-    description: "Open ViBoard, or start a thread for a topic",
-    handler: async (args, ctx) => {
-      if (ctx.agent.kind !== "main") {
-        ctx.ui.notify("ViBoard: the board belongs to the top-level session.", "warning");
-        return;
-      }
-      if (!ctx.hasUI || ctx.mode !== "tui") {
-        ctx.ui.notify("ViBoard: the thread view needs the interactive TUI.", "warning");
-        return;
-      }
-      if (!vibeActive(ctx)) {
-        const modes = ctx.sessionModes;
-        if (!modes) {
-          ctx.ui.notify("ViBoard: this host cannot enter vibe mode.", "warning");
-          return;
-        }
-        try {
-          const outcome = await modes.set({ mode: "vibe", action: "enter" });
-          if (!outcome.ok) {
-            ctx.ui.notify(`ViBoard: ${outcome.message}`, "warning");
-            return;
-          }
-        } catch (error) {
-          ctx.ui.notify(`ViBoard: could not enter vibe mode (${messageOf(error)}).`, "warning");
-          return;
-        }
-      }
+  /** A leading-slash invocation, parsed the way the host parses one: name up to whitespace or colon. */
+  interface SlashInvocation {
+    name: string;
+    args: string;
+  }
 
-      const raw = args.trim();
-      if (/^plan$/i.test(raw)) {
-        ctx.ui.notify("ViBoard: give the plan a topic, e.g. /viboard plan auth token refresh.", "warning");
-        return;
-      }
-      const planRequest = /^plan\s+([\s\S]+)$/i.exec(raw);
-      const topic = planRequest ? planRequest[1]!.trim() : raw;
-      // The no-topic fallback is the permanent Oversight thread.
-      const kind: ThreadKind = planRequest ? "plan" : topic === "" ? "oversight" : "topic";
-      // No topic with threads on the board: reopen where the operator left off instead of starting another thread.
-      let initialThreadId: string | undefined = topic === "" ? lastSelectedId : undefined;
-      let initialFocus: PaneFocus = topic === "" ? lastFocus : "input";
-      let openedId: string | undefined;
-      if (topic !== "" || orderedOpenThreads(board).length === 0) {
-        const created = createThread(ctx, topic === "" ? "General" : topic, kind);
-        if (!created.ok) {
-          ctx.ui.notify(created.error, "warning");
-          return;
-        }
-        initialThreadId = created.id;
-        openedId = created.id;
-        initialFocus = "input";
-      }
+  const parseSlashInvocation = (text: string): SlashInvocation | undefined => {
+    const line = text.trim();
+    if (!line.startsWith("/") || line.length < 2) return undefined;
+    const body = line.slice(1);
+    const separator = body.search(/[\s:]/);
+    if (separator === -1) return { name: body, args: "" };
+    return { name: body.slice(0, separator), args: body.slice(separator + 1).trim() };
+  };
 
-      const knobs = await knobsFor(ctx);
+  /** Builtin names plus every extension, prompt or skill command this session exposes. */
+  const hostCommandNames = (): ReadonlySet<string> => {
+    const names = new Set<string>(BUILTIN_SLASH_COMMAND_RESERVED_NAMES);
+    try {
+      if (typeof pi.getCommands === "function") {
+        for (const command of pi.getCommands()) names.add(command.name);
+      }
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not list host commands: ${messageOf(error)}`);
+    }
+    return names;
+  };
+
+  /**
+   * Run a host inline command in place over the mounted board: its menu stacks above the board and
+   * focus returns when it closes. False when the provider has no inline row for the line.
+   */
+  const runHostInline = (line: string): boolean => {
+    const provider = hostProvider;
+    if (!provider?.trySyncMidPromptSlashCompletion) return false;
+    try {
+      const probe = `x ${line}`;
+      const found = provider.trySyncMidPromptSlashCompletion([probe], 0, probe.length);
+      const item = found?.items.find(candidate => candidate.inlineAction !== undefined);
+      if (item?.inlineAction === undefined) return false;
+      item.inlineAction.run();
+      return true;
+    } catch (error) {
+      pi.logger.warn(`ViBoard: inline command failed: ${messageOf(error)}`);
+      return false;
+    }
+  };
+
+  /** A class A command handed to the host composer, waiting for the board's return. */
+  interface PendingHandoff {
+    ctx: ExtensionContext;
+    name: string;
+    armed: boolean;
+    timer: Timer;
+    removeKey?: () => void;
+  }
+  let pendingHandoff: PendingHandoff | undefined;
+  const HANDOFF_RETURN_MS = 10 * 60_000;
+
+  const disarmHandoff = (): void => {
+    const pending = pendingHandoff;
+    if (pending === undefined) return;
+    pendingHandoff = undefined;
+    pending.removeKey?.();
+    pending.removeKey = undefined;
+    try {
+      pending.ctx.clearTimer(pending.timer);
+    } catch {
+      // The session that scheduled it is gone.
+    }
+  };
+
+  /** The first key that reaches the host composer means the host overlay above it has closed. */
+  const armHandoffReturn = (): void => {
+    const pending = pendingHandoff;
+    if (pending === undefined || pending.armed) return;
+    pending.armed = true;
+    const composer = pending.ctx.ui.composer;
+    if (composer === undefined) return;
+    pending.removeKey = composer.addKeyHandler(() => {
+      const current = pendingHandoff;
+      if (current === undefined || !current.armed) return false;
+      return returnAfterHandoff(current.ctx);
+    });
+  };
+
+  const returnAfterHandoff = (ctx: ExtensionContext): boolean => {
+    const pending = pendingHandoff;
+    if (pending === undefined || !pending.armed) return false;
+    if (openView !== undefined) {
+      disarmHandoff();
+      return true;
+    }
+    const threadId = lastSelectedId;
+    const focus = lastFocus;
+    disarmHandoff();
+    void showBoard(ctx, threadId, focus);
+    return true;
+  };
+
+  /** Prefill the host composer with a known host command; the caller closes the board. */
+  const startHandoff = (ctx: ExtensionContext, line: string): boolean => {
+    const parsed = parseSlashInvocation(line);
+    if (parsed === undefined) return false;
+    disarmHandoff();
+    try {
+      ctx.ui.setEditorText(line);
+    } catch {
+      return false;
+    }
+    pendingHandoff = {
+      ctx,
+      name: parsed.name,
+      armed: false,
+      timer: ctx.setTimeout(() => disarmHandoff(), HANDOFF_RETURN_MS),
+    };
+    ctx.ui.notify(`ViBoard: ${line} runs in the host composer; press Enter.`, "info");
+    return true;
+  };
+
+  /** A ViBoard-owned command run from the composer; the set is the extension point for new ones. */
+  const openFromBoard = (ctx: ExtensionContext, args: string): boolean => {
+    const raw = args.trim();
+    if (raw === "") {
+      ctx.ui.notify("ViBoard: the board is already open.", "info");
+      return true;
+    }
+    if (/^plan$/i.test(raw)) {
+      ctx.ui.notify("ViBoard: give the plan a topic, e.g. /viboard plan auth token refresh.", "warning");
+      return true;
+    }
+    const planRequest = /^plan\s+([\s\S]+)$/i.exec(raw);
+    const title = planRequest ? planRequest[1]!.trim() : raw;
+    const created = createThread(ctx, title, planRequest ? "plan" : "topic");
+    if (!created.ok) {
+      ctx.ui.notify(created.error, "warning");
+      return true;
+    }
+    bump();
+    ctx.ui.notify(`ViBoard: opened thread ${created.id}.`, "info");
+    return true;
+  };
+
+  const VIBOARD_COMMANDS: Readonly<
+    Record<string, (ctx: ExtensionContext, args: string) => Promise<boolean> | boolean>
+  > = {
+    viboard: (ctx, args) => openFromBoard(ctx, args),
+  };
+
+  const runViBoardCommand = (ctx: ExtensionContext, line: string): boolean => {
+    const parsed = parseSlashInvocation(line);
+    if (parsed === undefined) return false;
+    const handler = VIBOARD_COMMANDS[parsed.name];
+    if (handler === undefined) return false;
+    const result = handler(ctx, parsed.args);
+    if (result instanceof Promise) {
+      void result.catch(error => ctx.ui.notify(`ViBoard: command failed (${messageOf(error)}).`, "warning"));
+      return true;
+    }
+    return result;
+  };
+
+  /**
+   * Open the board and resolve when it closes. The command handler creates a thread first and
+   * passes it in; the class A return path reopens the last selection with no creation.
+   */
+  const showBoard = async (
+    ctx: ExtensionContext,
+    initialThreadId: string | undefined,
+    initialFocus: PaneFocus,
+    openedId?: string,
+  ): Promise<void> => {
+    const open = openView;
+    if (open !== undefined) return;
+    disarmHandoff();
+    const knobs = await knobsFor(ctx);
       const composer = await composerFor(ctx);
       // Capture the host's own provider once per session; the board gets the live instance.
       let autocomplete: BoardViewDeps["autocomplete"];
@@ -3942,6 +4065,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       } catch (error) {
         pi.logger.warn(`ViBoard: composer autocomplete unavailable: ${messageOf(error)}`);
       }
+      const hostCommands = hostCommandNames();
       statusSettings = await statusSettingsFor(ctx);
       shimmerMode = await (options.shimmer ?? shimmerModeFor)(ctx);
       // Snapshot for this board session: `statusLine.sessionAccent` (like every strip setting)
@@ -3958,6 +4082,11 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
         await ctx.ui.custom<BoardViewResult | undefined>(
           (ui, _initialTheme, _keybindings, done) => {
             let view!: BoardView;
+            const closeBoard = (outcome: BoardViewResult): void => {
+              lastSelectedId = view.selectedThreadId;
+              lastFocus = view.focus;
+              done(outcome);
+            };
             const deps: BoardViewDeps = {
               host: {
                 get terminal() {
@@ -4003,6 +4132,14 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               stream: () => feed.snapshot(),
               saveDraft: persistDraft,
               autocomplete,
+              viBoardCommand: text => runViBoardCommand(ctx, text),
+              inlineCommand: text => runHostInline(text),
+              hostCommands,
+              handOffComposer: text => {
+                if (!startHandoff(ctx, text)) return false;
+                closeBoard({ kind: "close" });
+                return true;
+              },
               sendReply: (id, text, deferred) => sendReplyToThread(ctx, id, text, deferred),
               sendIrcSteer: (id, text) => sendIrcSteer(ctx, id, text),
               sendForm: (id, data) => sendFormToThread(ctx, id, data),
@@ -4021,11 +4158,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               statusSettings,
               style: styleSettings,
               status: () => statusFacts(ctx),
-              done: outcome => {
-                lastSelectedId = view.selectedThreadId;
-                lastFocus = view.focus;
-                done(outcome);
-              },
+              done: closeBoard,
               initialThreadId,
               initialFocus,
               saveDelayMs: knobs.draftSaveDelayMs,
@@ -4079,6 +4212,61 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
         if (shimmerTimer !== undefined && shimmerCtx !== undefined) shimmerCtx.clearTimer(shimmerTimer);
         shimmerTimer = undefined;
       }
+  };
+
+  pi.registerCommand("viboard", {
+    description: "Open ViBoard, or start a thread for a topic",
+    handler: async (args, ctx) => {
+      if (ctx.agent.kind !== "main") {
+        ctx.ui.notify("ViBoard: the board belongs to the top-level session.", "warning");
+        return;
+      }
+      if (!ctx.hasUI || ctx.mode !== "tui") {
+        ctx.ui.notify("ViBoard: the thread view needs the interactive TUI.", "warning");
+        return;
+      }
+      if (!vibeActive(ctx)) {
+        const modes = ctx.sessionModes;
+        if (!modes) {
+          ctx.ui.notify("ViBoard: this host cannot enter vibe mode.", "warning");
+          return;
+        }
+        try {
+          const outcome = await modes.set({ mode: "vibe", action: "enter" });
+          if (!outcome.ok) {
+            ctx.ui.notify(`ViBoard: ${outcome.message}`, "warning");
+            return;
+          }
+        } catch (error) {
+          ctx.ui.notify(`ViBoard: could not enter vibe mode (${messageOf(error)}).`, "warning");
+          return;
+        }
+      }
+
+      const raw = args.trim();
+      if (/^plan$/i.test(raw)) {
+        ctx.ui.notify("ViBoard: give the plan a topic, e.g. /viboard plan auth token refresh.", "warning");
+        return;
+      }
+      const planRequest = /^plan\s+([\s\S]+)$/i.exec(raw);
+      const topic = planRequest ? planRequest[1]!.trim() : raw;
+      // The no-topic fallback is the permanent Oversight thread.
+      const kind: ThreadKind = planRequest ? "plan" : topic === "" ? "oversight" : "topic";
+      // No topic with threads on the board: reopen where the operator left off instead of starting another thread.
+      let initialThreadId: string | undefined = topic === "" ? lastSelectedId : undefined;
+      let initialFocus: PaneFocus = topic === "" ? lastFocus : "input";
+      let openedId: string | undefined;
+      if (topic !== "" || orderedOpenThreads(board).length === 0) {
+        const created = createThread(ctx, topic === "" ? "General" : topic, kind);
+        if (!created.ok) {
+          ctx.ui.notify(created.error, "warning");
+          return;
+        }
+        initialThreadId = created.id;
+        openedId = created.id;
+        initialFocus = "input";
+      }
+      await showBoard(ctx, initialThreadId, initialFocus, openedId);
     },
   });
 
@@ -4443,6 +4631,19 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // A working session can run many turns before its loop ever ends, so the interval is also
     // checked here; `renameWhenDue` skips when the same turn's `agent_end` already claimed it.
     void renameWhenDue(ctx, event.message.role === "assistant" && event.message.usage.output > 0);
+    if (ctx.agent.kind === "main") returnAfterHandoff(ctx);
+  });
+  pi.on("input", (event) => {
+    const pending = pendingHandoff;
+    if (pending === undefined || pending.armed) return undefined;
+    if (event.source !== "interactive") return undefined;
+    const parsed = parseSlashInvocation(event.text);
+    if (parsed === undefined || parsed.name !== pending.name) {
+      disarmHandoff();
+      return undefined;
+    }
+    armHandoffReturn();
+    return undefined;
   });
   pi.on("agent_end", (event, ctx) => {
     // Capture this turn's prose before the turn clock clears; the mirror appends after it, so
@@ -4491,6 +4692,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     if (main && event.willContinue !== true && pendingContextCompact !== undefined) {
       void drainContextCompact(ctx);
     }
+    if (main) returnAfterHandoff(ctx);
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -4498,18 +4700,22 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   });
   pi.on("session_switch", async (_event, ctx) => {
     await reload(ctx);
+    if (ctx.agent.kind === "main") returnAfterHandoff(ctx);
   });
   pi.on("session_branch", async (_event, ctx) => {
     await reload(ctx);
+    if (ctx.agent.kind === "main") returnAfterHandoff(ctx);
   });
   pi.on("session_tree", async (_event, ctx) => {
     await reload(ctx);
+    if (ctx.agent.kind === "main") returnAfterHandoff(ctx);
   });
   pi.on("session_compact", (event, ctx) => {
     // Subagent sessions appends nothing; no UI still writes the entry because the board is event-sourced.
     mirrorCompaction(ctx, event.compactionEntry.tokensBefore, event.compactionEntry.tokensAfter);
     if (ctx.agent.kind === "main") {
       noteCompactCommit(event.compactionEntry.tokensBefore, event.compactionEntry.tokensAfter);
+      returnAfterHandoff(ctx);
     }
   });
   // The host's real summarize set, before its LLM call: a pure observer. Returning nothing leaves
@@ -4597,6 +4803,10 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       turnUsedBoard = false;
       turnReminders = [];
     }
+    if (ctx.agent.kind === "main") returnAfterHandoff(ctx);
+  });
+  pi.on("plan_review_resolved", (_event, ctx) => {
+    if (ctx.agent.kind === "main") returnAfterHandoff(ctx);
   });
   // Rewrite only the per-request copy: the host keeps its own stored message, and the array is a deep clone.
   pi.on("context", (event, ctx) => {
@@ -4726,6 +4936,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   });
 
   pi.on("session_shutdown", () => {
+    disarmHandoff();
     subagentVibeWorker = undefined;
     for (const unsubscribe of gateSubscriptions.values()) unsubscribe();
     gateSubscriptions.clear();

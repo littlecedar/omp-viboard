@@ -169,6 +169,10 @@ resuming, or switching to review starts at its newest row. Later replies never j
 - A line starting with `->` is deferred. `Enter` sends the unmarked lines as one reply, then queues
   each `->` line in order with the marker stripped. A bare `->` refuses the whole buffer. Deferred
   prompts always queue, never ship on an empty `Enter`, and ship at the next delivery point.
+- A single-line input starting with `/` that names a known host command is not sent to the director:
+  a command the host marks inline runs in place over the board, anything else closes the board with
+  the whole command (arguments included) prefilled in omp's own composer, where `Enter` runs it. An
+  unknown name, and any multi-line buffer, is sent as an ordinary reply.
 - `Enter` on an empty composer sends the oldest non-deferred queued prompt now; its row lands and
   the band entry clears. `Ctrl+Up` recalls the newest into Input as plain text; the next `Enter`
   sends it as an ordinary reply, and a recall leaves no row behind. The placeholder reads
