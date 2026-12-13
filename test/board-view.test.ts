@@ -181,6 +181,10 @@ interface HarnessOptions {
   saveDelayMs?: number;
   sendReply?: (id: string, text: string, deferred?: boolean) => Promise<{ ok: true } | { ok: false; error: string }>;
   autocomplete?: BoardViewDeps["autocomplete"];
+  viBoardCommand?: (text: string) => Promise<boolean> | boolean;
+  inlineCommand?: (text: string) => boolean;
+  hostCommands?: ReadonlySet<string>;
+  handOffComposer?: (text: string) => boolean;
   sendIrcSteer?: (id: string, text: string) => { ok: true } | { ok: false; error: string };
   sendForm?: (id: string, data: Record<string, unknown>) => Promise<{ ok: true } | { ok: false; error: string }>;
   queueCounts?: () => { oversight: number; queued: number };
@@ -229,6 +233,10 @@ interface Harness {
   deferredSends: Array<[string, string]>;
   steers: Array<[string, string]>;
   sentForms: Array<[string, Record<string, unknown>]>;
+  /** Slash lines the board resolved through each route, in call order. */
+  viBoardCalls: string[];
+  inlineCalls: string[];
+  handOffs: string[];
   sizes: Array<{ width: number; height: number }>;
   renders: () => number;
   /** Per-render memo probes: the board list and the status facts a frame asks for. */
@@ -245,6 +253,9 @@ function harness(options: HarnessOptions): Harness {
   const deferredSends: Array<[string, string]> = [];
   const steers: Array<[string, string]> = [];
   const sentForms: Array<[string, Record<string, unknown>]> = [];
+  const viBoardCalls: string[] = [];
+  const inlineCalls: string[] = [];
+  const handOffs: string[] = [];
   const sizes: Array<{ width: number; height: number }> = [];
   let boardCalls = 0;
   let statusCalls = 0;
@@ -282,6 +293,31 @@ function harness(options: HarnessOptions): Harness {
     stream: options.stream ?? (() => ({ blocks: [], active: false, updatedAt: undefined })),
     saveDraft: (id, text) => saved.push([id, text]),
     autocomplete: options.autocomplete,
+    ...(options.viBoardCommand === undefined
+      ? {}
+      : {
+          viBoardCommand: (text: string) => {
+            viBoardCalls.push(text);
+            return options.viBoardCommand!(text);
+          },
+        }),
+    ...(options.inlineCommand === undefined
+      ? {}
+      : {
+          inlineCommand: (text: string) => {
+            inlineCalls.push(text);
+            return options.inlineCommand!(text);
+          },
+        }),
+    hostCommands: options.hostCommands,
+    ...(options.hostCommands === undefined
+      ? {}
+      : {
+          handOffComposer: (text: string) => {
+            handOffs.push(text);
+            return options.handOffComposer ? options.handOffComposer(text) : true;
+          },
+        }),
     sendReply: (id, text, deferred) => {
       sent.push([id, text]);
       if (deferred) deferredSends.push([id, text]);
@@ -346,6 +382,9 @@ function harness(options: HarnessOptions): Harness {
     deferredSends,
     steers,
     sentForms,
+    viBoardCalls,
+    inlineCalls,
+    handOffs,
     sizes,
     renders: () => renders,
     boardCalls: () => boardCalls,
@@ -4768,6 +4807,132 @@ test("the input pane leads with context then the large prompt pip; the stream st
     await Promise.resolve();
     h.view.handleInput("\r");
     expect(h.sent).toEqual([[t1, "/mod"]]);
+  });
+
+  test("a known host command hands off verbatim", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", hostCommands: new Set(["git"]) });
+    h.view.render(120);
+    h.view.handleInput("/git");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.handOffs).toEqual(["/git"]);
+    expect(h.sent).toEqual([]);
+  });
+
+  test("a known host command with arguments hands off the whole line", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", hostCommands: new Set(["git"]) });
+    h.view.render(120);
+    h.view.handleInput("/git status --short");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.handOffs).toEqual(["/git status --short"]);
+    expect(h.sent).toEqual([]);
+  });
+
+  test("an unknown slash line is sent to the director as prose", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", hostCommands: new Set(["git"]) });
+    h.view.render(120);
+    h.view.handleInput("/nope");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.sent).toEqual([[t1, "/nope"]]);
+    expect(h.handOffs).toEqual([]);
+  });
+
+  test("a ViBoard-owned name never reaches handoff", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      viBoardCommand: () => true,
+      hostCommands: new Set(["viboard"]),
+    });
+    h.view.render(120);
+    h.view.handleInput("/viboard plan x");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.viBoardCalls).toEqual(["/viboard plan x"]);
+    expect(h.handOffs).toEqual([]);
+    expect(h.sent).toEqual([]);
+  });
+
+  test("an inline host command runs in place and the board stays", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      inlineCommand: () => true,
+      hostCommands: new Set(["settings"]),
+    });
+    h.view.render(120);
+    h.view.handleInput("/settings");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.inlineCalls).toEqual(["/settings"]);
+    expect(h.handOffs).toEqual([]);
+    expect(h.sent).toEqual([]);
+  });
+
+  test("an inline command without a row hands off", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      inlineCommand: () => false,
+      hostCommands: new Set(["model"]),
+    });
+    h.view.render(120);
+    h.view.handleInput("/model gpt-x");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.inlineCalls).toEqual(["/model gpt-x"]);
+    expect(h.handOffs).toEqual(["/model gpt-x"]);
+    expect(h.sent).toEqual([]);
+  });
+
+  test("a refused handoff keeps the command in the field and sends nothing", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      hostCommands: new Set(["git"]),
+      handOffComposer: () => false,
+    });
+    h.view.render(120);
+    h.view.handleInput("/git");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.sent).toEqual([]);
+    expect(composerText(h.view.render(120))).toBe("/git");
+    expect(plain(h.view.render(120).join("\n"))).toContain("host composer");
+  });
+
+  test("a multi-line buffer beginning with a known command stays prose", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", hostCommands: new Set(["git"]) });
+    h.view.render(120);
+    h.view.handleInput("/git");
+    h.view.handleInput("\n");
+    h.view.handleInput("status");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.sent).toEqual([[t1, "/git\nstatus"]]);
+    expect(h.handOffs).toEqual([]);
   });
 
   test("typing a complete emoji shortcode replaces it", async () => {

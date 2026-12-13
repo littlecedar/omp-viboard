@@ -123,6 +123,19 @@ const FORM_OPEN_ROW = "typed while the form is open";
 /** Shown when a selected mirror has no live feed left; never the director's blocks. */
 const EMPTY_STREAM: StreamSnapshot = { blocks: [], active: false, updatedAt: undefined };
 
+/** A single-line leading-slash buffer, trimmed; undefined for prose and multi-line buffers. */
+function slashLine(text: string): string | undefined {
+  if (text.includes("\n")) return undefined;
+  const line = text.trim();
+  return line.startsWith("/") ? line : undefined;
+}
+
+/** A slash line's command name: up to the first whitespace or colon, as the host parses it. */
+function slashName(line: string): string | undefined {
+  const match = /^\/([^\s:]+)/.exec(line);
+  return match === null ? undefined : match[1];
+}
+
 /** Rendered Markdown bodies kept before the cache resets; content-keyed, so any entry is reusable. */
 const MARKDOWN_CACHE_LIMIT = 500;
 
@@ -182,6 +195,14 @@ export interface BoardViewDeps {
   saveDraft(threadId: string, text: string): void;
   /** Host autocomplete for the composer; absent disables the suggestion popup. */
   autocomplete?: ComposerAutocomplete;
+  /** A ViBoard-owned command; true when it ran and the board stays up. */
+  viBoardCommand?: (text: string) => Promise<boolean> | boolean;
+  /** A host inline command run in place over the board; true when it ran. */
+  inlineCommand?: (text: string) => boolean;
+  /** Command names the session's host exposes; a single-line `/name` hands off. */
+  hostCommands?: ReadonlySet<string>;
+  /** Prefill the host composer with a known host command and close; false when it could not. */
+  handOffComposer?: (text: string) => boolean;
   sendReply(threadId: string, text: string, deferred?: boolean): Promise<{ ok: true } | { ok: false; error: string }>;
   sendIrcSteer?(threadId: string, text: string): { ok: true } | { ok: false; error: string };
   sendForm(threadId: string, data: Record<string, unknown>): Promise<{ ok: true } | { ok: false; error: string }>;
@@ -2046,7 +2067,18 @@ export class BoardView {
    */
   async #submit(text: string): Promise<void> {
     const threadId = this.#selected;
-    if (threadId === undefined || this.#busy) return;
+    if (threadId === undefined) return;
+    const line = slashLine(text);
+    if (
+      line !== undefined &&
+      (this.#deps.viBoardCommand !== undefined ||
+        this.#deps.inlineCommand !== undefined ||
+        this.#deps.hostCommands !== undefined) &&
+      (await this.#runSlash(line, threadId))
+    ) {
+      return;
+    }
+    if (this.#busy) return;
     if (text === "") {
       const result = await this.#deps.shipQueued?.(threadId);
       if (result !== undefined && !result.ok) this.#showNotice(result.error, threadId);
@@ -2090,6 +2122,41 @@ export class BoardView {
       }
     }
     this.#progress = undefined;
+    this.#dirtyText = undefined;
+    this.#cancelSave();
+    this.#deps.saveDraft(threadId, "");
+    this.#deps.host.requestRender();
+  }
+
+  /**
+   * A leading-slash line: ViBoard's own command, then a host inline command, then a known host
+   * command handed to the host composer. False sends the line on as ordinary prose.
+   */
+  async #runSlash(line: string, threadId: string): Promise<boolean> {
+    const name = slashName(line);
+    if (name === undefined) return false;
+    if (this.#deps.viBoardCommand !== undefined && (await this.#deps.viBoardCommand(line))) {
+      this.#finishSlash(threadId);
+      return true;
+    }
+    if (this.#deps.inlineCommand?.(line) === true) {
+      this.#finishSlash(threadId);
+      return true;
+    }
+    if (this.#deps.hostCommands?.has(name) !== true) return false;
+    if (this.#deps.handOffComposer?.(line) === true) {
+      this.#finishSlash(threadId);
+      return true;
+    }
+    // A known command must never become prose or vanish: keep it in the field and say why.
+    this.#restoreDraft(threadId, line);
+    this.#showNotice("ViBoard: the host composer is unavailable; the command stayed in the field.", threadId);
+    this.#deps.host.requestRender();
+    return true;
+  }
+
+  /** A command consumed in place or handed off: save the now-empty draft. */
+  #finishSlash(threadId: string): void {
     this.#dirtyText = undefined;
     this.#cancelSave();
     this.#deps.saveDraft(threadId, "");
