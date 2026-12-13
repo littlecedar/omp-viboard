@@ -2090,6 +2090,55 @@ describe("board view", () => {
     expect(h.sentForms).toEqual([[t1, { db: "mysql" }]]);
   });
 
+  test("a plan review form offers no free-text Other row", () => {
+    const board = createBoard();
+    applyEvent(board, buildOpenEvent(board, "Plan", "plan it", undefined, 10, { path: "local://auth-plan.md" }));
+    applyEvent(board, buildProposeEvent("t1", "local://auth-plan.md", "body", planChoiceHtml(), 20));
+    const h = harness({ board, rows: 63, initialThreadId: "t1", initialFocus: "input" });
+    const lines = h.view.render(120);
+    expect(rightText(lines)).toContain("Execute the plan now");
+    // The decision is a closed set: neither the Other label nor its editor row is drawn.
+    expect(lines.filter(line => plain(line).includes("Other"))).toHaveLength(0);
+  });
+
+  test("a director's form keeps one Other row per radio and checkbox group", () => {
+    const html = [
+      "<form><p>Two answers</p>",
+      '<label><input type="radio" name="one" value="a"> Alpha</label>',
+      '<label><input type="radio" name="one" value="b"> Beta</label>',
+      '<label><input type="checkbox" name="two" value="c"> Gamma</label>',
+      '<label><input type="checkbox" name="two" value="d"> Delta</label>',
+      "</form>",
+    ].join("");
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, html);
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "input" });
+    // Each group draws its Other label and the empty editor's "Other…" placeholder.
+    expect(h.view.render(120).filter(line => plain(line).includes("Other"))).toHaveLength(4);
+  });
+
+  test("a plan offer form offers no Other row and still moves the conversation", async () => {
+    const board = createBoard();
+    const id = open(board, "Auth refresh", "plan it", 10);
+    post(board, id, PLAN_OFFER_TEXT, 20, planOfferHtml());
+    const h = harness({ board, rows: 63, initialThreadId: id, initialFocus: "input" });
+    const lines = h.view.render(120);
+    expect(rightText(lines)).toContain("Keep talking here");
+    expect(lines.filter(line => plain(line).includes("Other"))).toHaveLength(0);
+    tabToForm(h.view);
+    const divider = dividerColumn(h.view.render(120));
+    const row = h.view.render(120).findIndex(line => {
+      const right = plain(line).slice(divider + 1);
+      return right.includes("Move it into a plan thread") && !right.includes("thread?");
+    });
+    expect(row).toBeGreaterThan(0);
+    h.view.handleInput(`\x1b[<0;${divider + 3};${row + 1}M`);
+    clickText(h.view, "Submit");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([[id, { plan_offer: "move" }]]);
+  });
+
   test("clicking the second text field's row types into that field", async () => {
     const board = createBoard();
     const html = [
@@ -9144,7 +9193,7 @@ test("ask and plan forms walk inside the Input pane at the operator's sizes", ()
   const status = () => ({ cwd: "/tmp/viboard", sessionName: "split-probe" });
   const cases = [
     ["topic", topic, topicId, "answered", ["Which database?", "SQLite", "Postgres", "Other"]],
-    ["plan", plan, planOpen.id, "answered", ["Execute the plan now", "Refine the plan", "Save the plan and stop", "Other", "Feedback for refine"]],
+    ["plan", plan, planOpen.id, "answered", ["Execute the plan now", "Refine the plan", "Save the plan and stop", "Feedback for refine"]],
   ] as const;
   for (const [name, board, id, title, controls] of cases) {
     for (const [width, rows] of [[85, 27], [120, 40]] as const) {

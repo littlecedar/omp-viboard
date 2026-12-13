@@ -174,6 +174,11 @@ export interface BoardFormOptions {
   accent?: () => SessionAccentStops | undefined;
   /** Heading word: `Form` for an ask form, `Plan review` for a plan decision. */
   title?: string;
+  /**
+   * Whether a choice group offers the automatic free-text `Other` row (default true). Plan-authored
+   * forms pass false: their decisions are a closed set, so a typed answer could never be read.
+   */
+  otherRow?: boolean;
   /** Answers a rebuilt form keeps, by field name; a mismatched kind is dropped. */
   answers?: Readonly<Record<string, FormAnswers>>;
 }
@@ -247,6 +252,10 @@ export class BoardForm {
   constructor(form: HtmlForm, options: BoardFormOptions) {
     this.#form = form;
     this.#options = options;
+    // The row is the parser's, not the HTML's: clearing it here keeps rendering, answers and
+    // `choiceValue` in step for a closed-set form.
+    if (options.otherRow === false)
+      for (const field of form.fields) if (field.kind === "choice") field.other = false;
     this.#questions = fieldQuestions(form);
     for (const [index, field] of form.fields.entries()) {
       const checked = new Set<number>();
