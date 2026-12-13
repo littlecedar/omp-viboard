@@ -149,7 +149,8 @@ worker's opening prompt, or its read of the plan file, and it reaches that worke
 Approving or closing the plan releases it. Undecided plans cannot close directly: ask the director
 to propose and choose **Save and stop**, or abandon the plan. An unanswered form also blocks a
 proposal. The drafting worker writes the plan to a file; the director checks that file, then posts
-it for your decision.
+it whole for your decision. A plan too large for one review is refused, not shortened, and must be
+split into child plans.
 
 A proposal can bring its open questions with it. When it does, the form asks them instead of
 offering execute, refine, and save; submitting your answers is a refine, and the next draft settles

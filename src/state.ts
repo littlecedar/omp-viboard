@@ -1252,6 +1252,14 @@ export function normalizeMessage(value: unknown): Validation {
   return { ok: true, text };
 }
 
+/** A plan body: the same hygiene as a message, with the size left to the propose gate's own refusal. */
+export function normalizePlanText(value: unknown): Validation {
+  const raw = String(value ?? "").replace(/\r\n?/g, "\n");
+  const text = sanitizeText(raw).trim();
+  if (!text) return { ok: false, error: "ViBoard: plan text is empty; write the plan file or pass the plan as text." };
+  return { ok: true, text };
+}
+
 export function normalizeHtml(value: unknown): HtmlValidation {
   const html = String(value ?? "").trim();
   if (!html) return { ok: true, html: undefined };
