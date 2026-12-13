@@ -631,20 +631,38 @@ describe("ordering and formats", () => {
     expect(orderedOpenThreads(state).map(thread => thread.id)).toEqual(["t1", "t2"]);
   });
 
-  test("created threads sort by their turn and list it as the operator's message", () => {
+  test("a created thread stays off the agent's list until the operator writes in it", () => {
     const state = createBoard();
     applyEvent(state, buildCreateEvent(state, "Fresh", 50));
     open(state, "One", "first", 40);
     expect(orderedOpenThreads(state).map(thread => thread.id)).toEqual(["t1", "t2"]);
     const fresh = state.threads.get("t1")!;
     expect(lastAuthor(fresh)).toBe("operator");
+    // The board still counts it and an explicit read still shows it; the agent's list does not.
     expect(formatList(state)).toBe(
-      'Open ViBoard threads (2):\n- t2 "One" · 1 message · last: Director · "first"\n- t1 "Fresh" · 1 message · last: Operator · "Fresh"',
+      'Open ViBoard threads (1; 1 thread awaiting the operator\'s first message):\n- t2 "One" · 1 message · last: Director · "first"',
     );
     expect(formatReadThread(fresh)).toBe('Thread t1 "Fresh" (open, 1 message):\n[1] Operator: Fresh');
     expect(formatWidgetLines(state)).toEqual(["ViBoard · 2 threads · 0 plans · 0 waiting · /viboard to open"]);
+    applyEvent(state, buildReplyEvent("t1", "the brief", 55));
+    expect(formatList(state)).toBe(
+      'Open ViBoard threads (2):\n- t2 "One" · 1 message · last: Director · "first"\n- t1 "Fresh" · 2 messages · last: Operator · "the brief"',
+    );
     applyEvent(state, buildPostEvent("t2", "later", undefined, 60));
     expect(orderedOpenThreads(state).map(thread => thread.id)).toEqual(["t2", "t1"]);
+  });
+
+  test("a board of only drafts says so, and the oversight pin is never hidden", () => {
+    const state = createBoard();
+    applyEvent(state, buildCreateEvent(state, "Fresh", 10));
+    expect(formatList(state)).toBe(
+      "No open ViBoard threads you can answer yet (1 thread awaiting the operator's first message).",
+    );
+    applyEvent(state, buildCreateEvent(state, "Oversight", 20, undefined, true));
+    expect(formatList(state)).toContain('[oversight] "Oversight"');
+    // A director-created thread carries its opening message, so it is visible at once.
+    open(state, "One", "first", 30);
+    expect(formatList(state)).toContain('- t3 "One" · 1 message · last: Director · "first"');
   });
 
   test("widget with no threads is undefined", () => {

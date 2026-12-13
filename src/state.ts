@@ -754,6 +754,17 @@ export function openThreads(state: BoardState): Thread[] {
   return [...state.threads.values()].filter(thread => thread.status === "open");
 }
 
+/**
+ * A thread the operator opened but has not written in yet: its only row is the title echo the
+ * create event produces (`applyEvent` opens a `create` on its title). The agent must not see such
+ * a draft until the operator sends the first message; the operator still sees it on the board.
+ */
+export function awaitingOperator(thread: Thread): boolean {
+  if (thread.kind === "oversight") return false;
+  const only = thread.messages[0];
+  return thread.messages.length === 1 && only.author === "operator" && only.text === thread.title;
+}
+
 export type ThreadSort = "created" | "activity";
 
 /** Fixed group order; topic is the catch-all rank. */
@@ -1156,9 +1167,20 @@ function shorten(text: string, limit: number): string {
 }
 
 export function formatList(state: BoardState, sort: ThreadSort = "created"): string {
-  const threads = orderedOpenThreads(state, sort);
-  if (threads.length === 0) return "No open ViBoard threads.";
-  const lines = [`Open ViBoard threads (${threads.length}):`];
+  const all = orderedOpenThreads(state, sort);
+  // The operator's draft threads stay on the board but never reach the agent before its first message.
+  const threads = all.filter(thread => !awaitingOperator(thread));
+  const hidden = all.length - threads.length;
+  if (threads.length === 0) {
+    return hidden === 0
+      ? "No open ViBoard threads."
+      : `No open ViBoard threads you can answer yet (${plural(hidden, "thread")} awaiting the operator's first message).`;
+  }
+  const lines = [
+    hidden === 0
+      ? `Open ViBoard threads (${threads.length}):`
+      : `Open ViBoard threads (${threads.length}; ${plural(hidden, "thread")} awaiting the operator's first message):`,
+  ];
   for (const thread of threads) {
     const count = thread.messages.length;
     const tag =
