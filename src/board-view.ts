@@ -1536,6 +1536,18 @@ export class BoardView {
     return this.#conversationSize;
   }
 
+  /**
+   * Select a thread and put the caret in `focus`, for a command that acts on the board itself
+   * (`/plan` selects its new thread, `/plan-review` the review form). Safe outside a render:
+   * `#select` stashes the outgoing form's answers and loads the incoming draft.
+   */
+  reveal(id: string, focus: PaneFocus): void {
+    this.#threadsCache = undefined;
+    this.#select(id);
+    this.#focus = focus;
+    this.#deps.host.requestRender();
+  }
+
   invalidate(): void {
     this.#deps.host.requestRender();
   }

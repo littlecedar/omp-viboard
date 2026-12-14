@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.61.0`.
+  repository), AGPL-3.0-only, version `0.62.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 26 source files (15 in `src/`, 11 in `src/tui/`), about 15.1k lines; 17 `bun:test` files plus one
@@ -151,14 +151,20 @@ re-inflate the prompt.
   idle or at a wait, else held for the next yield) instead of re-queueing as deferred. A recall
   removes only the queue item and writes no event: nothing was ever a row.
 - Slash commands: a single-line buffer starting with `/` resolves before the queue. `VIBOARD_COMMANDS`
-  (today only `viboard`) runs in ViBoard's own handler; a host inline command runs in place over the
-  mounted board, whose host menu stacks above it and returns focus on close; any other known host
-  name hands off, closing the board with the whole line (arguments included) prefilled in omp's
-  composer and reopening on the first turn/session event or the first composer key after the host UI
-  closes. The known names are the builtins, `pi.getCommands()` (extension, custom and skill commands),
-  and the local session's `promptTemplates` and `slashCommands`, so `skill:<name>` and `plugin:cmd`
-  keep their colon. An unknown name or a multi-line buffer stays prose; a refused handoff keeps the
-  line.
+  runs in ViBoard's own handler: `viboard`, the session-mode `goal`, `vibe`, `loop`, `rename` and
+  `btw`, plus the board-native `plan`, `compact`, `shake`, `handoff` and `plan-review`, which shadow
+  the host names only while the board is open. `/plan
+  <topic>` opens a plan thread and selects it (the host's plan-mode toggle refuses in vibe mode);
+  `/plan-review` selects the newest undecided plan review and focuses its form; `/compact [mode]
+  [focus]` and `/handoff [--local|focus]` run now when idle and queue for the turn's end otherwise;
+  `/shake [elide|images|thinking]` trims the context and paints the host's summary as a `Context`
+  row. A host inline command runs in place over the mounted board, whose host menu stacks above it
+  and returns focus on close; any other known host name hands off, closing the board with the whole
+  line (arguments included) prefilled in omp's composer and reopening on the first turn/session
+  event or the first composer key after the host UI closes. The known names are the builtins,
+  `pi.getCommands()` (extension, custom and skill commands), and the local session's
+  `promptTemplates` and `slashCommands`, so `skill:<name>` and `plugin:cmd` keep their colon. An
+  unknown name or a multi-line buffer stays prose; a refused handoff keeps the line.
 - The pending band below the conversation is view-only: muted rows with their `queued for:` age, in
   queue order, never a `Message`. Pending input never reaches `read`/`list`, the widget,
   unread/deadline counts, the card summary, or replay.
@@ -719,8 +725,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-13 with Bun 1.4.5: **1179 pass / 0 fail / 11,949 expect() calls across 17
-  files** (3.38 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-13 with Bun 1.4.5: **1219 pass / 0 fail / 12,062 expect() calls across 17
+  files** (3.53 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -777,7 +783,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.61.0`; newest tag `v0.59.1` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.62.0`; newest tag `v0.59.1` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

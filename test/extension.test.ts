@@ -9,6 +9,7 @@ import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import type { ShakeMode, ShakeResult } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import viboardExtension, {
   advisorConfigured,
@@ -54,6 +55,7 @@ import { adaptSchemaForStrict, isJsonSchemaValueValid, toolWireSchema } from "@o
 import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
 import type { IrcSession } from "../src/irc";
 import {
+  CONTEXT_LABEL,
   DRAFT_TYPE,
   EVENT_TYPE,
   MAX_MESSAGE,
@@ -362,6 +364,9 @@ interface FakeCtxOptions {
   compact?: () => Promise<void>;
   compactMap?: () => CompactMap | undefined | Promise<CompactMap | undefined>;
   contextView?: () => Promise<ContextViewSnapshot | undefined>;
+  shake?: (ctx: ExtensionContext, mode: ShakeMode) => Promise<ShakeResult>;
+  /** The captured host autocomplete provider, for inline and argument-row cases. */
+  autocompleteProvider?: unknown;
   customError?: Error;
   /** Host idle oracle seam; false (the default) stands for a turn in flight. */
   idle?: boolean;
@@ -410,6 +415,8 @@ interface FakeCtx {
   editorText?: string;
   /** The one-shot composer key handler the handoff armed, when present. */
   composerKeyHandler?: (key: unknown) => boolean;
+  /** Local handoff artifacts the session kept, in save order. */
+  savedArtifacts: Array<{ id: string; content: string }>;
 }
 
 const ZERO_USAGE: BoardUsage = {
@@ -453,7 +460,8 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
     actionErrors: [],
     modeSetCalls: [],
     autocompleteRegistrations: 0,
-    autocompleteProvider: { getSuggestions: async () => null },
+    autocompleteProvider: options.autocompleteProvider ?? { getSuggestions: async () => null },
+    savedArtifacts: [],
     idle: options.idle ?? false,
   };
   // Fake UI implements only the surfaces under test; the casts keep the fake small.
@@ -554,6 +562,13 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
       ],
       getUsageStatistics: () => options.usage ?? ZERO_USAGE,
       getSessionName: () => pi.sessionName,
+      saveArtifact: async (content: string) => {
+        const id = `artifact-${result.savedArtifacts.length + 1}`;
+        result.savedArtifacts.push({ id, content });
+        return id;
+      },
+      getArtifactPath: async (id: string) =>
+        result.savedArtifacts.some(artifact => artifact.id === id) ? `/tmp/viboard/${id}.md` : null,
     },
     getContextUsage: () => options.contextUsage,
     model: options.model,
@@ -683,6 +698,7 @@ function setup(options: FakeCtxOptions = {}) {
     },
     shimmer: options.shimmer ?? (async () => "classic"),
     compact: options.compact,
+    shake: options.shake,
     compactMap: options.compactMap,
     contextView: options.contextView,
   });
@@ -2040,6 +2056,301 @@ describe("command", () => {
       release2.resolve(undefined);
       await second;
       expect(pi.transcript).toEqual([]);
+    });
+  });
+
+  describe("board-native slash commands", () => {
+    const settle = async (): Promise<void> => {
+      for (let step = 0; step < 20; step += 1) await Promise.resolve();
+    };
+    const typeThenEnter = (view: BoardView, line: string): void => {
+      view.render(120);
+      view.handleInput(line);
+      view.handleInput("\r");
+    };
+    /** Open the board on a fresh topic (input focused), type one command, then close. */
+    const runInBoard = async (
+      options: FakeCtxOptions,
+      line: string,
+      hooks: {
+        prepare?: (pi: FakePi, fake: FakeCtx) => void;
+        after?: (view: BoardView, pi: FakePi) => void;
+      } = {},
+    ): Promise<{ pi: FakePi; fake: FakeCtx }> => {
+      const { pi, fake, command } = setup({
+        ...options,
+        actions: [
+          async ({ view }) => {
+            typeThenEnter(view, line);
+            await settle();
+            hooks.after?.(view, pi);
+            return { kind: "close" };
+          },
+        ],
+      });
+      hooks.prepare?.(pi, fake);
+      await command.handler("Fresh topic", fake.ctx);
+      await settle();
+      return { pi, fake };
+    };
+    const contextPosts = (pi: FakePi): Array<{ text?: string; label?: string }> =>
+      pi.entries
+        .map(entry => entry.data as { kind?: string; label?: string; text?: string })
+        .filter(data => data.kind === "post" && data.label === CONTEXT_LABEL);
+
+    test("/compact runs now when idle with the mode and focus", async () => {
+      const { pi, fake } = await runInBoard(
+        { idle: true, compactMap: () => undefined },
+        "/compact handoff tighten the summary",
+      );
+      expect(fake.compactCalls).toBe(1);
+      expect(fake.compactRequests[0]).toMatchObject({
+        mode: "handoff",
+        customInstructions: "tighten the summary",
+        suppressContinuation: true,
+      });
+      expect(pi.sent).toEqual([]);
+    });
+
+    test("/compact queues mid-turn and drains at the terminal agent_end", async () => {
+      const { pi, fake } = await runInBoard({ idle: false, compactMap: () => undefined }, "/compact remote");
+      expect(fake.compactCalls).toBe(0);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await settle();
+      expect(fake.compactCalls).toBe(1);
+      expect(fake.compactRequests[0]).toMatchObject({ mode: "remote", suppressContinuation: true });
+    });
+
+    test("/compact refuses focus on a mode that takes none", async () => {
+      let frame = "";
+      const { fake } = await runInBoard({ idle: true }, "/compact snapcompact why", {
+        after: view => {
+          frame = plain(view.render(120).join("\n"));
+        },
+      });
+      expect(fake.compactCalls).toBe(0);
+      expect(frame).toContain("/compact snapcompact does not take focus instructions.");
+    });
+
+    test("a second compaction refuses while the tool's request waits", async () => {
+      let frame = "";
+      const { pi, fake, command } = setup({
+        idle: false,
+        compactMap: () => undefined,
+        actions: [
+          async ({ view }) => {
+            typeThenEnter(view, "/compact remote");
+            await settle();
+            frame = plain(view.render(120).join("\n"));
+            return { kind: "close" };
+          },
+        ],
+      });
+      const context = pi.tools.find(candidate => candidate.name === "context")!;
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await context.execute("c1", { action: "compact", focus: "keep the plan" }, undefined, undefined, fake.ctx);
+      await command.handler("Fresh topic", fake.ctx);
+      await settle();
+      expect(frame).toContain("already queued");
+      expect(fake.compactCalls).toBe(0);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await settle();
+      expect(fake.compactRequests).toHaveLength(1);
+      expect(fake.compactRequests[0]).toMatchObject({ customInstructions: "keep the plan" });
+    });
+
+    test("/shake passes the mode and paints one Context row", async () => {
+      const modes: ShakeMode[] = [];
+      const { pi } = await runInBoard(
+        {
+          shake: async (_ctx, mode) => {
+            modes.push(mode);
+            return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0, imagesDropped: 1 };
+          },
+        },
+        "/shake images",
+      );
+      expect(modes).toEqual(["images"]);
+      const posts = contextPosts(pi);
+      expect(posts).toHaveLength(1);
+      expect(posts[0]!.text).toContain("1 image");
+    });
+
+    test("/shake bogus keeps the host sentence and does nothing", async () => {
+      let frame = "";
+      const { pi } = await runInBoard({}, "/shake bogus", {
+        after: view => {
+          frame = plain(view.render(120).join("\n"));
+        },
+      });
+      expect(frame).toContain('Unknown /shake mode "bogus". Use elide, images, or thinking.');
+      expect(contextPosts(pi)).toHaveLength(0);
+    });
+
+    test("a cancelled shake paints a notice and no row", async () => {
+      let frame = "";
+      const cancel = new Error("Compaction cancelled");
+      cancel.name = "CompactionCancelledError";
+      const { pi } = await runInBoard(
+        {
+          shake: async () => {
+            throw cancel;
+          },
+        },
+        "/shake",
+        {
+          after: view => {
+            frame = plain(view.render(120).join("\n"));
+          },
+        },
+      );
+      expect(frame).toContain("shake cancelled");
+      expect(contextPosts(pi)).toHaveLength(0);
+    });
+
+    test("/handoff --local saves a distinct artifact each run and calls no model", async () => {
+      const { pi, fake } = await runInBoard({}, "/handoff --local", {
+        prepare: (pi, _fake) => {
+          pi.transcript.push({ role: "user", text: "ship the board" });
+        },
+        after: view => {
+          typeThenEnter(view, "/handoff --local");
+        },
+      });
+      expect(fake.compactCalls).toBe(0);
+      expect(fake.savedArtifacts).toHaveLength(2);
+      expect(new Set(fake.savedArtifacts.map(artifact => artifact.id)).size).toBe(2);
+      const posts = contextPosts(pi);
+      expect(posts).toHaveLength(2);
+      const text = posts.map(post => post.text ?? "").join("\n");
+      expect(text).toContain("/tmp/viboard/artifact-1.md");
+      expect(text).toContain("/tmp/viboard/artifact-2.md");
+      expect(fake.savedArtifacts[0]!.content).toContain("ship the board");
+    });
+
+    test("/plan creates a plan thread and selects it", async () => {
+      let selected: string | undefined;
+      const { pi } = await runInBoard({}, "/plan auth refresh", {
+        after: view => {
+          selected = view.selectedThreadId;
+        },
+      });
+      const create = pi.entries
+        .map(entry => entry.data as { kind?: string; id?: string; title?: string; plan?: { path?: string } })
+        .find(data => data.kind === "create" && data.title === "auth refresh");
+      expect(create?.plan?.path).toBe("local://auth-refresh-plan.md");
+      expect(selected).toBe(create?.id);
+    });
+
+    test("bare /plan warns and creates nothing", async () => {
+      let frame = "";
+      const { pi } = await runInBoard({}, "/plan", {
+        after: view => {
+          frame = plain(view.render(120).join("\n"));
+        },
+      });
+      expect(frame).toContain("give the plan a topic");
+      const creates = pi.entries
+        .map(entry => entry.data as { kind?: string; title?: string })
+        .filter(data => data.kind === "create" && data.title !== "Fresh topic");
+      expect(creates).toEqual([]);
+    });
+
+    test("/plan-review selects the newer undecided review and focuses its form", async () => {
+      let selected: string | undefined;
+      let focus: string | undefined;
+      const { pi, fake, command } = setup({
+        actions: [
+          async ({ view }) => {
+            view.render(120);
+            for (let step = 0; step < 6 && view.focus !== "input"; step += 1) view.handleInput("\t");
+            expect(view.selectedThreadId).toBe("t3");
+            typeThenEnter(view, "/plan-review");
+            await settle();
+            selected = view.selectedThreadId;
+            focus = view.focus;
+            return { kind: "close" };
+          },
+        ],
+      });
+      pi.entries.push({
+        customType: EVENT_TYPE,
+        data: { v: 1, kind: "create", id: "t1", title: "Auth", plan: { path: "local://auth-plan.md" }, at: 1 },
+      });
+      pi.entries.push({
+        customType: EVENT_TYPE,
+        data: { v: 1, kind: "propose", id: "t1", path: "local://auth-plan.md", text: "Plan: auth", html: planChoiceHtml(), at: 10 },
+      });
+      pi.entries.push({
+        customType: EVENT_TYPE,
+        data: { v: 1, kind: "create", id: "t2", title: "Billing", plan: { path: "local://billing-plan.md" }, at: 2 },
+      });
+      pi.entries.push({
+        customType: EVENT_TYPE,
+        data: { v: 1, kind: "propose", id: "t2", path: "local://billing-plan.md", text: "Plan: billing", html: planChoiceHtml(), at: 20 },
+      });
+      pi.entries.push({
+        customType: EVENT_TYPE,
+        data: { v: 1, kind: "create", id: "t3", title: "Draft", plan: { path: "local://draft-plan.md" }, at: 30 },
+      });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      await command.handler("", fake.ctx);
+      await settle();
+      expect(selected).toBe("t2");
+      expect(focus).toBe("form");
+    });
+
+    test("/plan-review without a waiting review notifies and leaves selection", async () => {
+      let selected: string | undefined;
+      let frame = "";
+      const { pi, fake, command } = setup({
+        actions: [
+          async ({ view }) => {
+            view.render(120);
+            for (let step = 0; step < 6 && view.focus !== "input"; step += 1) view.handleInput("\t");
+            typeThenEnter(view, "/plan-review");
+            await settle();
+            selected = view.selectedThreadId;
+            frame = plain(view.render(120).join("\n"));
+            return { kind: "close" };
+          },
+        ],
+      });
+      pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "Work", at: 1 } });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      await command.handler("", fake.ctx);
+      await settle();
+      expect(selected).toBe("t1");
+      expect(frame).toContain("no plan review");
+    });
+
+    test("an inline row runs in place, an argument row without one hands off", async () => {
+      const runs: string[] = [];
+      const provider = {
+        getSuggestions: async () => null,
+        trySyncMidPromptSlashCompletion: (lines: string[], line: number, column: number) => {
+          const text = lines[line]!.slice(0, column);
+          if (text === "x /settings") {
+            return {
+              items: [
+                {
+                  value: "",
+                  label: "settings",
+                  inlineAction: { accept: "enter" as const, run: () => runs.push("settings") },
+                },
+              ],
+              prefix: "",
+            };
+          }
+          if (text === "x /model gpt-x") return { items: [{ value: "gpt-x", label: "gpt-x" }], prefix: "gpt-x" };
+          return null;
+        },
+      };
+      const inline = await runInBoard({ autocompleteProvider: provider }, "/settings");
+      expect(runs).toEqual(["settings"]);
+      expect(inline.fake.editorText).toBeUndefined();
+      const handed = await runInBoard({ autocompleteProvider: provider }, "/model gpt-x");
+      expect(handed.fake.editorText).toBe("/model gpt-x");
     });
   });
 

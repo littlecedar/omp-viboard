@@ -5096,6 +5096,23 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(h.handOffs).toEqual([]);
   });
 
+  test("reveal selects a thread and focuses its form", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const t2 = open(board, "Two", "second", 20, FORM_HTML);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "threads" });
+    h.view.render(120);
+    h.view.reveal(t2, "form");
+    expect(h.view.selectedThreadId).toBe(t2);
+    expect(h.view.focus).toBe("form");
+    expect(plain(h.view.render(120).join("\n"))).toContain("Which database?");
+    // A reveal of the thread already selected still moves focus.
+    h.view.reveal(t2, "threads");
+    expect(h.view.focus).toBe("threads");
+    h.view.reveal(t2, "form");
+    expect(h.view.focus).toBe("form");
+  });
+
   test("a multi-line buffer beginning with a skill command stays prose", async () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
