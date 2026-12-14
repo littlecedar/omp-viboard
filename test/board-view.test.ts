@@ -9559,6 +9559,23 @@ describe("form pane", () => {
     h.view.handleInput("\x1b[B");
   };
 
+  test("a form question decodes entities the host parser does not know", () => {
+    const html = [
+      '<form><p>Scale 8&rarr;10</p><input name="scale" type="text">',
+      '<p>&amp;rarr; literal</p><input name="literal" type="text">',
+      '<label>Title 8&rarr;10 <input name="title" type="text"></label>',
+      '<label>PR 344 — its diff is one line: <code>parallel: 8&rarr;10</code> <input name="code" type="text"></label></form>',
+    ].join("");
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, html);
+    const shown = rightText(harness({ board, rows: 90, initialThreadId: t1, initialFocus: "input" }).view.render(120));
+    expect(shown).toContain("parallel: 8→10");
+    expect(shown).toContain("Title 8→10");
+    expect(shown).toContain("Scale 8→10");
+    expect(shown).toContain("&rarr; literal");
+    expect(shown).not.toContain("8&rarr;10");
+  });
+
   test("a radio group's Other row checks itself only once its text is typed", async () => {
     const h = formHarness(FORM_HTML);
     toOther(h);

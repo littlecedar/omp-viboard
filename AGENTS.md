@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1205 pass / 0
-fail / 12,019 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-13).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1220 pass / 0
+fail / 12,067 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-14).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -17,7 +17,7 @@ HTML forms, reply deadlines, per-thread spend, plan review, and a compaction ove
   repository), AGPL-3.0-only, version `0.62.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
-- 26 source files (15 in `src/`, 11 in `src/tui/`), about 15.1k lines; 17 `bun:test` files plus one
+- 27 source files (15 in `src/`, 12 in `src/tui/`), about 19.1k lines; 17 `bun:test` files plus one
   helper, about 24.3k lines.
 - User-visible branding is always `ViBoard`; identifiers stay lowercase (`viboard_*` tools, `/viboard`
   command, `omp-viboard` package).
@@ -499,7 +499,7 @@ same activation set as the `viboard_*` tools, and is removed from the active set
 |Path|Purpose|
 |---|---|
 |`src/`|Extension source loaded directly by omp; 15 modules, no build step|
-|`src/tui/`|Board rendering primitives over the host's reactive TUI: `text`, `theme`, `keys`, `format` (vendored), `accent` (vendored), `markdown`, `layout`, `viewport`, `editor`, `form`, `board-node`|
+|`src/tui/`|Board rendering primitives over the host's reactive TUI: `text`, `theme`, `keys`, `entities`, `format` (vendored), `accent` (vendored), `markdown`, `layout`, `viewport`, `editor`, `form`, `board-node`|
 |`test/`|`bun:test` suite: one file per top-level module, plus `markdown` (tui), `skill`, and `helpers/tui.ts`|
 |`test/helpers/`|`fakeTheme`, `plainMarkdown`, `hostMarkdown` shared board-test fakes|
 |`skills/viboard/`, `skills/context-control/`|Agent-facing skills shipped with the plugin; discovered from the package's `skills/` children|
@@ -658,6 +658,7 @@ is a regression even when the suite is green.
 |`src/tui/text.ts`|Cell-model helpers over the host width engine (`truncateToWidth`, `replaceCells`, `Ellipsis`)|
 |`src/tui/theme.ts`|`BoardTheme`/`StyleFn` aliases, `themeHex`, `blendHex`/`parseHex`/`toHex` hex helpers, `shimmerTiers`|
 |`src/tui/keys.ts`|`decodeInput` re-export + `BoardMouseEvent` mapping|
+|`src/tui/entities.ts`|Generated WHATWG HTML named-reference table + `decodeFormEntities`: decodes non-markup entities before the host form parser, which knows only ~100 names|
 |`src/tui/format.ts`|Vendored host formatters: context level/usage, billing, thinking tokens, separators, turn line|
 |`src/tui/accent.ts`|Vendored host session accent (OKLCH arc, contrast clamp), session-accent stops for the frame ramp, caches|
 |`src/tui/markdown.ts`|`renderMarkdown` rows through the host renderer|
@@ -725,8 +726,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-13 with Bun 1.4.5: **1219 pass / 0 fail / 12,062 expect() calls across 17
-  files** (3.53 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-14 with Bun 1.4.5: **1220 pass / 0 fail / 12,067 expect() calls across 17
+  files** (3.65 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
