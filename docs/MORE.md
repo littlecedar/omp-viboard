@@ -178,8 +178,10 @@ resuming, or switching to review starts at its newest row. Later replies never j
   prompts always queue, never ship on an empty `Enter`, and ship at the next delivery point.
 - A single-line input starting with `/` that names a known host command is not sent to the director:
   a command the host marks inline runs in place over the board, anything else closes the board with
-  the whole command (arguments included) prefilled in omp's own composer, where `Enter` runs it. An
-  unknown name, and any multi-line buffer, is sent as an ordinary reply.
+  the whole command (arguments included) prefilled in omp's own composer, where `Enter` runs it. The
+  known names come from the host's command list plus the session's file prompts and commands, so
+  `skill:<name>` and namespaced file commands work. An unknown name, and any multi-line buffer, is
+  sent as an ordinary reply.
 - `Enter` on an empty composer sends the oldest non-deferred queued prompt now; its row lands and
   the band entry clears. `Ctrl+Up` recalls the newest into Input as plain text; the next `Enter`
   sends it as an ordinary reply, and a recall leaves no row behind. The placeholder reads

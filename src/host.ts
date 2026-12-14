@@ -4,8 +4,9 @@ import type { computeSessionContextBreakdown as computeContextBreakdownType } fr
 import type { ContextBreakdown } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { buildSessionContextView as buildContextViewType } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import type { ContextViewData } from "@oh-my-pi/pi-coding-agent/session/context-view-model";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isAgentViewSession, isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { findScopedSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgTuiMouse } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { discoverAgents } from "@oh-my-pi/pi-coding-agent/task/discovery";
@@ -221,6 +222,15 @@ export interface ContextViewSnapshot {
 }
 
 /**
+ * The main session when it is homed on this thread; undefined otherwise. A registry handle is not
+ * an extension contract, so callers use this for read-only host data and fall back when absent.
+ */
+export function localMainSession(agentId: string = MAIN_AGENT_ID): AgentSession | undefined {
+  const handle = AgentRegistry.global().get(agentId)?.session;
+  return handle && isLocalAgentSession(handle) ? handle : undefined;
+}
+
+/**
  * The live `/context` snapshot for one agent: the same guarded modules and local-handle check as the
  * compaction map, plus the per-entry view the `context` tool names anchors from. Undefined on a
  * failed load, a missing or non-local handle, an unknown window, or any throw.
@@ -235,11 +245,11 @@ export async function readContextView(
   try {
     const modules = await load();
     if (!modules) return undefined;
-    const handle = AgentRegistry.global().get(agentId)?.session;
-    if (!handle || !isLocalAgentSession(handle)) return undefined;
-    const breakdown = modules.computeSessionContextBreakdown(handle);
+    const session = localMainSession(agentId);
+    if (!session) return undefined;
+    const breakdown = modules.computeSessionContextBreakdown(session);
     if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) return undefined;
-    return { breakdown, view: modules.buildSessionContextView(handle, breakdown) };
+    return { breakdown, view: modules.buildSessionContextView(session, breakdown) };
   } catch {
     return undefined;
   }

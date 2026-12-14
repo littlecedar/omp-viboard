@@ -131,10 +131,13 @@ function slashLine(text: string): string | undefined {
   return line.startsWith("/") ? line : undefined;
 }
 
-/** A slash line's command name: up to the first whitespace or colon, as the host parses it. */
-function slashName(line: string): string | undefined {
-  const match = /^\/([^\s:]+)/.exec(line);
-  return match === null ? undefined : match[1];
+/** A slash line's command names: the whole first token, plus its pre-colon bare form. */
+function slashNames(line: string): readonly string[] {
+  const match = /^\/(\S+)/.exec(line);
+  if (match === null) return [];
+  const token = match[1]!;
+  const colon = token.indexOf(":");
+  return colon > 0 ? [token, token.slice(0, colon)] : [token];
 }
 
 /** Rendered Markdown bodies kept before the cache resets; content-keyed, so any entry is reusable. */
@@ -2110,8 +2113,8 @@ export class BoardView {
    * command handed to the host composer. False sends the line on as ordinary prose.
    */
   async #runSlash(line: string, threadId: string): Promise<boolean> {
-    const name = slashName(line);
-    if (name === undefined) return false;
+    const names = slashNames(line);
+    if (names.length === 0) return false;
     if (this.#deps.viBoardCommand !== undefined && (await this.#deps.viBoardCommand(line))) {
       this.#finishSlash(threadId);
       return true;
@@ -2120,7 +2123,8 @@ export class BoardView {
       this.#finishSlash(threadId);
       return true;
     }
-    if (this.#deps.hostCommands?.has(name) !== true) return false;
+    const commands = this.#deps.hostCommands;
+    if (commands === undefined || !names.some(name => commands.has(name))) return false;
     if (this.#deps.handOffComposer?.(line) === true) {
       this.#finishSlash(threadId);
       return true;

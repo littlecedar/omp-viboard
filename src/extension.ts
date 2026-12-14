@@ -31,6 +31,7 @@ import {
   askPlanCandidate,
   askPlanSplit,
   borrowMouseCaptureFor,
+  localMainSession,
   readAgentNames,
   readCompactionMap,
   readContextView,
@@ -3933,12 +3934,17 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     return { name: body.slice(0, separator), args: body.slice(separator + 1).trim() };
   };
 
-  /** Builtin names plus every extension, prompt or skill command this session exposes. */
+  /** Builtin names plus every command the session exposes: extension, custom, skill, prompt and file. */
   const hostCommandNames = (): ReadonlySet<string> => {
     const names = new Set<string>(BUILTIN_SLASH_COMMAND_RESERVED_NAMES);
     try {
       if (typeof pi.getCommands === "function") {
         for (const command of pi.getCommands()) names.add(command.name);
+      }
+      const session = localMainSession();
+      if (session) {
+        for (const template of session.promptTemplates) names.add(template.name);
+        for (const command of session.slashCommands) names.add(command.name);
       }
     } catch (error) {
       pi.logger.warn(`ViBoard: could not list host commands: ${messageOf(error)}`);

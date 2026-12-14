@@ -7,7 +7,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import viboardExtension, {
@@ -1599,6 +1599,36 @@ describe("command", () => {
       expect(fake.editorText).toBe("/git");
       expect(pi.sent).toEqual([]);
       expect(fake.notes.some(note => note.message.includes("runs in the host composer"))).toBe(true);
+    });
+
+    test("prompt templates and file slash commands hand off", async () => {
+      const registry = AgentRegistry.global();
+      registry.register({
+        id: MAIN_AGENT_ID,
+        displayName: "Main",
+        kind: "main",
+        session: {
+          promptTemplates: [{ name: "feature-dev", description: "", content: "", source: "(user)" }],
+          slashCommands: [{ name: "plugin:cmd", description: "", content: "", source: "test" }],
+        } as never,
+      });
+      try {
+        for (const line of ["/feature-dev add auth", "/plugin:cmd run"]) {
+          const { pi, fake, command } = setup({
+            actions: [
+              async ({ view }) => {
+                typeThenEnter(view, line);
+                return undefined;
+              },
+            ],
+          });
+          await command.handler("Fresh topic", fake.ctx);
+          expect(fake.editorText).toBe(line);
+          expect(pi.sent).toEqual([]);
+        }
+      } finally {
+        registry.unregister(MAIN_AGENT_ID);
+      }
     });
 
     test("an armed agent_end reopens the board once", async () => {
