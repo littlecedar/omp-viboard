@@ -183,7 +183,16 @@ resuming, or switching to review starts at its newest row. Later replies never j
   `skill:<name>` and namespaced file commands work. An unknown name, and any multi-line buffer, is
   sent as an ordinary reply.
 - ViBoard runs `/goal`, `/vibe`, `/loop`, `/rename <title>`, and `/btw <question>` in place; bare
-  `/rename` and `/btw`, and every other known host command, use the handoff above.
+  `/rename` and `/btw`, and every other known host command, use the handoff above except the five
+  below.
+- Five names stay in the board instead of handing off. `/plan <topic>` opens a plan thread and
+  selects it, the board's plan surface where the host's plan-mode toggle cannot run. `/plan-review`
+  selects the newest plan whose review form is still undecided and puts the caret in that form.
+  `/compact [mode] [focus]` and `/handoff [--local|focus]` run a compaction when the session is
+  idle and queue it for the end of the turn otherwise; `--local` writes a model-free continuation
+  brief and paints its path, calling no model. `/shake [elide|images|thinking]` trims the context
+  and paints the host's summary as a `Context` row. These shadow the host commands only while the
+  board is open.
 - `Enter` on an empty composer sends the oldest non-deferred queued prompt now; its row lands and
   the band entry clears. `Ctrl+Up` recalls the newest into Input as plain text; the next `Enter`
   sends it as an ordinary reply, and a recall leaves no row behind. The placeholder reads

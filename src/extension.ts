@@ -14,7 +14,13 @@ import {
   type SubagentLifecyclePayload,
 } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { TurnUsageTally } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
-import type { CompactMode } from "@oh-my-pi/pi-coding-agent/session/compaction";
+import {
+  formatShakeSummary,
+  type CompactMode,
+  type ShakeMode,
+  type ShakeResult,
+} from "@oh-my-pi/pi-coding-agent/session/compaction";
+import { localHandoff } from "@oh-my-pi/pi-coding-agent/session/compaction/local-handoff";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ShimmerMode } from "@oh-my-pi/pi-tui/text/shimmer";
 import { signal } from "@oh-my-pi/pi-tui";
@@ -671,6 +677,8 @@ export interface ViboardExtensionOptions {
   /** The host's shimmer style for this board open; default reads `display.shimmer` and `tui.motion`. */
   shimmer?: (ctx: ExtensionContext) => Promise<ShimmerMode | undefined>;
   compact?: (ctx: ExtensionContext, request?: ContextCompactRequest) => Promise<void>;
+  /** One `/shake` run; default resolves the local main session and calls its `shake`. */
+  shake?: (ctx: ExtensionContext, mode: ShakeMode) => Promise<ShakeResult>;
   /** The `/context` snapshot a board compaction paints; default reads the main session once. */
   compactMap?: () => CompactMap | undefined | Promise<CompactMap | undefined>;
   /** The `/context` snapshot the `context` tool reads; default reads the main session. */
@@ -1995,6 +2003,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       );
     });
 
+  const shakeFor =
+    options.shake ??
+    (async (_ctx: ExtensionContext, mode: ShakeMode): Promise<ShakeResult> => {
+      const session = localMainSession();
+      if (session === undefined) throw new Error("the main session is not local to this thread");
+      return await session.shake(mode);
+    });
+
   const planSlugFor = (raw: string): Validation => {
     try {
       const title = normalizePlanTitle(raw).title;
@@ -2210,6 +2226,30 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
       applyEvent(board, event);
       contextNotices.set(key, true);
+      appended = true;
+    }
+    if (!appended) return;
+    afterBoardChange(ctx);
+  };
+
+  /**
+   * One `Context` notice row in every open non-IRC thread, with no per-turn dedupe: a command's own
+   * feedback (`/shake`, `/handoff --local`) is not a repeat of a model move, and two runs in one
+   * turn each deserve their row.
+   */
+  const postContextRow = (ctx: ExtensionContext, text: string): void => {
+    if (ctx.agent.kind !== "main") return;
+    let appended = false;
+    for (const thread of openThreads(board)) {
+      if (thread.kind === "irc") continue;
+      const event = buildPostEvent(thread.id, text, undefined, Date.now(), CONTEXT_LABEL, "compaction");
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not record context notice (${messageOf(error)}); row skipped.`);
+        continue;
+      }
+      applyEvent(board, event);
       appended = true;
     }
     if (!appended) return;
@@ -2550,15 +2590,17 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         trips: [],
       };
     }
-    pendingContextCompact = {
+    const request: ContextCompactRequest = {
       ...(mode === "" ? {} : { mode: mode as CompactMode }),
       ...(focus === "" ? {} : { focus }),
     };
-    noteCompact(current);
-    mirrorContextUse(ctx, {
-      action: "compact",
-      detail: `compaction requested${mode === "" ? "" : ` (${mode})`}`,
-    });
+    if (!queueCompaction(ctx, request)) {
+      return {
+        text: "ViBoard: a compaction is already queued for the end of this turn; nothing else was queued.",
+        details: { action: "compact", error: "already queued" },
+        trips: [],
+      };
+    }
     return {
       text: "ViBoard: compaction queued for the end of this turn; it runs after you stop, so a foreground abort cannot cut the current work.",
       details: { action: "compact" },
@@ -2566,20 +2608,69 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     };
   };
 
-  /** Drain the tool's queued compaction at the terminal `agent_end` of the turn that asked. */
-  const drainContextCompact = async (ctx: ExtensionContext): Promise<void> => {
-    const request = pendingContextCompact;
-    pendingContextCompact = undefined;
-    if (request === undefined || ctx.agent.kind !== "main") return;
+  /**
+   * Remember one queued compaction in the one slot the tool and the composer share; false when a
+   * request already waits, so neither path silently drops the other's focus.
+   */
+  const queueCompaction = (ctx: ExtensionContext, request: ContextCompactRequest): boolean => {
+    if (pendingContextCompact !== undefined) return false;
+    pendingContextCompact = request;
+    noteCompact(turnLedger());
+    mirrorContextUse(ctx, {
+      action: "compact",
+      detail: `compaction requested${request.mode === undefined ? "" : ` (${request.mode})`}`,
+    });
+    return true;
+  };
+
+  /** One foreground compaction with the board overlay; false when another run already holds it. */
+  const runCompactionNow = async (
+    ctx: ExtensionContext,
+    request: ContextCompactRequest,
+    threadId?: string,
+  ): Promise<boolean> => {
     const run = await startBoardCompaction(ctx);
-    if (run === undefined) return;
+    if (run === undefined) return false;
     try {
       await compactFor(ctx, request);
       finishCompaction(ctx, run, "done");
     } catch (error) {
       finishCompaction(ctx, run, "failed", messageOf(error));
-      if (ctx.hasUI) ctx.ui.notify(`ViBoard: compaction failed (${messageOf(error)}).`, "warning");
+      if (ctx.hasUI) boardNotice(ctx, `ViBoard: compaction failed (${messageOf(error)}).`, threadId);
     }
+    return true;
+  };
+
+  /**
+   * A composer compaction: run it now when the session is idle, else queue it for the turn's end.
+   * The host's `/compact` also yields mid-turn; the extension API is foreground and would abort a
+   * live turn, so the board never calls it from inside one.
+   */
+  const queueOrRunCompaction = async (
+    ctx: ExtensionContext,
+    request: ContextCompactRequest,
+    threadId?: string,
+  ): Promise<boolean> => {
+    if (pendingContextCompact !== undefined) {
+      boardNotice(ctx, "ViBoard: a compaction is already queued for the end of this turn; nothing else was queued.", threadId);
+      return true;
+    }
+    if (idleHost(ctx)) {
+      if (await runCompactionNow(ctx, request, threadId)) return true;
+      boardNotice(ctx, "ViBoard: a compaction is already running; nothing else was started.", threadId);
+      return true;
+    }
+    queueCompaction(ctx, request);
+    boardNotice(ctx, "ViBoard: compaction queued for the end of this turn.", threadId);
+    return true;
+  };
+
+  /** Drain the tool's queued compaction at the terminal `agent_end` of the turn that asked. */
+  const drainContextCompact = async (ctx: ExtensionContext): Promise<void> => {
+    const request = pendingContextCompact;
+    pendingContextCompact = undefined;
+    if (request === undefined || ctx.agent.kind !== "main") return;
+    await runCompactionNow(ctx, request);
   };
 
   /**
@@ -4045,6 +4136,18 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     return true;
   };
 
+  /** A plan thread for `/viboard plan` and `/plan`; undefined when the title or path was refused. */
+  const createPlanThread = (ctx: ExtensionContext, topic: string): string | undefined => {
+    const created = createThread(ctx, topic, "plan");
+    if (!created.ok) {
+      ctx.ui.notify(created.error, "warning");
+      return undefined;
+    }
+    bump();
+    ctx.ui.notify(`ViBoard: opened thread ${created.id}.`, "info");
+    return created.id;
+  };
+
   /** A ViBoard-owned command run from the composer; the set is the extension point for new ones. */
   const openFromBoard = (ctx: ExtensionContext, args: string): boolean => {
     const raw = args.trim();
@@ -4057,8 +4160,11 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       return true;
     }
     const planRequest = /^plan\s+([\s\S]+)$/i.exec(raw);
-    const title = planRequest ? planRequest[1]!.trim() : raw;
-    const created = createThread(ctx, title, planRequest ? "plan" : "topic");
+    if (planRequest) {
+      createPlanThread(ctx, planRequest[1]!.trim());
+      return true;
+    }
+    const created = createThread(ctx, raw, "topic");
     if (!created.ok) {
       ctx.ui.notify(created.error, "warning");
       return true;
@@ -4072,6 +4178,145 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   const boardNotice = (ctx: ExtensionContext, text: string, threadId?: string): void => {
     if (openView !== undefined) openView.showNotice(text, threadId);
     else ctx.ui.notify(text, "warning");
+  };
+
+  /** `/plan <topic>`: the board's plan surface; the host's plan-mode toggle refuses in vibe mode. */
+  const planCommand = (ctx: ExtensionContext, args: string, threadId: string): boolean => {
+    const topic = args.trim();
+    if (topic === "") {
+      boardNotice(ctx, "ViBoard: give the plan a topic, e.g. /viboard plan auth token refresh.", threadId);
+      return true;
+    }
+    const id = createPlanThread(ctx, topic);
+    if (id !== undefined) openView?.reveal(id, "input");
+    return true;
+  };
+
+  /**
+   * Split `/compact` args the way the host does: a leading mode token, else the whole string is
+   * focus. `snapcompact` and `spotlight` refuse focus text.
+   */
+  const parseCompactionArgs = (args: string): ContextCompactRequest | { error: string } => {
+    const trimmed = args.trim();
+    if (trimmed === "") return {};
+    const space = trimmed.search(/\s/);
+    const first = space === -1 ? trimmed : trimmed.slice(0, space);
+    const mode = COMPACT_MODES.find(name => name === first.toLowerCase());
+    if (mode === undefined) return { focus: trimmed };
+    const focus = space === -1 ? "" : trimmed.slice(space + 1).trim();
+    if ((mode === "snapcompact" || mode === "spotlight") && focus !== "") {
+      return { error: `/compact ${mode} does not take focus instructions.` };
+    }
+    return { ...(focus === "" ? {} : { focus }), mode };
+  };
+
+  /** `/compact [mode] [focus]`: run now when idle, else queue for the turn's end. */
+  const compactCommand = (
+    ctx: ExtensionContext,
+    args: string,
+    threadId: string,
+  ): Promise<boolean> | boolean => {
+    const parsed = parseCompactionArgs(args);
+    if ("error" in parsed) {
+      boardNotice(ctx, parsed.error, threadId);
+      return true;
+    }
+    if ((parsed.focus ?? "").length > MAX_PIN_TEXT) {
+      boardNotice(ctx, `ViBoard: a compaction focus is at most ${MAX_PIN_TEXT} characters; nothing was queued.`, threadId);
+      return true;
+    }
+    return queueOrRunCompaction(ctx, parsed, threadId);
+  };
+
+  /** Parse `/shake`'s subcommand with the host's own sentences. */
+  const shakeMode = (args: string): ShakeMode | { error: string } => {
+    const verb = args.trim().toLowerCase();
+    if (verb === "" || verb === "elide") return "elide";
+    if (verb === "images" || verb === "thinking") return verb;
+    return { error: `Unknown /shake mode "${verb}". Use elide, images, or thinking.` };
+  };
+
+  /** `/shake [elide|images|thinking]`: trim the context, then paint the host's summary. */
+  const shakeCommand = async (ctx: ExtensionContext, args: string, threadId: string): Promise<boolean> => {
+    const mode = shakeMode(args);
+    if (typeof mode !== "string") {
+      boardNotice(ctx, mode.error, threadId);
+      return true;
+    }
+    let result: ShakeResult;
+    try {
+      result = await shakeFor(ctx, mode);
+    } catch (error) {
+      const cancelled = error instanceof Error && error.name === "CompactionCancelledError";
+      boardNotice(
+        ctx,
+        cancelled
+          ? "ViBoard: shake cancelled; the conversation changed during the run."
+          : `ViBoard: shake failed (${messageOf(error)}).`,
+        threadId,
+      );
+      return true;
+    }
+    postContextRow(ctx, `context · ${formatShakeSummary(result)}`);
+    return true;
+  };
+
+  /** `/handoff --local`: a model-free continuation brief saved as an artifact. */
+  const handoffLocal = async (ctx: ExtensionContext, threadId: string): Promise<boolean> => {
+    let brief: string | undefined;
+    try {
+      brief = localHandoff(ctx.sessionManager.getBranch(), ctx.cwd);
+    } catch (error) {
+      boardNotice(ctx, `ViBoard: could not read the branch for a local handoff (${messageOf(error)}).`, threadId);
+      return true;
+    }
+    if (brief === undefined) {
+      boardNotice(ctx, "ViBoard: no recorded task to hand off.", threadId);
+      return true;
+    }
+    try {
+      const id = await ctx.sessionManager.saveArtifact(brief);
+      const file = id === undefined ? null : await ctx.sessionManager.getArtifactPath(id);
+      if (file === null || file === "") throw new Error("the session kept no artifact path");
+      postContextRow(
+        ctx,
+        `context · local handoff: ${file}; use /new in the same workspace and attach it. No model was called; the session is unchanged.`,
+      );
+    } catch (error) {
+      boardNotice(
+        ctx,
+        `ViBoard: could not save the local handoff (${messageOf(error)}); the session is unchanged.`,
+        threadId,
+      );
+    }
+    return true;
+  };
+
+  /** `/handoff [--local|focus]`: a handoff compaction, or the model-free local brief. */
+  const handoffCommand = (
+    ctx: ExtensionContext,
+    args: string,
+    threadId: string,
+  ): Promise<boolean> | boolean => {
+    const raw = args.trim();
+    if (raw === "--local") return handoffLocal(ctx, threadId);
+    return compactCommand(ctx, raw === "" ? "handoff" : `handoff ${raw}`, threadId);
+  };
+
+  /** `/plan-review`: the board's own review is the undecided plan-decision form. */
+  const planReviewCommand = (ctx: ExtensionContext, threadId: string): boolean => {
+    const target = orderedOpenThreads(board).find(
+      thread =>
+        thread.kind === "plan" &&
+        thread.planStage === "review" &&
+        activeFormMessage(thread)?.choice === "plan",
+    );
+    if (target === undefined) {
+      boardNotice(ctx, "ViBoard: no plan review is waiting; the newest plan has no undecided proposal.", threadId);
+      return true;
+    }
+    openView?.reveal(target.id, "form");
+    return true;
   };
 
   /** Deliver a mode command's inline prompt as an ordinary board reply. */
@@ -4277,6 +4522,11 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     loop: runLoopCommand,
     rename: runRenameCommand,
     btw: runBtwCommand,
+    plan: (ctx, args, threadId) => planCommand(ctx, args, threadId),
+    compact: (ctx, args, threadId) => compactCommand(ctx, args, threadId),
+    shake: (ctx, args, threadId) => shakeCommand(ctx, args, threadId),
+    handoff: (ctx, args, threadId) => handoffCommand(ctx, args, threadId),
+    "plan-review": (ctx, _args, threadId) => planReviewCommand(ctx, threadId),
   };
 
   const runViBoardCommand = async (
