@@ -180,7 +180,7 @@ interface HarnessOptions {
   initialFocus?: PaneFocus;
   sendReply?: (id: string, text: string, deferred?: boolean) => Promise<{ ok: true } | { ok: false; error: string }>;
   autocomplete?: BoardViewDeps["autocomplete"];
-  viBoardCommand?: (text: string) => Promise<boolean> | boolean;
+  viBoardCommand?: (text: string, threadId: string) => Promise<boolean> | boolean;
   inlineCommand?: (text: string) => boolean;
   hostCommands?: ReadonlySet<string>;
   handOffComposer?: (text: string) => boolean;
@@ -234,6 +234,8 @@ interface Harness {
   sentForms: Array<[string, Record<string, unknown>]>;
   /** Slash lines the board resolved through each route, in call order. */
   viBoardCalls: string[];
+  /** Thread ids handed to the ViBoard command dep, in call order. */
+  viBoardThreads: string[];
   inlineCalls: string[];
   handOffs: string[];
   sizes: Array<{ width: number; height: number }>;
@@ -253,6 +255,7 @@ function harness(options: HarnessOptions): Harness {
   const steers: Array<[string, string]> = [];
   const sentForms: Array<[string, Record<string, unknown>]> = [];
   const viBoardCalls: string[] = [];
+  const viBoardThreads: string[] = [];
   const inlineCalls: string[] = [];
   const handOffs: string[] = [];
   const sizes: Array<{ width: number; height: number }> = [];
@@ -295,9 +298,10 @@ function harness(options: HarnessOptions): Harness {
     ...(options.viBoardCommand === undefined
       ? {}
       : {
-          viBoardCommand: (text: string) => {
+          viBoardCommand: (text: string, threadId: string) => {
             viBoardCalls.push(text);
-            return options.viBoardCommand!(text);
+            viBoardThreads.push(threadId);
+            return options.viBoardCommand!(text, threadId);
           },
         }),
     ...(options.inlineCommand === undefined
@@ -381,6 +385,7 @@ function harness(options: HarnessOptions): Harness {
     steers,
     sentForms,
     viBoardCalls,
+    viBoardThreads,
     inlineCalls,
     handOffs,
     sizes,
@@ -4956,6 +4961,67 @@ test("the input pane leads with context then the large prompt pip; the stream st
     for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
     expect(h.viBoardCalls).toEqual(["/viboard plan x"]);
     expect(h.handOffs).toEqual([]);
+    expect(h.sent).toEqual([]);
+  });
+
+  test("the ViBoard command receives the selected thread id and clears the draft", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      viBoardCommand: () => true,
+    });
+    h.view.render(120);
+    h.view.handleInput("/goal ship it");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.viBoardCalls).toEqual(["/goal ship it"]);
+    expect(h.viBoardThreads).toEqual([t1]);
+    expect(h.saved.at(-1)).toEqual([t1, ""]);
+    expect(h.sent).toEqual([]);
+  });
+
+  test("a ViBoard command that declines falls through to the host handoff", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      viBoardCommand: () => false,
+      hostCommands: new Set(["goal"]),
+    });
+    h.view.render(120);
+    h.view.handleInput("/goal ship it");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.viBoardThreads).toEqual([t1]);
+    expect(h.handOffs).toEqual(["/goal ship it"]);
+    expect(h.sent).toEqual([]);
+  });
+
+  test("a visible form keeps Enter, so a slash line never dispatches", async () => {
+    const board = createBoard();
+    const t1 = open(
+      board,
+      "One",
+      "Which?",
+      10,
+      '<form><p>Which store?</p><input type="text" name="store" value="redis"></form>',
+    );
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      viBoardCommand: () => true,
+    });
+    h.view.render(120);
+    h.view.handleInput("/goal ship it");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.viBoardCalls).toEqual([]);
     expect(h.sent).toEqual([]);
   });
 

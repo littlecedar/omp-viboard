@@ -324,6 +324,13 @@ interface FakeCtxOptions {
   actions?: CustomAction[];
   inputs?: Array<string | undefined>;
   modeSetFailure?: { code: "busy" | "conflict" | "disabled" | "invalid_request"; message: string };
+  /** Mode state overrides for command tests; omitted modes stay inactive. */
+  modes?: {
+    goal?: { status: "inactive" | "active" | "paused"; objective?: string; tokenBudget?: number };
+    loop?: { status: "inactive" | "active" | "paused" };
+  };
+  /** `set` reports this `changed` value; defaults to the vibe flip. */
+  modeSetChanged?: boolean;
   settings?: (cwd: string) => Promise<Record<string, unknown>>;
   style?: (ctx: ExtensionContext) => Promise<StyleSettings>;
   usage?: BoardUsage;
@@ -365,6 +372,16 @@ interface CustomOptions {
   fullscreen?: boolean;
 }
 
+interface FakeModeRequest {
+  mode: string;
+  action: string;
+  objective?: string;
+  tokenBudget?: number;
+  prompt?: string;
+  limit?: { kind: "iterations"; iterations: number } | { kind: "duration"; durationMs: number };
+  condition?: { command: string; until: boolean };
+}
+
 interface FakeCtx {
   ctx: ExtensionContext;
   /** Live handles scheduled through `ctx.setTimeout`, so tests can prove clears. */
@@ -382,7 +399,7 @@ interface FakeCtx {
   actions: CustomAction[];
   /** Errors thrown by a `custom` action, rethrown by the file-level afterEach guard. */
   actionErrors: unknown[];
-  modeSetCalls: Array<{ mode: string; action: string }>;
+  modeSetCalls: FakeModeRequest[];
   /** How many autocomplete factories the extension registered. */
   autocompleteRegistrations: number;
   /** The fake host provider the factories were applied to. */
@@ -413,11 +430,13 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
   const actions = [...(options.actions ?? [])];
   let vibe = options.vibe !== false;
   const inputs = [...(options.inputs ?? [])];
+  const goalState = options.modes?.goal ?? { status: "inactive" as const };
+  const loopState = options.modes?.loop ?? { status: "inactive" as const };
   const modeState = () => ({
     plan: { status: "inactive" },
     vibe: { status: vibe ? "active" : "inactive" },
-    goal: { status: "inactive" },
-    loop: { status: "inactive" },
+    goal: goalState,
+    loop: loopState,
   });
   const result: FakeCtx = {
     ctx: undefined as unknown as ExtensionContext,
@@ -514,13 +533,14 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
     isIdle: () => result.idle,
     sessionModes: {
       getState: () => modeState(),
-      set: async (request: { mode: string; action: string }) => {
+      set: async (request: FakeModeRequest) => {
         result.modeSetCalls.push(request);
         if (options.modeSetFailure) {
           return { ok: false, ...options.modeSetFailure, state: modeState() };
         }
-        const changed = !vibe;
-        vibe = true;
+        const wasVibe = vibe;
+        if (request.mode === "vibe") vibe = request.action === "enter";
+        const changed = options.modeSetChanged ?? (request.mode === "vibe" ? vibe !== wasVibe : true);
         return { ok: true, changed, state: modeState() };
       },
     },
@@ -1719,6 +1739,307 @@ describe("command", () => {
           return data.kind === "create" && data.title === "auth token refresh";
         }),
       ).toBe(true);
+    });
+  });
+
+  describe("session mode commands", () => {
+    const settle = async (): Promise<void> => {
+      for (let step = 0; step < 40; step += 1) await Promise.resolve();
+    };
+    const openCommandBoard = async (options: FakeCtxOptions = {}) => {
+      const opened = await openBoard(options);
+      return { ...opened, threadId: opened.view.selectedThreadId! };
+    };
+    const rendered = (view: BoardView): string => plain(view.render(120).join("\n"));
+    const sentText = (pi: FakePi): string[] => pi.sent.map(entry => entry.text);
+
+    test("/goal enters a goal with the whole line as its objective", async () => {
+      const { pi, fake, deps, view, threadId, close } = await openCommandBoard();
+      expect(await deps.viBoardCommand!("/goal ship the migration", threadId)).toBe(true);
+      await settle();
+      expect(fake.modeSetCalls).toEqual([{ mode: "goal", action: "enter", objective: "ship the migration" }]);
+      expect(rendered(view)).toContain("goal set: ship the migration");
+      expect(pi.sent).toEqual([]);
+      await close();
+    });
+
+    test("/goal set strips the subcommand from the objective", async () => {
+      const { pi, fake, deps, threadId, close } = await openCommandBoard();
+      await deps.viBoardCommand!("/goal set keep the build green", threadId);
+      await settle();
+      expect(fake.modeSetCalls).toEqual([
+        { mode: "goal", action: "enter", objective: "keep the build green" },
+      ]);
+      expect(pi.sent).toEqual([]);
+      await close();
+    });
+
+    test("/goal show reports the active goal without a transition", async () => {
+      const { pi, fake, deps, view, threadId, close } = await openCommandBoard({
+        modes: { goal: { status: "active", objective: "ship it", tokenBudget: 1000 } },
+      });
+      await deps.viBoardCommand!("/goal show", threadId);
+      await settle();
+      expect(fake.modeSetCalls).toEqual([]);
+      expect(rendered(view)).toContain("goal active: ship it (budget 1000 tokens)");
+      expect(pi.sent).toEqual([]);
+      await close();
+    });
+
+    test("/goal pause, resume, and drop map to their actions", async () => {
+      const { deps, fake, threadId, close } = await openCommandBoard();
+      for (const action of ["pause", "resume", "drop"] as const) {
+        await deps.viBoardCommand!(`/goal ${action}`, threadId);
+      }
+      await settle();
+      expect(fake.modeSetCalls).toEqual([
+        { mode: "goal", action: "pause" },
+        { mode: "goal", action: "resume" },
+        { mode: "goal", action: "drop" },
+      ]);
+      await close();
+    });
+
+    test("/goal budget refuses without a transition and names the host composer", async () => {
+      const { pi, fake, deps, view, threadId, close } = await openCommandBoard();
+      await deps.viBoardCommand!("/goal budget 500", threadId);
+      await settle();
+      expect(fake.modeSetCalls).toEqual([]);
+      expect(rendered(view)).toContain("host composer");
+      expect(pi.sent).toEqual([]);
+      await close();
+    });
+
+    test("/goal set without an objective refuses with usage", async () => {
+      const { pi, fake, deps, view, threadId, close } = await openCommandBoard();
+      await deps.viBoardCommand!("/goal set", threadId);
+      await settle();
+      expect(fake.modeSetCalls).toEqual([]);
+      expect(rendered(view)).toContain("needs an objective");
+      expect(pi.sent).toEqual([]);
+      await close();
+    });
+
+    test("a busy goal transition shows the API message and sends nothing", async () => {
+      const { pi, deps, view, threadId, close } = await openCommandBoard({
+        modeSetFailure: { code: "busy", message: "The session is busy with a turn or compaction; retry once it is idle." },
+      });
+      await deps.viBoardCommand!("/goal ship it", threadId);
+      await settle();
+      expect(rendered(view)).toContain("The session is busy");
+      expect(pi.sent).toEqual([]);
+      expect(view.render(120).length).toBeGreaterThan(0);
+      await close();
+    });
+
+    test("/vibe toggles off an active session and ignores a prompt", async () => {
+      const { pi, fake, deps, view, threadId, close } = await openCommandBoard();
+      await deps.viBoardCommand!("/vibe inspect auth", threadId);
+      await settle();
+      expect(fake.modeSetCalls).toEqual([{ mode: "vibe", action: "exit" }]);
+      expect(rendered(view)).toContain("prompt was not sent");
+      expect(pi.sent).toEqual([]);
+      await close();
+    });
+
+    test("/vibe enters then sends its prompt as a board reply", async () => {
+      const { pi, fake, deps, threadId, close } = await openCommandBoard();
+      await deps.viBoardCommand!("/vibe", threadId);
+      await settle();
+      fake.modeSetCalls.length = 0;
+      await deps.viBoardCommand!("/vibe inspect auth", threadId);
+      await settle();
+      expect(fake.modeSetCalls).toEqual([{ mode: "vibe", action: "enter" }]);
+      expect(sentText(pi)).toHaveLength(1);
+      expect(sentText(pi)[0]).toContain("inspect auth");
+      await close();
+    });
+
+    test("a vibe conflict shows the API message and sends nothing", async () => {
+      const { pi, deps, view, threadId, close } = await openCommandBoard({
+        modeSetFailure: { code: "conflict", message: "Exit plan mode first." },
+      });
+      await deps.viBoardCommand!("/vibe inspect auth", threadId);
+      await settle();
+      expect(rendered(view)).toContain("Exit plan mode first.");
+      expect(pi.sent).toEqual([]);
+      await close();
+    });
+
+    test("/loop enters with an iteration limit and sends the prompt once", async () => {
+      const { pi, fake, deps, view, threadId, close } = await openCommandBoard();
+      await deps.viBoardCommand!("/loop 3 fix the tests", threadId);
+      await settle();
+      expect(fake.modeSetCalls).toEqual([
+        {
+          mode: "loop",
+          action: "enter",
+          prompt: "fix the tests",
+          limit: { kind: "iterations", iterations: 3 },
+        },
+      ]);
+      expect(rendered(view)).toContain("loop on");
+      expect(sentText(pi)).toHaveLength(1);
+      expect(sentText(pi)[0]).toContain("fix the tests");
+      await close();
+    });
+
+    test("/loop parses a duration and an until condition", async () => {
+      const { fake, deps, threadId, close } = await openCommandBoard();
+      await deps.viBoardCommand!("/loop 10m --until 'bun test' fix the build", threadId);
+      await settle();
+      expect(fake.modeSetCalls).toEqual([
+        {
+          mode: "loop",
+          action: "enter",
+          prompt: "fix the build",
+          limit: { kind: "duration", durationMs: 600_000 },
+          condition: { command: "bun test", until: true },
+        },
+      ]);
+      await close();
+    });
+
+    test("/loop replaces the prompt on an active loop", async () => {
+      const { pi, fake, deps, view, threadId, close } = await openCommandBoard({
+        modes: { loop: { status: "active" } },
+      });
+      await deps.viBoardCommand!("/loop new body", threadId);
+      await settle();
+      expect(fake.modeSetCalls).toEqual([{ mode: "loop", action: "enter", prompt: "new body" }]);
+      expect(rendered(view)).toContain("loop prompt replaced");
+      expect(sentText(pi)[0]).toContain("new body");
+      await close();
+    });
+
+    test("a bare /loop exits an active loop", async () => {
+      const { pi, fake, deps, view, threadId, close } = await openCommandBoard({
+        modes: { loop: { status: "active" } },
+      });
+      await deps.viBoardCommand!("/loop", threadId);
+      await settle();
+      expect(fake.modeSetCalls).toEqual([{ mode: "loop", action: "exit" }]);
+      expect(rendered(view)).toContain("loop off");
+      expect(pi.sent).toEqual([]);
+      await close();
+    });
+
+    test("/loop refuses to enable without an inline prompt", async () => {
+      const { pi, fake, deps, view, threadId, close } = await openCommandBoard();
+      await deps.viBoardCommand!("/loop 5", threadId);
+      await settle();
+      expect(fake.modeSetCalls).toEqual([]);
+      expect(rendered(view)).toContain("needs its prompt here");
+      expect(pi.sent).toEqual([]);
+      await close();
+    });
+
+    test("an invalid loop flag shows the host usage and changes nothing", async () => {
+      const { pi, fake, deps, view, threadId, close } = await openCommandBoard();
+      await deps.viBoardCommand!("/loop --bogus x", threadId);
+      await settle();
+      expect(fake.modeSetCalls).toEqual([]);
+      expect(rendered(view)).toContain("Unknown /loop flag");
+      expect(pi.sent).toEqual([]);
+      await close();
+    });
+
+    test("a busy loop transition shows the API message and sends nothing", async () => {
+      const { pi, deps, view, threadId, close } = await openCommandBoard({
+        modeSetFailure: { code: "busy", message: "The session is busy with a turn or compaction; retry once it is idle." },
+      });
+      await deps.viBoardCommand!("/loop 2 go", threadId);
+      await settle();
+      expect(rendered(view)).toContain("The session is busy");
+      expect(pi.sent).toEqual([]);
+      await close();
+    });
+
+    test("/rename stores a title and notices it", async () => {
+      const { pi, deps, view, threadId, close } = await openCommandBoard();
+      await deps.viBoardCommand!("/rename Release prep", threadId);
+      await settle();
+      expect(pi.sessionRenames).toEqual(["Release prep"]);
+      expect(rendered(view)).toContain('session renamed to "Release prep"');
+      await close();
+    });
+
+    test("/rename refuses an unchanged title and bare /rename declines", async () => {
+      const { deps, view, threadId, close } = await openCommandBoard({ sessionName: "Release prep" });
+      await deps.viBoardCommand!("/rename Release prep", threadId);
+      await settle();
+      expect(rendered(view)).toContain("did not change");
+      expect(await deps.viBoardCommand!("/rename", threadId)).toBe(false);
+      await close();
+    });
+
+    test("/btw asks a side turn and appends a BTW row", async () => {
+      const requests: Array<{ promptText: string; tools?: false; purpose?: string }> = [];
+      const { pi, deps, view, threadId, close } = await openCommandBoard({
+        ephemeral: async request => {
+          requests.push(request);
+          return { replyText: "side answer" };
+        },
+      });
+      await deps.viBoardCommand!("/btw what changed", threadId);
+      await settle();
+      expect(requests).toEqual([{ promptText: "what changed", tools: false, purpose: "btw" }]);
+      expect(pi.transcript).toEqual([]);
+      expect(pi.sent).toEqual([]);
+      expect(pi.entries.some(entry => {
+        const data = entry.data as { kind?: string; label?: string; text?: string };
+        return data.kind === "post" && data.label === "BTW" && data.text === "side answer";
+      })).toBe(true);
+      expect(rendered(view)).toContain("side answer");
+      await close();
+    });
+
+    test("/btw reports a failed side turn and stays open", async () => {
+      const { deps, view, threadId, close } = await openCommandBoard({
+        ephemeral: async () => {
+          throw new Error("side turn exploded");
+        },
+      });
+      await deps.viBoardCommand!("/btw what changed", threadId);
+      await settle();
+      expect(rendered(view)).toContain("side turn exploded");
+      await close();
+    });
+
+    test("/btw declines without a question or without the host API", async () => {
+      const { deps, threadId, close } = await openCommandBoard();
+      expect(await deps.viBoardCommand!("/btw", threadId)).toBe(false);
+      expect(await deps.viBoardCommand!("/btw what changed", threadId)).toBe(false);
+      await close();
+    });
+
+    test("a BTW row survives closing and reopening the board", async () => {
+      const release1 = Promise.withResolvers<undefined>();
+      const release2 = Promise.withResolvers<undefined>();
+      let deps: BoardViewDeps | undefined;
+      const { pi, fake, command, viewRef } = setup({
+        ephemeral: async () => ({ replyText: "persisted side answer" }),
+        boardDeps: value => {
+          deps = value;
+        },
+        actions: [async () => await release1.promise, async () => await release2.promise],
+      });
+      const first = command.handler("", fake.ctx);
+      for (let step = 0; step < 80 && viewRef.view === undefined; step += 1) await Promise.resolve();
+      const firstView = viewRef.view!;
+      const threadId = firstView.selectedThreadId!;
+      await deps!.viBoardCommand!("/btw what changed", threadId);
+      await settle();
+      expect(plain(firstView.render(120).join("\n"))).toContain("persisted side answer");
+      release1.resolve(undefined);
+      await first;
+      const second = command.handler("", fake.ctx);
+      for (let step = 0; step < 80 && viewRef.view === firstView; step += 1) await Promise.resolve();
+      const secondView = viewRef.view!;
+      expect(plain(secondView.render(120).join("\n"))).toContain("persisted side answer");
+      release2.resolve(undefined);
+      await second;
+      expect(pi.transcript).toEqual([]);
     });
   });
 

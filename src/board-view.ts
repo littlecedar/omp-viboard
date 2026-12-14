@@ -200,7 +200,7 @@ export interface BoardViewDeps {
   /** Host autocomplete for the composer; absent disables the suggestion popup. */
   autocomplete?: ComposerAutocomplete;
   /** A ViBoard-owned command; true when it ran and the board stays up. */
-  viBoardCommand?: (text: string) => Promise<boolean> | boolean;
+  viBoardCommand?: (text: string, threadId: string) => Promise<boolean> | boolean;
   /** A host inline command run in place over the board; true when it ran. */
   inlineCommand?: (text: string) => boolean;
   /** Command names the session's host exposes; a single-line `/name` hands off. */
@@ -2115,7 +2115,7 @@ export class BoardView {
   async #runSlash(line: string, threadId: string): Promise<boolean> {
     const names = slashNames(line);
     if (names.length === 0) return false;
-    if (this.#deps.viBoardCommand !== undefined && (await this.#deps.viBoardCommand(line))) {
+    if (this.#deps.viBoardCommand !== undefined && (await this.#deps.viBoardCommand(line, threadId))) {
       this.#finishSlash(threadId);
       return true;
     }
@@ -2850,6 +2850,12 @@ export class BoardView {
     );
     this.#conversationCache = { key, epoch, lines };
     return lines;
+  }
+
+  /** Show a runtime notice at its thread's conversation tail; it is never persisted. */
+  showNotice(text: string, threadId: string | undefined = this.#selected): void {
+    this.#showNotice(text, threadId);
+    this.#deps.host.requestRender();
   }
 
   /** Show a runtime notice at its thread's conversation tail; it is never persisted. */
