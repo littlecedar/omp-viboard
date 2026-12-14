@@ -4882,6 +4882,52 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(h.sent).toEqual([]);
   });
 
+  test("a skill command keeps its colon and hands off", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      hostCommands: new Set(["skill:viboard"]),
+    });
+    h.view.render(120);
+    h.view.handleInput("/skill:viboard plan auth");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.handOffs).toEqual(["/skill:viboard plan auth"]);
+    expect(h.sent).toEqual([]);
+  });
+
+  test("a namespaced file command hands off", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      hostCommands: new Set(["plugin:cmd"]),
+    });
+    h.view.render(120);
+    h.view.handleInput("/plugin:cmd x");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.handOffs).toEqual(["/plugin:cmd x"]);
+    expect(h.sent).toEqual([]);
+  });
+
+  test("a colon name falls back to its bare prefix", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", hostCommands: new Set(["git"]) });
+    h.view.render(120);
+    h.view.handleInput("/git:status");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.handOffs).toEqual(["/git:status"]);
+    expect(h.sent).toEqual([]);
+  });
+
   test("an unknown slash line is sent to the director as prose", async () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
@@ -4981,6 +5027,25 @@ test("the input pane leads with context then the large prompt pip; the stream st
     h.view.handleInput("\r");
     for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
     expect(h.sent).toEqual([[t1, "/git\nstatus"]]);
+    expect(h.handOffs).toEqual([]);
+  });
+
+  test("a multi-line buffer beginning with a skill command stays prose", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      hostCommands: new Set(["skill:viboard"]),
+    });
+    h.view.render(120);
+    h.view.handleInput("/skill:viboard");
+    h.view.handleInput("\n");
+    h.view.handleInput("plan auth");
+    h.view.handleInput("\r");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(h.sent).toEqual([[t1, "/skill:viboard\nplan auth"]]);
     expect(h.handOffs).toEqual([]);
   });
 
