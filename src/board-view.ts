@@ -13,6 +13,7 @@ import {
   type ComposerAutocomplete,
   type MentionPaletteView,
 } from "./tui/editor";
+import { decodeFormEntities } from "./tui/entities";
 import { BoardForm, type FormAnswers, formTextPalette } from "./tui/form";
 import { billingSummary, formatTokenCount } from "./tui/format";
 import { type BoardMouseEvent, decodeInput, type MouseEvent, toBoardMouse } from "./tui/keys";
@@ -2316,7 +2317,7 @@ export class BoardView {
       // Detached owner: the form lives until `#releaseForm`, not until this paint reruns.
       form = createRoot(dispose => {
         this.#formRoot = dispose;
-        return new BoardForm(parseHtmlForm(html), {
+        return new BoardForm(parseHtmlForm(decodeFormEntities(html)), {
           title: message.choice === "plan" ? "Plan review" : "Form",
           otherRow: message.choice !== "plan" && !isPlanOfferForm(html),
           answers: this.#formAnswers.get(thread.id),
