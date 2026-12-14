@@ -182,6 +182,8 @@ resuming, or switching to review starts at its newest row. Later replies never j
   known names come from the host's command list plus the session's file prompts and commands, so
   `skill:<name>` and namespaced file commands work. An unknown name, and any multi-line buffer, is
   sent as an ordinary reply.
+- ViBoard runs `/goal`, `/vibe`, `/loop`, `/rename <title>`, and `/btw <question>` in place; bare
+  `/rename` and `/btw`, and every other known host command, use the handoff above.
 - `Enter` on an empty composer sends the oldest non-deferred queued prompt now; its row lands and
   the band entry clears. `Ctrl+Up` recalls the newest into Input as plain text; the next `Enter`
   sends it as an ordinary reply, and a recall leaves no row behind. The placeholder reads

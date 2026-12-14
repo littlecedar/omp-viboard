@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, type ExtensionTheme, onThemeChange } from "@oh-my-pi/pi-coding-agent";
 import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { parseLoopArgs } from "@oh-my-pi/pi-coding-agent/modes/loop-limit";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isAgentViewSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { getSessionCompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
@@ -4067,23 +4068,232 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     return true;
   };
 
-  const VIBOARD_COMMANDS: Readonly<
-    Record<string, (ctx: ExtensionContext, args: string) => Promise<boolean> | boolean>
-  > = {
-    viboard: (ctx, args) => openFromBoard(ctx, args),
+  /** A command outcome shown as the board's runtime notice row, or a toast when it has closed. */
+  const boardNotice = (ctx: ExtensionContext, text: string, threadId?: string): void => {
+    if (openView !== undefined) openView.showNotice(text, threadId);
+    else ctx.ui.notify(text, "warning");
   };
 
-  const runViBoardCommand = (ctx: ExtensionContext, line: string): boolean => {
+  /** Deliver a mode command's inline prompt as an ordinary board reply. */
+  const deliverCommandPrompt = async (
+    ctx: ExtensionContext,
+    threadId: string,
+    prompt: string,
+  ): Promise<void> => {
+    const thread = board.threads.get(threadId);
+    if (thread === undefined || thread.status !== "open") {
+      boardNotice(ctx, `ViBoard: thread ${threadId} is not open; the prompt was not sent.`, threadId);
+      return;
+    }
+    if (thread.kind === "irc") {
+      boardNotice(ctx, "ViBoard: select a board thread to send this prompt; IRC mirrors steer their worker.", threadId);
+      return;
+    }
+    const result = await sendReplyToThread(ctx, threadId, prompt);
+    if (!result.ok) boardNotice(ctx, result.error, threadId);
+  };
+
+  const GOAL_USAGE = "ViBoard: usage: /goal [<objective>] | show | pause | resume | drop.";
+
+  const runGoalCommand = async (ctx: ExtensionContext, args: string): Promise<boolean> => {
+    const modes = ctx.sessionModes;
+    if (modes === undefined) return false;
+    const raw = args.trim();
+    if (raw === "" || /^show\b/i.test(raw)) {
+      const goal = modes.getState().goal;
+      boardNotice(
+        ctx,
+        goal.status === "inactive"
+          ? "ViBoard: no goal set. Use /goal <objective>."
+          : `ViBoard: goal ${goal.status}: ${goal.objective ?? ""}${
+              goal.tokenBudget === undefined ? "" : ` (budget ${goal.tokenBudget} tokens)`
+            }`,
+      );
+      return true;
+    }
+    const parsed = /^(\S+)(?:\s+([\s\S]*))?$/.exec(raw);
+    const first = (parsed?.[1] ?? "").toLowerCase();
+    const rest = (parsed?.[2] ?? "").trim();
+    if (first === "budget") {
+      boardNotice(
+        ctx,
+        "ViBoard: /goal budget runs in the host composer; the board cannot change an active goal's budget.",
+      );
+      return true;
+    }
+    if (first === "pause" || first === "resume" || first === "drop") {
+      const result = await modes.set({ mode: "goal", action: first });
+      boardNotice(
+        ctx,
+        result.ok ? `ViBoard: goal ${first}${result.changed ? "" : " (no change)"}.` : `ViBoard: ${result.message}`,
+      );
+      return true;
+    }
+    const objective = first === "set" ? rest : raw;
+    if (objective === "") {
+      boardNotice(ctx, `ViBoard: /goal needs an objective. ${GOAL_USAGE}`);
+      return true;
+    }
+    const result = await modes.set({ mode: "goal", action: "enter", objective });
+    boardNotice(
+      ctx,
+      result.ok
+        ? result.changed
+          ? `ViBoard: goal set: ${objective}`
+          : "ViBoard: that goal is already active."
+        : `ViBoard: ${result.message}`,
+    );
+    return true;
+  };
+
+  const runVibeCommand = async (
+    ctx: ExtensionContext,
+    args: string,
+    threadId: string,
+  ): Promise<boolean> => {
+    const modes = ctx.sessionModes;
+    if (modes === undefined) return false;
+    const prompt = args.trim();
+    if (vibeActive(ctx)) {
+      const result = await modes.set({ mode: "vibe", action: "exit" });
+      boardNotice(
+        ctx,
+        result.ok
+          ? prompt === ""
+            ? "ViBoard: vibe off."
+            : "ViBoard: vibe off; the prompt was not sent."
+          : `ViBoard: ${result.message}`,
+      );
+      return true;
+    }
+    const result = await modes.set({ mode: "vibe", action: "enter" });
+    if (!result.ok) {
+      boardNotice(ctx, `ViBoard: ${result.message}`);
+      return true;
+    }
+    boardNotice(ctx, "ViBoard: vibe on.");
+    if (prompt !== "") await deliverCommandPrompt(ctx, threadId, prompt);
+    return true;
+  };
+
+  const runLoopCommand = async (
+    ctx: ExtensionContext,
+    args: string,
+    threadId: string,
+  ): Promise<boolean> => {
+    const modes = ctx.sessionModes;
+    if (modes === undefined) return false;
+    const parsed = parseLoopArgs(args);
+    if (typeof parsed === "string") {
+      boardNotice(ctx, `ViBoard: ${parsed}`);
+      return true;
+    }
+    const active = modes.getState().loop.status !== "inactive";
+    if (parsed.prompt === undefined) {
+      if (!active) {
+        boardNotice(ctx, "ViBoard: /loop needs its prompt here, e.g. /loop 5 fix the failing tests.");
+        return true;
+      }
+      const result = await modes.set({ mode: "loop", action: "exit" });
+      boardNotice(ctx, result.ok ? "ViBoard: loop off." : `ViBoard: ${result.message}`);
+      return true;
+    }
+    const result = await modes.set({
+      mode: "loop",
+      action: "enter",
+      prompt: parsed.prompt,
+      ...(parsed.limit === undefined ? {} : { limit: parsed.limit }),
+      ...(parsed.condition === undefined ? {} : { condition: parsed.condition }),
+    });
+    if (!result.ok) {
+      boardNotice(ctx, `ViBoard: ${result.message}`);
+      return true;
+    }
+    boardNotice(ctx, active ? "ViBoard: loop prompt replaced." : "ViBoard: loop on.");
+    await deliverCommandPrompt(ctx, threadId, parsed.prompt);
+    return true;
+  };
+
+  const runRenameCommand = async (ctx: ExtensionContext, args: string): Promise<boolean> => {
+    const title = args.trim();
+    if (title === "") return false;
+    const before = pi.getSessionName();
+    try {
+      await pi.setSessionName(title);
+    } catch (error) {
+      boardNotice(ctx, `ViBoard: rename failed (${messageOf(error)}).`);
+      return true;
+    }
+    const after = pi.getSessionName();
+    if (after === undefined || after === before) {
+      boardNotice(ctx, "ViBoard: the session name did not change.");
+      return true;
+    }
+    boardNotice(ctx, `ViBoard: session renamed to "${after}".`);
+    return true;
+  };
+
+  const runBtwCommand = (ctx: ExtensionContext, args: string, threadId: string): boolean => {
+    const question = args.trim();
+    if (question === "") return false;
+    const runTurn = ctx.runEphemeralTurn;
+    if (runTurn === undefined) return false;
+    const thread = board.threads.get(threadId);
+    if (thread === undefined || thread.status !== "open" || thread.kind === "irc") {
+      boardNotice(ctx, "ViBoard: select an open board thread for the side answer.", threadId);
+      return true;
+    }
+    boardNotice(ctx, "ViBoard: asking the side question…");
+    void runTurn({ promptText: question, tools: false, purpose: "btw" })
+      .then(result => {
+        const text = result.replyText.trim().slice(0, MAX_MESSAGE);
+        if (text === "") {
+          boardNotice(ctx, "ViBoard: the side question returned no text.", threadId);
+          return;
+        }
+        const event = buildPostEvent(threadId, text, undefined, Date.now(), "BTW");
+        try {
+          pi.appendEntry(EVENT_TYPE, event);
+        } catch (error) {
+          pi.logger.warn(`ViBoard: could not record the side answer (${messageOf(error)}).`);
+          boardNotice(ctx, "ViBoard: the side answer could not be saved.", threadId);
+          return;
+        }
+        applyEvent(board, event);
+        bump();
+        refreshWidget(ctx);
+        boardNotice(ctx, "ViBoard: side answer added to the thread.", threadId);
+      })
+      .catch(error => boardNotice(ctx, `ViBoard: the side question failed (${messageOf(error)}).`, threadId));
+    return true;
+  };
+
+  const VIBOARD_COMMANDS: Readonly<
+    Record<string, (ctx: ExtensionContext, args: string, threadId: string) => Promise<boolean> | boolean>
+  > = {
+    viboard: (ctx, args) => openFromBoard(ctx, args),
+    goal: runGoalCommand,
+    vibe: runVibeCommand,
+    loop: runLoopCommand,
+    rename: runRenameCommand,
+    btw: runBtwCommand,
+  };
+
+  const runViBoardCommand = async (
+    ctx: ExtensionContext,
+    line: string,
+    threadId: string,
+  ): Promise<boolean> => {
     const parsed = parseSlashInvocation(line);
     if (parsed === undefined) return false;
     const handler = VIBOARD_COMMANDS[parsed.name];
     if (handler === undefined) return false;
-    const result = handler(ctx, parsed.args);
-    if (result instanceof Promise) {
-      void result.catch(error => ctx.ui.notify(`ViBoard: command failed (${messageOf(error)}).`, "warning"));
+    try {
+      return await handler(ctx, parsed.args, threadId);
+    } catch (error) {
+      boardNotice(ctx, `ViBoard: command failed (${messageOf(error)}).`);
       return true;
     }
-    return result;
   };
 
   /**
@@ -4185,7 +4395,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               stream: () => feed.snapshot(),
               saveDraft: persistDraft,
               autocomplete,
-              viBoardCommand: text => runViBoardCommand(ctx, text),
+              viBoardCommand: (text, threadId) => runViBoardCommand(ctx, text, threadId),
               inlineCommand: text => runHostInline(text),
               hostCommands,
               handOffComposer: text => {
