@@ -41,6 +41,7 @@ import {
   planSlug,
   planSplitPrompt,
   planStageNote,
+  planSubject,
   planSubagentPrompt,
   type PlanGatePlan,
 } from "../src/plan";
@@ -69,6 +70,47 @@ function planThread(id: string, stage: "drafting" | "review" | "approved"): Thre
     planStage: stage,
   };
 }
+
+describe("plan subject", () => {
+  test("takes the first sentence and keeps its terminator", () => {
+    expect(planSubject("First sentence! Second sentence? Third.")).toBe("First sentence!");
+    expect(planSubject("end with a question?")).toBe("end with a question?");
+  });
+
+  test("a terminator inside a word is not a sentence end", () => {
+    expect(planSubject("3.5 seconds then. Next.")).toBe("3.5 seconds then.");
+  });
+
+  test("a brief with no terminator keeps its whole text", () => {
+    expect(planSubject("one line without any terminator at all")).toBe("one line without any terminator at all");
+  });
+
+  test("collapses newlines, tabs, CRLF, and runs of spaces", () => {
+    expect(planSubject("tabs\tand   spaces\r\n\r\nnewline")).toBe("tabs and spaces newline");
+    expect(planSubject("first line\nsecond line")).toBe("first line second line");
+  });
+
+  test("empty and whitespace-only briefs have no subject", () => {
+    expect(planSubject("")).toBe("");
+    expect(planSubject(" \n\t\r\n ")).toBe("");
+  });
+
+  test("preserves special characters", () => {
+    expect(planSubject('Fix "quoted" `input` → parse. Then more.')).toBe('Fix "quoted" `input` → parse.');
+  });
+
+  test("caps a long subject at a word boundary and never over MAX_TITLE", () => {
+    const subject = planSubject(`${"word ".repeat(40)}tail.`);
+    expect(subject.length).toBeLessThanOrEqual(MAX_TITLE);
+    expect(subject.endsWith("word")).toBe(true);
+    expect(subject.startsWith("word word")).toBe(true);
+  });
+
+  test("hard-cuts a long unbroken run at MAX_TITLE", () => {
+    const subject = planSubject("a".repeat(MAX_TITLE * 2));
+    expect(subject).toBe("a".repeat(MAX_TITLE));
+  });
+});
 
 describe("plan form", () => {
   test("builds the three decisions and a feedback box", () => {

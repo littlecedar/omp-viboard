@@ -66,6 +66,7 @@ import {
   formatList,
   formatReadThread,
   formatReplyMessage,
+  lastReplyMessage,
   rebuildBoard,
   type Thread,
 } from "../src/state";
@@ -81,7 +82,9 @@ import {
   planGate,
   planOfferHtml,
   planQuestionFormHtml,
+  planSlug,
   planStageNote,
+  planSubject,
   type PlanGateSnapshot,
 } from "../src/plan";
 
@@ -1752,7 +1755,7 @@ describe("command", () => {
       expect(
         pi.entries.some(entry => {
           const data = entry.data as { kind?: string; title?: string };
-          return data.kind === "create" && data.title === "auth token refresh";
+          return data.kind === "open" && data.title === "auth token refresh";
         }),
       ).toBe(true);
     });
@@ -2228,18 +2231,83 @@ describe("command", () => {
       expect(fake.savedArtifacts[0]!.content).toContain("ship the board");
     });
 
-    test("/plan creates a plan thread and selects it", async () => {
+    test("/plan opens a plan thread with the brief as its opening message and selects it", async () => {
       let selected: string | undefined;
-      const { pi } = await runInBoard({}, "/plan auth refresh", {
+      const { fake } = await runInBoard({}, "/plan auth refresh", {
         after: view => {
           selected = view.selectedThreadId;
         },
       });
-      const create = pi.entries
-        .map(entry => entry.data as { kind?: string; id?: string; title?: string; plan?: { path?: string } })
-        .find(data => data.kind === "create" && data.title === "auth refresh");
-      expect(create?.plan?.path).toBe("local://auth-refresh-plan.md");
-      expect(selected).toBe(create?.id);
+      const plan = [...rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.values()].find(
+        thread => thread.kind === "plan",
+      );
+      if (!plan) throw new Error("no plan thread");
+      expect(plan.title).toBe("auth refresh");
+      expect(plan.planPath).toBe("local://auth-refresh-plan.md");
+      expect(formatReadThread(plan)).toContain("Director: auth refresh");
+      expect(selected).toBe(plan.id);
+    });
+
+    test("/plan derives a short subject and keeps the whole brief", async () => {
+      const brief =
+        'Fix "quoted" `input` → parse: drop the stale title rule. Keep every "quote", `tick` and → arrow in ' +
+        "the opening message, then re-run the board gate before shipping.";
+      let selected: string | undefined;
+      const { fake } = await runInBoard({}, `/plan ${brief}`, {
+        after: view => {
+          selected = view.selectedThreadId;
+        },
+      });
+      const plan = [...rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.values()].find(
+        thread => thread.kind === "plan",
+      );
+      if (!plan) throw new Error("no plan thread");
+      expect(plan.title).toBe(planSubject(brief));
+      expect(plan.planPath).toBe("local://Fix-quoted-input-parse-drop-the-stale-title-rule-plan.md");
+      expect(formatReadThread(plan)).toContain(brief);
+      expect(selected).toBe(plan.id);
+    });
+
+    test("/plan truncates an over-long subject slug instead of refusing", async () => {
+      const brief =
+        "Refactor the authentication callback pipeline so every refresh token rotates exactly once. " +
+        "Keep the opening message whole.";
+      const { fake } = await runInBoard({}, `/plan ${brief}`);
+      const plan = [...rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.values()].find(
+        thread => thread.kind === "plan",
+      );
+      if (!plan) throw new Error("no plan thread");
+      expect(plan.title).toBe(planSubject(brief));
+      const slug = planSlug(plan.planPath!);
+      if (slug === undefined) throw new Error(`unparsable plan path ${plan.planPath}`);
+      expect(slug).toBe("Refactor-the-authentication-callback-pipeline-so-every-refresh");
+      expect(formatReadThread(plan)).toContain(brief);
+    });
+
+    test("/plan sanitizes a subject with path separators instead of refusing", async () => {
+      const brief = "Fix the a/b parser split, see ../design notes.";
+      const { fake } = await runInBoard({}, `/plan ${brief}`);
+      const plan = [...rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.values()].find(
+        thread => thread.kind === "plan",
+      );
+      if (!plan) throw new Error("no plan thread");
+      expect(plan.title).toBe(brief);
+      expect(plan.planPath).toBe("local://Fixtheabparsersplitseedesignnotes-plan.md");
+      const slug = planSlug(plan.planPath!);
+      if (slug === undefined) throw new Error(`unparsable plan path ${plan.planPath}`);
+      expect(slug).not.toContain("..");
+      expect(formatReadThread(plan)).toContain(brief);
+    });
+
+    test("/plan with a repeated subject opens a second thread on a numbered path", async () => {
+      const { fake, command } = setup({ actions: [{ kind: "close" }, { kind: "close" }] });
+      await command.handler("plan auth refresh", fake.ctx);
+      await command.handler("plan auth refresh", fake.ctx);
+      const plans = [...rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.values()]
+        .filter(thread => thread.kind === "plan")
+        .map(thread => thread.planPath);
+      expect(plans).toEqual(["local://auth-refresh-plan.md", "local://auth-refresh-2-plan.md"]);
+      expect(fake.customCalls).toBe(2);
     });
 
     test("bare /plan warns and creates nothing", async () => {
@@ -2250,10 +2318,10 @@ describe("command", () => {
         },
       });
       expect(frame).toContain("give the plan a topic");
-      const creates = pi.entries
+      const threads = pi.entries
         .map(entry => entry.data as { kind?: string; title?: string })
-        .filter(data => data.kind === "create" && data.title !== "Fresh topic");
-      expect(creates).toEqual([]);
+        .filter(data => (data.kind === "create" || data.kind === "open") && data.title !== "Fresh topic");
+      expect(threads).toEqual([]);
     });
 
     test("/plan-review selects the newer undecided review and focuses its form", async () => {
@@ -5582,6 +5650,145 @@ describe("Oversight prose mirror", () => {
     expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", html: form });
     const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
     expect(read.content[0]!.text).not.toContain("Prose after the form.");
+  });
+
+  test("a failed request mirrors one Error row that never speaks for the director", async () => {
+    const { pi, fake, tool } = setup();
+    await seedOversight(pi, fake);
+    await proseTurn(pi, fake, [[textPart("Round one.")]]);
+    const rows = pi.entries.length;
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      {
+        message: {
+          role: "assistant",
+          content: [],
+          usage: USAGE,
+          stopReason: "error",
+          errorMessage: "429 rate limit from provider",
+        },
+      },
+      fake.ctx,
+    );
+    await drain();
+
+    expect(pi.entries).toHaveLength(rows + 1);
+    expect(stored(pi, rows)).toMatchObject({
+      kind: "post",
+      id: "t1",
+      text: "429 rate limit from provider",
+      label: "Error",
+      notice: "error",
+    });
+    const thread = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t1")!;
+    expect(lastReplyMessage(thread).text).toBe("Round one.");
+    const read = await tool.execute("1", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain("Notice: 429 rate limit from provider");
+  });
+
+  test("a recovered or superseded retry mirrors nothing", async () => {
+    const { pi, fake } = setup();
+    await seedOversight(pi, fake);
+    const rows = pi.entries.length;
+    for (const status of ["recovered", "superseded"] as const) {
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await pi.handlers.get("message_end")!(
+        {
+          message: {
+            role: "assistant",
+            content: [],
+            usage: USAGE,
+            stopReason: "error",
+            errorMessage: "503 from provider",
+            retryRecovery: { status, note: "retried", recovery: "retry" },
+          },
+        },
+        fake.ctx,
+      );
+      await drain();
+    }
+    expect(pi.entries).toHaveLength(rows);
+  });
+
+  test("a failed reply that made a tool call still mirrors one row", async () => {
+    const { pi, fake } = setup();
+    await seedOversight(pi, fake);
+    const rows = pi.entries.length;
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      {
+        message: {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }],
+          usage: USAGE,
+          stopReason: "error",
+          errorMessage: "429 rate limit from provider",
+        },
+      },
+      fake.ctx,
+    );
+    await drain();
+    expect(pi.entries).toHaveLength(rows + 1);
+    expect(stored(pi, rows)).toMatchObject({ kind: "post", id: "t1", text: "429 rate limit from provider", label: "Error" });
+  });
+
+  test("a failed reply with no error text mirrors nothing", async () => {
+    const { pi, fake } = setup();
+    await seedOversight(pi, fake);
+    const rows = pi.entries.length;
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    for (const errorMessage of [undefined, "", "  \n "]) {
+      await pi.handlers.get("message_end")!(
+        { message: { role: "assistant", content: [], usage: USAGE, stopReason: "error", errorMessage } },
+        fake.ctx,
+      );
+    }
+    await drain();
+    expect(pi.entries).toHaveLength(rows);
+  });
+
+  test("a silent abort mirrors nothing", async () => {
+    const { pi, fake } = setup();
+    await seedOversight(pi, fake);
+    const rows = pi.entries.length;
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      {
+        message: {
+          role: "assistant",
+          content: [],
+          usage: USAGE,
+          stopReason: "error",
+          errorMessage: "__omp.silent_abort__",
+        },
+      },
+      fake.ctx,
+    );
+    await drain();
+    expect(pi.entries).toHaveLength(rows);
+  });
+
+  test("the same failure twice in one turn mirrors one row", async () => {
+    const { pi, fake } = setup();
+    await seedOversight(pi, fake);
+    const rows = pi.entries.length;
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await pi.handlers.get("message_end")!(
+        {
+          message: {
+            role: "assistant",
+            content: [],
+            usage: USAGE,
+            stopReason: "error",
+            errorMessage: "429 rate limit from provider",
+          },
+        },
+        fake.ctx,
+      );
+    }
+    await drain();
+    expect(pi.entries).toHaveLength(rows + 1);
   });
 });
 
@@ -9119,13 +9326,15 @@ describe("planning threads", () => {
     expect(closed.content[0]!.text).not.toContain("has not been decided");
   });
 
-  test("/viboard plan opens a plan thread and keeps the topic", async () => {
+  test("/viboard plan opens a plan thread with the whole brief", async () => {
+    const brief = 'Plan the auth token refresh.\nKeep "quoted", `ticked` and → text in the opening message.';
     const { pi, fake, command } = setup({ actions: [{ kind: "close" }] });
-    await command.handler("plan auth refresh", fake.ctx);
+    await command.handler(`plan ${brief}`, fake.ctx);
     expect(stored(pi, 0)).toMatchObject({
-      kind: "create",
-      title: "auth refresh",
-      plan: { path: "local://auth-refresh-plan.md" },
+      kind: "open",
+      title: "Plan the auth token refresh.",
+      text: brief,
+      plan: { path: "local://Plan-the-auth-token-refresh-plan.md" },
     });
     expect(fake.customCalls).toBe(1);
   });
@@ -9138,6 +9347,34 @@ describe("planning threads", () => {
       type: "warning",
     });
     expect(pi.entries).toHaveLength(0);
+  });
+
+  test("the board's plan prompt opens a brief-first plan thread", async () => {
+    const { pi, deps, close } = await openBoard();
+    const created = deps.createPlanThread?.("auth refresh");
+    expect(created).toEqual({ ok: true, id: "t2" });
+    expect(stored(pi, pi.entries.length - 1)).toMatchObject({
+      kind: "open",
+      title: "auth refresh",
+      text: "auth refresh",
+      plan: { path: "local://auth-refresh-plan.md" },
+    });
+    expect(deps.board().threads.get("t2")).toMatchObject({
+      kind: "plan",
+      planPath: "local://auth-refresh-plan.md",
+    });
+    await close();
+  });
+
+  test("the board's plan prompt refuses an empty title without appending", async () => {
+    const { pi, deps, close } = await openBoard();
+    const before = pi.entries.length;
+    expect(deps.createPlanThread?.("")).toEqual({
+      ok: false,
+      error: "ViBoard: title is required (max 120 characters).",
+    });
+    expect(pi.entries).toHaveLength(before);
+    await close();
   });
 });
 

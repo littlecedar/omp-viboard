@@ -77,6 +77,7 @@ import {
   planSlug,
   planSplitPrompt,
   planStageNote,
+  planSubject,
   planSubagentPrompt,
   type PlanGatePlan,
   type PlanGateSnapshot,
@@ -754,6 +755,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let turnProse: string[] = [];
   /** Prose the mirror already appended this turn; posting that same text to Oversight would repeat it. */
   const mirroredProse = new Set<string>();
+  /** Error text already mirrored this turn; a retried request can fail with the same words twice. */
+  const mirroredErrors = new Set<string>();
   /** Exact or near match among this turn's mirrored bodies; one reply can differ by markdown and a word. */
   const alreadyMirrored = (text: string): boolean => {
     if (mirroredProse.has(text)) return true;
@@ -2023,34 +2026,40 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
   };
 
+  /** A slug stem cut to MAX_SLUG at a hyphen boundary, trailing hyphens stripped. */
+  const truncateSlug = (raw: string): string => {
+    if (raw.length <= MAX_SLUG) return raw.replace(/-+$/, "");
+    const boundary = raw.slice(0, MAX_SLUG + 1).lastIndexOf("-");
+    return (boundary > 0 ? raw.slice(0, boundary) : raw.slice(0, MAX_SLUG)).replace(/-+$/, "");
+  };
+
   /**
-   * A free plan file for a promoted thread: the title's own slug, then a numeric suffix until the
-   * URL no thread carries. Any title is accepted — a separator or an over-long name is sanitized
-   * here rather than refused, because the offer already came from the operator.
+   * A free plan file for any title: the title's own slug, then a numeric suffix until no thread
+   * carries the URL. A separator or an over-long name is sanitized, never refused.
    */
-  const offerPlanPath = (thread: Thread): Validation => {
+  const freePlanPath = (title: string): string => {
     let base: string;
     try {
-      base = normalizePlanTitle(thread.title).title.replace(/-plan$/i, "");
+      base = normalizePlanTitle(title).title.replace(/-plan$/i, "");
     } catch {
       base = "";
     }
     if (base === "") {
-      base = thread.title
+      base = title
         .replace(/[^A-Za-z0-9_-]/g, "")
         .replace(/-{2,}/g, "-")
         .replace(/^[-_]+|[-_]+$/g, "");
     }
-    base = base.slice(0, MAX_SLUG).replace(/-+$/, "") || "plan";
+    base = truncateSlug(base) || "plan";
     const used = new Set<string>();
     for (const item of board.threads.values()) if (item.planPath !== undefined) used.add(item.planPath);
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      const suffix = attempt === 0 ? "" : `-${attempt + 1}`;
-      const stem = `${base.slice(0, MAX_SLUG - suffix.length).replace(/-+$/, "") || "plan"}${suffix}`;
-      const path = planFileUrlForSlug(stem);
-      if (!used.has(path)) return { ok: true, text: path };
+    // The suffix never outgrows MAX_SLUG on any real board, so the stems stay distinct and it ends.
+    for (let attempt = 1; ; attempt += 1) {
+      const suffix = attempt === 1 ? "" : `-${attempt}`;
+      const stem = truncateSlug(base.slice(0, MAX_SLUG - suffix.length)) || "plan";
+      const path = planFileUrlForSlug(`${stem}${suffix}`);
+      if (!used.has(path)) return path;
     }
-    return { ok: false, error: "ViBoard: could not find a free plan file name; pick keep or rename the thread." };
   };
 
   const usableSize = (size: { width: number; height: number } | undefined) =>
@@ -2145,6 +2154,43 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       appended = true;
     }
     if (!appended) return;
+    afterBoardChange(ctx);
+  };
+
+  /**
+   * The host pins a failed request's error above its editor for any assistant message with
+   * `stopReason: "error"` and a non-empty `errorMessage`, whatever the reply did with tools. The
+   * board mirrors that pinned line: one labelled `Error` row in the open Oversight thread. It is a
+   * notice, never the director's words, so it arms no deadline and moves no waiting word.
+   */
+  const mirrorTurnError = (ctx: ExtensionContext, message: unknown): void => {
+    if (ctx.agent.kind !== "main") return;
+    if (typeof message !== "object" || message === null || !("stopReason" in message)) return;
+    if (message.stopReason !== "error") return;
+    // A retry that recovered renders as a compact note in the host; only the terminal failure mirrors.
+    const recovery = "retryRecovery" in message ? message.retryRecovery : undefined;
+    const status = typeof recovery === "object" && recovery !== null && "status" in recovery ? recovery.status : undefined;
+    if (status === "superseded" || status === "recovered") return;
+    const reported = "errorMessage" in message && typeof message.errorMessage === "string" ? message.errorMessage : "";
+    // The host's persisted sentinel for an expected internal abort; it never paints a red banner.
+    if (reported === "__omp.silent_abort__") return;
+    // shortcut: error text over one message row is truncated so the row survives replay validation
+    const text = sanitizeText(reported)
+      .replace(/\r\n?/g, "\n")
+      .trim()
+      .slice(0, MAX_MESSAGE);
+    if (text === "") return;
+    const oversight = openThreads(board).find(thread => thread.kind === "oversight");
+    if (oversight === undefined || mirroredErrors.has(text)) return;
+    const event = buildPostEvent(oversight.id, text, undefined, Date.now(), "Error", "error");
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not record turn error (${messageOf(error)}); row skipped.`);
+      return;
+    }
+    applyEvent(board, event);
+    mirroredErrors.add(text);
     afterBoardChange(ctx);
   };
 
@@ -3224,9 +3270,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (isOffer && offer === undefined) return { ok: false, error: "ViBoard: pick move or keep." };
     let promotedPath: string | undefined;
     if (offer === "move") {
-      const path = offerPlanPath(thread);
-      if (!path.ok) return { ok: false, error: path.error };
-      const event = buildPromoteEvent(threadId, path.text, Date.now());
+      const path = freePlanPath(thread.title);
+      const event = buildPromoteEvent(threadId, path, Date.now());
       try {
         pi.appendEntry(EVENT_TYPE, event);
       } catch (error) {
@@ -3238,7 +3283,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       if (!applyEvent(board, event)) {
         return { ok: false, error: "ViBoard: could not promote the thread; it is still a topic." };
       }
-      promotedPath = path.text;
+      promotedPath = path;
     }
     const isChoice = active.choice === "plan";
     const decision = isChoice ? String(data.decision ?? "").trim() : "";
@@ -4136,16 +4181,29 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     return true;
   };
 
-  /** A plan thread for `/viboard plan` and `/plan`; undefined when the title or path was refused. */
-  const createPlanThread = (ctx: ExtensionContext, topic: string): string | undefined => {
-    const created = createThread(ctx, topic, "plan");
-    if (!created.ok) {
-      ctx.ui.notify(created.error, "warning");
-      return undefined;
+  /**
+   * A plan thread for `/viboard plan`, `/plan` and the board's plan prompt: the brief is the opening
+   * message and its first sentence the title. Any brief opens one — the file name is derived, never
+   * refused. The caller surfaces the error.
+   */
+  const createPlanThread = (
+    ctx: ExtensionContext,
+    brief: string,
+  ): { ok: true; id: string } | { ok: false; error: string } => {
+    const title = normalizeTitle(planSubject(brief));
+    if (!title.ok) return { ok: false, error: title.error };
+    const text = normalizeMessage(brief);
+    if (!text.ok) return { ok: false, error: text.error };
+    const path = freePlanPath(title.text);
+    const event = buildOpenEvent(board, title.text, text.text, undefined, Date.now(), { path });
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      return { ok: false, error: `ViBoard: could not save the plan thread (${messageOf(error)}); not opened.` };
     }
-    bump();
-    ctx.ui.notify(`ViBoard: opened thread ${created.id}.`, "info");
-    return created.id;
+    applyEvent(board, event);
+    afterBoardChange(ctx);
+    return { ok: true, id: event.id };
   };
 
   /** A ViBoard-owned command run from the composer; the set is the extension point for new ones. */
@@ -4161,7 +4219,9 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     }
     const planRequest = /^plan\s+([\s\S]+)$/i.exec(raw);
     if (planRequest) {
-      createPlanThread(ctx, planRequest[1]!.trim());
+      const created = createPlanThread(ctx, planRequest[1]!.trim());
+      if (!created.ok) ctx.ui.notify(created.error, "warning");
+      else ctx.ui.notify(`ViBoard: opened thread ${created.id}.`, "info");
       return true;
     }
     const created = createThread(ctx, raw, "topic");
@@ -4180,15 +4240,16 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     else ctx.ui.notify(text, "warning");
   };
 
-  /** `/plan <topic>`: the board's plan surface; the host's plan-mode toggle refuses in vibe mode. */
+  /** `/plan <brief>`: the board's plan surface; the host's plan-mode toggle refuses in vibe mode. */
   const planCommand = (ctx: ExtensionContext, args: string, threadId: string): boolean => {
-    const topic = args.trim();
-    if (topic === "") {
+    const brief = args.trim();
+    if (brief === "") {
       boardNotice(ctx, "ViBoard: give the plan a topic, e.g. /viboard plan auth token refresh.", threadId);
       return true;
     }
-    const id = createPlanThread(ctx, topic);
-    if (id !== undefined) openView?.reveal(id, "input");
+    const created = createPlanThread(ctx, brief);
+    if (!created.ok) boardNotice(ctx, created.error, threadId);
+    else openView?.reveal(created.id, "input");
     return true;
   };
 
@@ -4664,7 +4725,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               queueHint,
               onComposerChange: () => armShimmer(ctx),
               createThread: title => createThread(ctx, title),
-              createPlanThread: title => createThread(ctx, title, "plan"),
+              createPlanThread: title => createPlanThread(ctx, title),
               cwd: ctx.cwd,
               composer,
               layout: knobs,
@@ -4761,9 +4822,18 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
         return;
       }
       const planRequest = /^plan\s+([\s\S]+)$/i.exec(raw);
-      const topic = planRequest ? planRequest[1]!.trim() : raw;
+      if (planRequest) {
+        const created = createPlanThread(ctx, planRequest[1]!.trim());
+        if (!created.ok) {
+          ctx.ui.notify(created.error, "warning");
+          return;
+        }
+        await showBoard(ctx, created.id, "input", created.id);
+        return;
+      }
+      const topic = raw;
       // The no-topic fallback is the permanent Oversight thread.
-      const kind: ThreadKind = planRequest ? "plan" : topic === "" ? "oversight" : "topic";
+      const kind: ThreadKind = topic === "" ? "oversight" : "topic";
       // No topic with threads on the board: reopen where the operator left off instead of starting another thread.
       let initialThreadId: string | undefined = topic === "" ? lastSelectedId : undefined;
       let initialFocus: PaneFocus = topic === "" ? lastFocus : "input";
@@ -4937,6 +5007,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     endedTurn = undefined;
     turnUsedBoard = false;
     turnPostedOversight = false;
+    mirroredProse.clear();
+    mirroredErrors.clear();
     activeMs = 0;
     activeSince = undefined;
     gitFacts = null;
@@ -5061,6 +5133,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       openView?.flushDraft();
       turnProse = [];
       mirroredProse.clear();
+      mirroredErrors.clear();
       turnUsedBoard = false;
       turnPostedOversight = false;
       waitInFlight = false;
@@ -5129,6 +5202,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       // A tool loop runs several assistant messages before `agent_end`; the operator reads each one
       // in Oversight as it lands. `agent_end` stays the backstop and its re-flush dedupes to nothing.
       mirrorTurnProse(ctx, turnStartedAt, parts);
+      mirrorTurnError(ctx, event.message);
     }
     const summary = turnTally.add(event.message, turnStartedAt);
     if (summary) feed.setTurnSummary(formatTurnUsage(summary).text);

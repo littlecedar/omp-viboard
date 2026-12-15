@@ -695,8 +695,9 @@ export function conversationLines(
     if (isNotice(message)) {
       const body = messageBody(message);
       const note = hasFormNote(message);
-      if (body) lines.push(noticeRow(body, width, style, glyph, rule));
-      if (note) lines.push(noticeRow(FORM_OPEN_ROW, width, style, glyph, rule));
+      const tone = message.notice === "error" ? "error" : "muted";
+      if (body) lines.push(noticeRow(body, width, style, glyph, rule, tone));
+      if (note) lines.push(noticeRow(FORM_OPEN_ROW, width, style, glyph, rule, tone));
       if ((body || note) && index < thread.messages.length - 1) lines.push("");
       return;
     }

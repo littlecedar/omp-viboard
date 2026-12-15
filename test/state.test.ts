@@ -234,6 +234,19 @@ describe("events", () => {
     // A gate row is a session record, not the operator's reply.
     applyEvent(state, buildReplyEvent("t1", "worker 0-Fix made changes before the plan decision", 50, undefined, "gate"));
     expect(lastReplyMessage(state.threads.get("t1")!).text).toBe("status update requested");
+    // A failed request replays as an error notice and speaks for neither side.
+    const failed = {
+      v: 1 as const,
+      kind: "post" as const,
+      id: "t1",
+      text: "429 rate limit from provider",
+      at: 60,
+      label: "Error",
+      notice: "error" as const,
+    };
+    expect(parseEvent(failed)).toEqual(failed);
+    applyEvent(state, parseEvent(failed)!);
+    expect(lastReplyMessage(state.threads.get("t1")!).text).toBe("status update requested");
   });
 
   test("tool text labels a notice Notice, never a side", () => {
