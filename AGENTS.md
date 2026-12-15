@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1220 pass / 0
-fail / 12,067 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-14).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1240 pass / 0
+fail / 12,112 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-15).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -153,8 +153,13 @@ re-inflate the prompt.
 - Slash commands: a single-line buffer starting with `/` resolves before the queue. `VIBOARD_COMMANDS`
   runs in ViBoard's own handler: `viboard`, the session-mode `goal`, `vibe`, `loop`, `rename` and
   `btw`, plus the board-native `plan`, `compact`, `shake`, `handoff` and `plan-review`, which shadow
-  the host names only while the board is open. `/plan
-  <topic>` opens a plan thread and selects it (the host's plan-mode toggle refuses in vibe mode);
+  the host names only while the board is open. `/plan <brief>` opens a plan thread and selects it
+  (the host's plan-mode toggle refuses in vibe mode): the title is the brief's first sentence and the
+  full text is its opening message, exactly as `viboard_plan` opens one. Its plan file name is
+  derived from the title — sanitized, cut to a 64-character slug at a hyphen, and number-suffixed
+  (`-2`, `-3`, …) until free — so no brief is refused for its slug. The board's plan prompt
+  (`Ctrl+P`) opens one the same way, the typed line as both subject and brief, and shows a refused
+  title inline in the prompt instead of notifying;
   `/plan-review` selects the newest undecided plan review and focuses its form; `/compact [mode]
   [focus]` and `/handoff [--local|focus]` run now when idle and queue for the turn's end otherwise;
   `/shake [elide|images|thinking]` trims the context and paints the host's summary as a `Context`
@@ -233,7 +238,9 @@ re-inflate the prompt.
 
 ### Plan protocol
 
-- `viboard_plan` opens a plan thread; a `good` vibe worker drafts the plan, briefed with
+- `viboard_plan` opens a plan thread; `/plan` and `/viboard plan` open one the same way, the brief as
+  the opening message and its first sentence as the title, but derive a free file name instead of
+  refusing a duplicate slug. A `good` vibe worker drafts the plan, briefed with
   `[ViBoard plan <id> <slug>]`. The worker is read-only toward the repo but writes the plan file
   (`local://<slug>-plan.md`) and nothing else; the director verifies it, then posts it with
   `viboard_propose`.
@@ -300,7 +307,10 @@ re-inflate the prompt.
   row. A turn that appended a row to Oversight through a `viboard_*` tool (`viboard_post`, form or
   text) is
   not mirrored: the tool row is that turn's General record, and the flag resets with
-  `turnUsedBoard`.
+  `turnUsedBoard`. A failed request (`stopReason:"error"` with a non-empty `errorMessage`) mirrors
+  the host's pinned turn error as one labelled `Error` notice row into General, whatever the reply
+  did with tools; silent aborts (`__omp.silent_abort__`) and retries superseded or recovered by a
+  retry are excluded, and the row arms no deadline and moves no waiting word.
 - A committed compaction appends one labelled `Compaction` row to every open non-IRC thread
   (`compacted · before -> after tokens`), skipped for subagent sessions, non-finite counts, and
   closed threads. These rows do not replay on resume, never speak for a side (`lastReplyMessage`
@@ -726,8 +736,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-14 with Bun 1.4.5: **1220 pass / 0 fail / 12,067 expect() calls across 17
-  files** (3.65 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-15 with Bun 1.4.5: **1240 pass / 0 fail / 12,112 expect() calls across 17
+  files** (3.82 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;

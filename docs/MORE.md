@@ -185,9 +185,12 @@ resuming, or switching to review starts at its newest row. Later replies never j
 - ViBoard runs `/goal`, `/vibe`, `/loop`, `/rename <title>`, and `/btw <question>` in place; bare
   `/rename` and `/btw`, and every other known host command, use the handoff above except the five
   below.
-- Five names stay in the board instead of handing off. `/plan <topic>` opens a plan thread and
-  selects it, the board's plan surface where the host's plan-mode toggle cannot run. `/plan-review`
-  selects the newest plan whose review form is still undecided and puts the caret in that form.
+- Five names stay in the board instead of handing off. `/plan <brief>` opens a plan thread and
+  selects it, the board's plan surface where the host's plan-mode toggle cannot run: the title is
+  the brief's first sentence, the whole text is its opening message, and the plan file name is
+  derived from the title (sanitized, cut to 64 characters, numbered until free) so a brief is never
+  refused. `/plan-review` selects the newest plan whose review form is still undecided and puts the
+  caret in that form.
   `/compact [mode] [focus]` and `/handoff [--local|focus]` run a compaction when the session is
   idle and queue it for the end of the turn otherwise; `--local` writes a model-free continuation
   brief and paints its path, calling no model. `/shake [elide|images|thinking]` trims the context
@@ -221,7 +224,8 @@ the same overlay.
 The director's prose appears in `Oversight` as each assistant message finishes; advisor notes appear
 there or in the relevant `IRC` card. Advisor and system notices do not count as a speaker or change
 the waiting side. Compaction, status, review, and form notices appear as labelled rules in
-Conversation; a failed send or submit appears as a temporary notice.
+Conversation; a failed request is one `Error` rule in `General`, never the director's words; a
+failed send or submit appears as a temporary notice.
 
 Context actions add one labelled `Context` row per action per turn to every open thread
 (`context 62% → 41% · elided 3 results (~24.1k tokens)`); discipline warnings and the revocation land

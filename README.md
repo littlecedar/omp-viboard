@@ -59,7 +59,7 @@ A topic that outgrows itself gets a `move` / `keep` form. **Move it into a plan 
 | Status update | `Ctrl+U` |
 | Review to close | `Ctrl+R`; Director decides when to close a thread|
 | Compact | `Ctrl+K`; the map shows until it settles |
-| Start a plan | `Ctrl+P` or `/viboard plan <topic>` |
+| Start a plan | `Ctrl+P`, or `/viboard plan <brief>` (the first sentence titles it, the whole text is its first message) |
 | Steer a worker | Select its `IRC` card, type, press `Enter` |
 | Change thread order | Focus Threads, `Ctrl+S` toggles `activity` / `created` |
 | Resize panes | Drag a divider; the center `┼` moves both splits |

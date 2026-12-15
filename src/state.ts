@@ -26,7 +26,7 @@ export const PLAN_URL = new RegExp(`^local://[A-Za-z0-9_-]{1,${MAX_SLUG}}-plan\\
 
 export type Author = "director" | "operator" | "advisor";
 /** A row that marks the session or records an operator gesture; it never speaks for a side. */
-export type NoticeKind = "compaction" | "update" | "review" | "gate";
+export type NoticeKind = "compaction" | "update" | "review" | "gate" | "error";
 export type ThreadKind = "topic" | "plan" | "irc" | "oversight";
 export type PlanStage = "drafting" | "review" | "approved";
 
@@ -235,9 +235,9 @@ function optionalString(value: unknown, max: number): string | undefined | false
   return value;
 }
 
-/** Exactly the four notice kinds; anything else reads as absent, so an old build drops the field. */
+/** Exactly the five notice kinds; anything else reads as absent, so an old build drops the field. */
 function optionalNotice(value: unknown): NoticeKind | undefined {
-  return value === "compaction" || value === "update" || value === "review" || value === "gate"
+  return value === "compaction" || value === "update" || value === "review" || value === "gate" || value === "error"
     ? value
     : undefined;
 }
@@ -802,14 +802,20 @@ export function lastAuthor(thread: Thread): Author {
 }
 
 /**
- * Newest message that is not a session notice or an advisor note; a compaction or gate row marks
- * the session and an advisor row speaks for no side, so neither decides who moves next. Update and
- * review rows are operator gestures and do count.
+ * Newest message that is not a session notice or an advisor note; a compaction, gate or error row
+ * marks the session and an advisor row speaks for no side, so neither decides who moves next.
+ * Update and review rows are operator gestures and do count.
  */
 export function lastReplyMessage(thread: Thread): Message {
   for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
     const message = thread.messages[i];
-    if (message.notice === "compaction" || message.notice === "gate" || message.label === COMPACTION_LABEL) continue;
+    if (
+      message.notice === "compaction" ||
+      message.notice === "gate" ||
+      message.notice === "error" ||
+      message.label === COMPACTION_LABEL
+    )
+      continue;
     if (message.author === "advisor") continue;
     return message;
   }

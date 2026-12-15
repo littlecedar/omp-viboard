@@ -52,6 +52,16 @@ export const PLAN_CHOICES: ReadonlyArray<{ id: PlanDecision; label: string }> = 
 const SLUG = new RegExp(`^local://([A-Za-z0-9_-]{1,${MAX_SLUG}})-plan\\.md$`);
 const MARKER = /\[ViBoard plan (t\d+) ([A-Za-z0-9_-]{1,64})\]/;
 
+/** The first sentence of a brief, whitespace-collapsed and capped at MAX_TITLE: a plan thread's subject. */
+export function planSubject(brief: string): string {
+  const text = sanitizeText(brief.replace(/\r\n?/g, "\n")).replace(/\s+/g, " ").trim();
+  if (text === "") return "";
+  const sentence = /^[\s\S]*?[.!?](?=\s|$)/.exec(text)?.[0] ?? text;
+  if (sentence.length <= MAX_TITLE) return sentence;
+  const boundary = sentence.slice(0, MAX_TITLE + 1).lastIndexOf(" ");
+  return (boundary > 0 ? sentence.slice(0, boundary) : sentence.slice(0, MAX_TITLE)).trim();
+}
+
 /** Plan-review form: the three decisions and the refine feedback box. */
 export function planChoiceHtml(): string {
   const lines = ["<form>"];
