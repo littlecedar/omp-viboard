@@ -45,10 +45,12 @@ import {
   compactLandedMap,
   compactMapCells,
   compactMapGeometry,
+  compactMarqueeText,
   compactRunBusy,
   compactRunPainted,
   compactScanCell,
   compactScanGlow,
+  compactStage,
   compactSweptMap,
   type CompactRun,
 } from "./compaction";
@@ -117,9 +119,6 @@ const COMPACT_ACTION = "ctrl-k compact";
 const NEW_ACTION = "ctrl-n new";
 const PLAN_ACTION = "ctrl-p plan";
 const UPDATE_ACTION = "ctrl-u request update";
-const COMPACTING_NOTICE = "compacting…";
-/** Stream rows a running compaction's category key leaves below itself before it takes the pane. */
-const COMPACT_LEGEND_MIN_STREAM_ROWS = 3;
 /** The notice row for a reply typed while an ask form is open; the instruction itself stays out of the body. */
 const FORM_OPEN_ROW = "typed while the form is open";
 /** Shown when a selected mirror has no live feed left; never the director's blocks. */
@@ -2804,9 +2803,15 @@ export class BoardView {
   #renderStream(width: number, height: number): readonly string[] {
     // The auto scrollbar owns the pane's last column; text stops one cell short so a blank cell separates them.
     const textWidth = Math.max(1, width - 2);
-    const legend = this.#compactStreamLegend(textWidth, height);
-    this.#streamLegendRows = legend.length;
-    this.#streamView.setHeight(height - legend.length);
+    const legend = this.#compactStreamLegend(textWidth, width, height);
+    if (legend !== undefined) {
+      // A covering compaction clears the Stream body before the key: no live feed leaks around it.
+      const rows = Math.max(0, Math.floor(height));
+      this.#streamLegendRows = rows;
+      return Array.from({ length: rows }, (_, row) => legend[row] ?? "");
+    }
+    this.#streamLegendRows = 0;
+    this.#streamView.setHeight(height);
     this.#streamView.setLines(
       streamLines(
         this.#streamSnapshot(),
@@ -2816,19 +2821,24 @@ export class BoardView {
         this.#deps.theme,
       ),
     );
-    return [...legend, ...this.#streamView.render(width)];
+    return this.#streamView.render(width);
   }
 
   /**
-   * A running compaction's category key at the Stream body's top: it packs into the rows left above
-   * `COMPACT_LEGEND_MIN_STREAM_ROWS` of the live feed, and takes the whole body when even those do
-   * not fit. Nothing is painted once the run settles or fails.
+   * The centered category key for an active compaction; undefined while the feed owns the pane. The
+   * whole Stream body is cleared first, so no agent stream text leaks into the key.
    */
-  #compactStreamLegend(width: number, height: number): string[] {
+  #compactStreamLegend(packWidth: number, centerWidth: number, height: number): string[] | undefined {
     const run = this.#compactionRun();
-    if (run === undefined || run.phase === "failed" || !compactRunPainted(run, Date.now())) return [];
-    const room = height - COMPACT_LEGEND_MIN_STREAM_ROWS;
-    return this.#compactLegendRows(run, width, room >= 1 ? room : height);
+    if (run === undefined || run.phase === "failed" || !compactRunPainted(run, Date.now())) return undefined;
+    const budget = Math.max(0, Math.floor(height));
+    const rows = this.#compactLegendRows(run, packWidth, budget);
+    return rows.map(row => {
+      // The pack adds a one-cell leading inset; center the visible content, not that inset.
+      const content = row.startsWith(" ") ? row.slice(1) : row;
+      const lead = Math.max(0, Math.floor((centerWidth - visibleWidth(content)) / 2));
+      return `${" ".repeat(lead)}${content}`;
+    });
   }
 
   /** Markdown rows at a width, cached by content: a re-render never re-lexes a body. */
@@ -3014,8 +3024,33 @@ export class BoardView {
     };
     const glyphs = this.#frameGlyphs();
     const right = this.#queueSegment(glyphs);
-    const context = inlineContextText(input, stripBodyRoom(width, right, true));
-    return statusStripLine(context, width, this.#style, glyphs.horizontal, true, right);
+    const bodyRoom = stripBodyRoom(width, right, true);
+    const stage = this.#compactStageText(Date.now());
+    let phase = "";
+    if (stage !== "") {
+      const candidate = `${this.#style("dim", " · ")}${stage}`;
+      // Skip the phase when the strip is too narrow to keep the context reading beside it.
+      if (visibleWidth(candidate) < bodyRoom) phase = candidate;
+    }
+    const hasContext = inlineContextText(input, bodyRoom) !== "";
+    let context = inlineContextText(input, Math.max(0, bodyRoom - visibleWidth(phase)));
+    if (context === "" && hasContext && phase !== "") {
+      phase = "";
+      context = inlineContextText(input, bodyRoom);
+    }
+    if (context === "" && phase !== "") phase = stage;
+    return statusStripLine(`${context}${phase}`, width, this.#style, glyphs.horizontal, true, right);
+  }
+
+  /** The live compaction stage for the Input strip, shimmered left-to-right; empty without a run. */
+  #compactStageText(now: number): string {
+    const run = this.#compactionRun();
+    if (run === undefined || !compactRunPainted(run, now)) return "";
+    const stage = compactStage(run, now);
+    if (stage === undefined) return "";
+    const mode = this.#deps.shimmer?.();
+    if (mode === undefined) return this.#style("muted", stage);
+    return shimmerText(stage, now, mode, shimmerTiers(this.#deps.theme));
   }
 
   /** Rule-inset live rate segment on the Stream strip's right: `─┤ 12.3 t/s ├─`. */
@@ -3438,9 +3473,18 @@ export class BoardView {
     // Full chrome pads the bottom row with blanks; compact chrome IS the border row, so it keeps rules.
     const blank = this.#fullChrome();
     const tailCells = blank ? " ".repeat(tail) : tail === 2 ? ` ${horizontal}` : horizontal.repeat(tail);
-    const progress = compactRunBusy(this.#deps.compactRun?.()) ? COMPACTING_NOTICE : this.#progress;
-    if (progress !== undefined) {
-      // The marker keeps its old left-justified seat after the one-cell breathing lead.
+    const compactRun = this.#deps.compactRun?.();
+    const busy = compactRunBusy(compactRun);
+    if (busy || this.#progress !== undefined) {
+      const mode = this.#deps.shimmer?.();
+      const marquee =
+        busy && mode !== undefined
+          ? compactMarqueeText(room, Date.now(), compactRun?.startedAt ?? 0)
+          : busy
+            ? compactMarqueeText(room, 0, 0)
+            : "";
+      const progress = busy ? marquee : this.#progress!;
+      // The marquee/marker keeps its left-justified seat after the one-cell breathing lead.
       const text = truncateToWidth(this.#style("muted", progress), room, Ellipsis.Omit);
       const leadCells = lead === 0 ? "" : blank ? " ".repeat(lead) : `${rule(lead - 1)} `;
       const rest = Math.max(0, room - visibleWidth(text));

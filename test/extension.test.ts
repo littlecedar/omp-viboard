@@ -3246,7 +3246,7 @@ describe("command", () => {
     });
     await command.handler("Fresh topic", fake.ctx);
     expect(fake.notes).toEqual([{ message: "ViBoard: compaction failed (boom).", type: "warning" }]);
-    expect(plain(bottom)).not.toContain("compacting…");
+    expect(plain(bottom)).not.toContain("Compacting...");
   });
 
   test("ctrl-k paints the injected context map and retires it when the landing ends", async () => {
@@ -3606,7 +3606,7 @@ describe("command", () => {
       });
       await command.handler("Fresh topic", fake.ctx);
       expect(screens.animated).toBeGreaterThan(0);
-      expect(screens.startFooter).toContain("compacting…");
+      expect(screens.startFooter).toContain("Compacting...");
       expect(screens.start).toContain("Compacting context");
       expect(screens.start).toContain("System Prompt");
       expect(screens.start).not.toContain("Reply to this thread");
@@ -3621,7 +3621,7 @@ describe("command", () => {
       const overlay = landingLines.slice(landingLines.findIndex(line => line.includes("Compacting context"))).join("\n");
       expect(overlay).toContain("System Prompt");
       expect(overlay).not.toContain("compacted · 100k → 20k tokens");
-      expect(screens.landingFooter).not.toContain("compacting…");
+      expect(screens.landingFooter).not.toContain("Compacting...");
       // Nothing is held past the landing: the composer is back and no card repeats the result.
       expect(screens.settledScreen).toContain("Reply to this thread");
       expect(screens.cleared).toBe("yes");

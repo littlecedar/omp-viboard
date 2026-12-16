@@ -5,6 +5,8 @@ import {
   COMPACT_CLEAR_STEP_MS,
   COMPACT_DELETE_MS,
   COMPACT_LANDING_MS,
+  COMPACT_MARQUEE_STEP_MS,
+  COMPACT_MARQUEE_TEXT,
   COMPACT_PRESENTATION,
   COMPACT_REVEAL_MS,
   COMPACT_SHORT_LABEL,
@@ -22,11 +24,13 @@ import {
   compactMapCells,
   compactMapFromView,
   compactMapGeometry,
+  compactMarqueeText,
   compactRunBusy,
   compactRunPainted,
   compactRunVisible,
   compactScanCell,
   compactScanGlow,
+  compactStage,
   compactSummarizeCategories,
   compactSweepUsed,
   compactSweptMap,
@@ -213,6 +217,57 @@ describe("short labels", () => {
       expect(typeof label).toBe("string");
       expect(label.length).toBeGreaterThan(0);
     }
+  });
+});
+
+describe("compaction stage", () => {
+  const map: CompactMap = {
+    window: 10_000,
+    used: 5_000,
+    free: 4_000,
+    buffer: 1_000,
+    segments: [{ id: "system-prompt", label: "System Prompt", tokens: 5_000 }],
+  };
+
+  test("follows the run from scan through summarize, commit, sweep, and landing", () => {
+    expect(compactStage(undefined, 0)).toBeUndefined();
+    expect(compactStage(run({ phase: "failed" }), 0)).toBeUndefined();
+    expect(compactStage(run(), 0)).toBe("scanning");
+    expect(compactStage(run({ summarizing: ["user-messages"] }), 0)).toBe("summarizing");
+    expect(compactStage(run({ summarizing: ["user-messages"], afterTokens: 2_000 }), 0)).toBe("committing");
+    const settled = run({
+      phase: "done",
+      map,
+      beforeTokens: 5_000,
+      afterTokens: 2_000,
+      finishedAt: 0,
+      deleteStartedAt: 0,
+    });
+    expect(compactStage(settled, 10)).toBe("clearing");
+    expect(compactStage(settled, COMPACT_DELETE_MS + 1)).toBe("landing");
+    // A settled run with no committed sweep lands at once.
+    expect(compactStage(run({ phase: "settling", finishedAt: 0 }), 0)).toBe("landing");
+  });
+});
+
+describe("compaction marquee", () => {
+  test("repeats the notice and travels left one cell per tick", () => {
+    const width = 40;
+    const first = compactMarqueeText(width, 1_000, 1_000);
+    expect(first).toContain(COMPACT_MARQUEE_TEXT);
+    expect(first).toContain(`${COMPACT_MARQUEE_TEXT}${COMPACT_MARQUEE_TEXT}`);
+    expect(first).toHaveLength(width);
+    const next = compactMarqueeText(width, 1_000 + COMPACT_MARQUEE_STEP_MS, 1_000);
+    expect(next.slice(0, width - 1)).toBe(first.slice(1));
+    expect(next).not.toBe(first);
+    // A full text-length of ticks wraps back to the same window.
+    const wrapped = compactMarqueeText(
+      width,
+      1_000 + COMPACT_MARQUEE_STEP_MS * COMPACT_MARQUEE_TEXT.length,
+      1_000,
+    );
+    expect(wrapped).toBe(first);
+    expect(compactMarqueeText(0, 1_000)).toBe("");
   });
 });
 
