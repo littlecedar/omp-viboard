@@ -46,9 +46,9 @@ instead of being sent without a row.
 
 | Setting | Default | Description |
 | --- | ---: | --- |
-| `contextTool` | `true` | Let the director thin finished tool output and pin facts with the `context` tool. Off refuses every action and hides its skill. |
+| `contextTool` | `true` | Let the director thin finished tool output and pin facts with the `viboard_context` tool. Off refuses every action and hides its skill. |
 
-The `context` tool gives the director its own view of the window. `status` reports used, free and
+The `viboard_context` tool gives the director its own view of the window. `status` reports used, free and
 compaction-threshold tokens plus the largest elidable entries; `elide` replaces chosen tool output or
 messages with a one-line stand-in in the next request; `pin` carries a fact into the next summary;
 `restore` brings content back; `compact` queues a compaction with an optional focus for the end of

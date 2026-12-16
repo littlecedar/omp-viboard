@@ -232,10 +232,10 @@ export function localMainSession(agentId: string = MAIN_AGENT_ID): AgentSession 
 
 /**
  * The live `/context` snapshot for one agent: the same guarded modules and local-handle check as the
- * compaction map, plus the per-entry view the `context` tool names anchors from. Undefined on a
+ * compaction map, plus the per-entry view the `viboard_context` tool names anchors from. Undefined on a
  * failed load, a missing or non-local handle, an unknown window, or any throw.
  *
- * shortcut: reading it tokenizes the whole history; the `context` tool calls it only on `status`
+ * shortcut: reading it tokenizes the whole history; the `viboard_context` tool calls it only on `status`
  * and `elide`, never per request — upgrade when the host exposes a cheap incremental view.
  */
 export async function readContextView(

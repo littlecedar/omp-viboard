@@ -1,5 +1,5 @@
 /**
- * Context control without the host: the marks the `context` tool edits, the request rewrite that
+ * Context control without the host: the marks the `viboard_context` tool edits, the request rewrite that
  * applies them, and the measurable misuse the session warns and revokes on. The extension persists
  * these, the request hook applies them, and the board never reads them.
  *
@@ -282,7 +282,7 @@ export function noteStatus(
 export function contextAvailabilityNote(state: "on" | "off" | "revoked", reason?: string): string {
   const body =
     state === "on"
-      ? "`context` is available this turn: `status`, `elide`, `pin`, `restore`, `compact`; the `context-control` skill carries the rules."
+      ? "`viboard_context` is available this turn: `status`, `elide`, `pin`, `restore`, `compact`; the `context-control` skill carries the rules."
       : state === "revoked"
         ? `context management tools were revoked for this session after ${WARNINGS_BEFORE_REVOKE} of ${WARNINGS_BEFORE_REVOKE} warnings${reason === undefined || reason === "" ? "" : ` (${reason})`}; if the operator asks for one, say so.`
         : "context management tools are unavailable this session; if the operator asks for one, say so.";

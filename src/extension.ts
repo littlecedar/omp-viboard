@@ -253,7 +253,7 @@ export const VIBOARD_TOOL_NAMES = {
 } as const;
 export type ViboardAction = keyof typeof VIBOARD_TOOL_NAMES;
 const VIBOARD_TOOLS: readonly string[] = Object.values(VIBOARD_TOOL_NAMES);
-const CONTEXT_TOOL_NAME = "context";
+const CONTEXT_TOOL_NAME = "viboard_context";
 const WIDGET_KEY = "omp-viboard";
 
 /** The per-turn block naming whether the context tools exist; the warning block is one-shot. */
@@ -652,7 +652,7 @@ function assistantProse(message: unknown): string[] {
   return parts;
 }
 
-/** One queued `context` compaction: the host options the tool lets the model choose. */
+/** One queued `viboard_context` compaction: the host options the tool lets the model choose. */
 export interface ContextCompactRequest {
   mode?: CompactMode;
   focus?: string;
@@ -688,7 +688,7 @@ export interface ViboardExtensionOptions {
   shake?: (ctx: ExtensionContext, mode: ShakeMode) => Promise<ShakeResult>;
   /** The `/context` snapshot a board compaction paints; default reads the main session once. */
   compactMap?: () => CompactMap | undefined | Promise<CompactMap | undefined>;
-  /** The `/context` snapshot the `context` tool reads; default reads the main session. */
+  /** The `/context` snapshot the `viboard_context` tool reads; default reads the main session. */
   contextView?: () => Promise<ContextViewSnapshot | undefined>;
 }
 
@@ -2451,7 +2451,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   });
 
   /**
-   * One `context` action. Returns the text and details the tool hands back plus this turn's trips;
+   * One `viboard_context` action. Returns the text and details the tool hands back plus this turn's trips;
    * the caller judges them once, after the action persisted. Numbers are host estimates throughout.
    */
   const runContextAction = async (
@@ -3020,7 +3020,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     } catch {
       return;
     }
-    // The context tool rides the same answer the handler and the skill read: knob on and not revoked.
+    // The viboard_context tool rides the same answer the handler and the skill read: knob on and not revoked.
     const knobs = await knobsFor(ctx);
     const wanted = new Set<string>(
       vibe ? [...VIBOARD_TOOLS, ...(knobs.contextTool && discipline.revokedAt === undefined ? [CONTEXT_TOOL_NAME] : [])] : [],
@@ -3993,33 +3993,33 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     defaultInactive: true,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       if (ctx.agent.kind !== "main") {
-        return textResult("ViBoard: the context tool is available only to the top-level session.", {
+        return textResult("ViBoard: viboard_context is available only to the top-level session.", {
           action: String(params.action),
           error: "subagent",
         });
       }
       if (!ctx.hasUI || ctx.mode !== "tui") {
-        return textResult("ViBoard: the context tool needs the interactive TUI.", {
+        return textResult("ViBoard: viboard_context needs the interactive TUI.", {
           action: String(params.action),
           error: "no ui",
         });
       }
       if (!vibeActive(ctx)) {
-        return textResult("ViBoard: the context tool is available only in vibe mode.", {
+        return textResult("ViBoard: viboard_context is available only in vibe mode.", {
           action: String(params.action),
           error: "not vibe",
         });
       }
       const knobs = await knobsFor(ctx);
       if (!knobs.contextTool) {
-        return textResult("ViBoard: the context tool is disabled (contextTool is off); nothing was changed.", {
+        return textResult("ViBoard: viboard_context is disabled (contextTool is off); nothing was changed.", {
           action: String(params.action),
           error: "disabled",
         });
       }
       if (discipline.revokedAt !== undefined) {
         return textResult(
-          `ViBoard: the context tool is revoked for this session after ${WARNINGS_BEFORE_REVOKE}/${WARNINGS_BEFORE_REVOKE} context-control warnings; nothing was changed.`,
+          `ViBoard: viboard_context is revoked for this session after ${WARNINGS_BEFORE_REVOKE}/${WARNINGS_BEFORE_REVOKE} context-control warnings; nothing was changed.`,
           { action: String(params.action), error: "revoked" },
         );
       }

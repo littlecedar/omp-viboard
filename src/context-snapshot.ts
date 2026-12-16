@@ -1,5 +1,5 @@
 /**
- * The `context` tool's status body: the host `/context` breakdown and view reduced to the numbers a
+ * The `viboard_context` tool's status body: the host `/context` breakdown and view reduced to the numbers a
  * model can act on, with one copyable anchor per elidable entry. Host-free; the extension feeds it
  * what `readContextView` read. Every token figure is the host's own estimate, shown with `~`.
  */

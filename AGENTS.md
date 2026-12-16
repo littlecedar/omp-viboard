@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1240 pass / 0
-fail / 12,112 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-15).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1241 pass / 0
+fail / 12,119 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-16).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.63.3`.
+  repository), AGPL-3.0-only, version `0.64.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 27 source files (15 in `src/`, 12 in `src/tui/`), about 19.1k lines; 17 `bun:test` files plus one
@@ -67,7 +67,7 @@ flowchart LR
 ### Tools
 
 Seven small tools, one per action, all `strict: true`, `approval: "read"`, `loadMode: "essential"`,
-`defaultInactive: true`, registered only in vibe mode next to `context`:
+`defaultInactive: true`, registered only in vibe mode next to `viboard_context`:
 
 |Tool|Parameters|
 |---|---|
@@ -82,9 +82,9 @@ Seven small tools, one per action, all `strict: true`, `approval: "read"`, `load
 The handlers share one `runTool(action, params, ctx)` body; `VIBOARD_TOOL_NAMES` is the single source
 of the wire names, the active-set sync, and the tool-call feed's skip rule. Descriptions stay one
 line; deeper guidance lives in `VIBOARD_RULES` and `skills/viboard/SKILL.md`. `bun test` pins the
-o200k token budgets (`VIBOARD_RULES` <= 380, the seven tools <= 760 strict, `context` <= 530 strict,
-`VIBE_WORKER_NOTE` <= 140, the four static prompt blocks <= 700), so a description cannot quietly
-re-inflate the prompt.
+o200k token budgets (`VIBOARD_RULES` <= 380, the seven tools <= 760 strict,
+`viboard_context` <= 530 strict, `VIBE_WORKER_NOTE` <= 140, the four static prompt blocks <= 700),
+so a description cannot quietly re-inflate the prompt.
 
 ### Event-sourced board
 
@@ -500,8 +500,8 @@ re-inflate the prompt.
 ### Guards
 
 Board mount and tool activation, in order: subagent (`ctx.agent.kind !== "main"`), no UI, not TUI
-mode, vibe not active. The board belongs to the top-level session only. The `context` tool rides the
-same activation set as the `viboard_*` tools, and is removed from the active set when
+mode, vibe not active. The board belongs to the top-level session only. The `viboard_context` tool
+rides the same activation set as the `viboard_*` tools, and is removed from the active set when
 `contextTool` is off or the discipline is revoked; its own gate repeats that check inside `execute`.
 
 ## Key Directories
@@ -650,7 +650,7 @@ is a regression even when the suite is green.
 
 |File|Role|
 |---|---|
-|`src/extension.ts`|Entry point (`export default viboardExtension(pi, options)`), the seven `viboard_*` tools (`viboard_open`/`viboard_post`/`viboard_list`/`viboard_read`/`viboard_close`/`viboard_plan`/`viboard_propose`), `context` tool (`status`/`elide`/`pin`/`restore`/`compact`), `/viboard` command, lifecycle hooks, queue, deadlines, rename, spend, IRC orchestration, plan protocol, prompt injections, context marks/discipline. Test seams: `ViboardExtensionOptions` (settings, composer, statusSettings, style, subagents, advisor, activity, agents, awaitJudge, planJudge, ircSession, boardDeps, boardView, shimmer, compact, compactMap, contextView)|
+|`src/extension.ts`|Entry point (`export default viboardExtension(pi, options)`), the seven `viboard_*` tools (`viboard_open`/`viboard_post`/`viboard_list`/`viboard_read`/`viboard_close`/`viboard_plan`/`viboard_propose`), `viboard_context` tool (`status`/`elide`/`pin`/`restore`/`compact`), `/viboard` command, lifecycle hooks, queue, deadlines, rename, spend, IRC orchestration, plan protocol, prompt injections, context marks/discipline. Test seams: `ViboardExtensionOptions` (settings, composer, statusSettings, style, subagents, advisor, activity, agents, awaitJudge, planJudge, ircSession, boardDeps, boardView, shimmer, compact, compactMap, contextView)|
 |`src/state.ts`|Pure domain: event types/builders/validation, `applyEvent`, `rebuildBoard`, drafts, thread ordering, form detection, queue/composer helpers, await heuristics, limits. Imports nothing|
 |`src/board-view.ts`|Fullscreen board: frame, panes, strips, layout, focus/key/mouse model, cards, conversation, composer (`EditorModel`), `BoardForm`, scrollbars, compaction overlay, render caches. `BoardViewDeps` starts at `:130`; `BoardView` at `:898`|
 |`src/irc.ts`|`IrcThreads`: runtime-only mirror of subagent sessions; lifecycle, labels, caps, streams, unsubscribe, prune|
@@ -736,8 +736,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-15 with Bun 1.4.5: **1240 pass / 0 fail / 12,112 expect() calls across 17
-  files** (3.82 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-16 with Bun 1.4.5: **1241 pass / 0 fail / 12,119 expect() calls across 17
+  files** (3.74 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -794,7 +794,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.63.3`; newest tag `v0.63.3` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.64.0`; newest tag `v0.63.3` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
