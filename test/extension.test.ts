@@ -162,7 +162,7 @@ function chain(): StubSchema {
 const zodStub = {
   /** Fields of the last `z.object(...)`, so a test can pin which parameters are required. */
   lastFields: undefined as Record<string, StubSchema> | undefined,
-  /** Every `z.object` in registration order; the viboard tool registers before the context tool. */
+  /** Every `z.object` in registration order; the viboard tools register before viboard_context. */
   allFields: [] as Record<string, StubSchema>[],
   object: (fields: Record<string, StubSchema>) => {
     zodStub.lastFields = fields;
@@ -750,19 +750,19 @@ describe("registration", () => {
       "viboard_close",
       "viboard_plan",
       "viboard_propose",
-      "context",
+      "viboard_context",
     ]);
     for (const candidate of pi.tools) {
       expect(candidate.defaultInactive).toBe(true);
       expect(candidate.loadMode).toBe("essential");
       expect(candidate.approval).toBe("read");
-      if (candidate.name.startsWith("viboard_")) {
+      if (candidate.name.startsWith("viboard_") && candidate.name !== "viboard_context") {
         expect(candidate.description.split("\n")).toHaveLength(1);
         expect(candidate.description.length).toBeLessThanOrEqual(160);
       }
     }
     expect(pi.tools[0]!.description).toContain("one topic per thread");
-    const context = pi.tools.find(candidate => candidate.name === "context")!;
+    const context = pi.tools.find(candidate => candidate.name === "viboard_context")!;
     expect(context.description).toContain("never elide one anchor twice in a turn");
     expect(context.description).toContain("the third revokes the tools");
     expect(command).toBeDefined();
@@ -818,7 +818,7 @@ describe("activation", () => {
       "viboard_close",
       "viboard_plan",
       "viboard_propose",
-      "context",
+      "viboard_context",
     ]);
     expect(pi.setActiveCalls).toHaveLength(1);
     await pi.handlers.get("before_agent_start")!(startEvent, ctx);
@@ -2149,7 +2149,7 @@ describe("command", () => {
           },
         ],
       });
-      const context = pi.tools.find(candidate => candidate.name === "context")!;
+      const context = pi.tools.find(candidate => candidate.name === "viboard_context")!;
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await context.execute("c1", { action: "compact", focus: "keep the plan" }, undefined, undefined, fake.ctx);
       await command.handler("Fresh topic", fake.ctx);
@@ -10401,7 +10401,7 @@ describe("context control", () => {
       },
     }) as unknown as ContextViewSnapshot;
 
-  const contextTool = (pi: FakePi) => pi.tools.find(candidate => candidate.name === "context")!;
+  const contextTool = (pi: FakePi) => pi.tools.find(candidate => candidate.name === "viboard_context")!;
   const run = (pi: FakePi, fake: FakeCtx, params: ViboardParams) =>
     contextTool(pi).execute("ctx", params, undefined, undefined, fake.ctx);
   const prompt = (pi: FakePi, fake: FakeCtx, systemPrompt: string[] = []) =>
@@ -10528,7 +10528,7 @@ describe("context control", () => {
     // The active-set drop lands with the revocation, not at the next turn: the rest of this turn's
     // tool-loop requests must not still offer the revoked tool.
     await drain();
-    expect(pi.active).not.toContain("context");
+    expect(pi.active).not.toContain("viboard_context");
     expect(pi.active).toContain("viboard_open");
     const refused = await run(pi, fake, { action: "status", text: "" });
     expect(refused.details.error).toBe("revoked");
@@ -10719,9 +10719,9 @@ describe("prompt cache stability", () => {
     acceptsBase("viboard_propose", { thread: "t1", query: ["Which store?"] });
     acceptsStrict("viboard_propose", { thread: "t1", query: null, text: null });
     refuses("viboard_propose", false, {});
-    acceptsBase("context", { action: "status" });
-    acceptsBase("context", { action: "pin", text: "keep this" });
-    acceptsStrict("context", {
+    acceptsBase("viboard_context", { action: "status" });
+    acceptsBase("viboard_context", { action: "pin", text: "keep this" });
+    acceptsStrict("viboard_context", {
       action: "status",
       text: null,
       items: null,
@@ -10729,8 +10729,8 @@ describe("prompt cache stability", () => {
       mode: null,
       focus: null,
     });
-    refuses("context", false, {});
-    refuses("context", false, { action: "bogus" });
+    refuses("viboard_context", false, {});
+    refuses("viboard_context", false, { action: "bogus" });
     acceptsBase("viboard_open", { title: "One", text: "first" });
     acceptsBase("viboard_open", { title: "One", text: "", html: "<form></form>" });
     acceptsBase("viboard_post", { text: "", html: "<form></form>" });
@@ -10751,11 +10751,11 @@ describe("prompt cache stability", () => {
       const base = toolWireSchema(registered as never);
       const strict = adaptSchemaForStrict(base, true).schema;
       const serialized = JSON.stringify({ name: registered.name, description: registered.description, parameters: strict });
-      if (registered.name === "context") context = serialized;
+      if (registered.name === "viboard_context") context = serialized;
       else viboard.push(serialized);
     }
-    // Measured at this content: seven tools 715 strict, context 469 strict, rules 376,
-    // delegation 185, worker note 140, static prompt 695.
+    // Measured at this content: seven tools 715 strict, viboard_context 472 strict, rules 376,
+    // delegation 185, worker note 140, static prompt 698.
     // (The plan's 520/530 prototypes counted parameters alone, without name+description.)
     expect(tokens(viboard.join("\n"))).toBeLessThanOrEqual(760);
     expect(tokens(context)).toBeLessThanOrEqual(530);

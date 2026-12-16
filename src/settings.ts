@@ -33,7 +33,7 @@ export interface ViboardKnobs extends PaneLayout {
   awaitNudge: boolean;
   /** JUDGE-role hunger score (0-100) at or above which the await note fires. */
   awaitJudgeThreshold: number;
-  /** The `context` tool, its skill and its marks; off registers the tool but refuses every action. */
+  /** The `viboard_context` tool, its skill and its marks; off registers the tool but refuses every action. */
   contextTool: boolean;
 }
 

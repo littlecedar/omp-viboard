@@ -1,11 +1,11 @@
 ---
 name: context-control
-description: Manage your own context window with the `context` tool — check the window, elide heavy tool output you have finished with, pin facts the next summary must keep, and compact with a focus — without thrashing the request prefix.
+description: Manage your own context window with the `viboard_context` tool — check the window, elide heavy tool output you have finished with, pin facts the next summary must keep, and compact with a focus — without thrashing the request prefix.
 ---
 
 # Managing your own context
 
-The `context` tool lets you act on the window instead of watching one percentage. Every number it
+The `viboard_context` tool lets you act on the window instead of watching one percentage. Every number it
 reports is the host's own estimate (`~tokens`), not a bill. Nothing you elide is deleted: the session
 keeps every message, and `history://current/full` still has the full text, so an elide only changes
 what the next request carries.

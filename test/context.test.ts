@@ -163,7 +163,7 @@ describe("turn ledger", () => {
 
 describe("context prompt blocks", () => {
   test("availability names the actions, the off state, and the revocation with its reason", () => {
-    expect(contextAvailabilityNote("on")).toContain("`context` is available this turn");
+    expect(contextAvailabilityNote("on")).toContain("`viboard_context` is available this turn");
     expect(contextAvailabilityNote("on")).toContain("`compact`");
     expect(contextAvailabilityNote("off")).toContain("unavailable this session");
     const revoked = contextAvailabilityNote("revoked", "elided the same anchor twice in one turn");
