@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.62.0`.
+  repository), AGPL-3.0-only, version `0.63.3`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 27 source files (15 in `src/`, 12 in `src/tui/`), about 19.1k lines; 17 `bun:test` files plus one
@@ -539,7 +539,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.59.1  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.63.3  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -694,7 +694,7 @@ is a regression even when the suite is green.
 - No runtime dependencies, no peer dependencies, no `engines`, no `packageManager`, and no npm
   lockfile. Dev dependencies: four exact `@oh-my-pi/*` pins plus `@types/bun ^1.3.0` and
   `typescript ^5.9.0`.
-- Current pin state: all four host packages pinned `19.5.1` (newest upstream omp). Pins are exact,
+- Current pin state: all four host packages pinned `19.7.0` (newest upstream omp). Pins are exact,
   never caret ranges.
 - No build/bundle/emit; `omp.extensions` points at `./src/extension.ts`. Never add a `dist/` pipeline
   without changing the manifest.
@@ -794,7 +794,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.62.0`; newest tag `v0.59.1` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.63.3`; newest tag `v0.63.3` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
