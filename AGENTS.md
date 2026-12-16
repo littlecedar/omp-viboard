@@ -542,7 +542,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.63.3  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.65.0  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -797,7 +797,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.65.0`; newest tag `v0.63.3` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.65.0`; newest tag `v0.65.0` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
