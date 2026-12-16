@@ -13,7 +13,10 @@ import {
   TASK_SUBAGENT_LIFECYCLE_CHANNEL,
   type SubagentLifecyclePayload,
 } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
-import { TurnUsageTally } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
+import {
+  TurnUsageTally,
+  turnElapsedMs,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import {
   formatShakeSummary,
   type CompactMode,
@@ -5224,8 +5227,12 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       mirrorTurnProse(ctx, turnStartedAt, parts);
       mirrorTurnError(ctx, event.message);
     }
-    const summary = turnTally.add(event.message, turnStartedAt);
-    if (summary) feed.setTurnSummary(formatTurnUsage(summary).text);
+    // 19.7.0's tally owns its clock; the board's turn starts at agent_start, so keep that span.
+    const summary = turnTally.add(event.message);
+    if (summary) {
+      const elapsedMs = turnElapsedMs(turnStartedAt, event.message);
+      feed.setTurnSummary(formatTurnUsage({ ...summary, elapsedMs }).text);
+    }
     // Same clock the host's own meter uses: request start plus the provider's request duration.
     const { duration, timestamp } = event.message;
     feed.generationEnd(
