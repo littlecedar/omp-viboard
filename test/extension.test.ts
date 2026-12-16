@@ -4923,6 +4923,31 @@ describe("prompt", () => {
     expect(await tail(pi, fake.ctx)).not.toContain(VIBOARD_ACK_PROMPT_MARKER);
   });
 
+  test("a director post clears the reply ack instead of repeating it across tool-loop requests", async () => {
+    const { pi, tool, fake, command } = setup({
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          view.handleInput("ack me");
+          view.handleInput("\r");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          return undefined;
+        },
+      ],
+    });
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    await command.handler("", fake.ctx);
+    expect(await run(pi)).toEqual({ systemPrompt: STATIC });
+    expect(await tail(pi, fake.ctx)).toContain(VIBOARD_ACK_PROMPT_MARKER);
+    await tool.execute("2", { action: "post", thread: "t1", text: "answered" }, undefined, undefined, fake.ctx);
+    // The thread's last row is the director's now; later requests in this turn must not re-send the ack.
+    expect(await tail(pi, fake.ctx)).not.toContain(VIBOARD_ACK_PROMPT_MARKER);
+    expect(await tail(pi, fake.ctx)).not.toContain(VIBOARD_ACK_PROMPT_MARKER);
+    // Nor does the next turn re-arm a stale ack for the already-answered reply.
+    expect(await run(pi)).toEqual({ systemPrompt: STATIC });
+    expect(await tail(pi, fake.ctx)).not.toContain(VIBOARD_ACK_PROMPT_MARKER);
+  });
+
   test("a reply to a closed thread is refused with a notice and stores no row", async () => {
     const { pi, fake, deps, close } = await openBoard({
       seed: async (pi, fake) => {
@@ -6173,7 +6198,8 @@ describe("deadline", () => {
     expect(nudges(pi)[0]!.text).toContain('t1 "Storage choice" (waiting 30s)');
     expect(nudges(pi)[0]!.options).toEqual({ deliverAs: "aside" });
     expect(nudges(pi)[0]!.text).toContain("`viboard_post`");
-    expect(nudges(pi)[0]!.text).toContain("repeats until the thread has an agent update");
+    expect(nudges(pi)[0]!.text).toContain('`viboard_post` with `thread` set to "t1" and write 1-3 sentences');
+    expect(nudges(pi)[0]!.text).toContain("repeats every few minutes");
     // The successive deadline counts from the reminder, so the next nudge is 5m later.
     await tick(5 * 60_000 - 1);
     expect(nudges(pi)).toHaveLength(1);
@@ -6540,7 +6566,7 @@ describe("deadline", () => {
     const asked = pi.sent.filter(entry => entry.text.includes(VIBOARD_UPDATE_MARKER));
     expect(asked).toHaveLength(1);
     expect(asked[0]!.text).toContain('t1 "Storage choice"');
-    expect(asked[0]!.text).toContain("`viboard_post`");
+    expect(asked[0]!.text).toContain('`viboard_post` with `thread` set to "t1" and write 1-3 sentences');
     expect(asked[0]!.options).toEqual({ deliverAs: "aside" });
     // Both clocks move as after a nudge, not as a fresh initial deadline.
     expect(nudges(pi)).toHaveLength(0);

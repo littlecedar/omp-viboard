@@ -411,7 +411,10 @@ export function deadlinePrompt(overdue: readonly DeadlineItem[]): string {
     )
     .join(", ");
   const one = overdue.length === 1;
-  return `<system-reminder>\n${VIBE_DEADLINE_MARKER} ${list} ${one ? "has" : "have"} not been updated by the agent for the time shown. Post an update now ${one ? "in that thread" : "in each thread"} with \`viboard_post\` (or \`viboard_close\` if it is settled); this reminder repeats until ${one ? "the thread has" : "each thread has"} an agent update.\n</system-reminder>`;
+  const call = one
+    ? `\`viboard_post\` with \`thread\` set to "${overdue[0]!.id}"`
+    : "`viboard_post` for each thread with `thread` set to its id";
+  return `<system-reminder>\n${VIBE_DEADLINE_MARKER} send a brief status update now for ${list}. Call ${call} and write 1-3 sentences on what you are doing, what you found, and what happens next (or the blocker). Call \`viboard_close\` instead if ${one ? "the thread is" : "a thread is"} settled. This reminder repeats every few minutes, and each update re-arms it, until ${one ? "the thread is" : "each thread is"} settled.\n</system-reminder>`;
 }
 /** Two deadlines per operator message, each with its own delivery mode, plus a hard backstop. */
 export interface DeadlineConfig {
@@ -438,7 +441,7 @@ export const UPDATE_REQUEST_ROW = "status update requested";
 
 /** `ctrl-u`: one aside asking the director for a short status update on a thread the operator watches. */
 export function updateRequestPrompt(thread: { id: string; title: string }): string {
-  return `<system-reminder>\n${VIBOARD_UPDATE_MARKER} thread ${sanitizeText(thread.id)} "${sanitizeText(thread.title)}". Post a short status update now with \`viboard_post\` (or \`viboard_close\` if it is settled).\n</system-reminder>`;
+  return `<system-reminder>\n${VIBOARD_UPDATE_MARKER} send a brief status update now for thread ${sanitizeText(thread.id)} "${sanitizeText(thread.title)}". Call \`viboard_post\` with \`thread\` set to "${sanitizeText(thread.id)}" and write 1-3 sentences on what you are doing, what you found, and what happens next (or the blocker). Call \`viboard_close\` instead if the thread is settled.\n</system-reminder>`;
 }
 
 function threadAckPrompt(threadId: string): string {
@@ -1122,23 +1125,35 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     };
   };
   /**
+   * Drop a thread's latched reminders and its pending one-shots once the reason for them is gone
+   * (a director row answers the reply, a close settles it), so the tail's next tool-loop request
+   * stops repeating them.
+   */
+  const dropThreadReminders = (threadId: string, blocks: readonly (string | undefined)[]): void => {
+    const stale = new Set(blocks);
+    if (pendingAckThreadId === threadId) pendingAckThreadId = undefined;
+    if (pendingPlanAck !== undefined && stale.has(pendingPlanAck)) pendingPlanAck = undefined;
+    turnReminders = turnReminders.filter(reminder => !stale.has(reminder));
+    if (turnDeadlines.some(item => item.id === threadId)) {
+      // The deadline block is one string naming several threads: rebuild it from the surviving items.
+      turnDeadlines = turnDeadlines.filter(item => item.id !== threadId);
+      turnReminders = turnReminders.filter(
+        reminder => !reminder.startsWith(`<system-reminder>\n${VIBE_DEADLINE_MARKER}`),
+      );
+      if (turnDeadlines.length > 0) turnReminders.push(deadlinePrompt(turnDeadlines));
+    }
+  };
+
+  /**
    * A closed thread owes nothing: drop its one-shot ack, a plan ack already materialized for it, and
    * its deadline anchor. The caller's reload re-arms the timer.
    */
   const forgetClosedThread = (threadId: string): void => {
-    if (pendingAckThreadId === threadId) pendingAckThreadId = undefined;
-    const stale = new Set<string | undefined>([
+    dropThreadReminders(threadId, [
       threadAckPrompt(threadId),
       planAckPrompt(threadId, "execute"),
       planAckPrompt(threadId, "refine"),
     ]);
-    if (pendingPlanAck !== undefined && stale.has(pendingPlanAck)) pendingPlanAck = undefined;
-    // The deadline block is one string naming several threads: rebuild it from the surviving items.
-    turnReminders = turnReminders.filter(
-      reminder => !stale.has(reminder) && !reminder.startsWith(`<system-reminder>\n${VIBE_DEADLINE_MARKER}`),
-    );
-    turnDeadlines = turnDeadlines.filter(item => item.id !== threadId);
-    if (turnDeadlines.length > 0) turnReminders.push(deadlinePrompt(turnDeadlines));
     deadlineState.delete(threadId);
   };
 
@@ -3539,6 +3554,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           });
         }
         applyEvent(board, event);
+        dropThreadReminders(threadId, [threadAckPrompt(threadId)]);
         // Free prose belongs to the final assistant message; this turn's mirror must not repeat this row.
         if (thread.kind === "oversight") turnPostedOversight = true;
         afterBoardChange(ctx);
@@ -3774,6 +3790,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           });
         }
         applyEvent(board, event);
+        dropThreadReminders(thread.id, [
+          threadAckPrompt(thread.id),
+          planAckPrompt(thread.id, "refine"),
+        ]);
         afterBoardChange(ctx);
         if (openView === undefined) {
           ctx.ui.notify(`ViBoard: plan review waiting on thread ${thread.id}; run /viboard to decide.`, "info");
@@ -5491,8 +5511,12 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     turnReminders = [];
     turnDeadlines = [];
     if (remind) turnReminders.push(VIBOARD_NUDGE);
-    if (ackThreadId !== undefined && board.threads.get(ackThreadId)?.status === "open") {
-      turnReminders.push(threadAckPrompt(ackThreadId));
+    if (ackThreadId !== undefined) {
+      const ackThread = board.threads.get(ackThreadId);
+      // The ack stands only while the operator's reply is still the thread's last word.
+      if (ackThread?.status === "open" && lastReplyMessage(ackThread).author === "operator") {
+        turnReminders.push(threadAckPrompt(ackThreadId));
+      }
     }
     if (planAck !== undefined) turnReminders.push(planAck);
     if (getRunningSubagentBadgeAgentIds(AgentRegistry.global()).length > 0) turnReminders.push(VIBE_PEER_NOTE);
