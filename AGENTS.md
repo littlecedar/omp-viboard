@@ -741,8 +741,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-16 with Bun 1.4.5: **1248 pass / 0 fail / 12,227 expect() calls across 17
-  files** (3.03 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-15 with Bun 1.4.5: **1250 pass / 0 fail / 12,280 expect() calls across 17
+  files** (3.36 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
