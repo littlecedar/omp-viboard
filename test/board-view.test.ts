@@ -59,6 +59,7 @@ import {
   COMPACT_LANDING_MS,
   COMPACT_MARQUEE_STEP_MS,
   COMPACT_SCAN_CELLS,
+  COMPACT_SCAN_STEP_MS,
   type CompactMap,
   type CompactRun,
 } from "../src/compaction";
@@ -584,14 +585,38 @@ function streamBlocks(count = 24): Array<{ id: number; kind: "text"; text: strin
   return Array.from({ length: count }, (_, index) => ({ id: index + 1, kind: "text", text: `block ${index}` }));
 }
 
-/** The compaction key at the Stream body's top: its leading rows that name a category. */
-function compactKeyRows(lines: readonly string[]): string[] {
+/** The compaction key block in the Stream body: its contiguous rows that name a category. */
+function compactKeySpan(lines: readonly string[]): { start: number; key: string[] } {
+  const body = streamBodyRows(lines);
+  const isKey = (row: string): boolean => {
+    const text = plain(row);
+    return COMPACT_KEY_NAMES.some(name => text.includes(name)) || /^\s*\+\d+ more\s*$/.test(text);
+  };
+  const start = body.findIndex(isKey);
+  if (start < 0) return { start: -1, key: [] };
   const key: string[] = [];
-  for (const row of streamBodyRows(lines)) {
-    if (!COMPACT_KEY_NAMES.some(name => row.includes(name))) break;
+  for (const row of body.slice(start)) {
+    if (row.trim() === "") break;
     key.push(row);
   }
-  return key;
+  return { start, key };
+}
+
+function compactKeyRows(lines: readonly string[]): string[] {
+  return compactKeySpan(lines).key;
+}
+
+/** The cleared key block sits vertically centered in the Stream body, within a row of balance. */
+function expectKeyCenteredInStream(lines: readonly string[]): void {
+  const body = streamBodyRows(lines);
+  const { start, key } = compactKeySpan(lines);
+  expect(key.length).toBeGreaterThan(0);
+  expect(start).toBeGreaterThanOrEqual(0);
+  const above = body.slice(0, start);
+  const below = body.slice(start + key.length);
+  expect(above.join("").trim()).toBe("");
+  expect(below.join("").trim()).toBe("");
+  expect(Math.abs(above.length - below.length)).toBeLessThanOrEqual(1);
 }
 
 /** Painted used-category cells (content and message glyphs) across the map block. */
@@ -600,6 +625,19 @@ function usedMapCells(lines: readonly string[]): number {
     .join("")
     .split("")
     .filter(ch => ch === "⛁" || ch === "⛃").length;
+}
+
+/** Painted free-context cells (free space, auto-compact buffer, and padding) across the map block. */
+function freeMapCells(lines: readonly string[]): number {
+  return compactMapRows(lines)
+    .join("")
+    .split("")
+    .filter(ch => ch === "⛶").length;
+}
+
+/** Whether any free-context glyph was painted through a theme style (the bracketed marker theme). */
+function freeGlyphStyled(lines: readonly string[]): boolean {
+  return compactMapRows(lines).some(row => row.includes("[⛶]"));
 }
 
 /** Every painted map row spans the Input pane's body width, off by at most the parity cell. */
@@ -6997,6 +7035,85 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(marked(h.view.render(120))).toBe(COMPACT_SCAN_CELLS);
   });
 
+  test("free map bins never animate while used bins carry the scan and shimmer", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      // Brackets every glyph painted through theme.style, leaving fg (the free filler) bare.
+      const theme = fakeTheme({ style: (_tokens, text) => `[${text}]` });
+      let run: CompactRun = {
+        initiator: "board",
+        phase: "running",
+        startedAt: now - 500,
+        map: compactCategoryMap(),
+      };
+      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run, theme });
+      const base = h.view.render(120);
+      const gridCells = usedMapCells(base) + freeMapCells(base);
+      expect(gridCells).toBeGreaterThan(COMPACT_SCAN_CELLS);
+      expect(freeMapCells(base)).toBeGreaterThan(0);
+      expect(freeGlyphStyled(base)).toBe(false);
+      expect(compactMapRows(base).join("")).toMatch(/\[[⛁⛃]\]/);
+      // Where the unconfined scan index would sit on the free tail, used cells still carry the
+      // band and no free glyph is styled.
+      for (const step of [gridCells - COMPACT_SCAN_CELLS, gridCells - 1, COMPACT_SCAN_CELLS]) {
+        run = { ...run, startedAt: now - step * COMPACT_SCAN_STEP_MS };
+        const frame = h.view.render(120);
+        expect(freeGlyphStyled(frame)).toBe(false);
+        expect(compactMapRows(frame).join("")).toMatch(/\[[⛁⛃]\]/);
+      }
+      // A summarize set naming free never shimmers the free bins.
+      run = { ...run, startedAt: now - 500, summarizing: ["free", "assistant-messages"] };
+      const shimmered = h.view.render(120);
+      expect(freeGlyphStyled(shimmered)).toBe(false);
+      expect(compactMapRows(shimmered).join("")).toMatch(/\[[⛁⛃]\]/);
+      // The cascade reveal leaves free bins as static free glyphs.
+      run = { ...run, startedAt: now - 160, summarizing: undefined };
+      const cascaded = h.view.render(120);
+      expect(freeGlyphStyled(cascaded)).toBe(false);
+      expect(plain(cascaded.join("\n"))).toContain("⛶");
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("free map bins stay static through the delete sweep and landing", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const theme = fakeTheme({ style: (_tokens, text) => `[${text}]` });
+      let run: CompactRun = {
+        initiator: "board",
+        phase: "settling",
+        startedAt: now - 5_000,
+        finishedAt: now,
+        deleteStartedAt: now - COMPACT_DELETE_MS / 2,
+        map: compactCategoryMap(),
+        beforeTokens: 55_000,
+        afterTokens: 20_000,
+      };
+      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run, theme });
+      const erasing = h.view.render(120);
+      expect(freeMapCells(erasing)).toBeGreaterThan(0);
+      expect(freeGlyphStyled(erasing)).toBe(false);
+      // Used cells keep the sweep's leading flash and fading edge.
+      expect(compactMapRows(erasing).join("")).toMatch(/\[[⛁⛃]\]/);
+      // Landing holds the committed after arrangement; free bins stay bare free glyphs.
+      run = { ...run, deleteStartedAt: now - COMPACT_DELETE_MS - 500 };
+      const landed = h.view.render(120);
+      expect(rightText(landed)).toContain("Compacting context");
+      expect(usedMapCells(landed)).toBeGreaterThan(0);
+      expect(freeMapCells(landed)).toBeGreaterThan(0);
+      expect(freeGlyphStyled(landed)).toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   test("the category key names host categories in Stream and a missing map paints the bands", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
@@ -7116,11 +7233,11 @@ test("the input pane leads with context then the large prompt pip; the stream st
       expect(lines.every(line => visibleWidth(line) === width)).toBe(true);
       const body = streamBodyRows(lines);
       const key = compactKeyRows(lines);
-      // The key takes the top rows; the rest of the cleared pane carries no live feed.
+      // The key is vertically centered; the cleared pane carries no live feed.
       expect(key.length).toBeGreaterThan(0);
       expect(key.length).toBeLessThan(body.length);
       expect(body.join("\n")).not.toContain("LIVE-FEED-ROW");
-      expect(body.slice(key.length).join("").trim()).toBe("");
+      expectKeyCenteredInStream(lines);
       // Every key row is horizontally centered in the Stream pane.
       for (const row of key) {
         const lead = row.length - row.trimStart().length;
@@ -7171,10 +7288,23 @@ test("the input pane leads with context then the large prompt pip; the stream st
       }),
     });
     const covered = h.view.render(120);
-    // The Stream body is three rows here: the key takes all of them and the feed waits.
-    expect(compactKeyRows(covered).length).toBeGreaterThan(0);
+    // The Stream body is three rows here: the key fits the body and the feed waits.
+    const body = streamBodyRows(covered);
+    expect(body.length).toBe(3);
+    const key = compactKeyRows(covered);
+    expect(key.length).toBeGreaterThan(0);
+    expect(key.length).toBeLessThanOrEqual(body.length);
+    expectKeyCenteredInStream(covered);
     expect(leftText(covered)).toContain("more");
     expect(leftText(covered)).not.toContain("LIVE-FEED-ROW");
+    // A one-row Stream body clamps the key to the available rows without overflow.
+    h.setRows(10);
+    const tiny = h.view.render(120);
+    const tinyBody = streamBodyRows(tiny);
+    expect(tinyBody.length).toBeGreaterThan(0);
+    expect(compactKeyRows(tiny).length).toBeLessThanOrEqual(tinyBody.length);
+    expectKeyCenteredInStream(tiny);
+    expect(tiny.every(line => visibleWidth(line) === 120)).toBe(true);
     // Idle, the same pane carries the feed and no key.
     run = undefined;
     const idle = h.view.render(120);
@@ -7245,7 +7375,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     // The pane was cleared: only centered key rows show, and no stale feed row survives.
     expect(key.length).toBeGreaterThan(0);
     expect(body.join("\n")).not.toContain("LIVE-FEED-ROW");
-    expect(body.slice(key.length).join("").trim()).toBe("");
+    expectKeyCenteredInStream(covered);
     // Ending the run restores the live feed on the next frame.
     run = undefined;
     expect(streamBodyRows(h.view.render(120)).join("\n")).toContain("LIVE-FEED-ROW");
@@ -7261,7 +7391,9 @@ test("the input pane leads with context then the large prompt pip; the stream st
       map: compactMapFixture(),
     };
     const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
-    const key = compactKeyRows(h.view.render(120));
+    const lines = h.view.render(120);
+    expectKeyCenteredInStream(lines);
+    const key = compactKeyRows(lines);
     expect(key.length).toBeGreaterThan(0);
     for (const row of key) {
       const lead = row.length - row.trimStart().length;

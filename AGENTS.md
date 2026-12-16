@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1248 pass / 0
-fail / 12,227 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-16).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1250 pass / 0
+fail / 12,280 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-15).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.65.0`.
+  repository), AGPL-3.0-only, version `0.65.1`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 27 source files (15 in `src/`, 12 in `src/tui/`), about 19.1k lines; 17 `bun:test` files plus one
@@ -431,8 +431,8 @@ so a description cannot quietly re-inflate the prompt.
   restart per turn. With Stream focused, Up/Down/j/k, PageUp/PageDown and Home/End scroll the pane;
   any manual scroll (wheel, bar drag, or key) detaches it from the tail, new blocks leave the window
   where it is, and End or scrolling back to the tail re-arms the follow. A covering compaction
-  clears the Stream body and horizontally centers the category key at its top; the feed returns
-  when the run ends.
+  clears the Stream body and centers the category key horizontally and vertically in the pane body;
+  the feed returns when the run ends.
 - Timers: one contained 66 ms shimmer tick while any activity row, a drafting plan card, or a
   running compaction's phase/sweep is live; one 1 s countdown tick while a deadline or parked
   mirror counts down; the IRC expiry clock; compaction holds.
@@ -443,13 +443,15 @@ so a description cannot quietly re-inflate the prompt.
   space gap on wide panes, one per body cell without it on narrow ones; only a parity cell is left
   free), one gradient header row above it. It runs a 3-cell/120 ms
   scan, a comet tail behind it (off during the erase), and a 3,000 ms delete sweep whose edge fades
-  behind a strong leading cell. Free space and the auto-compact buffer own no cells: the grid ends
-  in the padding that completes the rectangle, painted as the free glyph, and a cleared or
-  not-yet-revealed cell becomes that padding at once, so the block never opens a hole. The category
-  key is painted by the Stream pane (`#compactStreamLegend`): the Stream body is cleared first and
-  the key (the ten categories only, whole entries packed into one row per line, full labels +
-  counts, then short labels + counts, short names, then `+N more`) sits horizontally centered at
-  the top of the cleared pane, with the live feed restored when the run ends. The Input strip shows
+  behind a strong leading cell. Only used-context cells shimmer or animate: the scan, comet,
+  cascade, summarize shimmer, and delete-sweep edge and leading flash never touch free-context cells.
+  Free space and the auto-compact buffer own no cells: the grid ends in the padding that completes
+  the rectangle, painted as the free glyph, and a cleared or not-yet-revealed cell becomes that
+  padding at once, so the block never opens a hole. The category key is painted by the Stream pane
+  (`#compactStreamLegend`): the Stream body is cleared first and the key (the ten categories only,
+  whole entries packed into one row per line, full labels + counts, then short labels + counts,
+  short names, then `+N more`) sits centered both horizontally and vertically in the cleared pane
+  body, with the live feed restored when the run ends. The Input strip shows
   the current phase (`scanning`, `summarizing`, `committing`, `clearing`, or `landing`) to the right
   of the context reading, shimmered left to right, and the footer row runs a repeating
   ` · Compacting...` marquee right to left while the run is in flight. A running map cascades
@@ -542,7 +544,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.65.0  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.65.1  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -797,7 +799,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.65.0`; newest tag `v0.65.0` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.65.1`; newest tag `v0.65.1` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
