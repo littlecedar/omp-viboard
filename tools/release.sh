@@ -103,6 +103,7 @@ cleanup() {
   [ -n "$tmp" ] && rm -rf "$tmp"
 }
 trap cleanup EXIT
+mkdir -p "$HOME/.cache"
 tmp=$(mktemp -d "$HOME/.cache/omp-viboard-release.XXXXXX")
 wt="$tmp/wt"
 git -C "$REPO" worktree add --quiet --detach "$wt" "$base" || die "worktree add failed"
