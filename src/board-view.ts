@@ -2455,11 +2455,19 @@ export class BoardView {
           ? (compactClearedMap(run, now) ?? map)
           : (compactSweptMap(run) ?? map);
     const cells = compactMapCells(paintedMap, geometry.columns, geometry.rows);
+    // Only used cells animate: the scan and its comet travel the used run's own cells, never the
+    // free/padding bins at the tail.
+    const usedRank = new Map<number, number>();
+    for (let index = 0; index < cells.length; index += 1) {
+      if (cells[index]!.id !== "free") usedRank.set(index, usedRank.size);
+    }
+    const usedCount = usedRank.size;
     // A settled run's committed removal erases the tail of the used run; the leading cell flashes
     // strong while the rest of the span fades behind it. The landed frame has no sweep or scan left.
     const removal = landed || shimmer === undefined ? undefined : compactDeleteState(run, cells.length, now);
     const sweep = removal !== undefined && removal.gone < removal.span ? removal : undefined;
-    const scan = landed || removal !== undefined ? -1 : compactScanCell(now, run.startedAt, cells.length);
+    const scan =
+      landed || removal !== undefined || usedCount === 0 ? -1 : compactScanCell(now, run.startedAt, usedCount);
     const phase = ((now - run.startedAt) % COMPACT_SCAN_STEP_MS) / COMPACT_SCAN_STEP_MS;
     // While the host summarizes, the cells of the categories the real summarize set maps to carry a
     // strong base and one moving host-shimmer band; the phase is real, the map span is the model.
@@ -2467,7 +2475,8 @@ export class BoardView {
     const summarizedCells: number[] = [];
     if (summarize !== undefined && summarize.length > 0) {
       for (let index = 0; index < cells.length; index += 1) {
-        if (summarize.includes(cells[index]!.id)) summarizedCells.push(index);
+        const id = cells[index]!.id;
+        if (id !== "free" && summarize.includes(id)) summarizedCells.push(index);
       }
     }
     // A wide pane makes the grid hundreds of cells; membership stays O(1) per cell.
@@ -2480,8 +2489,9 @@ export class BoardView {
     const cascade = run.phase === "running" && shimmer !== undefined && sweep === undefined;
     const order = new Map<string, number>();
     if (cascade) {
-      for (const segment of paintedMap.segments) if (!order.has(segment.id)) order.set(segment.id, order.size);
-      if (!order.has("free")) order.set("free", order.size);
+      for (const segment of paintedMap.segments) {
+        if (segment.id !== "free" && !order.has(segment.id)) order.set(segment.id, order.size);
+      }
     }
     const grid: string[] = [];
     // A cleared or not-yet-revealed cell is padding: the same free glyph and dim paint, so the
@@ -2492,17 +2502,23 @@ export class BoardView {
       for (let col = 0; col < geometry.columns; col += 1) {
         const index = row * geometry.columns + col;
         const cell = cells[index] ?? { id: "free", full: false };
+        // Free-context bins (free space, auto-compact buffer, padding) never animate or shimmer.
+        if (cell.id === "free") {
+          painted.push(fillerPaint);
+          continue;
+        }
         const color = this.#compactColor(cell.id);
         const glyph = this.#compactSymbol(cell.id);
+        const rank = usedRank.get(index) ?? usedCount;
         const gone = sweep !== undefined && index > sweep.to - sweep.gone && index <= sweep.to;
         const leading = sweep !== undefined && index === sweep.leading;
         const scanning =
-          scan >= 0 && (index - scan + cells.length) % cells.length < COMPACT_SCAN_CELLS;
+          scan >= 0 && (rank - scan + usedCount) % usedCount < COMPACT_SCAN_CELLS;
         const isSummarized = summarized.has(index);
         const band = shimmer !== undefined && summarizedCells[shimmerBand] === index;
         // The comet trails behind the band only; the `-1` sentinel (sweep or landing) never reaches
         // the helper.
-        const glow = scan >= 0 ? compactScanGlow(index, scan, cells.length, phase) : 0;
+        const glow = scan >= 0 ? compactScanGlow(rank, scan, usedCount, phase) : 0;
         const hidden =
           cascade && now < run.startedAt + COMPACT_CASCADE_STEP_MS * (order.get(cell.id) ?? order.size);
         // Cells behind the leading erase cell fade out: one or two normal, the rest faint.
@@ -2825,20 +2841,24 @@ export class BoardView {
   }
 
   /**
-   * The centered category key for an active compaction; undefined while the feed owns the pane. The
-   * whole Stream body is cleared first, so no agent stream text leaks into the key.
+   * The category key for an active compaction, centered in the Stream body; undefined while the
+   * feed owns the pane. The whole Stream body is cleared first, so no agent stream text leaks into
+   * the key.
    */
   #compactStreamLegend(packWidth: number, centerWidth: number, height: number): string[] | undefined {
     const run = this.#compactionRun();
     if (run === undefined || run.phase === "failed" || !compactRunPainted(run, Date.now())) return undefined;
     const budget = Math.max(0, Math.floor(height));
     const rows = this.#compactLegendRows(run, packWidth, budget);
-    return rows.map(row => {
+    const centered = rows.map(row => {
       // The pack adds a one-cell leading inset; center the visible content, not that inset.
       const content = row.startsWith(" ") ? row.slice(1) : row;
       const lead = Math.max(0, Math.floor((centerWidth - visibleWidth(content)) / 2));
       return `${" ".repeat(lead)}${content}`;
     });
+    // The Pane appends one blank row below this body; center within the pane's visible body.
+    const top = Math.max(0, Math.floor((budget + 1 - centered.length) / 2));
+    return [...Array.from({ length: top }, () => ""), ...centered];
   }
 
   /** Markdown rows at a width, cached by content: a re-render never re-lexes a body. */

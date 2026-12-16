@@ -211,12 +211,13 @@ resuming, or switching to review starts at its newest row. Later replies never j
 ### Compaction and Notices
 
 Input shows the context map on the terminal background. The grid fills the pane's whole body and
-shimmers the categories being rewritten. It clears them one at a time, the freed cells turning into
-the free padding that squares off the map, then erases dropped cells with a fading edge. The header
-count falls with the cells and lands on the committed after count while the final map stays about a
-second and Input returns. Free space and the auto-compact buffer are padding only, never their own
-bins. Stream is cleared instead of showing the live feed, with the ten-category key horizontally
-centered in it; the Input strip names the current phase to the right of the context reading and
+shimmers only the used categories being rewritten; free-context bins never shimmer or animate. It
+clears used cells one at a time, the freed cells turning into the free padding that squares off the
+map, then erases dropped cells with a fading edge. The header count falls with the cells and lands
+on the committed after count while the final map stays about a second and Input returns. Free space
+and the auto-compact buffer are padding only, never their own bins. Stream is cleared instead of
+showing the live feed, with the ten-category key centered horizontally and vertically in it; the
+Input strip names the current phase to the right of the context reading and
 shimmers it, while the bottom row runs a repeating ` · Compacting...` marquee right to left. The
 committed row already in every thread carries the result, so no result line or finished card is
 painted. Clears ride slight per-item delays; the commit cuts any unplayed. Foreground only. The host's
