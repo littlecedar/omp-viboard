@@ -54,7 +54,14 @@ import type { PaneLayout } from "../src/settings";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type StatusSettings } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
 import { StreamFeed, type StreamSnapshot } from "../src/stream";
-import { COMPACT_DELETE_MS, COMPACT_LANDING_MS, COMPACT_SCAN_CELLS, type CompactMap, type CompactRun } from "../src/compaction";
+import {
+  COMPACT_DELETE_MS,
+  COMPACT_LANDING_MS,
+  COMPACT_MARQUEE_STEP_MS,
+  COMPACT_SCAN_CELLS,
+  type CompactMap,
+  type CompactRun,
+} from "../src/compaction";
 
 const identityTheme = fakeTheme();
 // Emits real SGR so a test can inspect how the board re-balances styles around a junction.
@@ -534,8 +541,7 @@ function rightText(lines: readonly string[]): string {
 /** The Input pane's body rows: below its strip, down to the pane's bottom frame. */
 function inputRows(lines: readonly string[]): string[] {
   const rows = rightText(lines).split("\n");
-  let strip = rows.length - 1;
-  while (strip >= 0 && !rows[strip]!.startsWith("─")) strip -= 1;
+  const strip = stripRows(lines).at(-1) ?? -1;
   return rows.slice(strip + 1);
 }
 
@@ -2601,41 +2607,38 @@ describe("board view", () => {
     h.view.handleInput("\x0b");
     expect(calls).toBe(1);
     // The extension starts the run after its snapshot: until it reports, the footer is clean.
-    expect(footerText(h.view.render(120))).not.toContain("compacting…");
+    expect(footerText(h.view.render(120))).not.toContain("Compacting...");
     run = { initiator: "board", phase: "running", startedAt: Date.now() };
-    expect(footerText(h.view.render(120))).toContain("compacting…");
+    expect(footerText(h.view.render(120))).toContain("Compacting...");
     // A second press while the run is live is a no-op.
     h.view.handleInput("\x0b");
     h.view.handleInput("\x0b");
     expect(calls).toBe(1);
     run = undefined;
-    expect(footerText(h.view.render(120))).not.toContain("compacting…");
+    expect(footerText(h.view.render(120))).not.toContain("Compacting...");
 
     // Without the seam the key is inert and draws no marker.
     const inert = harness({ board, initialThreadId: t1, initialFocus: "input" });
     inert.view.render(120);
     inert.view.handleInput("\x0b");
-    expect(footerText(inert.view.render(120))).not.toContain("compacting…");
+    expect(footerText(inert.view.render(120))).not.toContain("Compacting...");
   });
 
-  test("the progress marker owns the footer row and hides the hints", () => {
+  test("the compaction marquee owns the footer row and hides the hints", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     let run: CompactRun | undefined = { initiator: "board", phase: "running", startedAt: Date.now() };
     const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
     const lines = h.view.render(120);
-    const divider = dividerColumn(lines);
-    const top = footerTop(lines);
-    expect(plain(lines[top]!)).toContain("compacting…");
-    // The marker owns the row: no key hints, and the right side is a blank run to the frame.
+    const row = plain(lines[footerTop(lines)]!);
+    // The repeating marquee fills the footer row and keeps every hint out.
+    expect(row).toContain(" · Compacting... · Compacting...");
     expect(footerText(lines)).not.toContain("tab pane");
-    const row = plain(lines[top]!);
-    expect(row.slice(divider + 1)).toMatch(/^ +│$/u);
-    // The interior after the marker is spaces, never rule fill.
-    expect(row.slice(row.indexOf("compacting…") + "compacting…".length, -1)).toMatch(/^ +$/u);
+    expect(row).not.toMatch(/ctrl-/);
+    expect(visibleWidth(lines[footerTop(lines)]!)).toBe(120);
     expect(bottomBorderText(lines)).toMatch(/^╰─+╯$/u);
     run = undefined;
-    expect(footerText(h.view.render(120))).not.toContain("compacting…");
+    expect(footerText(h.view.render(120))).not.toContain("Compacting...");
   });
 
   test("a host auto-compaction paints the overlay like a board run", () => {
@@ -2650,7 +2653,7 @@ describe("board view", () => {
     };
     const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
     const host = h.view.render(120);
-    expect(footerText(host)).toContain("compacting…");
+    expect(footerText(host)).toContain("Compacting...");
     expect(rightText(host)).toContain("Compacting context");
     expect(rightText(host)).not.toContain("Reply to this thread");
     // A failed host run paints its error over Input, then the composer returns.
@@ -2662,11 +2665,11 @@ describe("board view", () => {
       error: "boom",
     };
     const failed = h.view.render(120);
-    expect(footerText(failed)).not.toContain("compacting…");
+    expect(footerText(failed)).not.toContain("Compacting...");
     expect(rightText(failed)).toContain("compaction failed");
     expect(rightText(failed)).not.toContain("Reply to this thread");
     run = undefined;
-    expect(footerText(h.view.render(120))).not.toContain("compacting…");
+    expect(footerText(h.view.render(120))).not.toContain("Compacting...");
   });
 
   test("escape while the overlay covers Input never cancels the hidden form", () => {
@@ -6800,7 +6803,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     const hidden = h.view.render(120);
     expect(rightText(hidden)).not.toContain("Refine the plan");
     expect(leftText(hidden)).toContain("body");
-    expect(footerText(hidden)).toContain("compacting…");
+    expect(footerText(hidden)).toContain("Compacting...");
     // The extension clears the run before the submit settles; the form then comes back.
     run = undefined;
     deferred.resolve({ ok: false, error: "compaction exploded" });
@@ -7088,11 +7091,11 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(backgrounds).toEqual([]);
   });
 
-  test("the category key packs whole entries at the top of Stream, above the live feed", () => {
+  test("the category key clears Stream, centers it and hides the live feed", () => {
     for (const width of [120, 80]) {
       const board = createBoard();
       const t1 = open(board, "One", "first", 10);
-      const run: CompactRun = {
+      let run: CompactRun | undefined = {
         initiator: "board",
         phase: "running",
         startedAt: Date.now() - 500,
@@ -7113,10 +7116,17 @@ test("the input pane leads with context then the large prompt pip; the stream st
       expect(lines.every(line => visibleWidth(line) === width)).toBe(true);
       const body = streamBodyRows(lines);
       const key = compactKeyRows(lines);
-      // The key leads the body; the feed's own rows keep the rest.
+      // The key takes the top rows; the rest of the cleared pane carries no live feed.
       expect(key.length).toBeGreaterThan(0);
       expect(key.length).toBeLessThan(body.length);
-      expect(body.slice(key.length)).toContainEqual(expect.stringContaining("LIVE-FEED-ROW"));
+      expect(body.join("\n")).not.toContain("LIVE-FEED-ROW");
+      expect(body.slice(key.length).join("").trim()).toBe("");
+      // Every key row is horizontally centered in the Stream pane.
+      for (const row of key) {
+        const lead = row.length - row.trimStart().length;
+        const trail = row.length - row.trimEnd().length;
+        expect(Math.abs(lead - trail)).toBeLessThanOrEqual(1);
+      }
       const text = key.join("\n");
       // Every entry stays a whole word: nothing is cut mid-label, and no entry is dropped.
       for (const name of COMPACT_KEY_NAMES) {
@@ -7131,6 +7141,11 @@ test("the input pane leads with context then the large prompt pip; the stream st
       // Input is the map alone: no category name lands in the right column.
       const right = rightText(lines);
       for (const name of COMPACT_KEY_NAMES) expect(right).not.toContain(name);
+      // Once the run ends, the cleared pane restores the live feed.
+      run = undefined;
+      const restored = h.view.render(width);
+      expect(compactKeyRows(restored)).toEqual([]);
+      expect(streamBodyRows(restored).join("\n")).toContain("LIVE-FEED-ROW");
     }
   });
 
@@ -7205,6 +7220,194 @@ test("the input pane leads with context then the large prompt pip; the stream st
       shimmer: () => undefined,
     });
     expect(compactKeyRows(still.view.render(120))).toEqual(compactKeyRows(moving.view.render(120)));
+  });
+
+  test("a covering compaction clears the live Stream feed before printing the key", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    let run: CompactRun | undefined;
+    const h = harness({
+      board,
+      initialThreadId: t1,
+      initialFocus: "input",
+      compactRun: () => run,
+      stream: () => ({
+        blocks: [{ id: 1, kind: "text", text: "LIVE-FEED-ROW" }],
+        active: true,
+        updatedAt: Date.now(),
+      }),
+    });
+    expect(streamBodyRows(h.view.render(120)).join("\n")).toContain("LIVE-FEED-ROW");
+    run = { initiator: "board", phase: "running", startedAt: Date.now() - 500, map: compactCategoryMap() };
+    const covered = h.view.render(120);
+    const body = streamBodyRows(covered);
+    const key = compactKeyRows(covered);
+    // The pane was cleared: only centered key rows show, and no stale feed row survives.
+    expect(key.length).toBeGreaterThan(0);
+    expect(body.join("\n")).not.toContain("LIVE-FEED-ROW");
+    expect(body.slice(key.length).join("").trim()).toBe("");
+    // Ending the run restores the live feed on the next frame.
+    run = undefined;
+    expect(streamBodyRows(h.view.render(120)).join("\n")).toContain("LIVE-FEED-ROW");
+  });
+
+  test("the info key is horizontally centered in the Stream pane", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const run: CompactRun = {
+      initiator: "board",
+      phase: "running",
+      startedAt: Date.now() - 500,
+      map: compactMapFixture(),
+    };
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+    const key = compactKeyRows(h.view.render(120));
+    expect(key.length).toBeGreaterThan(0);
+    for (const row of key) {
+      const lead = row.length - row.trimStart().length;
+      const trail = row.length - row.trimEnd().length;
+      expect(Math.abs(lead - trail)).toBeLessThanOrEqual(1);
+    }
+  });
+
+  test("the Input strip shows the compaction phase right of the context reading", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const now = 1_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const map = compactMapFixture();
+      const cases: Array<{ run: CompactRun; stage: string }> = [
+        { run: { initiator: "board", phase: "running", startedAt: now - 500, map }, stage: "scanning" },
+        {
+          run: {
+            initiator: "board",
+            phase: "running",
+            startedAt: now - 500,
+            map,
+            summarizing: ["user-messages"],
+            summarizingAt: now - 500,
+          },
+          stage: "summarizing",
+        },
+        {
+          run: {
+            initiator: "board",
+            phase: "running",
+            startedAt: now - 500,
+            map,
+            beforeTokens: 5_000,
+            afterTokens: 2_000,
+          },
+          stage: "committing",
+        },
+        {
+          run: {
+            initiator: "board",
+            phase: "done",
+            startedAt: now - 5_000,
+            finishedAt: now - 10,
+            deleteStartedAt: now - 10,
+            map,
+            beforeTokens: 5_000,
+            afterTokens: 2_000,
+          },
+          stage: "clearing",
+        },
+        {
+          run: {
+            initiator: "board",
+            phase: "done",
+            startedAt: now - 5_000,
+            finishedAt: now - 4_000,
+            deleteStartedAt: now - COMPACT_DELETE_MS - 100,
+            map,
+            beforeTokens: 5_000,
+            afterTokens: 2_000,
+          },
+          stage: "landing",
+        },
+      ];
+      for (const width of [120, 85, 40]) {
+        for (const { run, stage } of cases) {
+          const h = harness({
+            board,
+            initialThreadId: t1,
+            initialFocus: "input",
+            compactRun: () => run,
+            status: () => ({
+              cwd: "/tmp/viboard",
+              model: "demo-model",
+              contextPercent: 42,
+              contextTokens: 84_000,
+              contextWindow: 200_000,
+            }),
+          });
+          const lines = h.view.render(width);
+          expect(lines.every(line => visibleWidth(line) === width)).toBe(true);
+          const strip = rightText(lines).split("\n")[stripRows(lines)[0]!]!;
+          expect(strip).toContain("%");
+          expect(strip).toContain(stage);
+          expect(strip.indexOf(stage)).toBeGreaterThan(strip.indexOf("%"));
+        }
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("the compaction phase shimmer travels left to right", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const clock = vi.spyOn(Date, "now");
+    const theme = fakeTheme({
+      style: (tokens: string | undefined, text: string) =>
+        tokens?.includes("accent")
+          ? `\x1b[38;5;33m${text}\x1b[39m`
+          : tokens?.includes("text")
+            ? `\x1b[38;5;250m${text}\x1b[39m`
+            : `\x1b[38;5;244m${text}\x1b[39m`,
+    });
+    const run: CompactRun = { initiator: "board", phase: "running", startedAt: 0 };
+    const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run, theme });
+    const lit = (now: number): number[] => {
+      clock.mockReturnValue(now);
+      const lines = h.view.render(120);
+      const strip = inner(lines)[stripRows(lines)[0]!]!;
+      return labelSgrs(strip, "scanning")
+        .map((sgr, index) => (sgr.includes("33") ? index : -1))
+        .filter(index => index >= 0);
+    };
+    try {
+      const early = lit(500);
+      const late = lit(700);
+      expect(early.length).toBeGreaterThan(0);
+      expect(late.length).toBeGreaterThan(0);
+      expect(Math.max(...late)).toBeGreaterThan(Math.max(...early));
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("the footer marquee travels right to left", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const now = 10_200;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const run: CompactRun = { initiator: "board", phase: "running", startedAt: now };
+      const h = harness({ board, initialThreadId: t1, initialFocus: "input", compactRun: () => run });
+      const marquee = (at: number): string => {
+        clock.mockReturnValue(at);
+        return footerText(h.view.render(120)).slice(3, -3);
+      };
+      const first = marquee(now);
+      const next = marquee(now + COMPACT_MARQUEE_STEP_MS);
+      expect(first).toContain(" · Compacting... · Compacting...");
+      expect(next.slice(0, first.length - 1)).toBe(first.slice(1));
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test("the compaction map's last row is the Input pane's last body row", () => {

@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1241 pass / 0
-fail / 12,119 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-16).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1248 pass / 0
+fail / 12,227 expect() calls across 17 files, Bun 1.4.5; measured 2026-12-16).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -14,7 +14,7 @@ the director as a plain user message at a safe handoff point. The board is a ful
 HTML forms, reply deadlines, per-thread spend, plan review, and a compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.64.0`.
+  repository), AGPL-3.0-only, version `0.65.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 27 source files (15 in `src/`, 12 in `src/tui/`), about 19.1k lines; 17 `bun:test` files plus one
@@ -375,8 +375,9 @@ so a description cannot quietly re-inflate the prompt.
   steered, never queued, and keeps its activity row.
 - Stream strip: form marker (`● ask form` / `● plan review`), model with the compact effort glyph,
   advisor icon when configured, thinking-level word, preset extras, and the live `t/s` segment at
-  the right edge. Cost is never drawn. Input strip: the context reading (host gauge ladder) and the
-  held-input indicator (`─┤ 1 oversight  3 queued ├─`).
+  the right edge. Cost is never drawn. Input strip: the context reading (host gauge ladder), the
+  shimmering compaction phase to its right while a run paints, and the held-input indicator
+  (`─┤ 1 oversight  3 queued ├─`).
 - Top border: left `ViBoard · N open · K await · sort <mode> · subagent badge`; right path, git
   branch, session name. Git drops first, then path, then the name. `ctrl-s` flips the sort mode on a
   Threads-focused board, and the drawn `sort <mode>` segment is clickable. Bottom chrome from 7 rows:
@@ -429,12 +430,12 @@ so a description cannot quietly re-inflate the prompt.
   ` · ✗ exit 1` result tail. The pane keeps earlier turns; only the live rate and turn summary
   restart per turn. With Stream focused, Up/Down/j/k, PageUp/PageDown and Home/End scroll the pane;
   any manual scroll (wheel, bar drag, or key) detaches it from the tail, new blocks leave the window
-  where it is, and End or scrolling back to the tail re-arms the follow. A running compaction's
-  category key takes the body's top rows (see the compaction overlay bullet), the feed getting the
-  rest.
-- Timers: one contained 66 ms shimmer tick while any activity row or a drafting plan card is live;
-  one 1 s countdown tick while a deadline or parked mirror counts down; the IRC expiry clock;
-  compaction holds.
+  where it is, and End or scrolling back to the tail re-arms the follow. A covering compaction
+  clears the Stream body and horizontally centers the category key at its top; the feed returns
+  when the run ends.
+- Timers: one contained 66 ms shimmer tick while any activity row, a drafting plan card, or a
+  running compaction's phase/sweep is live; one 1 s countdown tick while a deadline or parked
+  mirror counts down; the IRC expiry clock; compaction holds.
 - Compaction overlay: while a compaction covers Input (past a 150 ms reveal), the host `/context`
   map is painted on the terminal background — no panel tint, foreground colors only — with ten
   categories, largest-remainder allocation, and a grid
@@ -445,11 +446,13 @@ so a description cannot quietly re-inflate the prompt.
   behind a strong leading cell. Free space and the auto-compact buffer own no cells: the grid ends
   in the padding that completes the rectangle, painted as the free glyph, and a cleared or
   not-yet-revealed cell becomes that padding at once, so the block never opens a hole. The category
-  key is painted by the Stream pane (`#compactStreamLegend`), at the top of its body: the ten
-  categories only, whole entries packed into one row per line, full labels + counts, then short
-  labels + counts, short names, then `+N more`, packed into the rows left above
-  `COMPACT_LEGEND_MIN_STREAM_ROWS` (3) of the live feed; a pane too short for both gives the key
-  the whole body for those seconds. A running map cascades
+  key is painted by the Stream pane (`#compactStreamLegend`): the Stream body is cleared first and
+  the key (the ten categories only, whole entries packed into one row per line, full labels +
+  counts, then short labels + counts, short names, then `+N more`) sits horizontally centered at
+  the top of the cleared pane, with the live feed restored when the run ends. The Input strip shows
+  the current phase (`scanning`, `summarizing`, `committing`, `clearing`, or `landing`) to the right
+  of the context reading, shimmered left to right, and the footer row runs a repeating
+  ` · Compacting...` marquee right to left while the run is in flight. A running map cascades
   categories in one 36 ms step at a time, then clears the categories the host's summarize set names:
   each one loses its cells over its own 480 ms window, one item every 220 ms after the cascade's
   360 ms lead, the freed cells becoming padding so the used run compacts left. The host exposes no
@@ -736,8 +739,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-16 with Bun 1.4.5: **1241 pass / 0 fail / 12,119 expect() calls across 17
-  files** (3.74 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-16 with Bun 1.4.5: **1248 pass / 0 fail / 12,227 expect() calls across 17
+  files** (3.03 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: `test/<module>.test.ts` mirrors `src/<module>.ts` for the 13 top-level modules;
   `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
@@ -794,7 +797,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.64.0`; newest tag `v0.63.3` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.65.0`; newest tag `v0.63.3` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

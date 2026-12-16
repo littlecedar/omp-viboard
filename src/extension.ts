@@ -194,6 +194,7 @@ import {
   compactClearedTokens,
   compactDeleteActive,
   compactDismissAt,
+  compactStage,
   compactSummarizeCategories,
   formatCompactResult,
   formatContextMove,
@@ -2820,6 +2821,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     // The compaction overlay's scan and delete sweep are time-derived: these ticks are their clock.
     if (compactRun?.phase === "running") return true;
     if (compactDeleteActive(compactRun, Date.now())) return true;
+    // The Input strip's phase label keeps shimmering through the settled landing hold.
+    if (
+      compactRun !== undefined &&
+      compactRun.phase !== "failed" &&
+      compactStage(compactRun, Date.now()) !== undefined
+    ) {
+      return true;
+    }
     // The same oracle `statusFacts` reads, applied to the session's own line only: a missed run-end
     // leaves `feed.active` set while the host reports idle. Mirrors below are unaffected.
     if (feed.active && !idleHost(shimmerCtx)) return true;

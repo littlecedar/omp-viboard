@@ -69,6 +69,9 @@ export const COMPACT_CLEAR_STEP_MS = 220;
 export const COMPACT_CLEAR_MS = 480;
 /** How long the final map holds after the delete sweep lands, then the overlay is gone. */
 export const COMPACT_LANDING_MS = 1_000;
+/** The bottom marquee's repeating run and its one-cell-per-tick travel. */
+export const COMPACT_MARQUEE_TEXT = " · Compacting...";
+export const COMPACT_MARQUEE_STEP_MS = 66;
 
 /**
  * Category colors and map glyph keys, copied from the host `/context` viewer
@@ -402,6 +405,31 @@ export function compactDeleteProgress(run: CompactRun | undefined, now: number):
 export function compactDeleteActive(run: CompactRun | undefined, now: number): boolean {
   const progress = compactDeleteProgress(run, now);
   return progress !== undefined && progress < 1;
+}
+
+/** The compaction step the overlay is in, for the Input strip's phase label. */
+export type CompactStage = "scanning" | "summarizing" | "committing" | "clearing" | "landing";
+
+/** The stage a painted run shows: the map scan/cascade, summarize clears, commit, or delete sweep. */
+export function compactStage(run: CompactRun | undefined, now: number): CompactStage | undefined {
+  if (run === undefined || run.phase === "failed") return undefined;
+  if (run.phase === "running") {
+    if (run.afterTokens !== undefined) return "committing";
+    if (run.summarizing !== undefined) return "summarizing";
+    return "scanning";
+  }
+  return compactDeleteActive(run, now) ? "clearing" : "landing";
+}
+
+/** A width-cell window of the repeating marquee, travelling one cell left per tick from `startedAt`. */
+export function compactMarqueeText(width: number, now: number, startedAt = 0): string {
+  const cells = Math.max(0, Math.floor(width));
+  if (cells === 0) return "";
+  const text = COMPACT_MARQUEE_TEXT;
+  const offset =
+    ((Math.floor((now - startedAt) / COMPACT_MARQUEE_STEP_MS) % text.length) + text.length) % text.length;
+  const repeated = text.repeat(Math.ceil((cells + offset) / text.length) + 1);
+  return repeated.slice(offset, offset + cells);
 }
 
 /**
