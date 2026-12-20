@@ -1,6 +1,6 @@
 {
   "name": "omp-viboard",
-  "version": "0.65.5",
+  "version": "0.66.0",
   "description": "Threaded, non-blocking question board with HTML forms for omp vibe mode",
   "private": true,
   "type": "module",
@@ -56,7 +56,7 @@
         "min": 0,
         "max": 86400,
         "step": 30,
-        "description": "IRC mirror idle — seconds a yielded worker's IRC card stays before ViBoard drops it (0 keeps every mirror)."
+        "description": "Worker mirror idle — seconds a yielded worker's card stays before ViBoard drops it (0 keeps every mirror)."
       },
       "threadSort": {
         "type": "enum",
@@ -126,6 +126,16 @@
         "type": "boolean",
         "default": true,
         "description": "Context control — the viboard_context tool thins chosen tool output and pins facts for the next summary; off refuses every action and hides its skill."
+      },
+      "compactPrompt": {
+        "type": "enum",
+        "values": [
+          "auto",
+          "on",
+          "off"
+        ],
+        "default": "auto",
+        "description": "Small-context compact prompt — auto trims ViBoard blocks, periodic nudges and read output when the model's context window is 64k or less; on forces compact; off disables."
       },
       "leftColumnPercent": {
         "type": "number",

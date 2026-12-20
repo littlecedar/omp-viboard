@@ -38,9 +38,83 @@ checks the last prose line for `?` or an ask phrase. With `judge`, its score mea
 turn stopped and waited. The four hunger levels score 0, 33, 67, and 100, so the default 70 admits
 only a stop. A timeout falls back to the heuristic. `awaitNudge: false` disables it.
 
+When the director asks to close a thread, the board posts a close form with two choices: **Close
+the thread** and **Keep it open**. The thread stays open until you pick Close; Keep it open records
+your answer and leaves the thread as it is. A plan review's Save and stop is your own decision and
+closes directly, with no second form.
+
+`Ctrl-R` asks the director to review the thread and close it if settled. That review request counts
+as your agreement to close: if the director agrees, `viboard_close` closes the thread directly, even
+while another form is open or a close request is pending. If the director does not agree, nothing
+closes; they post the remaining question instead. A later ordinary reply or form answer replaces
+the pending review request, so the director then needs your confirmation on the close form. If you
+have any queued input on the thread that the director has not received yet — including a queued
+Keep it open or Close answer — `viboard_close` refuses `pending` until that input commits; the
+queued answer then wins.
+
 Closing a thread clears its reminders: the rest of that turn no longer acknowledges it, its deadline
 stops counting, and a reply held for delivery is refused with an error notice naming the thread
 instead of being sent without a row.
+
+`Ctrl-T` toggles the selected board thread's automatic update countdown. Off hides its countdown and
+suppresses nudges, turn-mode blocks, and the hard backstop for that thread only; on re-arms the normal
+rules from its last reply. The choice is stored as a thread event, so a reload keeps it. Worker cards
+ignore the key; plan and Oversight threads accept it.
+
+### Small-context compact mode
+
+| Setting | Default | Description |
+| --- | ---: | --- |
+| `compactPrompt` | `auto` | `auto` turns compact mode on when the model's context window is 64,000 tokens or less; `on` forces it; `off` disables it. |
+
+Compact mode keeps ViBoard usable on 8k–64k context workstations and small models. Under `auto`, an
+unknown, null, or non-positive context window stays full; the decision is latched once per session
+(main and workers) and resets when the session loads or shuts down, so changing models or settings
+takes effect in a new session or after a restart.
+
+In compact mode the director gets one compact rules block plus the usual context-control note in
+place of the four full prompt blocks. Vibe workers get the shorter worker note, and plan workers keep
+the plan prompt alone. The periodic ViBoard nudge is skipped, while plan, gate, budget, deadline,
+ack, await, peer, and context reminders still ride the tail. `viboard_read` caps output at 4,000
+characters instead of 12,000; the full transcript still spills to a `local://` artifact. Tool
+schemas are unchanged, so `viboard_context` stays available for eliding output.
+
+Host blocks ViBoard cannot shrink — the base prompt, host tool schemas, skills catalog, rules,
+`AGENTS.md` (main only), memory, and host compaction — share the same window. Operators can tune
+`promptNudgeGap`, `awaitNudge`, and the deadline modes to cut injected reminders, and keep host
+skills, `AGENTS.md`, and memory lean for small windows.
+
+### Budgets
+
+A thread budget sets up to three caps together: tokens (`input + cacheWrite + output`), USD cost,
+and active-session wallclock seconds. The tightest remaining ratio governs the level: `warning`
+from 80%, `exhausted` at or over a cap. Zero, blank or omitted caps unset that cap; all three unset
+removes the budget. There is no settings knob.
+
+Set caps from the bar at the bottom of Input: click a field, type (digits, `.`, `k`/`m` for
+tokens; `$` for cost; `s`/`m`/`h` or `mm:ss` for time), then Enter or blur to commit, Tab or the
+arrow keys to move between fields, Esc to cancel. Blank or `0` clears one cap; clearing all three
+removes the budget. Invalid text reverts with a notice and writes nothing. The director can set the
+same caps with `viboard_budget`, and `/budget` on the selected thread accepts `off`, `200k`, `$5`,
+`90s`, `1h`, `01:30` and bare token counts; bare `/budget` prints the budget and spend. Worker
+mirrors are muted and read-only.
+
+Wallclock counts while the session is alive, even with the board closed, and pauses only when the
+agent has no work and you are away (terminal focus-out, or ten minutes without interaction); it
+resumes without crediting the gap. It stops at the thread's time cap: elapsed freezes at the cap
+(no overage accrues in the background), and raising the cap resumes counting from that frozen
+value. The board checkpoints active time on pauses, turn boundaries,
+edits, closes, compactions, every 30 seconds while open, and shutdown, so a hard kill loses at most
+the last checkpoint. Closed threads freeze their clock.
+
+Crossing into warning or exhaustion appends one `Budget` notice row, and the director sees a
+volatile reminder with the tightest measure. Exhaustion pauses the plan drafting/review work and
+side turns for that thread (proposing is allowed) and suppresses its update deadlines; it never
+closes the thread, changes a plan stage, or completes a goal. Raising the budget re-evaluates at
+once; a raise below spend stays exhausted. Oversight's budget covers the session-wide cap: the
+host's usage total plus detached spawn runs (deduped by run id) plus old cost events classified as
+legacy, capped against the host's subagent cost so task children are not counted twice. Director
+and task spend is already in the host total and is never added again.
 
 ### Context Control
 
@@ -65,7 +139,7 @@ clean.
 | --- | ---: | --- |
 | `draftSaveDelaySeconds` | 0.8 | Deprecated and ignored; drafts now save when the composer closes, the thread switches, or a turn boundary arrives. Removal is deferred. |
 | `sessionRenameSeconds` | 300 | Seconds between session-title updates. `0` stops renaming. |
-| `ircMirrorIdleSeconds` | 300 | How long a yielded worker's `IRC` card stays. `0` keeps all. |
+| `ircMirrorIdleSeconds` | 300 | How long a yielded worker's `WORKER` card stays. `0` keeps all. |
 
 A reply draft is saved when the composer closes, the thread switches, or a turn boundary arrives;
 typing itself writes nothing. The old delay setting is still accepted so existing configs load.
@@ -131,10 +205,15 @@ secondary-tone placeholder.
   arrows, `PgUp`/`PgDn`, and `Esc` arrive directly.
 - **A form disappeared.** Only the newest active form is shown; answered or replaced forms are not
   restored. Ask the director to post it again.
-- **Threads are missing after resuming.** Topic, plan, and Oversight threads persist; `IRC` mirrors
+- **Threads are missing after resuming.** Topic, plan, and Oversight threads persist; `WORKER` mirrors
   are runtime-only and start empty.
-- **An idle worker card disappeared.** Yielded `IRC` cards expire after `ircMirrorIdleSeconds`; set
+- **An idle worker card disappeared.** Yielded `WORKER` cards expire after `ircMirrorIdleSeconds`; set
   it to `0` to keep every mirror. Stream redraws use the host's shimmer timer.
+- **A tool call was rejected for an argument name.** ViBoard and omp's `read`/`bash`/`write`/`edit`
+  tools accept common aliases (`thread_id`/`id`, `file_path`, `cmd`, ...); the canonical name wins
+  when both appear, and a missing required argument returns the parameter list. The synonyms are
+  operator-approved and broad; check the alias table in `src/tool-args.ts` first (suspect this table
+  if an argument-mapping bug appears).
 
 ## How It Works
 
@@ -142,8 +221,39 @@ secondary-tone placeholder.
 
 - `TOPIC` — one topic; several can progress in parallel.
 - `PLAN` — a proposal and your decision.
-- `IRC` — a read-only subagent mirror, runtime only.
+- `WORKER` — a read-only subagent mirror, runtime only.
 - `OVERSIGHT` — the permanent cross-cutting thread, displayed as `General`.
+
+When the director reads a very long thread, `viboard_read` keeps its opening and newest messages,
+marks the omitted middle range, and links the full transcript as a `local://` file the director
+can read with line selectors. The board's Conversation pane still shows every message.
+
+### Tool Results
+
+Every successful edit result shown to the model keeps its summary and also carries the unified diff
+as a following text block. The appended diff stops at 3,000 characters with
+`[… diff cut; read the file to see the rest]`; multiple files arrive as one joined diff. A failed
+edit, or an empty or missing diff, is left as the host produced it.
+
+An image read names its file instead of saying `Read image file`: the text line becomes
+`Image <path> [<mime>]`, keeping any resized-image suffix and dimension note, and the image itself
+is unchanged.
+
+A bash result full of progress-bar redraws keeps the last frame of each run. Adjacent frames with
+the same shape — a bar, a rate, a percentage plus fraction, or a spinner — collapse to
+`[… <N> earlier progress lines collapsed]` followed by the final frame, so a tqdm, pip, cargo, or
+git progress bar reads as one line. Line logs, notices, exit codes, identical repeated frames,
+two-line runs, and percentages that jump backwards are left as the host produced them.
+
+A successful write result names the line count after the path:
+`Successfully wrote <N> bytes to <path> (<lines> line[s])`. The count is added only when the
+reported bytes equal the UTF-8 byte length of the requested content, because hashline stripping,
+a CRLF/BOM convention, or a formatter can change what actually lands on disk. Snapshot headers and
+other notes stay intact.
+
+All these rewrites run in every session, the main director and workers alike. Unknown tools
+(including `ast_edit`), plain text reads, and the text-only model's `Image metadata:` block are left
+alone. If a rewrite fails, the original result is returned unchanged.
 
 ### Plans
 
@@ -153,18 +263,23 @@ implementation workers. A worker bound to an unapproved plan may research and wr
 through adds a notice to the plan thread. The binding follows the spawn or task brief, a steer, the
 worker's opening prompt, or its read of the plan file, and it reaches that worker's descendants.
 Approving or closing the plan releases it. Undecided plans cannot close directly: ask the director
-to propose and choose **Save and stop**, or abandon the plan. An unanswered form also blocks a
+to propose and choose **Save and stop**, or abandon the plan. Once approved, the director can ask
+to close the thread and you confirm on the close form; after a `Ctrl-R` review request the director
+can close it directly. An unanswered form also blocks a
 proposal. The drafting worker writes the plan to a file; the director checks that file, then posts
 it whole for your decision. A plan too large for one review is refused, not shortened, and must be
 split into child plans.
 
 A proposal can bring its open questions with it. When it does, the form asks them instead of
 offering execute, refine, and save; submitting your answers is a refine, and the next draft settles
-them. A plan that raises a question without asking it on that form is refused. The review and offer
-forms take no typed answer: execute, refine, and save (or move and keep) are the whole choice.
+them. A plan that raises a question without asking it on that form is refused. The review, offer,
+and close-request forms take no typed answer: execute, refine, and save (or move and keep, close and
+keep it open) are the whole choice.
 
-A plan arriving while its thread is open and selected moves Conversation to the top. Opening,
-resuming, or switching to review starts at its newest row. Later replies never jump it back.
+A new plan review opens Conversation at its first row the first time it is shown — whether it
+landed while its thread was selected, another thread was selected, or before the board opened; a
+switch back to an already-shown review baselines at the newest row, and later replies never jump
+it back.
 
 ### Queue and Deferred Prompts
 
@@ -183,14 +298,14 @@ resuming, or switching to review starts at its newest row. Later replies never j
   `skill:<name>` and namespaced file commands work. An unknown name, and any multi-line buffer, is
   sent as an ordinary reply.
 - ViBoard runs `/goal`, `/vibe`, `/loop`, `/rename <title>`, and `/btw <question>` in place; bare
-  `/rename` and `/btw`, and every other known host command, use the handoff above except the five
+  `/rename` and `/btw`, and every other known host command, use the handoff above except the six
   below.
-- Five names stay in the board instead of handing off. `/plan <brief>` opens a plan thread and
+- Six names stay in the board instead of handing off. `/plan <brief>` opens a plan thread and
   selects it, the board's plan surface where the host's plan-mode toggle cannot run: the title is
   the brief's first sentence, the whole text is its opening message, and the plan file name is
   derived from the title (sanitized, cut to 64 characters, numbered until free) so a brief is never
   refused. `/plan-review` selects the newest plan whose review form is still undecided and puts the
-  caret in that form.
+  caret in that form. `/budget` edits the selected thread's caps (see [Budgets](#budgets)).
   `/compact [mode] [focus]` and `/handoff [--local|focus]` run a compaction when the session is
   idle and queue it for the end of the turn otherwise; `--local` writes a model-free continuation
   brief and paints its path, calling no model. `/shake [elide|images|thinking]` trims the context
@@ -206,6 +321,8 @@ resuming, or switching to review starts at its newest row. Later replies never j
 - A plan decision (Execute, Refine, Save) is queued like any answer: the card says
   `1 response queued` and the stage stays review until the director receives it. Reload or a session
   switch drops pending text, including a queued decision; the form reopens and you decide again.
+- A close request's answer is queued like any form answer: picking Close stores your answer row,
+  then the close event, and the director receives the answer as a normal user message.
 - Deadline reminders and `Ctrl+U` status requests are asides; they do not cut into a tool step.
 
 ### Compaction and Notices
@@ -224,7 +341,7 @@ painted. Clears ride slight per-item delays; the commit cuts any unplayed. Foreg
 own auto-compaction paints the same overlay.
 
 The director's prose appears in `Oversight` as each assistant message finishes; advisor notes appear
-there or in the relevant `IRC` card. Advisor and system notices do not count as a speaker or change
+there or in the relevant `WORKER` card. Advisor and system notices do not count as a speaker or change
 the waiting side. Compaction, status, review, and form notices appear as labelled rules in
 Conversation; a failed request is one `Error` rule in `General`, never the director's words; a
 failed send or submit appears as a temporary notice.

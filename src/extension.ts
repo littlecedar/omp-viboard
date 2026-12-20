@@ -24,6 +24,7 @@ import {
   type ShakeResult,
 } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { localHandoff } from "@oh-my-pi/pi-coding-agent/session/compaction/local-handoff";
+import { spillUrl } from "@oh-my-pi/pi-utils";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ShimmerMode } from "@oh-my-pi/pi-tui/text/shimmer";
 import { signal } from "@oh-my-pi/pi-tui";
@@ -41,12 +42,27 @@ import {
   askPlanCandidate,
   askPlanSplit,
   borrowMouseCaptureFor,
+  localBuiltinHost,
   localMainSession,
   readAgentNames,
   readCompactionMap,
   readContextView,
+  type BuiltinHostSession,
   type ContextViewSnapshot,
 } from "./host";
+import { rewriteToolResult } from "./tool-results";
+import { BUILTIN_PROXY_TOOL_NAMES, installBuiltinProxies } from "./builtin-proxy";
+import {
+  VIBOARD_ARG_SPECS,
+  aliasArgs,
+  coerceNumericStrings,
+  declaredToolKeys,
+  editModeLabel,
+  isArgsRecord,
+  normalizeBuiltinArgs,
+  normalizeViboardArgs,
+  stripDerivedEditKeys,
+} from "./tool-args";
 import {
   PLAN_GATE_BIND,
   PLAN_GATE_BLOCK,
@@ -114,13 +130,22 @@ import {
 import { DEFAULT_KNOBS, loadRawSettings, readKnobs, type DeadlineMode, type ViboardKnobs } from "./settings";
 import { DEFAULT_STYLE_SETTINGS, parseStyleYaml, styleFilePaths, styleFrom, type StyleSettings } from "./style";
 import {
+  BUDGET_CHANNEL,
+  BUDGET_GLOBAL_KEY,
+  BUDGET_LABEL,
+  BUDGET_QUERY,
   COMPACTION_LABEL,
+  COMPACT_READ_CHARS,
   CONTEXT_LABEL,
   DRAFT_TYPE,
   EVENT_TYPE,
+  MAX_BUDGET_COST,
+  MAX_BUDGET_SECONDS,
+  MAX_BUDGET_TOKENS,
   MAX_MESSAGE,
   MAX_QUERY_ANSWER,
   MAX_QUERY_FEEDBACK,
+  MAX_READ_CHARS,
   MAX_SLUG,
   activeFormMessage,
   advisorNotesOf,
@@ -128,10 +153,17 @@ import {
   askPhrase,
   asksQuestion,
   awaitingInput,
+  billableTokens,
+  budgetState,
+  budgetWallclockMs,
   buildAdvisorEvent,
+  buildBudgetEvent,
+  buildBudgetTimeEvent,
   buildCloseEvent,
+  buildCloseRequestEvent,
   buildCostEvent,
   buildCreateEvent,
+  buildDeadlineEvent,
   buildDraftEvent,
   buildOpenEvent,
   buildPostEvent,
@@ -144,7 +176,11 @@ import {
   awaitingOperator,
   enqueueQueued,
   formatAdvisorNotes,
-  formatCloseResult,
+  closeRequestChoice,
+  formatBudgetClock,
+  formatBudgetTokens,
+  formatCloseByOperatorRequestResult,
+  formatCloseRequestResult,
   formatFormAnswer,
   formatList,
   formatOpenResult,
@@ -159,6 +195,8 @@ import {
   lastReplyMessage,
   markFormAnswered,
   nearDuplicate,
+  parseBudgetArgs,
+  parseBudgetField,
   REVIEW_REQUEST,
   REVIEW_ROW,
   sanitizeText,
@@ -167,13 +205,20 @@ import {
   normalizePlanText,
   normalizeTitle,
   openThreads,
+  operatorRequestedClose,
   orderedOpenThreads,
   queueCounts,
   rebuildBoard,
   rebuildDrafts,
   sanitizeFormData,
+  splitThreadSpend,
   takeQueued,
   type BoardState,
+  type BudgetCaps,
+  type BudgetLevel,
+  type BudgetSnapshot,
+  type BudgetState,
+  type CostSource,
   type Message,
   type PlanDecision,
   type PlanMeta,
@@ -181,7 +226,9 @@ import {
   type QueuedInput,
   type SplitPart,
   type Thread,
+  type ThreadBudget,
   type ThreadKind,
+  type ThreadSpend,
   type Validation,
 } from "./state";
 import { StreamFeed, toolDetail, toolSummary } from "./stream";
@@ -251,6 +298,7 @@ export const VIBOARD_TOOL_NAMES = {
   close: "viboard_close",
   plan: "viboard_plan",
   propose: "viboard_propose",
+  budget: "viboard_budget",
 } as const;
 export type ViboardAction = keyof typeof VIBOARD_TOOL_NAMES;
 const VIBOARD_TOOLS: readonly string[] = Object.values(VIBOARD_TOOL_NAMES);
@@ -270,17 +318,48 @@ export const VIBOARD_RULES_MARKER = "ViBoard rules:";
 
 /** Byte-stable rules for vibe mode. Never embed turn state or terminal dimensions here. */
 export const VIBOARD_RULES = `<system-reminder>
-${VIBOARD_RULES_MARKER} threaded conversations with the operator. Each thread is one topic; open one per topic, never bundle unrelated questions, and keep working — replies arrive as user messages, so never wait or poll. Put status and questions in the thread that owns the topic; close a thread once it is settled; when asked to review a thread, close it if settled, otherwise post the remaining question. Use viboard_list/read to reorient. Write plainly for a non-expert: short sentences, no jargon, file paths, or tool chatter; state the question, options, and next step. Free prose belongs only in your final assistant message (General); a turn that posts to General (a form or a status) is not mirrored.
+${VIBOARD_RULES_MARKER} threaded conversations with the operator. Each thread is one topic; open one per topic, never bundle unrelated questions, and keep working — replies arrive as user messages, so never wait or poll. Put status and questions in the thread that owns the topic; when a thread is settled call viboard_close — after a ctrl-r review request it closes directly, otherwise it asks the operator to agree and stays open until they do; when asked to review a thread, ask to close it if settled, otherwise post the remaining question. Use viboard_list/read to reorient. Write plainly for a non-expert: short sentences, no jargon, file paths, or tool chatter; state the question, options, and next step. Free prose belongs only in your final assistant message (General); a turn that posts to General (a form or a status) is not mirrored.
 
 Forms: one <form> per message: named radio/checkbox groups, <select>, text inputs, <textarea>; checked/selected preselect; no button/script/style; choice groups get a free-text "Other" row. The latest form renders in the Input pane; keep it short. If the operator replies while a form is open, update it with viboard_post plus html when the answer changes a question.
 
 Plans: a drafting worker is read-only and answers only about the plan; nothing is implemented before the operator approves. The drafting worker writes local://<slug>-plan.md; verify with read, then call viboard_propose with the thread (query for open questions, at most 6 of 500 characters). A plan whose markdown asks a question is refused without query. The thread cannot close before the decision; Save closes it unexecuted. Start every worker brief with \`[ViBoard thread <id>]\` (plan research may use \`[ViBoard plan <id> <slug>]\`) so spend lands on the card.
 
+Budgets: viboard_budget sets tokens, cost, or seconds caps on a thread; when one warns, keep posts brief, and when exhausted wrap up, post what remains, and ask the operator for a raise.
+
 Keep tables narrow; prefer lists.
 </system-reminder>`;
 
+/** Context-window ceiling for automatic compact mode; unknown or larger windows keep the full prompt. */
+export const COMPACT_CONTEXT_WINDOW = 64_000;
+
+export const VIBOARD_COMPACT_RULES_MARKER = "ViBoard compact rules:";
+
+/** Small-context replacement for the four director blocks: one compact block plus the availability note. */
+export const VIBOARD_COMPACT_RULES = `<system-reminder>
+${VIBOARD_COMPACT_RULES_MARKER} keep each topic in its own thread; never wait or poll — replies arrive as messages. Put questions in the owning thread with a <form>; free prose only in the final message (General). Plans are read-only until approved: brief a worker to write the plan file, verify it, then viboard_propose (query for open questions). Start briefs with [ViBoard thread <id>], and plan-worker briefs with [ViBoard plan <id> <slug>]. Answer worker questions with vibe_send; otherwise ask the operator in the owning thread and relay the answer. Pack briefs with files, constraints, stop lines, facts, and evidence. Reading is your only work tool; delegate work to vibe_spawn and read only to verify claims or audit diffs.
+</system-reminder>`;
+
+/**
+ * Whether a session runs in compact mode: `off` disables, `on` forces, and `auto` turns on only for
+ * a known finite context window in `(0, COMPACT_CONTEXT_WINDOW]`; an unknown window stays full.
+ */
+export function compactPromptFor(
+  knobs: Pick<ViboardKnobs, "compactPrompt">,
+  ctx: Pick<ExtensionContext, "model" | "getContextUsage">,
+): boolean {
+  if (knobs.compactPrompt === "off") return false;
+  if (knobs.compactPrompt === "on") return true;
+  const contextWindow = ctx.model?.contextWindow ?? ctx.getContextUsage?.()?.contextWindow;
+  return (
+    typeof contextWindow === "number" &&
+    Number.isFinite(contextWindow) &&
+    contextWindow > 0 &&
+    contextWindow <= COMPACT_CONTEXT_WINDOW
+  );
+}
+
 /** A short periodic nudge on the ephemeral context tail; never part of the cached system prompt. */
-export const VIBOARD_NUDGE = `<system-reminder>\nViBoard reminder: keep each topic in its own thread, check open threads with viboard_list before posting, and close settled threads.\n</system-reminder>`;
+export const VIBOARD_NUDGE = `<system-reminder>\nViBoard reminder: keep each topic in its own thread, check open threads with viboard_list before posting, and ask to close settled threads.\n</system-reminder>`;
 
 export const VIBOARD_ACK_PROMPT_MARKER = "The operator messaged ViBoard";
 
@@ -300,6 +379,7 @@ export const VIBE_TOOLSET_TOOLS = [
   "viboard_close",
   "viboard_plan",
   "viboard_propose",
+  "viboard_budget",
   "read",
   "todo",
   "vibe_spawn",
@@ -309,8 +389,8 @@ export const VIBE_TOOLSET_TOOLS = [
   "vibe_list",
 ] as const;
 
-/** One authoritative list; a director that reasons about whether a tool exists wastes the turn. */
-export const VIBE_TOOLSET_NOTE = `<system-reminder>\n${VIBE_TOOLSET_NOTE_MARKER} the tools available in vibe mode are ${VIBE_TOOLSET_TOOLS.join(", ")}. That list is authoritative; do not reason about whether a tool exists.\n</system-reminder>`;
+/** The host's rewritten Toolset line and tool inventory carry the list; the note only names its authority. */
+export const VIBE_TOOLSET_NOTE = `<system-reminder>\n${VIBE_TOOLSET_NOTE_MARKER} the vibe-mode message's \`Toolset:\` line is authoritative; do not reason about whether a tool exists.\n</system-reminder>`;
 
 /** Tool names that park the director at a yield point, where held operator input is delivered. */
 export const QUEUE_YIELD_TOOLS: Readonly<Record<string, true>> = { vibe_wait: true, wait: true };
@@ -333,14 +413,21 @@ export const VIBE_DELEGATE_NOTE_MARKER = "Vibe delegation:";
 
 /** Vibe's toolset has no `task`, so the director's only work tool is `read`; point work at workers. */
 export const VIBE_DELEGATE_NOTE = `<system-reminder>
-${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool, so every read tempts you to do a worker's job. Delegate investigation and implementation to \`vibe_spawn\`: pack each brief with exact files, constraints, stop lines, and what evidence to report so the worker finishes in one turn. Keep the engineering judgment: check the real bottleneck and layer before planning, and once your reasoning lands on a clean root-cause design, commit to it instead of retreating to a timid patch or half-measure merely to touch fewer files — only narrow scope for a concrete, named blocker. Treat a worker's green test run as a floor, not proof: audit the diff across producer/consumer seams (prompts, error strings, renames, multi-item paths, teardown) before landing. Read only to verify claims, audit diffs, or check a narrow fact.
+${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool. Delegate investigation and implementation to \`vibe_spawn\`. Pack each brief with exact files, constraints, stop lines, the facts it must use, and what evidence to report; the worker finishes in one turn. Answer worker questions: reply with \`vibe_send\` when you know. Otherwise ask the operator in the owning thread and relay the answer. Keep the engineering judgment: check the real bottleneck and layer before planning. Commit to the root-cause design, not a timid patch. Audit a worker's diff across producer/consumer seams before landing. Read only to verify claims, audit diffs, or check a narrow fact.
 </system-reminder>`;
 
 export const VIBE_WORKER_NOTE_MARKER = "Vibe worker:";
 
-/** Appended once to a vibe worker's prompt: verify before acting, commit to the root-cause design, audit the seams. */
+/** Appended once to a vibe worker's prompt: facts over assumptions, verify before acting, audit the seams. */
 export const VIBE_WORKER_NOTE = `<system-reminder>
-${VIBE_WORKER_NOTE_MARKER} verify real callers, schemas, and host/library code before acting — never guess from mocks or nearby comments. Once your analysis finds the clean root-cause design, commit to it, not a timid workaround, shim, or partial patch to touch fewer files; when your brief includes implementation, carry that fix across every affected caller, test, and doc. Narrow scope only for a concrete, named blocker, and name it. Before reporting done, audit what the suite does not pin: producer/consumer pairs, multi-item inputs, stale names/errors, and teardown paths. Report exact findings or changes, verification run, and honest limits.
+${VIBE_WORKER_NOTE_MARKER} facts from the brief and its files (dates, versions, paths, data) beat assumptions; state any assumption you make. If a question blocks you, report it in your result; the director answers or asks the operator. Never wait mid-turn for an answer. Verify real callers, schemas, and host code before acting; never guess from mocks or comments. Commit to the root-cause design, not a timid patch, shim, or partial fix. Carry fixes across callers, tests, and docs. Narrow scope or stop only for a concrete, named blocker. Before reporting done, audit what tests do not pin: producer/consumer pairs, multi-item inputs, stale names/errors, and teardown paths. Report findings, verification run, and limits.
+</system-reminder>`;
+
+export const VIBE_WORKER_COMPACT_NOTE_MARKER = "Vibe worker compact:";
+
+/** Small-context replacement for VIBE_WORKER_NOTE: shorter rules with the same question and audit contract. */
+export const VIBE_WORKER_COMPACT_NOTE = `<system-reminder>
+${VIBE_WORKER_COMPACT_NOTE_MARKER} facts from the brief and its files beat assumptions; state assumptions. If a question blocks you, report it in your result; the director answers or asks the operator. Never wait mid-turn. Verify real callers and host code before acting; never guess. Commit to the root-cause design, not a timid patch. Carry fixes across callers, tests, and docs. Audit seams before reporting done. Report findings, verification, and limits.
 </system-reminder>`;
 
 export const VIBE_PEER_NOTE_MARKER = "Vibe peer questions:";
@@ -387,10 +474,10 @@ export function planTooLargeError(size: number): string {
   return `ViBoard: this plan is ${size} characters; one review carries at most ${MAX_MESSAGE} including the plan header, so it is too large for one review. Nothing was proposed — split it into child plans with viboard_plan and propose each one.`;
 }
 
-export const VIBOARD_IRC_STEER_MARKER = "ViBoard IRC steer:";
+export const VIBOARD_IRC_STEER_MARKER = "ViBoard Worker steer:";
 /** A steer note goes to the director only; the worker sees the director's relay. */
 export function ircSteerPrompt(threadId: string, runId: string, text: string): string {
-  return `<system-reminder>\n${VIBOARD_IRC_STEER_MARKER} the operator wrote in IRC thread ${sanitizeText(threadId)} (worker session ${sanitizeText(runId)}) — "${sanitizeText(text)}". Relay it to that worker with vibe_send unless it conflicts with the brief or the run is over; the worker sees your relay, not this note.\n</system-reminder>`;
+  return `<system-reminder>\n${VIBOARD_IRC_STEER_MARKER} the operator wrote in Worker thread ${sanitizeText(threadId)} (worker session ${sanitizeText(runId)}) — "${sanitizeText(text)}". Relay it to that worker with vibe_send unless it conflicts with the brief or the run is over; the worker sees your relay, not this note.\n</system-reminder>`;
 }
 
 export const VIBE_DEADLINE_MARKER = "Vibe deadline:";
@@ -420,6 +507,47 @@ export function deadlinePrompt(overdue: readonly DeadlineItem[]): string {
     : "`viboard_post` for each thread with `thread` set to its id";
   return `<system-reminder>\n${VIBE_DEADLINE_MARKER} send a brief status update now for ${list}. Call ${call} and write 1-3 sentences on what you are doing, what you found, and what happens next (or the blocker). Call \`viboard_close\` instead if ${one ? "the thread is" : "a thread is"} settled. This reminder repeats every few minutes, and each update re-arms it, until ${one ? "the thread is" : "each thread is"} settled.\n</system-reminder>`;
 }
+export const VIBOARD_BUDGET_MARKER = "ViBoard budget:";
+
+export interface BudgetPromptView {
+  id: string;
+  title: string;
+  level: BudgetLevel;
+  tightest: "tokens" | "cost" | "seconds" | null;
+  used: number;
+  limit: number | null;
+  remaining: number | null;
+  ratio: number;
+}
+
+function budgetMeasureText(view: BudgetPromptView): string {
+  if (view.tightest === "cost") {
+    const used = `$${view.used.toFixed(2)}`;
+    const limit = view.limit === null ? "" : `$${view.limit < 100 ? view.limit.toFixed(2) : Math.round(view.limit)}`;
+    const left = view.remaining === null ? "" : `, $${view.remaining.toFixed(2)} left`;
+    return `cost ${used}/${limit} used (${Math.floor(view.ratio * 100)}%${left})`;
+  }
+  if (view.tightest === "seconds") {
+    const limitMs = view.limit === null ? null : view.limit * 1_000;
+    const leftMs = view.remaining === null ? null : view.remaining * 1_000;
+    return `time ${formatBudgetClock(view.used * 1_000)}/${limitMs === null ? "" : formatBudgetClock(limitMs)} used (${Math.floor(view.ratio * 100)}%${leftMs === null ? "" : `, ${formatBudgetClock(leftMs)} left`})`;
+  }
+  const limit = view.limit === null ? "" : formatBudgetTokens(view.limit);
+  const left = view.remaining === null ? "" : `, ${formatBudgetTokens(view.remaining)} left`;
+  return `tokens ${formatBudgetTokens(view.used)}/${limit} used (${Math.floor(view.ratio * 100)}%${left})`;
+}
+
+/** Volatile director block listing every warned/exhausted budgeted thread. */
+export function formatBudgetPrompt(views: readonly BudgetPromptView[]): string {
+  const active = views.filter(view => view.level === "warn" || view.level === "exhausted");
+  if (active.length === 0) return "";
+  const lines = active.map(view => {
+    const label = view.level === "exhausted" ? "exhausted — work paused until raised" : "warning";
+    return `${view.id} "${sanitizeText(view.title)}" — ${budgetMeasureText(view)}, ${label}`;
+  });
+  return `<system-reminder>\n${VIBOARD_BUDGET_MARKER} ${lines.join("; ")}. At warning keep posts brief; at exhausted wrap up what you can, post what remains, and ask the operator for a raise.\n</system-reminder>`;
+}
+
 /** Two deadlines per operator message, each with its own delivery mode, plus a hard backstop. */
 export interface DeadlineConfig {
   initialMs: number;
@@ -456,7 +584,7 @@ function threadAckPrompt(threadId: string): string {
 function planAckPrompt(threadId: string, decision: PlanDecision): string | undefined {
   switch (decision) {
     case "execute":
-      return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} plan ${threadId} was approved — implement it, then close it with \`viboard_close\`; it stays open until you do.\n</system-reminder>`;
+      return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} plan ${threadId} was approved — implement it, then call \`viboard_close\`; after the operator's ctrl-r review it closes directly, otherwise they confirm.\n</system-reminder>`;
     case "refine":
       return `<system-reminder>\n${VIBOARD_ACK_PROMPT_MARKER} the operator wants a refinement — update the plan and call \`viboard_propose\` on ${threadId} again.\n</system-reminder>`;
     default:
@@ -684,6 +812,8 @@ export interface ViboardExtensionOptions {
   boardView?: (view: BoardView) => void;
   /** The host's shimmer style for this board open; default reads `display.shimmer` and `tui.motion`. */
   shimmer?: (ctx: ExtensionContext) => Promise<ShimmerMode | undefined>;
+  /** Built-in alias host seam; default reads the local AgentSession through the registry. */
+  builtinHost?: (agentId: string) => BuiltinHostSession | undefined;
   compact?: (ctx: ExtensionContext, request?: ContextCompactRequest) => Promise<void>;
   /** One `/shake` run; default resolves the local main session and calls its `shake`. */
   shake?: (ctx: ExtensionContext, mode: ShakeMode) => Promise<ShakeResult>;
@@ -701,6 +831,7 @@ interface ViboardDetails {
 }
 
 type PlanGateGlobal = Map<string, PlanGateSnapshot>;
+type BudgetGlobal = Map<string, BudgetSnapshot>;
 
 /** The cross-factory snapshot store a main session publishes and its workers read. */
 function planGateMap(): PlanGateGlobal {
@@ -708,6 +839,14 @@ function planGateMap(): PlanGateGlobal {
   if (current instanceof Map) return current as PlanGateGlobal;
   const created: PlanGateGlobal = new Map();
   Reflect.set(globalThis, PLAN_GATE_GLOBAL_KEY, created);
+  return created;
+}
+
+function budgetSnapshotMap(): BudgetGlobal {
+  const current = Reflect.get(globalThis, BUDGET_GLOBAL_KEY);
+  if (current instanceof Map) return current as BudgetGlobal;
+  const created: BudgetGlobal = new Map();
+  Reflect.set(globalThis, BUDGET_GLOBAL_KEY, created);
   return created;
 }
 
@@ -724,10 +863,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let openView: BoardView | undefined;
   /** Runtime-only read state: each board thread's message count at the operator's last look. */
   const seen = new Map<string, number>();
+  /** Runtime-only plan-review reveal record: each thread's latest shown plan-message index. */
+  const planRevealed = new Map<string, number>();
   let lastConversationSize: { width: number; height: number } | undefined;
   let lastSelectedId: string | undefined;
   let lastFocus: PaneFocus = "threads";
   let turnCount = 0;
+  /** Main's compact-mode decision, latched on the first vibe turn so cached prompt bytes never move. */
+  let compactPromptLatched: boolean | undefined;
   let lastRenamedAt = Date.now();
   let renameFailureLogged = false;
   let renameInFlight = false;
@@ -795,10 +938,16 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let turnDeadlines: DeadlineItem[] = [];
   /** Set while an ephemeral side turn runs; those requests must not carry the tail. */
   const sideTurnScope = new AsyncLocalStorage<true>();
+  let activeSideTurns = 0;
   /** Board conversation size last reported to the model; a repeat size stays silent. */
   let lastReportedSize: { width: number; height: number } | undefined;
   /** Run one ephemeral side turn with the main-turn context tail suppressed. */
-  const runSideTurn = <T>(run: () => Promise<T>): Promise<T> => sideTurnScope.run(true, run);
+  const runSideTurn = <T>(run: () => Promise<T>): Promise<T> => {
+    activeSideTurns += 1;
+    return sideTurnScope.run(true, run).finally(() => {
+      activeSideTurns -= 1;
+    });
+  };
   /** Whether the skill is currently hidden, so a steady state never re-announces it. */
   let contextSkillHidden: boolean | undefined;
   /** One transcript row per thread, turn and action. */
@@ -1034,7 +1183,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const waits: DeadlineWait[] = [];
     const seen = new Set<string>();
     for (const thread of orderedOpenThreads(board)) {
-      if (thread.kind === "irc" || activeFormMessage(thread) !== undefined) continue;
+      if (thread.kind === "irc" || thread.deadlineMuted === true || activeFormMessage(thread) !== undefined) continue;
+      if (thread.budget !== undefined && budgetExhaustedNow(thread.id)) continue;
       // The opening message is the thread's own (title for `create`, director's question for `open`);
       // only a later operator reply means someone waits on the agent — a gate row is a record, not one.
       if (
@@ -1128,6 +1278,15 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       ctx,
     };
   };
+  /** Remove a thread from the latched turn deadline block, rebuilding it from the survivors. */
+  const dropTurnDeadline = (threadId: string): void => {
+    if (!turnDeadlines.some(item => item.id === threadId)) return;
+    turnDeadlines = turnDeadlines.filter(item => item.id !== threadId);
+    turnReminders = turnReminders.filter(
+      reminder => !reminder.startsWith(`<system-reminder>\n${VIBE_DEADLINE_MARKER}`),
+    );
+    if (turnDeadlines.length > 0) turnReminders.push(deadlinePrompt(turnDeadlines));
+  };
   /**
    * Drop a thread's latched reminders and its pending one-shots once the reason for them is gone
    * (a director row answers the reply, a close settles it), so the tail's next tool-loop request
@@ -1138,14 +1297,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (pendingAckThreadId === threadId) pendingAckThreadId = undefined;
     if (pendingPlanAck !== undefined && stale.has(pendingPlanAck)) pendingPlanAck = undefined;
     turnReminders = turnReminders.filter(reminder => !stale.has(reminder));
-    if (turnDeadlines.some(item => item.id === threadId)) {
-      // The deadline block is one string naming several threads: rebuild it from the surviving items.
-      turnDeadlines = turnDeadlines.filter(item => item.id !== threadId);
-      turnReminders = turnReminders.filter(
-        reminder => !reminder.startsWith(`<system-reminder>\n${VIBE_DEADLINE_MARKER}`),
-      );
-      if (turnDeadlines.length > 0) turnReminders.push(deadlinePrompt(turnDeadlines));
-    }
+    dropTurnDeadline(threadId);
   };
 
   /**
@@ -1159,6 +1311,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       planAckPrompt(threadId, "refine"),
     ]);
     deadlineState.delete(threadId);
+    budgetNoticed.delete(threadId);
   };
 
   /** Read the knobs, then recompute; every board or turn change goes through here. */
@@ -1184,7 +1337,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       if (!ircNameFailureLogged) {
         ircNameFailureLogged = true;
         pi.logger.warn(
-          `ViBoard: could not name IRC thread ${thread.id}: ${error instanceof Error ? error.message : String(error)}`,
+          `ViBoard: could not name Worker thread ${thread.id}: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
       return undefined;
@@ -1210,6 +1363,31 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (wait === undefined) return undefined;
     const next = Math.min(wait.state.nextAt, wait.state.hardAt);
     return Number.isFinite(next) ? Math.max(0, next - Date.now()) : undefined;
+  };
+  /**
+   * `ctrl+t`: mute or re-arm a board thread's automatic update countdown. The flag is an event, so
+   * a reload keeps it; muting also drops its anchor and any latched turn deadline block naming it.
+   */
+  const toggleDeadlines = (threadId: string): boolean | undefined => {
+    const thread = orderedOpenThreads(board).find(entry => entry.id === threadId && entry.kind !== "irc");
+    if (thread === undefined) return undefined;
+    const muted = thread.deadlineMuted !== true;
+    const event = buildDeadlineEvent(thread.id, muted, Date.now());
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      pi.logger.warn(
+        `ViBoard: deadline toggle could not be saved (${messageOf(error)}); it may be missing after resume.`,
+      );
+    }
+    applyEvent(board, event);
+    if (muted) {
+      dropTurnDeadline(thread.id);
+      deadlineState.delete(thread.id);
+    }
+    armDeadlines();
+    bump();
+    return muted;
   };
   /**
    * `ctrl-u`: the same operator row and aside a review request gets, asking for a short update. The
@@ -1320,12 +1498,20 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    */
   /** Run id → the board thread its brief named; `null` when the brief named none, or the branch switched since. */
   const runThread = new Map<string, string | null>();
-  /** Run id → spend already folded into `board.costs`, so a later turn of that run adds only its delta. */
-  const foldedCost = new Map<string, number>();
+  /** Run id → which spawn tool produced it, so Oversight counts only detached `spawn` runs. */
+  const runSource = new Map<string, "task" | "spawn">();
+  /** Run id → spend already folded into `board.spend`, so a later turn of that run adds only its delta. */
+  const foldedSpend = new Map<string, ThreadSpend>();
   /** Run id → last full spend read for it; keeps the total once the registry drops the run. */
-  const runCost = new Map<string, number>();
+  const runUsage = new Map<string, ThreadSpend>();
   /** Tool call id → the briefs that spawned it, paired by index with the result's run ids. */
   const spawnBriefs = new Map<string, string[]>();
+  /** Tool call id → the director-supplied names, paired like the briefs; absent means a generated id. */
+  const spawnNames = new Map<string, Array<string | undefined>>();
+  /** Run ids the director did not name, so their host-generated default never becomes the card name. */
+  const generatedRuns = new Set<string>();
+  /** Run ids whose director-supplied name was positively observed in a spawn call. */
+  const namedRuns = new Set<string>();
   /** Run id → the unapproved plan thread its marked brief named; that run's own session is watched. */
   const gateRuns = new Map<string, string>();
   /** Runs already recorded for writable activity before the plan decision; one row per run. */
@@ -1352,6 +1538,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let planGateQueried = false;
   /** Turn-1 latch of whether this subagent is a vibe worker; keeps its prompt bytes stable. */
   let subagentVibeWorker: boolean | undefined;
+  /** Turn-1 latch of compact mode for this subagent, resolved with the worker latch. */
+  let subagentCompact: boolean | undefined;
   const planGateBusUnsubs: Array<() => void> = [];
 
   const localRootFor = (ctx: ExtensionContext): string => resolveLocalRoot(ctx.localProtocolOptions ?? {});
@@ -1378,12 +1566,17 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
   };
 
-  const readRunCost = (id: string): number | undefined => {
+  const readRunUsage = (id: string): ThreadSpend | undefined => {
     try {
-      const cost = AgentRegistry.global().get(id)?.session?.sessionManager.getUsageStatistics().cost;
-      return typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
+      const usage = AgentRegistry.global().get(id)?.session?.sessionManager.getUsageStatistics();
+      if (usage === undefined || usage === null) return runUsage.get(id);
+      const cost = usage.cost;
+      if (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0) return runUsage.get(id);
+      const spend = { tokens: billableTokens(usage), cost };
+      runUsage.set(id, spend);
+      return spend;
     } catch {
-      return undefined;
+      return runUsage.get(id);
     }
   };
 
@@ -1409,6 +1602,17 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     const single = textField(args, "task");
     return single === undefined ? [] : [single];
+  };
+
+  /** The director-supplied names of a spawn call, paired by index with {@link spawnBriefList}. */
+  const spawnNameList = (toolName: string, args: unknown): Array<string | undefined> => {
+    if (toolName === "vibe_spawn") return [textField(args, "name")];
+    if (toolName !== "task") return [];
+    const tasks = typeof args === "object" && args !== null ? Reflect.get(args, "tasks") : undefined;
+    if (Array.isArray(tasks)) {
+      return tasks.flatMap(item => (textField(item, "task") === undefined ? [] : [textField(item, "name")]));
+    }
+    return textField(args, "task") === undefined ? [] : [textField(args, "name")];
   };
 
   /** Every run a spawn result names: `vibe_spawn` reports `details.spawned.id`, `task` its results. */
@@ -1859,51 +2063,774 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }),
   );
 
+  /** One resolved-or-not tool call slot inside an assistant call, for per-thread attribution. */
+  interface TurnToolSlot {
+    toolCallId?: string;
+    toolName: string;
+    args?: unknown;
+    threadId?: string | null;
+  }
+  interface TurnAssistantCall {
+    tokens: number;
+    cost: number;
+    slots: TurnToolSlot[];
+  }
+  // shortcut: in-flight tail memory-only, upgrade if crash-loss needs recovery
+  let turnCalls: TurnAssistantCall[] = [];
+  let turnTouched = new Set<string>();
+  /** Replies delivered right before a turn starts seed that turn once it opens. */
+  const turnSeed = new Set<string>();
+  const orphanToolSlots: TurnToolSlot[] = [];
+  const toolSlotById = new Map<string, TurnToolSlot>();
+  /** Direct runTool results by tool call id, so a tool that executes without hook events still resolves. */
+  const toolResolvedThreads = new Map<string, string>();
+
+  const assistantCallCost = (usage: unknown): number => {
+    if (typeof usage !== "object" || usage === null) return 0;
+    const cost = Reflect.get(usage, "cost");
+    if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) return cost;
+    if (typeof cost === "object" && cost !== null) {
+      const total = Reflect.get(cost, "total");
+      if (typeof total === "number" && Number.isFinite(total) && total >= 0) return total;
+    }
+    return 0;
+  };
+
+  const budgetPlanRefs = (): PlanGatePlan[] => {
+    const plans: PlanGatePlan[] = [];
+    for (const thread of orderedOpenThreads(board)) {
+      if (thread.kind !== "plan" || thread.planPath === undefined) continue;
+      const planPath = thread.planPath;
+      const resolved =
+        planPath.startsWith("local://") && planGateLocalRoot !== undefined
+          ? path.resolve(planGateLocalRoot, planPath.slice("local://".length))
+          : undefined;
+      plans.push({
+        id: thread.id,
+        slug: planSlug(planPath) ?? "",
+        title: thread.title,
+        planPath,
+        ...(resolved === undefined ? {} : { resolvedPlanPath: resolved }),
+      });
+    }
+    return plans;
+  };
+
+  /** Precedence for one director tool call: viboard_*, spawn brief, vibe_send target, plan adjacency. */
+  const resolveToolSlot = (
+    toolName: string,
+    args: unknown,
+    result?: unknown,
+    direct?: string,
+  ): string | null => {
+    if (toolName.startsWith("viboard_")) {
+      if (direct !== undefined && board.threads.has(direct)) return direct;
+      const details = typeof result === "object" && result !== null ? Reflect.get(result, "details") : undefined;
+      const resultId = textField(details, "id");
+      if (resultId !== undefined && board.threads.has(resultId)) return resultId;
+      const argThread = textField(args, "thread");
+      if (argThread !== undefined && board.threads.has(argThread)) return argThread;
+      if (toolName === VIBOARD_TOOL_NAMES.list) return null;
+      const fallback = lastOperatorThread();
+      return fallback !== "" && board.threads.has(fallback) ? fallback : null;
+    }
+    if (toolName === "vibe_spawn" || toolName === "task") {
+      for (const brief of spawnBriefList(toolName, args)) {
+        const marker = matchPlanMarker(brief)?.threadId ?? matchThreadMarker(brief);
+        if (marker !== undefined && board.threads.has(marker)) return marker;
+        const plan = matchPlanAdjacency(brief, budgetPlanRefs());
+        if (plan !== undefined) return plan.id;
+      }
+      return null;
+    }
+    if (toolName === "vibe_send") {
+      const target = textField(args, "session");
+      const threadId = target === undefined ? undefined : runThread.get(target);
+      return threadId !== undefined && threadId !== null && board.threads.has(threadId) ? threadId : null;
+    }
+    let text = typeof args === "string" ? args : "";
+    if (text === "" && args !== undefined) {
+      try {
+        text = JSON.stringify(args);
+      } catch {
+        text = "";
+      }
+    }
+    return matchPlanAdjacency(text, budgetPlanRefs())?.id ?? null;
+  };
+
+  const assistantToolBlocks = (
+    message: unknown,
+  ): Array<{ id?: string; name?: string; args?: unknown }> => {
+    if (typeof message !== "object" || message === null) return [];
+    const content = Reflect.get(message, "content");
+    if (!Array.isArray(content)) return [];
+    const calls: Array<{ id?: string; name?: string; args?: unknown }> = [];
+    for (const block of content) {
+      if (typeof block !== "object" || block === null) continue;
+      const type = Reflect.get(block, "type");
+      if (type !== "toolCall" && type !== "tool_use" && type !== "tool_call") continue;
+      const id = textField(block, "id") ?? textField(block, "toolCallId");
+      const name = textField(block, "name") ?? textField(block, "toolName");
+      const args = Reflect.get(block, "arguments") ?? Reflect.get(block, "args") ?? Reflect.get(block, "input");
+      calls.push({ ...(id === undefined ? {} : { id }), ...(name === undefined ? {} : { name }), args });
+    }
+    return calls;
+  };
+
+  const recordAssistantCall = (message: unknown, usage: unknown): void => {
+    const slots: TurnToolSlot[] = assistantToolBlocks(message).map(block => ({
+      ...(block.id === undefined ? {} : { toolCallId: block.id }),
+      toolName: block.name ?? "unknown",
+      args: block.args,
+    }));
+    for (const slot of slots) {
+      if (slot.toolCallId === undefined) continue;
+      const resolved = toolResolvedThreads.get(slot.toolCallId);
+      if (resolved !== undefined) slot.threadId = resolved;
+      else slot.threadId = resolveToolSlot(slot.toolName, slot.args);
+      toolSlotById.set(slot.toolCallId, slot);
+      if (typeof slot.threadId === "string" && board.threads.has(slot.threadId)) turnTouched.add(slot.threadId);
+    }
+    const call: TurnAssistantCall = {
+      tokens: billableTokens(usage as { input?: unknown; cacheWrite?: unknown; output?: unknown }),
+      cost: assistantCallCost(usage),
+      slots,
+    };
+    if (orphanToolSlots.length > 0) {
+      for (const slot of orphanToolSlots.splice(0)) {
+        call.slots.push(slot);
+        if (slot.toolCallId !== undefined) toolSlotById.set(slot.toolCallId, slot);
+      }
+    }
+    turnCalls.push(call);
+  };
+
+  const noteToolStart = (toolCallId: string, toolName: string, args: unknown): void => {
+    let slot = toolSlotById.get(toolCallId);
+    if (slot === undefined) {
+      slot = { toolCallId, toolName, args };
+      slot.threadId = resolveToolSlot(toolName, args, undefined, toolResolvedThreads.get(toolCallId));
+      toolSlotById.set(toolCallId, slot);
+      const call = turnCalls.at(-1);
+      if (call === undefined) orphanToolSlots.push(slot);
+      else if (!call.slots.includes(slot)) call.slots.push(slot);
+    } else {
+      slot.toolName = toolName;
+      slot.args = args;
+      if (slot.threadId === undefined || slot.threadId === null) {
+        slot.threadId = resolveToolSlot(toolName, args, undefined, toolResolvedThreads.get(toolCallId));
+      }
+    }
+    if (typeof slot.threadId === "string" && board.threads.has(slot.threadId)) turnTouched.add(slot.threadId);
+  };
+
+  const noteToolEnd = (toolCallId: string, toolName: string, result: unknown): void => {
+    let slot = toolSlotById.get(toolCallId);
+    if (slot === undefined) {
+      slot = { toolCallId, toolName };
+      toolSlotById.set(toolCallId, slot);
+      const call = turnCalls.at(-1);
+      if (call === undefined) orphanToolSlots.push(slot);
+      else call.slots.push(slot);
+    }
+    const resolved = resolveToolSlot(toolName, slot.args, result, toolResolvedThreads.get(toolCallId));
+    slot.threadId = resolved;
+    if (resolved !== null && board.threads.has(resolved)) turnTouched.add(resolved);
+  };
+
+  const noteResolvedToolCall = (toolCallId: string, threadId: string): void => {
+    toolResolvedThreads.set(toolCallId, threadId);
+    const slot = toolSlotById.get(toolCallId);
+    if (slot !== undefined) {
+      slot.threadId = threadId;
+      if (board.threads.has(threadId)) turnTouched.add(threadId);
+      return;
+    }
+    // The tool executed through the registered wrapper without its execution hook: if the last
+    // assistant call already named this id, its slot is the one to bind.
+    const call = turnCalls.at(-1);
+    if (call !== undefined) {
+      const found = call.slots.find(entry => entry.toolCallId === toolCallId);
+      if (found !== undefined) {
+        found.threadId = threadId;
+        if (board.threads.has(threadId)) turnTouched.add(threadId);
+      }
+    }
+  };
+
+  const seedTurnThread = (threadId: string | undefined): void => {
+    if (threadId === undefined) return;
+    if (turnStartedAt !== undefined) turnTouched.add(threadId);
+    else turnSeed.add(threadId);
+  };
+
+  const addSpend = (totals: Map<string, ThreadSpend>, id: string, share: ThreadSpend): void => {
+    const prior = totals.get(id) ?? { tokens: 0, cost: 0 };
+    totals.set(id, { tokens: prior.tokens + share.tokens, cost: prior.cost + share.cost });
+  };
+
+  /** Per-call subdivision: explicit thread per slot, unresolved slots fall back to turnTouched. */
+  const allocateTurnCalls = (): Map<string, ThreadSpend> => {
+    const totals = new Map<string, ThreadSpend>();
+    const fallback = [...turnTouched].filter(id => board.threads.has(id));
+    for (const call of turnCalls) {
+      const spend: ThreadSpend = { tokens: call.tokens, cost: call.cost };
+      if (call.slots.length === 0) {
+        for (const [id, share] of splitThreadSpend(spend, fallback)) addSpend(totals, id, share);
+        continue;
+      }
+      const slotKeys = call.slots.map((_, index) => `t${index + 1}`);
+      const shares = splitThreadSpend(spend, slotKeys);
+      call.slots.forEach((slot, index) => {
+        const share = shares.get(`t${index + 1}`) ?? { tokens: 0, cost: 0 };
+        const explicit = slot.threadId;
+        if (explicit !== undefined && explicit !== null && board.threads.has(explicit)) {
+          addSpend(totals, explicit, share);
+          return;
+        }
+        for (const [id, part] of splitThreadSpend(share, fallback)) addSpend(totals, id, part);
+      });
+    }
+    return totals;
+  };
+
+  /** Fold the director turn's per-thread allocations as one cost event each, then clear the ledger. */
+  const foldDirectorTurn = (ctx: ExtensionContext, turnStart: number | undefined): void => {
+    if (ctx.agent.kind !== "main" || turnStart === undefined) return;
+    const allocations = allocateTurnCalls();
+    const now = Date.now();
+    for (const [threadId, spend] of allocations) {
+      if (!(spend.tokens > 0 || spend.cost > 0)) continue;
+      const event = buildCostEvent(
+        threadId,
+        `director:${turnStart}:${threadId}`,
+        spend.cost,
+        now,
+        spend.tokens,
+        "director",
+      );
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+        applyEvent(board, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not save director spend for ${threadId}: ${messageOf(error)}`);
+      }
+    }
+  };
+
+  const resetTurnLedger = (): void => {
+    turnCalls = [];
+    turnTouched = new Set<string>();
+    orphanToolSlots.length = 0;
+    toolSlotById.clear();
+    toolResolvedThreads.clear();
+  };
+
+  /** Oversight's session-wide cap: S already holds director/task spend; add spawn and capped legacy. */
+  const oversightSpend = (ctx: ExtensionContext | undefined): ThreadSpend => {
+    let usage: { cost?: unknown; subagentCost?: unknown; input?: unknown; cacheWrite?: unknown; output?: unknown } | undefined;
+    try {
+      usage = ctx?.sessionManager?.getUsageStatistics?.();
+    } catch {
+      usage = undefined;
+    }
+    const baseCost =
+      typeof usage?.cost === "number" && Number.isFinite(usage.cost) && usage.cost > 0 ? usage.cost : 0;
+    const subagentCost =
+      typeof usage?.subagentCost === "number" && Number.isFinite(usage.subagentCost) && usage.subagentCost > 0
+        ? usage.subagentCost
+        : 0;
+    let tokens = billableTokens(usage);
+    let cost = baseCost;
+    let spawnTokens = 0;
+    let spawnCost = 0;
+    let legacyTokens = 0;
+    let legacyCost = 0;
+    const settledSpawn = new Map<string, ThreadSpend>();
+    for (const [runId, run] of board.runs) {
+      if (run.source === "spawn") {
+        spawnTokens += run.tokens;
+        spawnCost += run.cost;
+        settledSpawn.set(runId, { tokens: run.tokens, cost: run.cost });
+      } else if (run.source === "legacy") {
+        legacyTokens += run.tokens;
+        legacyCost += run.cost;
+      }
+    }
+    for (const [runId, source] of runSource) {
+      if (source !== "spawn") continue;
+      const live = readRunUsage(runId);
+      if (live === undefined) continue;
+      const settled = settledSpawn.get(runId) ?? { tokens: 0, cost: 0 };
+      spawnTokens += Math.max(0, live.tokens - settled.tokens);
+      spawnCost += Math.max(0, live.cost - settled.cost);
+    }
+    const legacyResidual = Math.max(0, legacyCost - subagentCost);
+    tokens += spawnTokens + (legacyResidual > 0 ? legacyTokens : 0);
+    cost += spawnCost + legacyResidual;
+    return { tokens, cost };
+  };
+
+  /** Sole spend accounting surface; `cardCost` delegates. Settled + live tails + provisional turn share. */
+  const threadSpend = (id: string, ctx?: ExtensionContext): ThreadSpend => {
+    const mirror = irc.runId(id);
+    if (mirror !== undefined) return readRunUsage(mirror) ?? { tokens: 0, cost: 0 };
+    const thread = board.threads.get(id);
+    if (thread?.kind === "oversight") return oversightSpend(ctx);
+    const settled = board.spend.get(id) ?? { tokens: 0, cost: 0 };
+    let tokens = settled.tokens;
+    let cost = settled.cost;
+    for (const [runId, threadId] of runThread) {
+      if (threadId !== id) continue;
+      const live = readRunUsage(runId);
+      if (live === undefined) continue;
+      const folded = foldedSpend.get(runId) ?? { tokens: 0, cost: 0 };
+      tokens += Math.max(0, live.tokens - folded.tokens);
+      cost += Math.max(0, live.cost - folded.cost);
+    }
+    const provisional = turnStartedAt === undefined ? undefined : allocateTurnCalls().get(id);
+    if (provisional !== undefined) {
+      tokens += provisional.tokens;
+      cost += provisional.cost;
+    }
+    return { tokens, cost };
+  };
+
   /**
-   * Fold a run's spend into its card. A run whose brief carried no marker — or a thread this board
-   * does not own, which is every thread of a worker instance — folds nothing and is counted only in
-   * the Oversight total. Deltas keep a multi-turn run from billing its earlier turns twice.
+   * Fold a run's spend delta into its card or Oversight's detached ledger. Task children are
+   * already inside S, so only a detached `spawn` run persists an Oversight-only event.
    */
   const foldRun = (id: string): void => {
-    const total = readRunCost(id) ?? runCost.get(id);
-    if (total === undefined) return;
-    runCost.set(id, total);
+    const live = readRunUsage(id);
+    if (live === undefined) return;
+    const folded = foldedSpend.get(id) ?? { tokens: 0, cost: 0 };
+    const delta: ThreadSpend = {
+      tokens: Math.max(0, live.tokens - folded.tokens),
+      cost: Math.max(0, live.cost - folded.cost),
+    };
+    if (!(delta.cost > 0 || delta.tokens > 0)) return;
+    const source = runSource.get(id);
     const threadId = runThread.get(id);
-    if (threadId === undefined || threadId === null || !board.threads.has(threadId)) return;
-    const delta = total - (foldedCost.get(id) ?? 0);
-    if (!(delta > 0)) return;
-    const event = buildCostEvent(threadId, id, delta, Date.now());
+    let targetId: string | null = null;
+    if (threadId !== undefined && threadId !== null && board.threads.has(threadId)) targetId = threadId;
+    else if (source === "spawn") {
+      targetId = openThreads(board).find(thread => thread.kind === "oversight")?.id ?? null;
+    }
+    if (targetId === null) return;
+    const event = buildCostEvent(targetId, id, delta.cost, Date.now(), delta.tokens, source);
     try {
       pi.appendEntry(EVENT_TYPE, event);
-      foldedCost.set(id, total);
+      foldedSpend.set(id, live);
       applyEvent(board, event);
     } catch (error) {
       pi.logger.warn(`ViBoard: could not save the spend of run ${id}: ${messageOf(error)}`);
     }
   };
 
-  /**
-   * A card's spend. Settled sums live on the board; a run still in flight adds its own tail, so the
-   * number moves while a worker works. Oversight instead carries the session's own spend plus every
-   * run this session saw start, attributed or not — the one place an unmarked brief is counted. The
-   * Stream strip shows the session's own spend only, so it reads lower than Oversight by design. An
-   * IRC card shows its own run whatever board thread that work served.
-   */
   const cardCost = (id: string, ctx: ExtensionContext): number | undefined => {
-    const mirror = irc.runId(id);
-    if (mirror !== undefined) return readRunCost(mirror) ?? runCost.get(mirror);
-    const oversight = board.threads.get(id)?.kind === "oversight";
-    let total = oversight ? 0 : (board.costs.get(id) ?? 0);
-    for (const [runId, threadId] of runThread) {
-      const cost = readRunCost(runId) ?? runCost.get(runId) ?? 0;
-      if (oversight) total += cost;
-      else if (threadId === id) total += Math.max(0, cost - (foldedCost.get(runId) ?? 0));
+    const spend = threadSpend(id, ctx);
+    return spend.cost > 0 ? spend.cost : undefined;
+  };
+
+  // Budgets: active wallclock, idle/away pause, latch, snapshot, and enforcement.
+  const BUDGET_TICK_MS = 1_000;
+  const BUDGET_IDLE_MS = 10 * 60_000;
+  const BUDGET_AWAY_MS = 10 * 60_000;
+  const BUDGET_CHECKPOINT_MS = 30_000;
+  const budgetNoticed = new Map<string, BudgetLevel>();
+  let budgetTimer: { timer: Timer; ctx: ExtensionContext } | undefined;
+  let budgetCtx: ExtensionContext | undefined;
+  let sessionActiveSince: number | undefined;
+  let budgetPaused = false;
+  let focusAway = false;
+  let lastActivityAt = Date.now();
+  let lastInteractionAt = Date.now();
+  let lastBudgetFlushAt = 0;
+  let activeToolCalls = 0;
+  let budgetRootId: string | undefined;
+  let budgetSignature = "";
+  let terminalInputUnsub: (() => void) | undefined;
+  const budgetBusUnsubs: Array<() => void> = [];
+
+  /** True once the wallclock has reached its seconds cap; the clock is frozen from then on. */
+  const budgetAtCap = (budget: ThreadBudget, now: number): boolean =>
+    budget.seconds !== null && budget.seconds > 0 && budgetWallclockMs(budget, now) >= budget.seconds * 1_000;
+
+  const budgetViewFor = (id: string, ctx?: ExtensionContext) => {
+    const thread = board.threads.get(id);
+    if (thread === undefined) return undefined;
+    const now = Date.now();
+    const spend = threadSpend(id, ctx);
+    const wallclockMs = budgetWallclockMs(thread.budget, now);
+    const state = budgetState(thread.budget ?? null, spend, wallclockMs);
+    return {
+      caps: {
+        tokens: thread.budget?.tokens ?? null,
+        cost: thread.budget?.cost ?? null,
+        seconds: thread.budget?.seconds ?? null,
+      },
+      spend,
+      wallclockMs,
+      state,
+    };
+  };
+
+  const budgetViews = (ctx: ExtensionContext): BudgetPromptView[] => {
+    const views: BudgetPromptView[] = [];
+    for (const thread of orderedOpenThreads(board)) {
+      if (thread.budget === undefined) continue;
+      const view = budgetViewFor(thread.id, ctx);
+      if (view === undefined || view.state.tightest === null) continue;
+      const measure = view.state.tightest;
+      views.push({
+        id: thread.id,
+        title: thread.title,
+        level: view.state.level,
+        tightest: measure,
+        used: view.state.used[measure],
+        limit: view.caps[measure],
+        remaining: view.state.remaining[measure],
+        ratio: view.state.ratio,
+      });
     }
-    if (oversight) {
-      const usage = ctx.sessionManager.getUsageStatistics();
-      total += Math.max(0, usage.cost - usage.subagentCost);
+    return views;
+  };
+
+  const budgetNoticeText = (state: BudgetState, level: BudgetLevel, budget: ThreadBudget): string => {
+    const measure = state.tightest ?? "tokens";
+    let pair: string;
+    if (measure === "cost") {
+      const limit = budget.cost ?? 0;
+      pair = `$${state.used.cost.toFixed(2)}/$${limit.toFixed(2)} cost`;
+    } else if (measure === "seconds") {
+      const limit = budget.seconds ?? 0;
+      pair = `${formatBudgetClock(state.used.seconds * 1_000)}/${formatBudgetClock(limit * 1_000)} clock`;
+    } else {
+      const limit = budget.tokens ?? 0;
+      pair = `${formatBudgetTokens(state.used.tokens)}/${formatBudgetTokens(limit)} tokens`;
     }
-    return total > 0 ? total : undefined;
+    if (level === "exhausted") return `budget exhausted · ${pair} · work paused until raised`;
+    const percent = measure === "seconds" ? "" : `${Math.round(state.ratio * 100)}% · `;
+    return `budget warning · ${percent}${pair}`;
+  };
+
+  const budgetSnapshotFor = (ctx: ExtensionContext): BudgetSnapshot => {
+    const snapshot: BudgetSnapshot = {};
+    const now = Date.now();
+    for (const thread of orderedOpenThreads(board)) {
+      const spend = threadSpend(thread.id, ctx);
+      const wallclockMs = budgetWallclockMs(thread.budget, now);
+      const state = budgetState(thread.budget ?? null, spend, wallclockMs);
+      snapshot[thread.id] = {
+        budget:
+          thread.budget === undefined
+            ? null
+            : {
+                tokens: thread.budget.tokens,
+                cost: thread.budget.cost,
+                seconds: thread.budget.seconds,
+                elapsedMs: wallclockMs,
+              },
+        spend,
+        level: state.level,
+        exhausted: state.exhausted,
+        remaining: state.remaining,
+        at: now,
+      };
+    }
+    return snapshot;
+  };
+
+  const publishBudgetSnapshot = (ctx: ExtensionContext, force = false): void => {
+    if (ctx.agent.kind !== "main") return;
+    const rootId = ctx.agent.id;
+    if (budgetRootId !== undefined && budgetRootId !== rootId) budgetSnapshotMap().delete(budgetRootId);
+    budgetRootId = rootId;
+    const snapshot = budgetSnapshotFor(ctx);
+    const signature = JSON.stringify(snapshot);
+    if (!force && signature === budgetSignature) return;
+    budgetSignature = signature;
+    budgetSnapshotMap().set(rootId, snapshot);
+    try {
+      pi.events.emit(BUDGET_CHANNEL, snapshot);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not publish the budget snapshot: ${messageOf(error)}`);
+    }
+  };
+
+  budgetBusUnsubs.push(
+    pi.events.on(BUDGET_QUERY, data => {
+      const rootId = textField(data, "rootId");
+      if (budgetCtx === undefined || budgetCtx.agent.kind !== "main") return;
+      if (rootId !== undefined && rootId !== budgetRootId) return;
+      publishBudgetSnapshot(budgetCtx, true);
+    }),
+  );
+
+  const noteActivity = (now = Date.now()): void => {
+    lastActivityAt = now;
+    if (budgetPaused && budgetCtx !== undefined) resumeBudgets(budgetCtx, now);
+  };
+
+  const noteOperatorActivity = (now = Date.now()): void => {
+    lastInteractionAt = now;
+    focusAway = false;
+    if (budgetPaused && budgetCtx !== undefined) resumeBudgets(budgetCtx, now);
+  };
+
+  const flushBudgetThread = (id: string, now: number): void => {
+    const budget = board.threads.get(id)?.budget;
+    if (budget === undefined || budget.anchorAt === undefined) return;
+    const elapsedMs = budgetWallclockMs(budget, now);
+    const legacyOverCap =
+      budget.seconds !== null && budget.seconds > 0 && budget.elapsedMs > budget.seconds * 1_000;
+    if (elapsedMs > budget.elapsedMs || legacyOverCap) {
+      const event = buildBudgetTimeEvent(id, elapsedMs, now);
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+        applyEvent(board, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not checkpoint the budget clock for ${id}: ${messageOf(error)}`);
+        return;
+      }
+    }
+    // At the cap the frozen elapsed is the whole truth: drop the anchor so nothing accrues past it.
+    if (budgetAtCap(budget, now)) delete budget.anchorAt;
+    else budget.anchorAt = now;
+  };
+
+  const flushAllBudgets = (now = Date.now()): void => {
+    for (const thread of openThreads(board)) {
+      if (thread.budget !== undefined) flushBudgetThread(thread.id, now);
+    }
+    lastBudgetFlushAt = now;
+  };
+
+  const budgetActiveWork = (ctx: ExtensionContext | undefined): boolean => {
+    if (turnStartedAt !== undefined || activeSideTurns > 0 || renameInFlight || planOfferInFlight) return true;
+    if (activeToolCalls > 0 || waitInFlight) return true;
+    if (feed.active) return true;
+    if (compactRun !== undefined || compactStarting) return true;
+    if (queued.length > 0) return true;
+    if (deadlineTimer !== undefined) return true;
+    try {
+      if (subagentCount() > 0) return true;
+    } catch {
+      // Missing registry reads never block idle detection.
+    }
+    try {
+      if (ctx?.hasPendingMessages?.() === true) return true;
+    } catch {
+      // Capability guard.
+    }
+    try {
+      const snapshot = ctx?.getAsyncJobSnapshot?.();
+      const running = snapshot !== null && snapshot !== undefined ? Reflect.get(snapshot, "running") : undefined;
+      if (Array.isArray(running) && running.length > 0) return true;
+    } catch {
+      // Capability guard.
+    }
+    try {
+      if (typeof ctx?.isIdle === "function" && ctx.isIdle() === false) return true;
+    } catch {
+      // Capability guard.
+    }
+    return false;
+  };
+
+  const shouldPauseBudgets = (ctx: ExtensionContext, now: number): boolean => {
+    const idle = !budgetActiveWork(ctx) && now - lastActivityAt >= BUDGET_IDLE_MS;
+    const away = focusAway || now - lastInteractionAt >= BUDGET_AWAY_MS;
+    return idle && away;
+  };
+
+  const pauseBudgets = (ctx: ExtensionContext, now = Date.now()): void => {
+    if (budgetPaused) return;
+    flushAllBudgets(now);
+    budgetPaused = true;
+    for (const thread of openThreads(board)) {
+      if (thread.budget !== undefined) delete thread.budget.anchorAt;
+    }
+    armBudgetTimer(ctx);
+    publishBudgetSnapshot(ctx);
+    bump();
+  };
+
+  function resumeBudgets(ctx: ExtensionContext, now = Date.now()): void {
+    if (!budgetPaused) return;
+    budgetPaused = false;
+    if (sessionActiveSince === undefined) sessionActiveSince = now;
+    for (const thread of openThreads(board)) {
+      const budget = thread.budget;
+      if (budget === undefined) continue;
+      if (budgetAtCap(budget, now)) delete budget.anchorAt;
+      else budget.anchorAt = now;
+    }
+    lastActivityAt = now;
+    lastBudgetFlushAt = now;
+    evaluateBudgets(ctx);
+    armBudgetTimer(ctx);
+    bump();
+  }
+
+  const evaluateBudgets = (ctx: ExtensionContext, announce = true): void => {
+    if (ctx.agent.kind !== "main") return;
+    budgetCtx = ctx;
+    const now = Date.now();
+    const live = new Set<string>();
+    let changed = false;
+    for (const thread of openThreads(board)) {
+      const budget = thread.budget;
+      if (budget === undefined) continue;
+      live.add(thread.id);
+      if (budget.anchorAt !== undefined && budgetAtCap(budget, now)) flushBudgetThread(thread.id, now);
+      const spend = threadSpend(thread.id, ctx);
+      const state = budgetState(budget, spend, budgetWallclockMs(budget, now));
+      const prior = budgetNoticed.get(thread.id) ?? "ok";
+      if (state.level !== prior) {
+        const rank = (level: BudgetLevel): number => (level === "ok" ? 0 : level === "warn" ? 1 : 2);
+        if (announce && rank(state.level) > rank(prior)) {
+          const event = buildPostEvent(
+            thread.id,
+            budgetNoticeText(state, state.level, budget),
+            undefined,
+            now,
+            BUDGET_LABEL,
+            "budget",
+          );
+          try {
+            pi.appendEntry(EVENT_TYPE, event);
+            applyEvent(board, event);
+            changed = true;
+          } catch (error) {
+            pi.logger.warn(`ViBoard: could not record the budget notice for ${thread.id}: ${messageOf(error)}`);
+          }
+        }
+        if (state.level === "ok") budgetNoticed.delete(thread.id);
+        else budgetNoticed.set(thread.id, state.level);
+      }
+    }
+    for (const id of [...budgetNoticed.keys()]) {
+      if (!live.has(id)) budgetNoticed.delete(id);
+    }
+    publishBudgetSnapshot(ctx);
+    if (changed) bump();
+  };
+
+  function armBudgetTimer(ctx: ExtensionContext): void {
+    budgetCtx = ctx;
+    if (budgetTimer !== undefined) {
+      budgetTimer.ctx.clearTimer(budgetTimer.timer);
+      budgetTimer = undefined;
+    }
+    if (ctx.agent.kind !== "main" || sessionActiveSince === undefined || budgetPaused) return;
+    const openBudgeted = openThreads(board).some(thread => thread.budget !== undefined);
+    if (!openBudgeted) return;
+    let delay = BUDGET_TICK_MS;
+    const now = Date.now();
+    for (const thread of openThreads(board)) {
+      const budget = thread.budget;
+      if (budget === undefined || budget.seconds === null || budget.anchorAt === undefined) continue;
+      const remainingMs = budget.seconds * 1_000 - budgetWallclockMs(budget, now);
+      if (remainingMs > 0) delay = Math.min(delay, remainingMs);
+    }
+    const timer = ctx.setTimeout(() => {
+      budgetTimer = undefined;
+      const tickNow = Date.now();
+      if (budgetPaused || sessionActiveSince === undefined) return;
+      if (budgetActiveWork(ctx)) lastActivityAt = tickNow;
+      if (shouldPauseBudgets(ctx, tickNow)) {
+        pauseBudgets(ctx, tickNow);
+        return;
+      }
+      if (openView !== undefined && tickNow - lastBudgetFlushAt >= BUDGET_CHECKPOINT_MS) {
+        flushAllBudgets(tickNow);
+      }
+      evaluateBudgets(ctx);
+      if (openThreads(board).some(thread => thread.budget !== undefined)) bump();
+      armBudgetTimer(ctx);
+    }, Math.max(0, delay));
+    budgetTimer = { timer, ctx };
+  }
+
+  /** Write one budget event (caps or clear) through the same path for tool, command and bar. */
+  const applyBudgetCaps = (
+    ctx: ExtensionContext,
+    threadId: string,
+    caps: BudgetCaps | null,
+  ): { ok: true } | { ok: false; error: string } => {
+    const thread = board.threads.get(threadId);
+    if (thread === undefined) return { ok: false, error: `ViBoard: no thread ${threadId}.` };
+    if (thread.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed; its budget is read-only.` };
+    const now = Date.now();
+    if (sessionActiveSince === undefined) sessionActiveSince = now;
+    const allUnset = caps === null || (caps.tokens === null && caps.cost === null && caps.seconds === null);
+    if (thread.budget !== undefined) flushBudgetThread(threadId, now);
+    const prior = thread.budget;
+    const elapsedMs = prior === undefined ? 0 : budgetWallclockMs(prior, now);
+    const event = buildBudgetEvent(threadId, allUnset ? null : caps, now, allUnset ? 0 : elapsedMs);
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      return { ok: false, error: `ViBoard: could not save the budget (${messageOf(error)}).` };
+    }
+    if (!applyEvent(board, event)) return { ok: false, error: "ViBoard: the budget could not be applied." };
+    if (allUnset) {
+      delete thread.budget;
+      budgetNoticed.delete(threadId);
+    } else if (thread.budget !== undefined) {
+      if (!budgetPaused && sessionActiveSince !== undefined && !budgetAtCap(thread.budget, now)) {
+        thread.budget.anchorAt = now;
+      } else delete thread.budget.anchorAt;
+    }
+    evaluateBudgets(ctx);
+    armBudgetTimer(ctx);
+    void reloadDeadlines(ctx);
+    refreshWidget(ctx);
+    bump();
+    return { ok: true };
+  };
+
+  const budgetExhaustedNow = (threadId: string): boolean => {
+    const thread = board.threads.get(threadId);
+    if (thread?.budget === undefined) return false;
+    const ctx = budgetCtx ?? deadlineCtx;
+    const spend = threadSpend(threadId, ctx);
+    return budgetState(thread.budget, spend, budgetWallclockMs(thread.budget, Date.now())).exhausted;
+  };
+
+  const budgetDescription = (id: string, ctx: ExtensionContext): string => {
+    const view = budgetViewFor(id, ctx);
+    if (view === undefined) return `ViBoard: thread ${id} has no budget view.`;
+    const { caps, spend, wallclockMs, state } = view;
+    const tokenCap = caps.tokens === null ? "none" : formatBudgetTokens(caps.tokens);
+    const costCap = caps.cost === null ? "none" : `$${caps.cost.toFixed(2)}`;
+    const timeCap = caps.seconds === null ? "none" : formatBudgetClock(caps.seconds * 1_000);
+    return `ViBoard: budget for ${id} — tokens ${formatBudgetTokens(spend.tokens)}/${tokenCap}, cost $${spend.cost.toFixed(2)}/${costCap}, time ${formatBudgetClock(wallclockMs)}/${timeCap} (${state.level}).`;
+  };
+
+  const exhaustedPlanRefusal = (toolName: string, input: unknown): string | undefined => {
+    const refusal = (threadId: string): string =>
+      `ViBoard: plan thread ${threadId} is over its budget; no worker or side turn may open or be steered until the operator raises it (viboard_propose is still allowed).`;
+    if (toolName === "vibe_spawn" || toolName === "task") {
+      for (const brief of spawnBriefList(toolName, input)) {
+        const marker = matchPlanMarker(brief)?.threadId ?? matchThreadMarker(brief);
+        const threadId = marker ?? matchPlanAdjacency(brief, budgetPlanRefs())?.id;
+        if (threadId === undefined) continue;
+        const thread = board.threads.get(threadId);
+        if (thread?.kind === "plan" && budgetExhaustedNow(threadId)) return refusal(threadId);
+      }
+      return undefined;
+    }
+    if (toolName === "vibe_send") {
+      const target = textField(input, "session");
+      const threadId = target === undefined ? undefined : runThread.get(target);
+      if (threadId === undefined || threadId === null) return undefined;
+      const thread = board.threads.get(threadId);
+      if (thread?.kind === "plan" && budgetExhaustedNow(threadId)) return refusal(threadId);
+    }
+    return undefined;
   };
 
   // Lifecycle only: the per-token channel would mirror the whole stream into a card.
@@ -1914,12 +2841,18 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     // Every turn of one run settles, so a settle frame is not the worker's end; removal from the
     // registry (release or kill) is. The mirror keeps its history across turns.
     if (payload.status !== "started") {
+      noteActivity();
       // The settle frame is emitted before the host parks or disposes the session, so its usage
       // index is still complete here; that is the last moment this run's spend is readable.
       foldRun(payload.id);
+      if (budgetCtx !== undefined) {
+        evaluateBudgets(budgetCtx);
+        armBudgetTimer(budgetCtx);
+      }
       bump();
       return;
     }
+    noteActivity();
     // A nested task inherits its parent's boundary even before its own prompt is matched.
     if (planGateIsMain) {
       const parentId = AgentRegistry.global().get(payload.id)?.parentId;
@@ -1927,8 +2860,17 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       if (parentId !== undefined && threadId !== undefined) bindPlanRun(payload.id, threadId, parentId);
     }
     // The run id is the subagent's session name (the `vibe_spawn` name, final before this frame);
-    // `payload.agent` is only the definition label (`task`, `sonic`) and rides beside it.
-    if (irc.start({ id: payload.id, agent: payload.agent, name: payload.id }, ircSessionFor(payload.id))) {
+    // `payload.agent` is only the definition label (`task`, `sonic`) and rides beside it. A run is
+    // named only when a director-supplied name was positively observed; unnamed runs and unknown
+    // provenance (e.g. a nested `task` spawned inside a worker) fall back to the agent label.
+    const spawnNamesForCall =
+      payload.parentToolCallId === undefined ? undefined : spawnNames.get(payload.parentToolCallId);
+    const requestedName = spawnNamesForCall?.[payload.index];
+    const knownName =
+      namedRuns.has(payload.id) ||
+      (typeof requestedName === "string" && requestedName.trim() !== "");
+    const generated = generatedRuns.has(payload.id) || !knownName;
+    if (irc.start({ id: payload.id, agent: payload.agent, name: payload.id, generated }, ircSessionFor(payload.id))) {
       armClock();
       bump();
     }
@@ -1937,9 +2879,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const subagentCount =
     options.subagents ?? (() => getRunningSubagentBadgeAgentIds(AgentRegistry.global()).length);
   AgentRegistry.global().onChange(event => {
+    noteActivity();
     if (event.type === "removed") {
       // A killed run may never emit a settle frame; this is its last readable moment.
       foldRun(event.ref.id);
+      if (budgetCtx !== undefined) {
+        evaluateBudgets(budgetCtx);
+        armBudgetTimer(budgetCtx);
+      }
       gateSubscriptions.get(event.ref.id)?.();
       gateSubscriptions.delete(event.ref.id);
       gateRuns.delete(event.ref.id);
@@ -3086,15 +4033,47 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           ],
     );
 
+  /** Close an open thread after its operator row is stored: plan `save` or an agreed close request. */
+  const closeCommittedThread = (
+    ctx: ExtensionContext,
+    threadId: string,
+    reason: "save" | "close-request",
+  ): void => {
+    const thread = board.threads.get(threadId);
+    if (thread?.status !== "open") return;
+    const closeAt = Date.now();
+    if (thread.budget !== undefined) flushBudgetThread(threadId, closeAt);
+    const close = buildCloseEvent(threadId, closeAt);
+    try {
+      pi.appendEntry(EVENT_TYPE, close);
+      if (!applyEvent(board, close)) return;
+      const closedBudget = board.threads.get(threadId)?.budget;
+      if (closedBudget !== undefined) delete closedBudget.anchorAt;
+      forgetClosedThread(threadId);
+      evaluateBudgets(ctx);
+      armBudgetTimer(ctx);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not close thread ${threadId}: ${messageOf(error)}`);
+      ctx.ui.notify(
+        reason === "save"
+          ? "ViBoard: the decision was saved but the thread could not be closed."
+          : "ViBoard: the answer was saved but the thread could not be closed.",
+        "warning",
+      );
+    }
+  };
+
   /**
    * The one place a held row reaches the transcript, always immediately before its send. The plan
-   * stage, its one-shot ack and a `save` close happen here too: a decision exists only once the
-   * director can receive it.
+   * stage, its one-shot ack and its `save` close, and an agreed close request's close happen here
+   * too: a decision exists only once the director can receive it.
    */
   const commitQueuedRow = (ctx: ExtensionContext, item: QueuedInput): void => {
     if (item.threadId === undefined || item.rowText === undefined) return;
     const thread = board.threads.get(item.threadId);
     if (thread?.status !== "open") return;
+    seedTurnThread(item.threadId);
+    noteOperatorActivity();
     const event = buildReplyEvent(item.threadId, item.rowText, Date.now(), item.data, item.notice);
     try {
       pi.appendEntry(EVENT_TYPE, event);
@@ -3108,17 +4087,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       // it; the stage check above mirrors replay, so one stored decision moves the stage once.
       thread.planStage = decision === "refine" ? "drafting" : "approved";
       pendingPlanAck = planAckPrompt(item.threadId, decision);
-      if (decision === "save") {
-        // The reply above set `approved`, so the close guard admits it; a failed close leaves it open.
-        const close = buildCloseEvent(item.threadId, Date.now());
-        try {
-          pi.appendEntry(EVENT_TYPE, close);
-          if (applyEvent(board, close)) forgetClosedThread(item.threadId);
-        } catch (error) {
-          pi.logger.warn(`ViBoard: could not close plan thread ${item.threadId}: ${messageOf(error)}`);
-          ctx.ui.notify("ViBoard: the decision was saved but the thread could not be closed.", "warning");
-        }
-      }
+      // The reply above set `approved`, so the close guard admits it; a failed close leaves it open.
+      if (decision === "save") closeCommittedThread(ctx, item.threadId, "save");
+    } else if (item.closeRequest === "close") {
+      // The reply above stored the operator's answer first, so the close cannot lose it.
+      closeCommittedThread(ctx, item.threadId, "close-request");
     } else pendingAckThreadId = item.threadId;
     syncPlanGate(ctx);
   };
@@ -3158,16 +4131,17 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (items.length === 0) return;
     queued.splice(0, queued.length, ...held);
     const sendable: QueuedInput[] = [];
+    // Every row exists before its own send, in queue order, so one repaint clears the whole band.
     for (const item of items) {
-      // A held row whose thread closed can never be stored, so it must not ship silently.
+      // A held row whose thread closed before or earlier in this batch can never be stored, so it
+      // must not ship silently without a row.
       if (item.threadId !== undefined && item.rowText !== undefined && board.threads.get(item.threadId)?.status !== "open") {
         ctx.ui.notify(`ViBoard: thread ${item.threadId} is closed; the reply was not sent.`, "error");
         continue;
       }
+      commitQueuedRow(ctx, item);
       sendable.push(item);
     }
-    // Every row exists before its own send, in queue order, so one repaint clears the whole band.
-    for (const item of sendable) commitQueuedRow(ctx, item);
     bump();
     // A splice changes which rows are queued; the clock follows its new work.
     armClock(ctx);
@@ -3239,6 +4213,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   ): Promise<{ ok: true } | { ok: false; error: string }> => {
     const thread = board.threads.get(threadId);
     if (!thread || thread.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed.` };
+    noteOperatorActivity();
     const message = formatReplyMessage(thread, text);
     const review = text === REVIEW_REQUEST;
     enqueueInput(
@@ -3264,11 +4239,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     threadId: string,
     text: string,
   ): { ok: true } | { ok: false; error: string } => {
-    if (!irc.has(threadId)) return { ok: false, error: `ViBoard: IRC thread ${threadId} is gone; nothing was sent.` };
+    if (!irc.has(threadId)) return { ok: false, error: `ViBoard: Worker thread ${threadId} is gone; nothing was sent.` };
+    noteOperatorActivity();
     const normalized = normalizeMessage(text);
     if (!normalized.ok) return { ok: false, error: normalized.error };
     if (!irc.steer(threadId, normalized.text)) {
-      return { ok: false, error: `ViBoard: IRC thread ${threadId} is gone; nothing was sent.` };
+      return { ok: false, error: `ViBoard: Worker thread ${threadId} is gone; nothing was sent.` };
     }
     bump();
     const workerId = irc.runId(threadId) ?? threadId;
@@ -3287,6 +4263,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   ): Promise<{ ok: true } | { ok: false; error: string }> => {
     const thread = board.threads.get(threadId);
     if (!thread || thread.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed.` };
+    noteOperatorActivity();
     const active = activeFormMessage(thread);
     if (!active) return { ok: false, error: "ViBoard: this thread has no active form." };
     const data = sanitizeFormData(incoming);
@@ -3316,6 +4293,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const decision = isChoice ? String(data.decision ?? "").trim() : "";
     if (isChoice && !isPlanDecision(decision)) {
       return { ok: false, error: "ViBoard: pick execute, refine, or save." };
+    }
+    const isCloseRequest = active.closeRequest === true;
+    const closeRequest = isCloseRequest ? closeRequestChoice(data) : undefined;
+    if (isCloseRequest && closeRequest === undefined) {
+      return { ok: false, error: "ViBoard: pick close or keep." };
     }
     const feedback = typeof data.feedback === "string" ? data.feedback.trim() : "";
     const queries = active.query ?? [];
@@ -3350,13 +4332,15 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       return { ok: false, error: "ViBoard: refine needs feedback; add a note or pick another option." };
     }
     const normalized = normalizeMessage(
-      isQueryForm && thread.planPath
-        ? formatQueryRefineReply(threadId, thread.planPath, queries, answers, feedback)
-        : isChoice && thread.planPath
-          ? formatDecisionReply(threadId, thread.planPath, decision as PlanDecision, feedback)
-          : promotedPath !== undefined
-            ? formatPromoteReply(threadId, promotedPath)
-            : formatFormAnswer(data),
+      isCloseRequest
+        ? formatFormAnswer(data)
+        : isQueryForm && thread.planPath
+          ? formatQueryRefineReply(threadId, thread.planPath, queries, answers, feedback)
+          : isChoice && thread.planPath
+            ? formatDecisionReply(threadId, thread.planPath, decision as PlanDecision, feedback)
+            : promotedPath !== undefined
+              ? formatPromoteReply(threadId, promotedPath)
+              : formatFormAnswer(data),
     );
     if (!normalized.ok) return { ok: false, error: normalized.error };
     const latest = board.threads.get(threadId);
@@ -3371,6 +4355,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       front: true,
       rowText: normalized.text,
       data,
+      ...(closeRequest === undefined ? {} : { closeRequest }),
     };
     refreshWidget(ctx);
     bump();
@@ -3432,6 +4417,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     query: z.array(z.string()).optional().describe("Open questions, max 6 of 500 characters each, self-contained for a reader new to the transcript"),
     text: z.string().optional().describe("Markdown override; omit to post the plan file as it stands"),
   });
+  const budgetParameters = z.object({
+    thread: z.string().describe("Thread id to budget"),
+    tokens: z.number().optional().describe("Token cap (0 clears it)"),
+    cost: z.number().optional().describe("USD cost cap (0 clears it)"),
+    seconds: z.number().optional().describe("Active wallclock cap in seconds (0 clears it)"),
+  });
 
   type ViboardParams = {
     title?: string;
@@ -3440,6 +4431,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     slug?: string;
     html?: string;
     query?: string[];
+    tokens?: number | null;
+    cost?: number | null;
+    seconds?: number | null;
   };
 
   const runTool = async (action: ViboardAction, params: ViboardParams, ctx: ExtensionContext) => {
@@ -3453,6 +4447,90 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         return textResult("ViBoard is available only in vibe mode. Put open questions in your final answer instead.", {
           action,
           error: "not vibe",
+        });
+      }
+
+      if (action === "budget") {
+        const threadId = (params.thread ?? "").trim();
+        if (irc.has(threadId)) {
+          return textResult("ViBoard: Worker mirrors are read-only; their budget cannot be changed.", {
+            action: "budget",
+            id: threadId,
+            error: "worker mirror",
+            open: openThreads(board).length,
+          });
+        }
+        const thread = board.threads.get(threadId);
+        if (!thread) {
+          return textResult(missingThread(threadId), {
+            action: "budget",
+            error: "unknown thread",
+            open: openThreads(board).length,
+          });
+        }
+        if (thread.status !== "open") {
+          return textResult(`ViBoard: thread ${threadId} is closed; its budget is read-only.`, {
+            action: "budget",
+            id: threadId,
+            error: "closed thread",
+            open: openThreads(board).length,
+          });
+        }
+        const fields: Array<{ field: "tokens" | "cost" | "seconds"; value: number | null | undefined; label: string }> = [
+          { field: "tokens", value: params.tokens, label: "token" },
+          { field: "cost", value: params.cost, label: "cost" },
+          { field: "seconds", value: params.seconds, label: "time" },
+        ];
+        const caps: BudgetCaps = { tokens: null, cost: null, seconds: null };
+        for (const { field, value, label } of fields) {
+          if (value === undefined || value === null || value === 0) continue;
+          if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+            return textResult(`ViBoard: ${label} budget must be a non-negative number; nothing was changed.`, {
+              action: "budget",
+              id: threadId,
+              error: "invalid budget",
+              open: openThreads(board).length,
+            });
+          }
+          if (field === "tokens" && (!Number.isInteger(value) || value > MAX_BUDGET_TOKENS)) {
+            return textResult(`ViBoard: token budget must be a whole number up to ${MAX_BUDGET_TOKENS}; nothing was changed.`, {
+              action: "budget",
+              id: threadId,
+              error: "invalid budget",
+              open: openThreads(board).length,
+            });
+          }
+          if (field === "cost" && value > MAX_BUDGET_COST) {
+            return textResult(`ViBoard: cost budget must be at most $${MAX_BUDGET_COST}; nothing was changed.`, {
+              action: "budget",
+              id: threadId,
+              error: "invalid budget",
+              open: openThreads(board).length,
+            });
+          }
+          if (field === "seconds" && (!Number.isInteger(value) || value > MAX_BUDGET_SECONDS)) {
+            return textResult(`ViBoard: time budget must be a whole number of seconds up to ${MAX_BUDGET_SECONDS}; nothing was changed.`, {
+              action: "budget",
+              id: threadId,
+              error: "invalid budget",
+              open: openThreads(board).length,
+            });
+          }
+          caps[field] = value;
+        }
+        const applied = applyBudgetCaps(ctx, thread.id, caps.tokens === null && caps.cost === null && caps.seconds === null ? null : caps);
+        if (!applied.ok) {
+          return textResult(applied.error, {
+            action: "budget",
+            id: threadId,
+            error: "append failed",
+            open: openThreads(board).length,
+          });
+        }
+        return textResult(budgetDescription(threadId, ctx), {
+          action: "budget",
+          id: threadId,
+          open: openThreads(board).length,
         });
       }
 
@@ -3833,7 +4911,29 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
             { action: "read", error: "unknown thread", open: openThreads(board).length },
           );
         }
-        return textResult(formatReadThread(thread), {
+        const limit = compactPromptLatched === true ? COMPACT_READ_CHARS : MAX_READ_CHARS;
+        const full = formatReadThread(thread, { limit: Infinity });
+        if (full.length <= limit) {
+          return textResult(full, {
+            action: "read",
+            id: thread.id,
+            open: openThreads(board).length,
+          });
+        }
+        let fullUrl: string | undefined;
+        try {
+          const id = await ctx.sessionManager.saveArtifact(full);
+          if (id === undefined) {
+            pi.logger.warn(
+              `ViBoard: could not save the full transcript for thread ${thread.id}: the session returned no artifact id.`,
+            );
+          } else {
+            fullUrl = spillUrl(id);
+          }
+        } catch (error) {
+          pi.logger.warn(`ViBoard: could not save the full transcript for thread ${thread.id}: ${messageOf(error)}`);
+        }
+        return textResult(formatReadThread(thread, { limit, fullUrl }), {
           action: "read",
           id: thread.id,
           open: openThreads(board).length,
@@ -3873,11 +4973,81 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
             { action: "close", id: threadId, error: "undecided", open: openThreads(board).length },
           );
         }
-        const event = buildCloseEvent(threadId, Date.now());
+        // A pending close request or another unanswered form is the operator's question: asking
+        // again would replace or duplicate it, so nothing is posted. An answered close request
+        // whose reply is still queued is hidden from `activeFormMessage`, so check the queue first:
+        // undelivered operator input is newer than every committed row, including a ctrl-r request.
+        const active = activeFormMessage(thread);
+        const queuedCloseAnswer = queued.some(
+          item => item.threadId === threadId && item.closeRequest !== undefined,
+        );
+        if (queuedCloseAnswer) {
+          return textResult(
+            `ViBoard: the operator's answer to the close request on thread ${threadId} is already queued; wait for it to be delivered. Do not post another.`,
+            { action: "close", id: threadId, error: "pending", open: openThreads(board).length },
+          );
+        }
+        // The operator's ctrl-r review request is their consent to close when the director agrees:
+        // close directly even while a form is open or a close request is pending, unless newer
+        // operator input for this thread is still queued and has not committed yet.
+        if (operatorRequestedClose(thread)) {
+          if (queued.some(item => item.threadId === threadId)) {
+            return textResult(
+              `ViBoard: the operator has queued input on thread ${threadId} that has not been delivered yet; wait for it to commit before closing.`,
+              { action: "close", id: threadId, error: "pending", open: openThreads(board).length },
+            );
+          }
+          const closeAt = Date.now();
+          if (thread.budget !== undefined) flushBudgetThread(threadId, closeAt);
+          const closeEvent = buildCloseEvent(threadId, closeAt);
+          try {
+            pi.appendEntry(EVENT_TYPE, closeEvent);
+          } catch (error) {
+            return textResult(`ViBoard: could not close the thread (${messageOf(error)}); thread unchanged.`, {
+              action: "close",
+              id: threadId,
+              error: "append failed",
+              open: openThreads(board).length,
+            });
+          }
+          if (!applyEvent(board, closeEvent)) {
+            return textResult(`ViBoard: could not close thread ${threadId}; thread unchanged.`, {
+              action: "close",
+              id: threadId,
+              error: "apply failed",
+              open: openThreads(board).length,
+            });
+          }
+          const closedBudget = board.threads.get(threadId)?.budget;
+          if (closedBudget !== undefined) delete closedBudget.anchorAt;
+          forgetClosedThread(threadId);
+          evaluateBudgets(ctx);
+          armBudgetTimer(ctx);
+          syncPlanGate(ctx);
+          afterBoardChange(ctx);
+          return textResult(formatCloseByOperatorRequestResult(threadId), {
+            action: "close",
+            id: threadId,
+            open: openThreads(board).length,
+          });
+        }
+        if (active?.closeRequest === true) {
+          return textResult(
+            `ViBoard: thread ${threadId} already has a pending close request; it is waiting on the operator's answer. Do not post another.`,
+            { action: "close", id: threadId, error: "pending", open: openThreads(board).length },
+          );
+        }
+        if (active !== undefined) {
+          return textResult(
+            `ViBoard: thread ${threadId} has an open form; wait for the operator's answer before asking to close.`,
+            { action: "close", id: threadId, error: "form open", open: openThreads(board).length },
+          );
+        }
+        const event = buildCloseRequestEvent(threadId, Date.now());
         try {
           pi.appendEntry(EVENT_TYPE, event);
         } catch (error) {
-          return textResult(`ViBoard: could not close the thread (${messageOf(error)}); thread unchanged.`, {
+          return textResult(`ViBoard: could not post the close request (${messageOf(error)}); thread unchanged.`, {
             action: "close",
             id: threadId,
             error: "append failed",
@@ -3885,16 +5055,19 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           });
         }
         if (!applyEvent(board, event)) {
-          return textResult(`ViBoard: could not close thread ${threadId}; thread unchanged.`, {
+          return textResult(`ViBoard: could not post the close request on thread ${threadId}; thread unchanged.`, {
             action: "close",
             id: threadId,
             error: "apply failed",
             open: openThreads(board).length,
           });
         }
-        forgetClosedThread(threadId);
         afterBoardChange(ctx);
-        return textResult(formatCloseResult(threadId), { action: "close", id: threadId, open: openThreads(board).length });
+        return textResult(formatCloseRequestResult(threadId), {
+          action: "close",
+          id: threadId,
+          open: openThreads(board).length,
+        });
       }
 
       return textResult("ViBoard: unknown action.", {
@@ -3904,7 +5077,29 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       });
     };
 
-  const toolFlags = { strict: true, approval: "read" as const, loadMode: "essential" as const, defaultInactive: true };
+  const runRegisteredTool = async (
+    action: ViboardAction,
+    toolCallId: string,
+    params: ViboardParams,
+    ctx: ExtensionContext,
+  ) => {
+    const normalized = normalizeViboardArgs(VIBOARD_TOOL_NAMES[action], params);
+    if (!normalized.ok) return textResult(normalized.reason, { action, error: "invalid arguments" });
+    const result = await runTool(action, normalized.args as ViboardParams, ctx);
+    const id = result.details.id;
+    if (id !== undefined && ctx.agent.kind === "main") noteResolvedToolCall(toolCallId, id);
+    return result;
+  };
+
+  /** shortcut: host ToolDefinition omits lenientArgValidation; the adapter forwards arbitrary definition properties. */
+  const lenientFlag = { lenientArgValidation: true as const };
+  const toolFlags = {
+    strict: true,
+    approval: "read" as const,
+    loadMode: "essential" as const,
+    defaultInactive: true,
+    ...lenientFlag,
+  };
   const renderTool = (action: string) =>
     function renderCall(args: { title?: string; thread?: string; html?: string }, _options: unknown, theme: ExtensionTheme) {
       const line = `${theme.fg("toolTitle", theme.bold("ViBoard"))} ${theme.fg("muted", toolCallSummary(action, args))}`;
@@ -3918,7 +5113,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     ...toolFlags,
     renderCall: renderTool("open"),
     parameters: openParameters,
-    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("open", params, ctx),
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runRegisteredTool("open", toolCallId, params, ctx),
   });
   pi.registerTool<typeof postParameters, ViboardDetails>({
     name: VIBOARD_TOOL_NAMES.post,
@@ -3927,7 +5122,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     ...toolFlags,
     renderCall: renderTool("post"),
     parameters: postParameters,
-    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("post", params, ctx),
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runRegisteredTool("post", toolCallId, params, ctx),
   });
   pi.registerTool<typeof listParameters, ViboardDetails>({
     name: VIBOARD_TOOL_NAMES.list,
@@ -3936,25 +5131,26 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     ...toolFlags,
     renderCall: renderTool("list"),
     parameters: listParameters,
-    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("list", params, ctx),
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runRegisteredTool("list", toolCallId, params, ctx),
   });
   pi.registerTool<typeof readParameters, ViboardDetails>({
     name: VIBOARD_TOOL_NAMES.read,
     label: "ViBoard read",
-    description: "Read one ViBoard thread's full transcript, with [form] markers.",
+    description:
+      "Read one ViBoard thread's transcript, with [form] markers; long threads keep opening and newest messages, full text in local://.",
     ...toolFlags,
     renderCall: renderTool("read"),
     parameters: readParameters,
-    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("read", params, ctx),
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runRegisteredTool("read", toolCallId, params, ctx),
   });
   pi.registerTool<typeof closeParameters, ViboardDetails>({
     name: VIBOARD_TOOL_NAMES.close,
     label: "ViBoard close",
-    description: "Close a settled ViBoard thread by id; closing is destructive, so the id is required.",
+    description: "Close a settled ViBoard thread by id; a ctrl-r request closes directly, otherwise the operator confirms on a form.",
     ...toolFlags,
     renderCall: renderTool("close"),
     parameters: closeParameters,
-    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("close", params, ctx),
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runRegisteredTool("close", toolCallId, params, ctx),
   });
   pi.registerTool<typeof planParameters, ViboardDetails>({
     name: VIBOARD_TOOL_NAMES.plan,
@@ -3963,7 +5159,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     ...toolFlags,
     renderCall: renderTool("plan"),
     parameters: planParameters,
-    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("plan", params, ctx),
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runRegisteredTool("plan", toolCallId, params, ctx),
   });
   pi.registerTool<typeof proposeParameters, ViboardDetails>({
     name: VIBOARD_TOOL_NAMES.propose,
@@ -3972,7 +5168,16 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     ...toolFlags,
     renderCall: renderTool("propose"),
     parameters: proposeParameters,
-    execute: (_toolCallId, params, _signal, _onUpdate, ctx) => runTool("propose", params, ctx),
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runRegisteredTool("propose", toolCallId, params, ctx),
+  });
+  pi.registerTool<typeof budgetParameters, ViboardDetails>({
+    name: VIBOARD_TOOL_NAMES.budget,
+    label: "ViBoard budget",
+    description: "Set a thread's token, cost, or active-clock budget caps; omit or zero clears one, all unset removes it.",
+    ...toolFlags,
+    renderCall: renderTool("budget"),
+    parameters: budgetParameters,
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runRegisteredTool("budget", toolCallId, params, ctx),
   });
 
   const contextParameters = z.object({
@@ -4000,39 +5205,52 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     approval: "read",
     loadMode: "essential",
     defaultInactive: true,
+    ...lenientFlag,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const normalized = normalizeViboardArgs(CONTEXT_TOOL_NAME, params);
+      if (!normalized.ok) {
+        return textResult(normalized.reason, { action: String(params.action), error: "invalid arguments" });
+      }
+      const contextParams = normalized.args as {
+        action: string;
+        text?: string;
+        items?: string[];
+        reason?: string;
+        mode?: string;
+        focus?: string;
+      };
       if (ctx.agent.kind !== "main") {
         return textResult("ViBoard: viboard_context is available only to the top-level session.", {
-          action: String(params.action),
+          action: String(contextParams.action),
           error: "subagent",
         });
       }
       if (!ctx.hasUI || ctx.mode !== "tui") {
         return textResult("ViBoard: viboard_context needs the interactive TUI.", {
-          action: String(params.action),
+          action: String(contextParams.action),
           error: "no ui",
         });
       }
       if (!vibeActive(ctx)) {
         return textResult("ViBoard: viboard_context is available only in vibe mode.", {
-          action: String(params.action),
+          action: String(contextParams.action),
           error: "not vibe",
         });
       }
       const knobs = await knobsFor(ctx);
       if (!knobs.contextTool) {
         return textResult("ViBoard: viboard_context is disabled (contextTool is off); nothing was changed.", {
-          action: String(params.action),
+          action: String(contextParams.action),
           error: "disabled",
         });
       }
       if (discipline.revokedAt !== undefined) {
         return textResult(
           `ViBoard: viboard_context is revoked for this session after ${WARNINGS_BEFORE_REVOKE}/${WARNINGS_BEFORE_REVOKE} context-control warnings; nothing was changed.`,
-          { action: String(params.action), error: "revoked" },
+          { action: String(contextParams.action), error: "revoked" },
         );
       }
-      const outcome = await runContextAction(ctx, params);
+      const outcome = await runContextAction(ctx, contextParams);
       judgeContextTurn(ctx, outcome.trips);
       return textResult(outcome.text, outcome.details);
     },
@@ -4424,7 +5642,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       return;
     }
     if (thread.kind === "irc") {
-      boardNotice(ctx, "ViBoard: select a board thread to send this prompt; IRC mirrors steer their worker.", threadId);
+      boardNotice(ctx, "ViBoard: select a board thread to send this prompt; Worker mirrors steer their worker.", threadId);
       return;
     }
     const result = await sendReplyToThread(ctx, threadId, prompt);
@@ -4581,6 +5799,10 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       boardNotice(ctx, "ViBoard: select an open board thread for the side answer.", threadId);
       return true;
     }
+    if (thread.kind === "plan" && budgetExhaustedNow(threadId)) {
+      boardNotice(ctx, `ViBoard: plan thread ${threadId} is over its budget; side turns pause until the operator raises it.`, threadId);
+      return true;
+    }
     boardNotice(ctx, "ViBoard: asking the side question…");
     void runTurn({ promptText: question, tools: false, purpose: "btw" })
       .then(result => {
@@ -4606,6 +5828,40 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     return true;
   };
 
+  const budgetCommand = (ctx: ExtensionContext, args: string, threadId: string): boolean => {
+    noteOperatorActivity();
+    if (irc.has(threadId)) {
+      boardNotice(ctx, "ViBoard: Worker mirrors are read-only; their budget cannot be changed.", threadId);
+      return true;
+    }
+    const thread = board.threads.get(threadId);
+    if (thread === undefined) {
+      boardNotice(ctx, "ViBoard: select an open board thread for /budget.", threadId);
+      return true;
+    }
+    if (thread.status !== "open") {
+      boardNotice(ctx, `ViBoard: thread ${threadId} is closed; its budget is read-only.`, threadId);
+      return true;
+    }
+    const raw = args.trim();
+    if (raw === "") {
+      boardNotice(ctx, budgetDescription(threadId, ctx), threadId);
+      return true;
+    }
+    const parsed = parseBudgetArgs(raw);
+    if (!parsed.ok) {
+      boardNotice(ctx, parsed.error, threadId);
+      return true;
+    }
+    const applied = applyBudgetCaps(ctx, threadId, parsed.caps);
+    if (!applied.ok) {
+      boardNotice(ctx, applied.error, threadId);
+      return true;
+    }
+    boardNotice(ctx, budgetDescription(threadId, ctx), threadId);
+    return true;
+  };
+
   const VIBOARD_COMMANDS: Readonly<
     Record<string, (ctx: ExtensionContext, args: string, threadId: string) => Promise<boolean> | boolean>
   > = {
@@ -4616,6 +5872,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     rename: runRenameCommand,
     btw: runBtwCommand,
     plan: (ctx, args, threadId) => planCommand(ctx, args, threadId),
+    budget: (ctx, args, threadId) => budgetCommand(ctx, args, threadId),
     compact: (ctx, args, threadId) => compactCommand(ctx, args, threadId),
     shake: (ctx, args, threadId) => shakeCommand(ctx, args, threadId),
     handoff: (ctx, args, threadId) => handoffCommand(ctx, args, threadId),
@@ -4715,8 +5972,27 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               markSeen: (id, count) => {
                 seen.set(id, count);
               },
+              planRevealed: () => planRevealed,
+              markPlanRevealed: (id, index) => {
+                planRevealed.set(id, index);
+              },
               threadCost: id => cardCost(id, ctx),
+              budget: id => {
+                if (irc.has(id)) {
+                  const spend = threadSpend(id, ctx);
+                  return {
+                    caps: { tokens: null, cost: null, seconds: null },
+                    spend,
+                    wallclockMs: 0,
+                    state: budgetState(null, spend, 0),
+                  };
+                }
+                return budgetViewFor(id, ctx);
+              },
+              setBudget: (id, caps) => applyBudgetCaps(ctx, id, caps),
+              onActivity: () => noteOperatorActivity(),
               requestUpdate,
+              toggleDeadlines,
               compact: async () => {
                 const run = await startBoardCompaction(ctx);
                 if (run === undefined) return;
@@ -4977,8 +6253,33 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     planGateRootId = ctx.agent.id;
     planGateCwd = ctx.cwd;
     planGateLocalRoot = localRootFor(ctx);
+    const now = Date.now();
+    budgetCtx = ctx;
+    if (budgetRootId !== undefined) budgetSnapshotMap().delete(budgetRootId);
+    budgetRootId = undefined;
+    budgetSignature = "";
+    if (budgetTimer !== undefined) {
+      budgetTimer.ctx.clearTimer(budgetTimer.timer);
+      budgetTimer = undefined;
+    }
+    budgetNoticed.clear();
+    resetTurnLedger();
+    turnSeed.clear();
+    activeToolCalls = 0;
+    sessionActiveSince = now;
+    budgetPaused = false;
+    focusAway = false;
+    lastActivityAt = now;
+    lastInteractionAt = now;
+    lastBudgetFlushAt = now;
     const branch = ctx.sessionManager.getBranch();
     board = rebuildBoard(branch);
+    for (const thread of board.threads.values()) {
+      const budget = thread.budget;
+      if (budget === undefined) continue;
+      if (thread.status === "open" && !budgetAtCap(budget, now)) budget.anchorAt = now;
+      else delete budget.anchorAt;
+    }
     drafts = rebuildDrafts(branch);
     // Marks and the warning record live with the session transcript: a reload or resume keeps them.
     contextMarks = rebuildMarks(branch);
@@ -4993,8 +6294,9 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     lastReportedSize = undefined;
     contextSkillHidden = undefined;
     contextNotices.clear();
-    // Read state belongs to the old branch's threads; the new branch baselines on its first render.
+    // Read and plan-reveal state belongs to the old branch's threads; the new branch baselines fresh.
     seen.clear();
+    planRevealed.clear();
     feed.clear();
     toolBlocks.clear();
     // Worker sessions never survive a resume, so their mirrors go with the old session.
@@ -5002,8 +6304,11 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // A branch switch renumbers threads and voids the old branch's sums, so a run still live on the
     // host keeps no thread here: it counts only toward Oversight, never into an unrelated card.
     for (const runId of runThread.keys()) runThread.set(runId, null);
-    foldedCost.clear();
+    foldedSpend.clear();
     spawnBriefs.clear();
+    spawnNames.clear();
+    generatedRuns.clear();
+    namedRuns.clear();
     for (const unsubscribe of gateSubscriptions.values()) unsubscribe();
     gateSubscriptions.clear();
     gateRuns.clear();
@@ -5020,6 +6325,9 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     deadlineState.clear();
     compactRun = undefined;
     clearCompactHold();
+    // Compact mode is latched per session: the next session derives its own decision.
+    compactPromptLatched = undefined;
+    subagentCompact = undefined;
     // Held input belongs to the old session: it is never replayed into a branch.
     queued.length = 0;
     waitInFlight = false;
@@ -5045,6 +6353,26 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     activeSince = undefined;
     gitFacts = null;
     planAgents = [];
+    terminalInputUnsub?.();
+    terminalInputUnsub = undefined;
+    try {
+      // shortcut: terminal focus only, not desktop idle; raw focus reports when the host enables focus reporting
+      if (typeof ctx.ui.onTerminalInput === "function") {
+        terminalInputUnsub = ctx.ui.onTerminalInput(data => {
+          if (typeof data !== "string") return undefined;
+          if (data.includes("\x1b[O")) {
+            focusAway = true;
+            if (budgetCtx !== undefined && shouldPauseBudgets(budgetCtx, Date.now())) pauseBudgets(budgetCtx);
+          } else if (data.includes("\x1b[I")) {
+            focusAway = false;
+            noteOperatorActivity();
+          }
+          return undefined;
+        });
+      }
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not listen for terminal focus: ${messageOf(error)}`);
+    }
     styleSettings = await styleFor(ctx);
     await refreshAgents(ctx);
     refreshWidget(ctx);
@@ -5053,41 +6381,184 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     await reloadDeadlines(ctx);
     armShimmer(ctx);
     publishPlanGate(ctx, true);
+    evaluateBudgets(ctx, false);
+    armBudgetTimer(ctx);
+    publishBudgetSnapshot(ctx, true);
     // The queue emptied above; no queued age needs frames on the new branch.
     armClock(ctx);
   };
 
+  const builtinHostFor = (agentId: string): BuiltinHostSession | undefined => {
+    try {
+      return options.builtinHost !== undefined ? options.builtinHost(agentId) : localBuiltinHost(agentId);
+    } catch {
+      return undefined;
+    }
+  };
+  let builtinProxyFallbackWarned = false;
+  const warnBuiltinProxyFallback = (detail: string): void => {
+    if (builtinProxyFallbackWarned) return;
+    builtinProxyFallbackWarned = true;
+    pi.logger.warn(
+      `ViBoard: built-in argument proxies unavailable (${detail}); ViBoard aliases still apply and built-in aliases fall back to host validation.`,
+    );
+  };
+
+  const installedBuiltinProxies = new Map<string, Record<string, true>>();
+  const installBuiltinProxiesForSession = async (ctx: ExtensionContext): Promise<void> => {
+    const host = builtinHostFor(ctx.agent.id);
+    const installed = installedBuiltinProxies.get(ctx.agent.id) ?? {};
+    const next = await installBuiltinProxies({
+      api: {
+        registerTool: tool => pi.registerTool(tool as unknown as Parameters<ExtensionAPI["registerTool"]>[0]),
+        getActiveTools: () => pi.getActiveTools(),
+        setActiveTools: names => pi.setActiveTools(names),
+      },
+      host,
+      installed,
+      warnFallback: warnBuiltinProxyFallback,
+      onError: message => pi.logger.warn(message),
+    });
+    installedBuiltinProxies.set(ctx.agent.id, next);
+  };
+
+  const fallbackNormalizeBuiltin = (toolName: string, input: Record<string, unknown>): Record<string, unknown> => {
+    if (toolName === "bash") {
+      const aliased = aliasArgs(input, { timeout: ["timeoutSeconds", "timeout_seconds", "timeout_sec"] });
+      return coerceNumericStrings(aliased, ["timeout"]);
+    }
+    if (toolName === "read") return aliasArgs(input, { offset: ["line"], limit: ["max_lines"] });
+    return { ...input };
+  };
+
+  const liveBuiltinShape = (
+    toolName: string,
+    ctx: ExtensionContext,
+  ): { keys: readonly string[]; editMode?: string } | undefined => {
+    if (!(BUILTIN_PROXY_TOOL_NAMES as readonly string[]).includes(toolName)) return undefined;
+    const host = builtinHostFor(ctx.agent.id);
+    if (host === undefined || typeof host.getToolByName !== "function") return undefined;
+    let native: unknown;
+    try {
+      native = host.getToolByName(toolName);
+    } catch {
+      return undefined;
+    }
+    if (native === undefined) return undefined;
+    const keys = declaredToolKeys(native);
+    if (keys === undefined) return undefined;
+    return { keys, editMode: editModeLabel(native, keys) };
+  };
+
+  interface HookArgsView {
+    gate?: Record<string, unknown>;
+    exec?: Record<string, unknown>;
+    block?: { block: true; reason: string };
+  }
+
+  const normalizeToolCallInput = (toolName: string, input: unknown, ctx: ExtensionContext): HookArgsView => {
+    if (Object.hasOwn(VIBOARD_ARG_SPECS, toolName)) {
+      const result = normalizeViboardArgs(toolName, input);
+      if (!result.ok) {
+        return {
+          ...(result.args === undefined ? {} : { gate: result.args }),
+          block: { block: true, reason: result.reason },
+        };
+      }
+      return { gate: result.args, exec: result.args };
+    }
+    if (!(BUILTIN_PROXY_TOOL_NAMES as readonly string[]).includes(toolName)) return {};
+    const shape = liveBuiltinShape(toolName, ctx);
+    if (shape !== undefined) {
+      const result = normalizeBuiltinArgs(toolName, input, shape.keys, { editMode: shape.editMode });
+      if (!result.ok) {
+        return {
+          ...(result.args === undefined ? {} : { gate: result.args }),
+          block: { block: true, reason: result.reason },
+        };
+      }
+      return { gate: result.args, exec: stripDerivedEditKeys(toolName, result.args, shape.keys) };
+    }
+    if (!isArgsRecord(input)) return {};
+    const aliased = fallbackNormalizeBuiltin(toolName, input);
+    return { gate: aliased, exec: aliased };
+  };
+
+  const sameHookArgs = (input: unknown, output: Record<string, unknown>): boolean => {
+    if (!isArgsRecord(input)) return false;
+    const inputKeys = Object.keys(input);
+    const outputKeys = Object.keys(output);
+    if (inputKeys.length !== outputKeys.length) return false;
+    for (const key of inputKeys) {
+      if (!Object.hasOwn(output, key)) return false;
+      if (!Object.is(input[key], output[key])) return false;
+    }
+    return true;
+  };
+
+  const revisedHookInput = (view: HookArgsView, input: unknown): { input: Record<string, unknown> } | undefined =>
+    view.exec !== undefined && !sameHookArgs(input, view.exec) ? { input: view.exec } : undefined;
+
   pi.on("tool_call", async (event, ctx) => {
     try {
+      if (ctx.agent.kind === "main") {
+        const refusal = exhaustedPlanRefusal(event.toolName, event.input);
+        if (refusal !== undefined) return { block: true, reason: refusal };
+        const view = normalizeToolCallInput(event.toolName, event.input, ctx);
+        if (view.block !== undefined) return view.block;
+        return revisedHookInput(view, event.input);
+      }
       if (ctx.agent.kind !== "sub") return undefined;
+      const view = normalizeToolCallInput(event.toolName, event.input, ctx);
       if (event.toolName === "read") {
-        bindPlanFromRead(ctx, event.input);
-        return undefined;
+        if (view.block !== undefined) return view.block;
+        bindPlanFromRead(ctx, view.gate ?? event.input);
+        return revisedHookInput(view, event.input);
       }
       if (event.toolName !== "edit" && event.toolName !== "write" && event.toolName !== "ast_edit") {
-        return undefined;
+        if (view.block !== undefined) return view.block;
+        return revisedHookInput(view, event.input);
       }
       const binding = boundPlan(ctx);
-      if (binding === undefined) return undefined;
-      const writes = planGateWrites(event.toolName, event.input);
-      if (writes !== undefined && writesInsideLocal(ctx, writes)) return undefined;
-      try {
-        pi.events.emit(PLAN_GATE_BLOCK, {
-          runId: ctx.agent.id,
-          threadId: binding.id,
-          ...(ctx.agent.parentId === undefined ? {} : { parentRunId: ctx.agent.parentId }),
-        });
-      } catch {
-        // The refusal below still stands; main's watcher can record the same write.
+      if (binding !== undefined) {
+        const writes = planGateWrites(event.toolName, view.gate ?? event.input);
+        if (!(writes !== undefined && writesInsideLocal(ctx, writes))) {
+          try {
+            pi.events.emit(PLAN_GATE_BLOCK, {
+              runId: ctx.agent.id,
+              threadId: binding.id,
+              ...(ctx.agent.parentId === undefined ? {} : { parentRunId: ctx.agent.parentId }),
+            });
+          } catch {
+            // The refusal below still stands; main's watcher can record the same write.
+          }
+          return { block: true, reason: planGateRefusal(binding) };
+        }
       }
-      return { block: true, reason: planGateRefusal(binding) };
+      if (view.block !== undefined) return view.block;
+      return revisedHookInput(view, event.input);
     } catch (error) {
       pi.logger.warn(`ViBoard: plan workspace gate failed open: ${messageOf(error)}`);
       return undefined;
     }
   });
 
+  pi.on("tool_result", event => {
+    try {
+      const content = rewriteToolResult(event);
+      return content === undefined ? undefined : { content };
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not rewrite a tool result: ${messageOf(error)}`);
+      return undefined;
+    }
+  });
+
   pi.on("tool_execution_start", (event, ctx) => {
+    if (ctx.agent.kind === "main") {
+      activeToolCalls += 1;
+      noteActivity();
+      noteToolStart(event.toolCallId, event.toolName, event.args);
+    }
     // A wait is a yield point: the director is blocked, so held operator input goes in now.
     if (ctx.agent.kind === "main" && QUEUE_YIELD_TOOLS[event.toolName] === true) {
       waitInFlight = true;
@@ -5096,7 +6567,10 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // The brief is the only place a run says which board thread it serves, and it exists only
     // here and in the child's own first message; park the pairing until its result names the run.
     const briefs = ctx.agent.kind === "main" ? spawnBriefList(event.toolName, event.args) : [];
-    if (briefs.length > 0) spawnBriefs.set(event.toolCallId, briefs);
+    if (briefs.length > 0) {
+      spawnBriefs.set(event.toolCallId, briefs);
+      spawnNames.set(event.toolCallId, spawnNameList(event.toolName, event.args));
+    }
     if (ctx.agent.kind === "main" && event.toolName === "vibe_send") {
       const target = textField(event.args, "session");
       const message = textField(event.args, "message");
@@ -5118,22 +6592,41 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
+    if (ctx.agent.kind === "main") {
+      activeToolCalls = Math.max(0, activeToolCalls - 1);
+      noteActivity();
+      noteToolEnd(event.toolCallId, event.toolName, event.result);
+    }
     if (ctx.agent.kind === "main" && QUEUE_YIELD_TOOLS[event.toolName] === true) waitInFlight = false;
     const briefs = spawnBriefs.get(event.toolCallId);
     if (briefs !== undefined) {
       spawnBriefs.delete(event.toolCallId);
+      const names = spawnNames.get(event.toolCallId);
+      spawnNames.delete(event.toolCallId);
       if (ctx.agent.kind === "main") {
         const runIds = spawnRunIds(event.result);
+        const source: CostSource = event.toolName === "task" ? "task" : "spawn";
         briefs.forEach((brief, index) => {
           const runId = runIds[index];
           if (runId === undefined) return;
+          const pairedName = names?.[index];
+          if (typeof pairedName === "string" && pairedName.trim() !== "") {
+            namedRuns.add(runId);
+            if (irc.setSessionName(runId, runId)) bump();
+          } else {
+            generatedRuns.add(runId);
+            if (irc.setSessionName(runId, undefined)) bump();
+          }
           runThread.set(runId, briefThread(brief));
+          runSource.set(runId, source);
           // A task spawn settles before its own tool result lands, so its attribution only exists
           // now; folding here covers it, and covers the partial spend of a run still in flight.
           foldRun(runId);
           const plan = matchPlanAdjacency(brief, planGatePlans());
           if (plan !== undefined) bindPlanRun(runId, plan.id);
         });
+        evaluateBudgets(ctx);
+        armBudgetTimer(ctx);
       }
     }
     const sendTarget = sendTargets.get(event.toolCallId);
@@ -5162,6 +6655,10 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     ledgerTurn = now;
     contextNotices.clear();
     if (ctx.agent.kind === "main") {
+      resetTurnLedger();
+      for (const id of turnSeed) turnTouched.add(id);
+      turnSeed.clear();
+      noteActivity(now);
       openView?.flushDraft();
       turnProse = [];
       mirroredProse.clear();
@@ -5170,6 +6667,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       turnPostedOversight = false;
       waitInFlight = false;
       void flushQueued(ctx);
+      evaluateBudgets(ctx);
+      armBudgetTimer(ctx);
     }
     void reloadDeadlines(ctx);
     activeSince ??= now;
@@ -5220,21 +6719,29 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   pi.on("message_end", (event, ctx) => {
     if (event.message.role !== "assistant") {
       if (ctx.agent.kind === "main" && event.message.role === "custom" && event.message.customType === "advisor") {
+        noteActivity();
         mirrorAdvisorNotes(ctx, event.message);
         return;
       }
       // Operator replies and form answers land on the board through the next rebuild.
-      if (ctx.agent.kind === "main") void reloadDeadlines(ctx);
+      if (ctx.agent.kind === "main") {
+        if (event.message.role === "user") noteOperatorActivity();
+        void reloadDeadlines(ctx);
+      }
       return;
     }
     turnOutputTokens = (turnOutputTokens ?? 0) + event.message.usage.output;
     if (ctx.agent.kind === "main") {
+      noteActivity();
+      recordAssistantCall(event.message, event.message.usage);
       const parts = assistantProse(event.message);
       turnProse.push(...parts);
       // A tool loop runs several assistant messages before `agent_end`; the operator reads each one
       // in Oversight as it lands. `agent_end` stays the backstop and its re-flush dedupes to nothing.
       mirrorTurnProse(ctx, turnStartedAt, parts);
       mirrorTurnError(ctx, event.message);
+      evaluateBudgets(ctx);
+      armBudgetTimer(ctx);
     }
     // 19.7.0's tally owns its clock; the board's turn starts at agent_start, so keep that span.
     const summary = turnTally.add(event.message);
@@ -5255,9 +6762,16 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // A working session can run many turns before its loop ever ends, so the interval is also
     // checked here; `renameWhenDue` skips when the same turn's `agent_end` already claimed it.
     void renameWhenDue(ctx, event.message.role === "assistant" && event.message.usage.output > 0);
-    if (ctx.agent.kind === "main") returnAfterHandoff(ctx);
+    if (ctx.agent.kind === "main") {
+      noteActivity();
+      flushAllBudgets();
+      evaluateBudgets(ctx);
+      armBudgetTimer(ctx);
+      returnAfterHandoff(ctx);
+    }
   });
   pi.on("input", (event) => {
+    if (event.source === "interactive") noteOperatorActivity();
     const pending = pendingHandoff;
     if (pending === undefined || pending.armed) return undefined;
     if (event.source !== "interactive") return undefined;
@@ -5276,13 +6790,20 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     const turnStart = main ? turnStartedAt : undefined;
     const prose = main ? turnProse : [];
     if (main) turnProse = [];
+    if (main) foldDirectorTurn(ctx, turnStart);
     turnStartedAt = undefined;
     workingIntent = undefined;
     // The turn is over: a held reply starts the next one instead of waiting for another turn.
     if (main) {
+      resetTurnLedger();
+      activeToolCalls = 0;
+      noteActivity();
       openView?.flushDraft();
       waitInFlight = false;
       void flushQueued(ctx);
+      flushAllBudgets();
+      evaluateBudgets(ctx);
+      armBudgetTimer(ctx);
     }
     // Read the turn's own output before the counters reset: an empty turn never renames the session.
     const meaningful = (turnOutputTokens ?? 0) > 0;
@@ -5323,6 +6844,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
 
   pi.on("session_start", async (_event, ctx) => {
     await reload(ctx);
+    await installBuiltinProxiesForSession(ctx);
   });
   pi.on("session_clear", async (_event, ctx) => {
     await reload(ctx);
@@ -5345,6 +6867,9 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     mirrorCompaction(ctx, event.compactionEntry.tokensBefore, event.compactionEntry.tokensAfter);
     if (ctx.agent.kind === "main") {
       noteCompactCommit(event.compactionEntry.tokensBefore, event.compactionEntry.tokensAfter);
+      flushAllBudgets();
+      evaluateBudgets(ctx);
+      armBudgetTimer(ctx);
       returnAfterHandoff(ctx);
     }
   });
@@ -5372,6 +6897,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // Never skipped while a board start awaits its map: creating the run is what makes that start
     // bail on any-run, because `ctx.compact()` does not consult the host's auto controller.
     if (ctx.agent.kind !== "main" || compactRun?.initiator === "board") return;
+    flushAllBudgets();
     clearCompactHold();
     const run: CompactRun = { initiator: "host", phase: "running", startedAt: Date.now() };
     compactRun = run;
@@ -5398,6 +6924,9 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   });
   pi.on("auto_compaction_end", (event, ctx) => {
     if (ctx.agent.kind !== "main") return;
+    flushAllBudgets();
+    evaluateBudgets(ctx);
+    armBudgetTimer(ctx);
     const run = compactRun?.initiator === "host" ? compactRun : undefined;
     if (run === undefined) return;
     const error = typeof event.errorMessage === "string" ? event.errorMessage.trim() : "";
@@ -5433,6 +6962,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       turnUsedBoard = false;
       turnReminders = [];
       turnDeadlines = [];
+      resetTurnLedger();
+      turnSeed.clear();
     }
     if (ctx.agent.kind === "main") returnAfterHandoff(ctx);
   });
@@ -5460,6 +6991,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       if (planThreads.length > 0) blocks.push(formatPlanPrompt(planThreads));
       const gate = planGate(plans);
       if (gate !== undefined) blocks.push(gate);
+      const budgetBlock = formatBudgetPrompt(budgetViews(ctx));
+      if (budgetBlock !== "") blocks.push(budgetBlock);
       blocks.push(...turnReminders);
       if (blocks.length > 0) {
         const reminder = {
@@ -5495,9 +7028,15 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
         subagentVibeWorker =
           marker === undefined && (snapshot?.vibe === true || matchThreadMarker(event.prompt) !== undefined);
       }
+      if (subagentCompact === undefined) {
+        const knobs = await knobsFor(ctx);
+        subagentCompact = compactPromptFor(knobs, ctx);
+      }
       const additions: string[] = [];
-      if (subagentVibeWorker && !event.systemPrompt.some(block => block.includes(VIBE_WORKER_NOTE_MARKER))) {
-        additions.push(VIBE_WORKER_NOTE);
+      if (subagentVibeWorker) {
+        const note = subagentCompact ? VIBE_WORKER_COMPACT_NOTE : VIBE_WORKER_NOTE;
+        const noteMarker = subagentCompact ? VIBE_WORKER_COMPACT_NOTE_MARKER : VIBE_WORKER_NOTE_MARKER;
+        if (!event.systemPrompt.some(block => block.includes(noteMarker))) additions.push(note);
       }
       if (marker !== undefined && !event.systemPrompt.some(block => block.includes("Plan task:"))) {
         additions.push(planSubagentPrompt(planFileUrlForSlug(marker.slug)));
@@ -5510,6 +7049,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     const turn = endedTurn;
     endedTurn = undefined;
     const knobs = await knobsFor(ctx);
+    if (compactPromptLatched === undefined) compactPromptLatched = compactPromptFor(knobs, ctx);
     // The effective tool state, read where the tool reads it: a revoked session stays unavailable
     // even with the knob on, and the skill follows the same answer.
     const available = knobs.contextTool && discipline.revokedAt === undefined;
@@ -5526,7 +7066,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // Volatile blocks ride one ephemeral tail message, so the cached system prompt never moves.
     turnReminders = [];
     turnDeadlines = [];
-    if (remind) turnReminders.push(VIBOARD_NUDGE);
+    if (remind && compactPromptLatched !== true) turnReminders.push(VIBOARD_NUDGE);
     if (ackThreadId !== undefined) {
       const ackThread = board.threads.get(ackThreadId);
       // The ack stands only while the operator's reply is still the thread's last word.
@@ -5562,11 +7102,20 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // The static blocks are byte-identical every turn: the base prompt is rebuilt per turn, so each
     // is re-appended once and the cached prefix never moves.
     const additions: string[] = [];
-    if (!event.systemPrompt.some(block => block.includes(VIBOARD_RULES_MARKER))) additions.push(VIBOARD_RULES);
-    if (!event.systemPrompt.some(block => block.includes(VIBE_TOOLSET_NOTE_MARKER))) additions.push(VIBE_TOOLSET_NOTE);
-    if (!event.systemPrompt.some(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))) additions.push(VIBE_DELEGATE_NOTE);
-    if (!event.systemPrompt.some(block => block.includes(CONTEXT_PROMPT_MARKER))) {
-      additions.push(contextAvailabilityNote(availabilityState, discipline.reason));
+    if (compactPromptLatched === true) {
+      if (!event.systemPrompt.some(block => block.includes(VIBOARD_COMPACT_RULES_MARKER))) {
+        additions.push(VIBOARD_COMPACT_RULES);
+      }
+      if (!event.systemPrompt.some(block => block.includes(CONTEXT_PROMPT_MARKER))) {
+        additions.push(contextAvailabilityNote(availabilityState, discipline.reason));
+      }
+    } else {
+      if (!event.systemPrompt.some(block => block.includes(VIBOARD_RULES_MARKER))) additions.push(VIBOARD_RULES);
+      if (!event.systemPrompt.some(block => block.includes(VIBE_TOOLSET_NOTE_MARKER))) additions.push(VIBE_TOOLSET_NOTE);
+      if (!event.systemPrompt.some(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))) additions.push(VIBE_DELEGATE_NOTE);
+      if (!event.systemPrompt.some(block => block.includes(CONTEXT_PROMPT_MARKER))) {
+        additions.push(contextAvailabilityNote(availabilityState, discipline.reason));
+      }
     }
     if (additions.length === 0) return;
     return { systemPrompt: [...event.systemPrompt, ...additions] };
@@ -5575,6 +7124,26 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   pi.on("session_shutdown", () => {
     disarmHandoff();
     subagentVibeWorker = undefined;
+    subagentCompact = undefined;
+    compactPromptLatched = undefined;
+    if (budgetTimer !== undefined) {
+      budgetTimer.ctx.clearTimer(budgetTimer.timer);
+      budgetTimer = undefined;
+    }
+    if (sessionActiveSince !== undefined) {
+      flushAllBudgets();
+    }
+    sessionActiveSince = undefined;
+    for (const thread of openThreads(board)) {
+      if (thread.budget !== undefined) delete thread.budget.anchorAt;
+    }
+    terminalInputUnsub?.();
+    terminalInputUnsub = undefined;
+    if (budgetRootId !== undefined) budgetSnapshotMap().delete(budgetRootId);
+    budgetRootId = undefined;
+    budgetSignature = "";
+    for (const unsubscribe of budgetBusUnsubs) unsubscribe();
+    budgetBusUnsubs.length = 0;
     for (const unsubscribe of gateSubscriptions.values()) unsubscribe();
     gateSubscriptions.clear();
     for (const unsubscribe of planGateBusUnsubs) unsubscribe();

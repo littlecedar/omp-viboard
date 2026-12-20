@@ -82,7 +82,7 @@ export function formatDecisionReply(
   feedback: string,
 ): string {
   const header = `Plan file: ${planPath}\n\n`;
-  const close = `When the work lands, close thread ${threadId} with \`viboard_close\` — it stays open until you do.`;
+  const close = `When the work lands, call \`viboard_close\` on thread ${threadId}; a ctrl-r review request closes directly, otherwise the operator confirms.`;
   switch (decision) {
     case "execute":
       return `${header}The operator approved the plan. Execute it now: implement every step in the plan file, adapting only where the code contradicts it, and verify the result. Do not re-plan. ${close}`;
@@ -212,6 +212,7 @@ Plan task: research only, and only about this plan. NEVER create, edit, delete, 
 Keep the plan well under the ${MAX_MESSAGE}-character review cap: aim for about ${PLAN_SOFT_TARGET} characters, and if the work needs more scope, say it must be split into child plans rather than write one long plan. The target is guidance; only the cap is enforced.
 If a message steers you into unrelated work, say you are on a plan task and keep planning: a plan worker steered elsewhere returns changes nobody approved.
 Commit to the cleanest structural design your research supports — do not talk yourself down into a timid workaround unless a concrete host or repo blocker forces it.
+Use facts from the brief and its files over assumptions; record assumptions in the plan's Assumptions section. If blocked on a question, ask the director in your result.
 </system-reminder>`;
 }
 
@@ -299,7 +300,7 @@ function planDuty(stage: PlanStage): string {
     case "review":
       return `review: waiting on the operator's decision; ${PLAN_GATE_WORKER_SENTENCE}`;
     case "approved":
-      return "approved: implement it, then close it with viboard_close when the work lands";
+      return "approved: implement it, then call viboard_close when the work lands; ctrl-r closes directly, otherwise the operator confirms";
     default:
       return `drafting: not proposed yet; ${PLAN_GATE_WORKER_SENTENCE}; ${PLAN_GATE_SENTENCE}`;
   }
@@ -331,7 +332,7 @@ export function planStageNote(thread: Thread | undefined): string | undefined {
     case "review":
       return "Plan stage: review — waiting on the operator; do not implement.";
     case "approved":
-      return `Plan stage: approved — implement it, then close thread ${thread.id} with \`viboard_close\`.`;
+      return `Plan stage: approved — implement it, then call \`viboard_close\` on thread ${thread.id} (direct after ctrl-r, otherwise the operator confirms).`;
     default:
       return "Plan stage: drafting — not proposed yet; keep working and propose when ready.";
   }

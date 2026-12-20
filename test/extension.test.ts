@@ -14,11 +14,15 @@ import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import viboardExtension, {
   advisorConfigured,
   compactionBoundaryFacts,
+  COMPACT_CONTEXT_WINDOW,
+  compactPromptFor,
   SESSION_TITLE_PROMPT,
   VIBE_DELEGATE_NOTE,
   VIBE_DELEGATE_NOTE_MARKER,
   VIBE_WORKER_NOTE,
   VIBE_WORKER_NOTE_MARKER,
+  VIBE_WORKER_COMPACT_NOTE,
+  VIBE_WORKER_COMPACT_NOTE_MARKER,
   VIBE_DEADLINE_MARKER,
   VIBE_PEER_NOTE,
   VIBE_PEER_NOTE_MARKER,
@@ -28,7 +32,10 @@ import viboardExtension, {
   rewriteVibeToolset,
   VIBOARD_ACK_PROMPT_MARKER,
   VIBOARD_AWAIT_NOTE,
+  VIBOARD_BUDGET_MARKER,
   VIBOARD_AWAIT_NOTE_MARKER,
+  VIBOARD_COMPACT_RULES,
+  VIBOARD_COMPACT_RULES_MARKER,
   VIBOARD_IRC_STEER_MARKER,
   VIBOARD_RULES,
   VIBOARD_RULES_MARKER,
@@ -45,7 +52,7 @@ import viboardExtension, {
 import { conversationLines, summaryText, type BoardView, type BoardViewDeps, type BoardViewResult } from "../src/board-view";
 import { CONTEXT_PROMPT_MARKER, CONTEXT_WARNING_MARKER } from "../src/extension";
 import { CONTEXT_DISCIPLINE_TYPE, CONTEXT_ENTRY_TYPE, contextAvailabilityNote } from "../src/context-control";
-import type { ContextViewSnapshot } from "../src/host";
+import type { BuiltinHostSession, ContextViewSnapshot } from "../src/host";
 import { DEFAULT_COMPOSER_SETTINGS } from "../src/composer";
 import { COMPACT_DELETE_MS, COMPACT_LANDING_MS, type CompactMap, type CompactRun } from "../src/compaction";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type BoardUsage } from "../src/status";
@@ -55,18 +62,29 @@ import { adaptSchemaForStrict, isJsonSchemaValueValid, toolWireSchema } from "@o
 import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
 import type { IrcSession } from "../src/irc";
 import {
+  BUDGET_CHANNEL,
+  BUDGET_GLOBAL_KEY,
+  BUDGET_QUERY,
+  CLOSE_REQUEST_TEXT,
+  COMPACT_READ_CHARS,
   CONTEXT_LABEL,
   DRAFT_TYPE,
   EVENT_TYPE,
   MAX_MESSAGE,
+  MAX_READ_CHARS,
   REVIEW_REQUEST,
   REVIEW_ROW,
   activeFormMessage,
   buildProposeEvent,
+  closeRequestHtml,
+  formatCloseByOperatorRequestResult,
+  formatCloseRequestResult,
+  formatFormAnswer,
   formatList,
   formatReadThread,
   formatReplyMessage,
   lastReplyMessage,
+  operatorRequestedClose,
   rebuildBoard,
   type Thread,
 } from "../src/state";
@@ -104,8 +122,12 @@ interface ViboardParams {
   thread?: string;
   slug?: string;
   text?: string;
+  [key: string]: unknown;
   html?: string;
   query?: string[];
+  tokens?: number | null;
+  cost?: number | null;
+  seconds?: number | null;
   items?: string[];
   reason?: string;
   mode?: string;
@@ -124,10 +146,12 @@ interface FakeTool {
   renderCall: (args: ViboardParams, options: unknown, theme: Theme) => { render(width: number): readonly string[] };
   loadMode?: string;
   approval?: string;
+  strict?: boolean;
+  lenientArgValidation?: boolean;
   description: string;
   execute: (
     id: string,
-    params: ViboardParams,
+    params: Record<string, unknown>,
     signal?: unknown,
     update?: unknown,
     ctx?: ExtensionContext,
@@ -143,6 +167,7 @@ interface StoredEvent {
   html?: string;
   label?: string;
   notice?: string;
+  closeRequest?: boolean;
   at?: number;
   data?: unknown;
 }
@@ -172,6 +197,7 @@ const zodStub = {
   enum: () => chain(),
   array: () => chain(),
   string: () => chain(),
+  number: () => chain(),
 };
 
 interface FakePi {
@@ -356,7 +382,7 @@ interface FakeCtxOptions {
   subagents?: () => number;
   advisor?: () => boolean;
   activity?: () => string | undefined;
-  model?: { name: string; thinking?: boolean };
+  model?: { name: string; thinking?: boolean; contextWindow?: number | null };
   artifactsDir?: string;
   agents?: string[];
   awaitJudge?: (ctx: ExtensionContext, prose: string) => Promise<number | undefined>;
@@ -373,6 +399,14 @@ interface FakeCtxOptions {
   customError?: Error;
   /** Host idle oracle seam; false (the default) stands for a turn in flight. */
   idle?: boolean;
+  /** Host pending-message oracle seam. */
+  pendingMessages?: boolean;
+  /** Number of running async jobs the snapshot reports. */
+  asyncJobs?: number;
+  /** Make the fake session's `saveArtifact` throw (`"fail"`) or return no id (`"undefined"`). */
+  artifactSave?: "fail" | "undefined";
+  /** Built-in alias host seam; defaults to a fake local session serving read/bash/write/edit. */
+  builtinHost?: (agentId: string) => BuiltinHostSession | undefined;
 }
 
 interface CustomOptions {
@@ -420,6 +454,8 @@ interface FakeCtx {
   composerKeyHandler?: (key: unknown) => boolean;
   /** Local handoff artifacts the session kept, in save order. */
   savedArtifacts: Array<{ id: string; content: string }>;
+  /** Latest raw terminal-input handler registered through the fake UI. */
+  terminalInput?: (data: string) => unknown;
 }
 
 const ZERO_USAGE: BoardUsage = {
@@ -494,6 +530,12 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
       result.renders += 1;
     },
     suspend: async (run: () => Promise<unknown>) => await run(),
+    onTerminalInput: (handler: (data: string) => unknown) => {
+      result.terminalInput = handler;
+      return () => {
+        if (result.terminalInput === handler) result.terminalInput = undefined;
+      };
+    },
     theme: widgetTheme,
     custom: async (
       factory: (
@@ -542,6 +584,11 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
     mode: options.mode ?? "tui",
     cwd: "/tmp/viboard",
     isIdle: () => result.idle,
+    hasPendingMessages: () => options.pendingMessages ?? false,
+    getAsyncJobSnapshot: () =>
+      (options.asyncJobs ?? 0) > 0
+        ? { running: Array.from({ length: options.asyncJobs ?? 0 }, () => ({ type: "task" })) }
+        : null,
     sessionModes: {
       getState: () => modeState(),
       set: async (request: FakeModeRequest) => {
@@ -566,6 +613,8 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
       getUsageStatistics: () => options.usage ?? ZERO_USAGE,
       getSessionName: () => pi.sessionName,
       saveArtifact: async (content: string) => {
+        if (options.artifactSave === "fail") throw new Error("artifact write failed");
+        if (options.artifactSave === "undefined") return undefined;
         const id = `artifact-${result.savedArtifacts.length + 1}`;
         result.savedArtifacts.push({ id, content });
         return id;
@@ -678,11 +727,76 @@ function viboardTool(pi: FakePi): FakeTool {
   };
 }
 
+const FAKE_BUILTIN_SCHEMAS = {
+  read: {
+    type: "object",
+    properties: { path: { type: "string" } },
+    required: ["path"],
+  },
+  bash: {
+    type: "object",
+    properties: {
+      command: { type: "string" },
+      timeout: { type: "number" },
+      pty: { type: "boolean" },
+      notify: { type: "string" },
+    },
+    required: ["command"],
+  },
+  write: {
+    type: "object",
+    properties: { path: { type: "string" }, content: { type: "string" } },
+    required: ["path", "content"],
+  },
+  edit: {
+    type: "object",
+    properties: { path: { type: "string" }, edits: { type: "array" } },
+    required: ["path", "edits"],
+  },
+} as const;
+
+function fakeBuiltinNative(name: string, schema: unknown): Record<string, unknown> {
+  return {
+    name,
+    label: name,
+    description: `fake ${name}`,
+    parameters: { toJsonSchema: () => schema },
+    strict: true,
+    loadMode: "essential",
+    approval: () => "read",
+    execute: async () => ({ content: [{ type: "text", text: `native ${name}` }], details: {} }),
+  };
+}
+
+function fakeBuiltinHost(overrides: Record<string, unknown> = {}) {
+  const tools: Record<string, unknown> = {
+    read: fakeBuiltinNative("read", FAKE_BUILTIN_SCHEMAS.read),
+    bash: fakeBuiltinNative("bash", FAKE_BUILTIN_SCHEMAS.bash),
+    write: fakeBuiltinNative("write", FAKE_BUILTIN_SCHEMAS.write),
+    edit: fakeBuiltinNative("edit", FAKE_BUILTIN_SCHEMAS.edit),
+    ...overrides,
+  };
+  const flags: Record<string, boolean> = {};
+  let refreshes = 0;
+  const host: BuiltinHostSession = {
+    getToolByName: name => tools[name],
+    setToolBuiltIn: (name, builtIn) => {
+      flags[name] = builtIn;
+    },
+    proposeHeadRefresh: async () => {
+      refreshes += 1;
+    },
+  };
+  return { host, tools, flags, refreshes: () => refreshes };
+}
+
 function setup(options: FakeCtxOptions = {}) {
   const pi = fakePi();
   const viewRef: { view?: BoardView } = {};
   const fake = fakeCtx(pi, { ...options, viewRef });
+  const defaultBuiltinHost = fakeBuiltinHost();
   viboardExtension(pi.api, {
+    builtinHost: options.builtinHost ?? (() => defaultBuiltinHost.host),
     settings: options.settings ?? (async () => ({})),
     composer: async () => DEFAULT_COMPOSER_SETTINGS,
     statusSettings: async () => DEFAULT_STATUS_SETTINGS,
@@ -709,6 +823,22 @@ function setup(options: FakeCtxOptions = {}) {
   const command = pi.commands.get("viboard")!;
   openedSetups.push(fake);
   return { pi, fake, tool, command, viewRef };
+}
+
+/** Open one thread of 42 ~800-char messages: over the 12,000-character read ceiling. */
+async function openLongThread(tool: FakeTool, ctx: ExtensionContext): Promise<void> {
+  const body = (label: string) => `${label} ${"x".repeat(800 - label.length - 1)}`;
+  await tool.execute("open", { action: "open", title: "Bounded", text: body("OPENING") }, undefined, undefined, ctx);
+  for (let n = 2; n <= 41; n += 1) {
+    await tool.execute(
+      `post-${n}`,
+      { action: "post", thread: "t1", text: body(`MIDDLE-${n}`) },
+      undefined,
+      undefined,
+      ctx,
+    );
+  }
+  await tool.execute("post-newest", { action: "post", thread: "t1", text: body("NEWEST") }, undefined, undefined, ctx);
 }
 
 function stored(pi: FakePi, index: number): StoredEvent {
@@ -750,6 +880,7 @@ describe("registration", () => {
       "viboard_close",
       "viboard_plan",
       "viboard_propose",
+      "viboard_budget",
       "viboard_context",
     ]);
     for (const candidate of pi.tools) {
@@ -770,7 +901,7 @@ describe("registration", () => {
 
   test("keeps each call shape exact: messages required, everything else optional", () => {
     setup();
-    const [open, post, list, read, close, plan, propose, context] = zodStub.allFields;
+    const [open, post, list, read, close, plan, propose, budget, context] = zodStub.allFields;
     expect(open!.title).toMatchObject({ __optional: false });
     expect(open!.text).toMatchObject({ __optional: false });
     expect(open!.html).toMatchObject({ __optional: true });
@@ -786,6 +917,10 @@ describe("registration", () => {
     expect(propose!.thread).toMatchObject({ __optional: false });
     expect(propose!.text).toMatchObject({ __optional: true });
     expect(propose!.query).toMatchObject({ __optional: true });
+    expect(budget!.thread).toMatchObject({ __optional: false });
+    expect(budget!.tokens).toMatchObject({ __optional: true });
+    expect(budget!.cost).toMatchObject({ __optional: true });
+    expect(budget!.seconds).toMatchObject({ __optional: true });
     expect(context!.action).toMatchObject({ __optional: false });
     expect(context!.text).toMatchObject({ __optional: true });
     expect(context!.items).toMatchObject({ __optional: true });
@@ -818,6 +953,7 @@ describe("activation", () => {
       "viboard_close",
       "viboard_plan",
       "viboard_propose",
+      "viboard_budget",
       "viboard_context",
     ]);
     expect(pi.setActiveCalls).toHaveLength(1);
@@ -968,7 +1104,7 @@ describe("tool actions", () => {
     const { pi, tool, fake } = setup();
     const opened = await tool.execute(
       "1",
-      { action: "open", title: "Form only", html: "<form><input name=a></form>" },
+      { action: "open", title: "Form only", text: "", html: "<form><input name=a></form>" },
       undefined,
       undefined,
       fake.ctx,
@@ -977,7 +1113,7 @@ describe("tool actions", () => {
     expect(stored(pi, 0)).toMatchObject({ kind: "open", text: "", html: "<form><input name=a></form>" });
     const posted = await tool.execute(
       "2",
-      { action: "post", html: "<form><input name=b></form>" },
+      { action: "post", text: "", html: "<form><input name=b></form>" },
       undefined,
       undefined,
       fake.ctx,
@@ -1123,9 +1259,9 @@ describe("tool actions", () => {
     // Closing is destructive: a dropped id must not pick the thread they are still answering.
     const closed = await tool.execute("4", { action: "close" }, undefined, undefined, fake.ctx);
     expect(closed.content[0].text).toBe(
-      "No ViBoard thread (missing thread). Pass thread with one of the open ids: t1, t2.",
+      'viboard_close: missing required argument "thread". viboard_close takes: thread (string, required).',
     );
-    expect(closed.details).toMatchObject({ action: "close", error: "unknown thread", open: 2 });
+    expect(closed.details).toMatchObject({ action: "close", error: "invalid arguments" });
   });
 
   test("list, read, and post ignore an operator draft until the first message", async () => {
@@ -1182,19 +1318,132 @@ describe("tool actions", () => {
   });
 
   test("post, list, read, and close work on an open thread", async () => {
-    const { pi, tool, fake } = setup();
+    const { pi, fake, deps, close } = await openBoard({
+      seed: async (pi, fake) => {
+        await viboardTool(pi).execute(
+          "1",
+          { action: "open", title: "One", text: "first" },
+          undefined,
+          undefined,
+          fake.ctx,
+        );
+      },
+    });
+    try {
+      const tool = viboardTool(pi);
+      const posted = await tool.execute("2", { action: "post", thread: "t1", text: "second", html: "<form><input name=b></form>" }, undefined, undefined, fake.ctx);
+      expect(posted.content[0].text).toBe("Posted to ViBoard thread t1.");
+      const list = await tool.execute("3", { action: "list" }, undefined, undefined, fake.ctx);
+      expect(list.content[0].text).toContain("2 messages");
+      const read = await tool.execute("4", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(read.content[0].text).toContain("[2] Director: second [form]");
+      // The post above left an ask form open, so close refuses rather than dropping it.
+      const refused = await tool.execute("5", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(refused.details).toMatchObject({ action: "close", id: "t1", error: "form open" });
+      await deps.sendForm("t1", { b: "answer" });
+      await tool.execute("6", { action: "post", thread: "t1", text: "third" }, undefined, undefined, fake.ctx);
+      const requested = await tool.execute("7", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(requested.content[0].text).toBe(formatCloseRequestResult("t1"));
+      expect(requested.details).toMatchObject({ action: "close", id: "t1" });
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+      expect(fake.widget.at(-1)!.content).toBeUndefined();
+      const readClosed = await tool.execute("8", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(readClosed.content[0].text).toContain("(closed,");
+    } finally {
+      await close();
+    }
+  });
+
+  test("read bounds a long thread, saves the full transcript, and names it in the marker", async () => {
+    const { tool, fake } = setup();
+    await openLongThread(tool, fake.ctx);
+    const read = await tool.execute("read", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    const text = read.content[0].text;
+    expect(text.length).toBeLessThanOrEqual(MAX_READ_CHARS);
+    expect(text).toContain("OPENING");
+    expect(text).toContain("NEWEST");
+    expect(text).not.toContain("MIDDLE-20");
+    expect(text).toContain("messages 5-33 omitted");
+    expect(text).toContain("local://artifact-1.log");
+    expect(fake.savedArtifacts).toHaveLength(1);
+    expect(fake.savedArtifacts[0]!.id).toBe("artifact-1");
+    expect(fake.savedArtifacts[0]!.content).toContain("MIDDLE-20");
+    expect(fake.savedArtifacts[0]!.content.length).toBeGreaterThan(MAX_READ_CHARS);
+    expect(read.details).toEqual({ action: "read", id: "t1", open: 1 });
+  });
+
+  test("compact read spills a transcript over 4,000 chars while full mode keeps it whole", async () => {
+    const body = (label: string) => `${label} ${"y".repeat(800 - label.length - 1)}`;
+    const seedThread = async (tool: FakeTool, ctx: ExtensionContext): Promise<void> => {
+      await tool.execute("open", { action: "open", title: "Medium", text: body("OPENING") }, undefined, undefined, ctx);
+      for (let n = 2; n <= 6; n += 1) {
+        await tool.execute(
+          `post-${n}`,
+          { action: "post", thread: "t1", text: body(`MIDDLE-${n}`) },
+          undefined,
+          undefined,
+          ctx,
+        );
+      }
+    };
+    const full = setup();
+    await seedThread(full.tool, full.fake.ctx);
+    const fullRead = await full.tool.execute(
+      "read",
+      { action: "read", thread: "t1" },
+      undefined,
+      undefined,
+      full.fake.ctx,
+    );
+    const fullText = fullRead.content[0]!.text;
+    expect(fullText.length).toBeGreaterThan(COMPACT_READ_CHARS);
+    expect(fullText.length).toBeLessThanOrEqual(MAX_READ_CHARS);
+    expect(full.fake.savedArtifacts).toHaveLength(0);
+
+    const compact = setup({ model: { name: "small", contextWindow: 32_000 } });
+    await seedThread(compact.tool, compact.fake.ctx);
+    await compact.pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, compact.fake.ctx);
+    const compactRead = await compact.tool.execute(
+      "read",
+      { action: "read", thread: "t1" },
+      undefined,
+      undefined,
+      compact.fake.ctx,
+    );
+    const compactText = compactRead.content[0]!.text;
+    expect(compactText.length).toBeLessThanOrEqual(COMPACT_READ_CHARS);
+    expect(compactText).toContain("local://artifact-1.log");
+    expect(compact.fake.savedArtifacts).toHaveLength(1);
+    expect(compact.fake.savedArtifacts[0]!.content).toBe(fullText);
+    expect(compact.fake.savedArtifacts[0]!.content.length).toBeGreaterThan(COMPACT_READ_CHARS);
+  });
+
+  test("read returns an under-ceiling transcript without saving an artifact", async () => {
+    const { tool, fake } = setup();
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
-    const posted = await tool.execute("2", { action: "post", thread: "t1", text: "second", html: "<form><input name=b></form>" }, undefined, undefined, fake.ctx);
-    expect(posted.content[0].text).toBe("Posted to ViBoard thread t1.");
-    const list = await tool.execute("3", { action: "list" }, undefined, undefined, fake.ctx);
-    expect(list.content[0].text).toContain("2 messages");
-    const read = await tool.execute("4", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
-    expect(read.content[0].text).toContain("[2] Director: second [form]");
-    const closed = await tool.execute("5", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
-    expect(closed.content[0].text).toBe("Closed ViBoard thread t1.");
-    expect(fake.widget.at(-1)!.content).toBeUndefined();
-    const readClosed = await tool.execute("6", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
-    expect(readClosed.content[0].text).toContain("(closed, 2 messages)");
+    const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0].text).toBe('Thread t1 "One" (open, 1 message):\n[1] Director: first');
+    expect(fake.savedArtifacts).toHaveLength(0);
+    expect(read.details).toEqual({ action: "read", id: "t1", open: 1 });
+  });
+
+  test("read still succeeds with a no-link marker when the artifact save fails", async () => {
+    for (const artifactSave of ["fail", "undefined"] as const) {
+      const { pi, tool, fake } = setup({ artifactSave });
+      await openLongThread(tool, fake.ctx);
+      const read = await tool.execute("read", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+      const text = read.content[0].text;
+      expect(text.length).toBeLessThanOrEqual(MAX_READ_CHARS);
+      expect(text).toContain("messages 5-33 omitted (29 messages,");
+      expect(text).toContain("; the full transcript was not saved. ...]");
+      expect(text).not.toContain("local://");
+      expect(text).not.toContain("undefined");
+      expect(fake.savedArtifacts).toHaveLength(0);
+      expect(read.details).toEqual({ action: "read", id: "t1", open: 1 });
+      expect(pi.logger.warn.some(line => line.includes("could not save the full transcript"))).toBe(true);
+    }
   });
 
   test("open/post include the conversation size only after the board has rendered it", async () => {
@@ -1264,16 +1513,31 @@ describe("tool actions", () => {
   });
 
   test("post refuses unknown and closed threads; close is idempotent", async () => {
-    const { pi, tool, fake } = setup();
-    const unknown = await tool.execute("1", { action: "post", thread: "t9", text: "x" }, undefined, undefined, fake.ctx);
-    expect(unknown.details.error).toBe("unknown thread");
-    await tool.execute("2", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
-    await tool.execute("3", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
-    const closed = await tool.execute("4", { action: "post", thread: "t1", text: "x" }, undefined, undefined, fake.ctx);
-    expect(closed.details.error).toBe("closed thread");
-    const again = await tool.execute("5", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
-    expect(again.details.error).toBe("already closed");
-    expect(pi.entries).toHaveLength(2);
+    const { pi, fake, deps, close } = await openBoard({
+      seed: async (pi, fake) => {
+        await viboardTool(pi).execute(
+          "1",
+          { action: "open", title: "One", text: "first" },
+          undefined,
+          undefined,
+          fake.ctx,
+        );
+      },
+    });
+    try {
+      const tool = viboardTool(pi);
+      const unknown = await tool.execute("1", { action: "post", thread: "t9", text: "x" }, undefined, undefined, fake.ctx);
+      expect(unknown.details.error).toBe("unknown thread");
+      await tool.execute("2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
+      const closed = await tool.execute("3", { action: "post", thread: "t1", text: "x" }, undefined, undefined, fake.ctx);
+      expect(closed.details.error).toBe("closed thread");
+      const again = await tool.execute("4", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(again.details.error).toBe("already closed");
+      expect(pi.entries).toHaveLength(4);
+    } finally {
+      await close();
+    }
   });
 
   test("guards refuse subagents, no UI, and outside vibe", async () => {
@@ -1291,11 +1555,15 @@ describe("tool actions", () => {
   test("invalid title/text and append failures leave state untouched", async () => {
     const { pi, tool, fake } = setup();
     const noTitle = await tool.execute("1", { action: "open", text: "x" }, undefined, undefined, fake.ctx);
-    expect(noTitle.details.error).toContain("title is required");
+    expect(noTitle.details.error).toBe("invalid arguments");
+    expect(noTitle.content[0].text).toBe(
+      'viboard_open: missing required argument "title". viboard_open takes: title (string, required), text (string, required), html (string, optional).',
+    );
     const noText = await tool.execute("2", { action: "open", title: "One" }, undefined, undefined, fake.ctx);
-    expect(noText.details.error).toContain("message is required");
-    expect(noText.content[0].text).toContain("Call viboard_open");
-    expect(noText.content[0].text).toContain("html");
+    expect(noText.details.error).toBe("invalid arguments");
+    expect(noText.content[0].text).toBe(
+      'viboard_open: missing required argument "text". viboard_open takes: title (string, required), text (string, required), html (string, optional).',
+    );
     pi.appendError = new Error("disk full");
     const failed = await tool.execute("3", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
     expect(failed.content[0].text).toContain("disk full");
@@ -2830,27 +3098,33 @@ describe("command", () => {
 
     test("a closed form thread refuses its held reply instead of shipping it rowless", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
-      await openFormThread(pi, fake);
+      await viboardTool(pi).execute("o", { action: "open", title: "Second", text: "second" }, undefined, undefined, fake.ctx);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await viboardTool(pi).execute("c", { action: "close", thread: "t2" }, undefined, undefined, fake.ctx);
       await deps.sendReply("t2", "late");
       startWait(pi, fake);
       await drain();
       expect(pi.sent).toHaveLength(0);
       endWait(pi, fake);
-      // Closing the thread supersedes its form; the held reply can no longer be stored, so it is refused.
-      await viboardTool(pi).execute("c", { action: "close", thread: "t2" }, undefined, undefined, fake.ctx);
+      // Answering the close request moves the agreement ahead of the held reply and closes the
+      // thread at delivery; the held reply can no longer be stored, so it is refused.
+      expect(await deps.sendForm("t2", { close_request: "close" })).toEqual({ ok: true });
       startWait(pi, fake);
       await drain();
-      expect(pi.sent).toHaveLength(0);
+      expect(pi.sent).toHaveLength(1);
+      expect(pi.sent[0]!.text).toContain('"close_request": "close"');
+      expect(pi.sent.some(entry => entry.text.includes("late"))).toBe(false);
       expect(fake.notes).toContainEqual({
         message: "ViBoard: thread t2 is closed; the reply was not sent.",
         type: "error",
       });
-      expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).not.toContain("late");
+      const thread = deps.board().threads.get("t2")!;
+      expect(thread.status).toBe("closed");
+      expect(thread.messages.map(message => message.text)).not.toContain("late");
       await close();
     });
 
-    test("an IRC steer is held and flushed like a reply", async () => {
+    test("a Worker steer is held and flushed like a reply", async () => {
       const { pi, fake, deps, close } = await openBoard({
         ircSession: () => ({ subscribe: () => () => {} }) as unknown as IrcSession,
         seed: seedTopic,
@@ -4719,6 +4993,131 @@ describe("prompt", () => {
     expect(await run(pi)).toEqual(first);
   });
 
+  test("compact mode triggers at 64k or less and stays full above or when unknown", async () => {
+    const compactStatic = [VIBOARD_COMPACT_RULES, CONTEXT_NOTE];
+    const small = setup({ model: { name: "small", contextWindow: 32_000 } });
+    const firstCompact = await run(small.pi, [], small.fake.ctx);
+    expect(firstCompact).toEqual({ systemPrompt: compactStatic });
+    expect(await run(small.pi, [], small.fake.ctx)).toEqual(firstCompact);
+    expect(VIBOARD_COMPACT_RULES).toContain(VIBOARD_COMPACT_RULES_MARKER);
+    for (const phrase of [
+      "keep each topic in its own thread",
+      "never wait or poll",
+      "Put questions in the owning thread with a <form>",
+      "Plans are read-only until approved",
+      "[ViBoard thread <id>]",
+      "[ViBoard plan <id> <slug>]",
+      "Answer worker questions with vibe_send",
+      "Reading is your only work tool",
+    ]) {
+      expect(VIBOARD_COMPACT_RULES).toContain(phrase);
+    }
+    // The boundary itself is compact; one over is full.
+    const boundary = setup({ model: { name: "edge", contextWindow: COMPACT_CONTEXT_WINDOW } });
+    expect(await run(boundary.pi, [], boundary.fake.ctx)).toEqual({ systemPrompt: compactStatic });
+    const over = setup({ model: { name: "over", contextWindow: COMPACT_CONTEXT_WINDOW + 1 } });
+    expect(await run(over.pi, [], over.fake.ctx)).toEqual({ systemPrompt: STATIC });
+    const fallback = setup({ contextUsage: { tokens: 0, contextWindow: 32_000, percent: 0 } });
+    expect(await run(fallback.pi, [], fallback.fake.ctx)).toEqual({ systemPrompt: compactStatic });
+    const large = setup({ model: { name: "large", contextWindow: 128_000 } });
+    expect(await run(large.pi, [], large.fake.ctx)).toEqual({ systemPrompt: STATIC });
+    const unknown = setup();
+    expect(await run(unknown.pi, [], unknown.fake.ctx)).toEqual({ systemPrompt: STATIC });
+    const nulled = setup({ model: { name: "null", contextWindow: null } });
+    expect(await run(nulled.pi, [], nulled.fake.ctx)).toEqual({ systemPrompt: STATIC });
+    expect(
+      compactPromptFor({ compactPrompt: "auto" }, { model: { contextWindow: 0 } as never, getContextUsage: () => undefined }),
+    ).toBe(false);
+  });
+
+  test("compactPrompt forces compact on and disables it off", async () => {
+    const compactStatic = [VIBOARD_COMPACT_RULES, CONTEXT_NOTE];
+    const forcedOn = setup({
+      model: { name: "large", contextWindow: 128_000 },
+      settings: async () => ({ compactPrompt: "on" }),
+    });
+    expect(await run(forcedOn.pi, [], forcedOn.fake.ctx)).toEqual({ systemPrompt: compactStatic });
+    const forcedOff = setup({
+      model: { name: "small", contextWindow: 8_000 },
+      settings: async () => ({ compactPrompt: "off" }),
+    });
+    expect(await run(forcedOff.pi, [], forcedOff.fake.ctx)).toEqual({ systemPrompt: STATIC });
+  });
+
+  test("latches the compact decision for the session and resets it on shutdown", async () => {
+    const { pi } = setup();
+    const small = fakeCtx(pi, { model: { name: "small", contextWindow: 32_000 } }).ctx;
+    const large = fakeCtx(pi, { model: { name: "large", contextWindow: 128_000 } }).ctx;
+    const first = await run(pi, [], small);
+    expect(first).toEqual({ systemPrompt: [VIBOARD_COMPACT_RULES, CONTEXT_NOTE] });
+    expect(await run(pi, [], large)).toEqual(first);
+    const bytes = first!.systemPrompt.join("\u0000");
+    expect((await run(pi, [], small))!.systemPrompt.join("\u0000")).toBe(bytes);
+    pi.handlers.get("session_shutdown")!({}, small);
+    expect(await run(pi, [], large)).toEqual({ systemPrompt: STATIC });
+  });
+
+  test("a session reload re-derives compact mode and the read ceiling for the next session", async () => {
+    const compactStatic = [VIBOARD_COMPACT_RULES, CONTEXT_NOTE];
+    const { pi, tool } = setup();
+    const body = (label: string) => `${label} ${"x".repeat(800 - label.length - 1)}`;
+    const small = fakeCtx(pi, { model: { name: "small", contextWindow: 32_000 } });
+    await tool.execute("open", { action: "open", title: "Medium", text: body("OPENING") }, undefined, undefined, small.ctx);
+    for (let n = 2; n <= 6; n += 1) {
+      await tool.execute(
+        `post-${n}`,
+        { action: "post", thread: "t1", text: body(`MIDDLE-${n}`) },
+        undefined,
+        undefined,
+        small.ctx,
+      );
+    }
+    expect(await run(pi, [], small.ctx)).toEqual({ systemPrompt: compactStatic });
+    const compactRead = await tool.execute("read", { action: "read", thread: "t1" }, undefined, undefined, small.ctx);
+    expect(compactRead.content[0]!.text.length).toBeLessThanOrEqual(COMPACT_READ_CHARS);
+    expect(small.savedArtifacts).toHaveLength(1);
+
+    const large = fakeCtx(pi, { model: { name: "large", contextWindow: 128_000 } });
+    await pi.handlers.get("session_switch")!({}, large.ctx);
+    expect(await run(pi, [], large.ctx)).toEqual({ systemPrompt: STATIC });
+    const fullRead = await tool.execute("read", { action: "read", thread: "t1" }, undefined, undefined, large.ctx);
+    const fullText = fullRead.content[0]!.text;
+    expect(fullText.length).toBeGreaterThan(COMPACT_READ_CHARS);
+    expect(fullText.length).toBeLessThanOrEqual(MAX_READ_CHARS);
+    expect(large.savedArtifacts).toHaveLength(0);
+
+    await pi.handlers.get("session_switch")!({}, small.ctx);
+    expect(await run(pi, [], small.ctx)).toEqual({ systemPrompt: compactStatic });
+    const againRead = await tool.execute("read", { action: "read", thread: "t1" }, undefined, undefined, small.ctx);
+    expect(againRead.content[0]!.text.length).toBeLessThanOrEqual(COMPACT_READ_CHARS);
+  });
+
+  test("a session reload clears a worker's latched compact decision", async () => {
+    const { pi } = setup();
+    const prompt = "[ViBoard thread t1] work";
+    const worker = (model: { name: string; contextWindow: number }) =>
+      fakeCtx(pi, { kind: "sub", agentId: "0-Worker", parentId: "Main", model }).ctx;
+    const first = (await pi.handlers.get("before_agent_start")!(
+      { ...startEvent, prompt },
+      worker({ name: "small", contextWindow: 32_000 }),
+    )) as { systemPrompt: string[] };
+    expect(first.systemPrompt).toEqual([VIBE_WORKER_COMPACT_NOTE]);
+
+    await pi.handlers.get("session_switch")!({}, fakeCtx(pi).ctx);
+    const next = (await pi.handlers.get("before_agent_start")!(
+      { ...startEvent, prompt },
+      worker({ name: "large", contextWindow: 128_000 }),
+    )) as { systemPrompt: string[] };
+    expect(next.systemPrompt).toEqual([VIBE_WORKER_NOTE]);
+
+    await pi.handlers.get("session_switch")!({}, fakeCtx(pi, { model: { name: "small", contextWindow: 32_000 } }).ctx);
+    const back = (await pi.handlers.get("before_agent_start")!(
+      { ...startEvent, prompt },
+      worker({ name: "small", contextWindow: 32_000 }),
+    )) as { systemPrompt: string[] };
+    expect(back.systemPrompt).toEqual([VIBE_WORKER_COMPACT_NOTE]);
+  });
+
   test("does not duplicate a block the prompt already carries", async () => {
     const { pi } = setup();
     expect(await run(pi, [VIBOARD_RULES])).toEqual({
@@ -4730,15 +5129,17 @@ describe("prompt", () => {
     expect(await run(pi, [VIBE_DELEGATE_NOTE])).toEqual({
       systemPrompt: [VIBE_DELEGATE_NOTE, VIBOARD_RULES, VIBE_TOOLSET_NOTE, CONTEXT_NOTE],
     });
+    const compact = setup({ model: { name: "small", contextWindow: 32_000 } });
+    expect(await run(compact.pi, [VIBOARD_COMPACT_RULES], compact.fake.ctx)).toEqual({
+      systemPrompt: [VIBOARD_COMPACT_RULES, CONTEXT_NOTE],
+    });
   });
 
-  test("the toolset note is authoritative and names every vibe tool", async () => {
+  test("the toolset note points at the authoritative host Toolset line", async () => {
     const { pi } = setup();
     const note = (await run(pi))!.systemPrompt.find(block => block.includes(VIBE_TOOLSET_NOTE_MARKER))!;
     expect(note).toBe(VIBE_TOOLSET_NOTE);
-    expect(note).toContain("viboard_open");
-    expect(note).toContain("viboard_propose");
-    expect(note).toContain("authoritative");
+    expect(note).toContain("the vibe-mode message's `Toolset:` line is authoritative");
     expect(note).toContain("do not reason about whether a tool exists");
     expect(note.split("\n")).toHaveLength(3);
     pi.active = ["read"];
@@ -4751,8 +5152,10 @@ describe("prompt", () => {
     expect(first.systemPrompt.filter(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))).toHaveLength(1);
     expect(VIBE_DELEGATE_NOTE).toContain("Delegate investigation and implementation to `vibe_spawn`");
     expect(VIBE_DELEGATE_NOTE).toContain("only work tool");
-    expect(VIBE_DELEGATE_NOTE).toContain("commit to it instead of retreating to a timid patch");
+    expect(VIBE_DELEGATE_NOTE).toContain("Commit to the root-cause design, not a timid patch");
     expect(VIBE_DELEGATE_NOTE).toContain("producer/consumer seams");
+    expect(VIBE_DELEGATE_NOTE).toContain("Answer worker questions");
+    expect(VIBE_DELEGATE_NOTE).toContain("ask the operator in the owning thread and relay the answer");
     expect((await run(pi))!.systemPrompt).toContain(VIBE_DELEGATE_NOTE);
     const marked = (await run(pi, [VIBE_DELEGATE_NOTE]))!;
     expect(marked.systemPrompt.filter(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))).toHaveLength(1);
@@ -4766,11 +5169,100 @@ describe("prompt", () => {
     const first = (await run(pi, [], sub))!;
     expect(first.systemPrompt).toEqual([VIBE_WORKER_NOTE]);
     expect(VIBE_WORKER_NOTE).toContain(VIBE_WORKER_NOTE_MARKER);
-    expect(VIBE_WORKER_NOTE).toContain("clean root-cause design");
+    expect(VIBE_WORKER_NOTE).toContain("facts from the brief and its files");
+    expect(VIBE_WORKER_NOTE).toContain("Commit to the root-cause design");
     expect(VIBE_WORKER_NOTE).toContain("producer/consumer pairs");
+    expect(VIBE_WORKER_NOTE).toContain("report it in your result");
     await pi.handlers.get("mode_changed")!({}, fakeCtx(pi, { vibe: false }).ctx);
     expect(await run(pi, [], sub)).toEqual(first);
     expect(await run(pi, [VIBE_WORKER_NOTE], sub)).toBeUndefined();
+  });
+
+  test("compact mode swaps the worker note and keeps plan workers on the plan prompt alone", async () => {
+    const subSetup = async (model?: { name: string; contextWindow?: number | null }, settings?: Record<string, unknown>) => {
+      const { pi, fake } = setup({
+        kind: "sub",
+        agentId: "0-Worker",
+        parentId: "Main",
+        ...(model === undefined ? {} : { model }),
+        ...(settings === undefined ? {} : { settings: async () => settings }),
+      });
+      await pi.handlers.get("session_start")!({}, fakeCtx(pi).ctx);
+      return (await run(pi, [], fake.ctx))!;
+    };
+    const first = await subSetup({ name: "small", contextWindow: 32_000 });
+    expect(first.systemPrompt).toEqual([VIBE_WORKER_COMPACT_NOTE]);
+    expect(VIBE_WORKER_COMPACT_NOTE).toContain(VIBE_WORKER_COMPACT_NOTE_MARKER);
+    expect(VIBE_WORKER_COMPACT_NOTE).toContain("facts from the brief and its files beat assumptions");
+    expect(VIBE_WORKER_COMPACT_NOTE).toContain("report it in your result");
+    expect(VIBE_WORKER_COMPACT_NOTE).toContain("Never wait mid-turn");
+    expect(VIBE_WORKER_COMPACT_NOTE).toContain("Audit seams before reporting done");
+    expect((await subSetup({ name: "large", contextWindow: 128_000 })).systemPrompt).toEqual([VIBE_WORKER_NOTE]);
+    expect((await subSetup()).systemPrompt).toEqual([VIBE_WORKER_NOTE]);
+    expect((await subSetup({ name: "null", contextWindow: null })).systemPrompt).toEqual([VIBE_WORKER_NOTE]);
+    expect(
+      (await subSetup({ name: "large", contextWindow: 128_000 }, { compactPrompt: "on" })).systemPrompt,
+    ).toEqual([VIBE_WORKER_COMPACT_NOTE]);
+    expect(
+      (await subSetup({ name: "small", contextWindow: 8_000 }, { compactPrompt: "off" })).systemPrompt,
+    ).toEqual([VIBE_WORKER_NOTE]);
+
+    const planPi = setup({
+      kind: "sub",
+      agentId: "0-Plan",
+      parentId: "Main",
+      model: { name: "small", contextWindow: 32_000 },
+    });
+    const snapshots = Reflect.get(globalThis, PLAN_GATE_GLOBAL_KEY);
+    const map: Map<string, PlanGateSnapshot> =
+      snapshots instanceof Map ? (snapshots as Map<string, PlanGateSnapshot>) : new Map();
+    Reflect.set(globalThis, PLAN_GATE_GLOBAL_KEY, map);
+    map.set("0-Plan", { plans: [], localRoot: "/tmp/viboard", runs: [], vibe: true });
+    try {
+      const handler = planPi.pi.handlers.get("before_agent_start")!;
+      const sub = fakeCtx(planPi.pi, {
+        kind: "sub",
+        agentId: "0-Plan",
+        parentId: "Main",
+        model: { name: "small", contextWindow: 32_000 },
+      }).ctx;
+      const planned = (await handler(
+        { ...startEvent, prompt: "[ViBoard plan t1 auth-refresh] research" },
+        sub,
+      )) as { systemPrompt: string[] };
+      expect(planned.systemPrompt).toHaveLength(1);
+      expect(planned.systemPrompt[0]).toContain("Plan task: research only");
+      expect(planned.systemPrompt[0]).toContain("ask the director in your result");
+      expect(planned.systemPrompt[0]).not.toContain(VIBE_WORKER_COMPACT_NOTE_MARKER);
+      expect(planned.systemPrompt[0]).not.toContain(VIBE_WORKER_NOTE_MARKER);
+    } finally {
+      map.delete("0-Plan");
+    }
+  });
+
+  test("compact mode suppresses only the periodic nudge on the tail", async () => {
+    const { pi, tool, fake, command } = setup({
+      model: { name: "small", contextWindow: 32_000 },
+      settings: async () => ({ promptNudgeGap: 0 }),
+      actions: [
+        async ({ view }) => {
+          view.render(120);
+          view.handleInput("ack me");
+          view.handleInput("\r");
+          for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          return undefined;
+        },
+      ],
+    });
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    await command.handler("", fake.ctx);
+    await tool.execute("2", { action: "plan", title: "Plan", text: "brief" }, undefined, undefined, fake.ctx);
+    expect(await run(pi, [], fake.ctx)).toEqual({ systemPrompt: [VIBOARD_COMPACT_RULES, CONTEXT_NOTE] });
+    const content = await tail(pi, fake.ctx);
+    expect(content).not.toContain(VIBOARD_NUDGE);
+    expect(content).toContain(VIBOARD_ACK_PROMPT_MARKER);
+    expect(content).toContain("ViBoard plan thread");
+    expect(content).toContain(PLAN_GATE_MARKER);
   });
 
   test("a non-vibe worker never sees the worker note", async () => {
@@ -4904,7 +5396,11 @@ describe("prompt", () => {
   });
 
   test("closing a thread after an operator reply clears its pending ack", async () => {
+    let deps!: BoardViewDeps;
     const { pi, tool, fake, command } = setup({
+      boardDeps: value => {
+        deps = value;
+      },
       actions: [
         async ({ view }) => {
           view.render(120);
@@ -4919,6 +5415,7 @@ describe("prompt", () => {
     await command.handler("", fake.ctx);
     expect(pi.sent.map(message => message.text)).toEqual(["[ViBoard thread t1] One\n\nack me"]);
     await tool.execute("2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
     expect(await run(pi)).toEqual({ systemPrompt: STATIC });
     expect(await tail(pi, fake.ctx)).not.toContain(VIBOARD_ACK_PROMPT_MARKER);
   });
@@ -4969,7 +5466,11 @@ describe("prompt", () => {
   });
 
   test("a held reply whose thread closes before delivery is refused, not sent without a row", async () => {
+    let deps!: BoardViewDeps;
     const { pi, tool, fake, command } = setup({
+      boardDeps: value => {
+        deps = value;
+      },
       actions: [
         async ({ view }) => {
           view.render(120);
@@ -4987,14 +5488,22 @@ describe("prompt", () => {
     expect(pi.sent).toHaveLength(0);
     expect(pi.entries.filter(entry => (entry.data as StoredEvent).kind === "reply")).toHaveLength(0);
     await tool.execute("2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    // The agreement is queued ahead of the held reply and closes the thread at delivery.
+    expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
     expect(fake.notes).toContainEqual({
       message: "ViBoard: thread t1 is closed; the reply was not sent.",
       type: "error",
     });
-    expect(pi.sent).toHaveLength(0);
-    expect(pi.entries.filter(entry => (entry.data as StoredEvent).kind === "reply")).toHaveLength(0);
+    expect(pi.sent).toHaveLength(1);
+    expect(pi.sent[0]!.text).toContain('"close_request": "close"');
+    expect(pi.sent.some(entry => entry.text.includes("held reply"))).toBe(false);
+    const replies = pi.entries
+      .map(entry => entry.data as StoredEvent)
+      .filter(data => data.kind === "reply");
+    expect(replies).toHaveLength(1);
+    expect(replies[0]!.text).not.toContain("held reply");
   });
 
   test("a pending form answer appends the ack reminder to the tail", async () => {
@@ -5663,7 +6172,7 @@ describe("Oversight prose mirror", () => {
     await seedOversight(pi, fake);
     await pi.handlers.get("agent_start")!({}, fake.ctx);
     const form = "<form><input name=when></form>";
-    await tool.execute("1", { action: "post", thread: "t1", html: form }, undefined, undefined, fake.ctx);
+    await tool.execute("1", { action: "post", thread: "t1", text: "", html: form }, undefined, undefined, fake.ctx);
     await pi.handlers.get("message_end")!(
       { message: { role: "assistant", content: [textPart("Prose after the form.")], usage: USAGE, stopReason: "stop" } },
       fake.ctx,
@@ -5943,7 +6452,7 @@ describe("compaction notice", () => {
     await pi.handlers.get("session_start")!({}, fake.ctx);
   }
 
-  test("a compaction appends one labelled row to every open non-IRC thread", async () => {
+  test("a compaction appends one labelled row to every open non-Worker thread", async () => {
     const { pi, fake } = setup();
     await seedBoard(pi, fake);
     pi.handlers.get("session_compact")!(compact(182_400, 40_000), fake.ctx);
@@ -6021,7 +6530,7 @@ describe("compaction notice", () => {
     }
   });
 
-  test("an IRC mirror gains no compaction row", async () => {
+  test("a Worker mirror gains no compaction row", async () => {
     const listeners = new Set<(event: AgentSessionEvent) => void>();
     const bus: IrcSession = {
       subscribe: listener => {
@@ -6428,6 +6937,28 @@ describe("deadline", () => {
     expect(nudges(pi)).toHaveLength(1);
   });
 
+  test("compact mode keeps the deadline block on the boundary while suppressing the periodic nudge", async () => {
+    const { pi, fake } = setup({
+      model: { name: "small", contextWindow: 32_000 },
+      settings: async () => ({
+        promptNudgeGap: 0,
+        initialReplyDeadlineMode: "turn",
+        successiveReplyDeadlineMode: "turn",
+        hardUpdateDeadlineSeconds: 0,
+      }),
+    });
+    await operatorThread(pi, fake);
+    await tick(30_000);
+    await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, fake.ctx);
+    const result = (await pi.handlers.get("context")!({ type: "context", messages: [] }, fake.ctx)) as
+      | { messages: Array<{ content?: unknown }> }
+      | undefined;
+    const content = (result?.messages.at(-1)?.content as string | undefined) ?? "";
+    expect(content).not.toContain(VIBOARD_NUDGE);
+    expect(content).toContain(VIBE_DEADLINE_MARKER);
+    expect(content).toContain("t1");
+  });
+
   test("turn-mode deadlines add the block at the boundary and never nudge", async () => {
     const { pi, fake } = setup({
       // The hard backstop is tested separately; with it off, turn mode only ever writes blocks.
@@ -6454,7 +6985,11 @@ describe("deadline", () => {
   });
 
   test("closing a thread mid-turn clears its ack and its deadline", async () => {
+    let deps!: BoardViewDeps;
     const { pi, tool, fake, command } = setup({
+      boardDeps: value => {
+        deps = value;
+      },
       settings: async () => ({
         initialReplyDeadlineMode: "turn",
         successiveReplyDeadlineMode: "turn",
@@ -6486,6 +7021,7 @@ describe("deadline", () => {
     expect(await deadlineBlocks(pi, fake.ctx)).toHaveLength(1);
     // Closing mid-turn must drop the ack already riding the tail and the armed deadline.
     await tool.execute("2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
     const after = await tail();
     expect(after).not.toContain(VIBOARD_ACK_PROMPT_MARKER);
     expect(after).not.toContain("t1");
@@ -6629,11 +7165,72 @@ describe("deadline", () => {
     expect(deps.updateCountdown?.("t1")).toBe(29_000);
     // Closing the thread drops its countdown; the re-arm finds nothing and stops the clock.
     await viboardTool(pi).execute("1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
     await tick(0);
     expect(fake.timers.size).toBe(0);
     const frozen = fake.renders;
     await tick(1_000);
     expect(fake.renders).toBe(frozen);
+    await close();
+  });
+
+  test("toggleDeadlines mutes the countdown and every reminder, then re-arms them", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      settings: async () => ({ successiveReplyDeadlineMode: "nudge" }),
+      seed: (pi, fake) => operatorThread(pi, fake),
+    });
+    expect(deps.updateCountdown?.("t1")).toBe(30_000);
+    const before = pi.entries.length;
+    expect(deps.toggleDeadlines?.("t1")).toBe(true);
+    expect(stored(pi, before)).toMatchObject({ v: 1, kind: "deadline", id: "t1", muted: true });
+    expect(deps.updateCountdown?.("t1")).toBeUndefined();
+    await tick(700_000);
+    expect(nudges(pi)).toHaveLength(0);
+    expect(await deadlineBlocks(pi, fake.ctx)).toHaveLength(0);
+    // Turning it back on re-arms the normal countdown and the nudge from the operator's reply.
+    expect(deps.toggleDeadlines?.("t1")).toBe(false);
+    expect(stored(pi, pi.entries.length - 1)).toMatchObject({ kind: "deadline", id: "t1", muted: false });
+    expect(deps.updateCountdown?.("t1")).toBeDefined();
+    await tick(1_000);
+    expect(nudges(pi)).toHaveLength(1);
+    await close();
+  });
+
+  test("a muted thread stays silent in a turn-mode deadline block", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      settings: async () => ({
+        initialReplyDeadlineMode: "turn",
+        successiveReplyDeadlineMode: "turn",
+      }),
+      seed: (pi, fake) => operatorThread(pi, fake),
+    });
+    expect(deps.toggleDeadlines?.("t1")).toBe(true);
+    await tick(30_000);
+    expect(await deadlineBlocks(pi, fake.ctx)).toHaveLength(0);
+    expect(deps.toggleDeadlines?.("t1")).toBe(false);
+    expect(await deadlineBlocks(pi, fake.ctx)).toHaveLength(1);
+    await close();
+  });
+
+  test("a muted thread stays muted across a session reload", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => operatorThread(pi, fake),
+    });
+    expect(deps.toggleDeadlines?.("t1")).toBe(true);
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    expect(deps.updateCountdown?.("t1")).toBeUndefined();
+    expect(rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t1")!.deadlineMuted).toBe(true);
+    await close();
+  });
+
+  test("toggleDeadlines ignores a Worker or unknown thread without writing", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => operatorThread(pi, fake),
+    });
+    const before = pi.entries.length;
+    expect(deps.toggleDeadlines?.("0-Explore")).toBeUndefined();
+    expect(deps.toggleDeadlines?.("t99")).toBeUndefined();
+    expect(pi.entries).toHaveLength(before);
     await close();
   });
 
@@ -6699,10 +7296,11 @@ describe("deadline", () => {
   });
 
   test("closing the thread clears its timer and stops the reminder", async () => {
-    const { pi, tool, fake } = setup();
-    await operatorThread(pi, fake);
+    const { pi, fake, deps, close } = await openBoard({ seed: (pi, fake) => operatorThread(pi, fake) });
+    await close();
     expect(fake.timers.size).toBe(1);
-    await tool.execute("1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    await viboardTool(pi).execute("1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
     await tick(0);
     expect(fake.timers.size).toBe(0);
     await tick(60 * 60_000);
@@ -7210,8 +7808,13 @@ describe("session rename", () => {
 });
 
 describe("irc looking glass", () => {
-  function lifecycle(status: string, id = "0-Explore", agent = "Explore"): unknown {
-    return { id, agent, agentSource: "user", status, index: 0 };
+  function lifecycle(
+    status: string,
+    id = "0-Explore",
+    agent = "Explore",
+    extra: Record<string, unknown> = {},
+  ): unknown {
+    return { id, agent, agentSource: "user", status, index: 0, ...extra };
   }
 
   function fakeIrcSession(): { session: IrcSession; send: (event: unknown) => void; listeners: () => number } {
@@ -7265,11 +7868,11 @@ expect(view.selectedThreadId).toBe("t2");
       return undefined;
     });
     await command.handler("Fresh", fake.ctx);
-    expect(card).toContain("IRC 0-Explore Explore Audi");
+    expect(card).toContain("WORKER Explore Audi");
     expect(mirrored).toContain("Audit the auth flow");
     expect(mirrored).toContain("Reading src/auth.ts.");
     expect(mirrored).toContain("Director");
-    expect(mirrored).toContain("0-Explore");
+    expect(mirrored).toContain("WORKER Explore Audi");
     expect(mirrored).toContain("📁 /tmp/viboard");
     expect(mirrored).toContain("Steer this worker (via the director)");
     // Nothing about the run reaches the transcript: only the created board thread is stored.
@@ -7297,12 +7900,228 @@ expect(view.selectedThreadId).toBe("t2");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(card).toContain("IRC pane-spacer task Fix");
-      expect(mirrored).toContain("IRC pane-spacer task Fix");
+      expect(card).toContain("WORKER task Fix");
+      expect(mirrored).toContain("WORKER task Fix");
       expect(card).not.toContain("Registry Display");
     } finally {
       registry.unregister("pane-spacer");
     }
+  });
+
+  test("an unnamed spawn keeps the agent label instead of the host-generated id", async () => {
+    const bus = fakeIrcSession();
+    const { pi, fake, command } = setup({ ircSession: () => bus.session });
+    let card = "";
+    fake.actions.push(async ({ view }) => {
+      pi.handlers.get("tool_execution_start")!(
+        {
+          type: "tool_execution_start",
+          toolCallId: "spawn-1",
+          toolName: "vibe_spawn",
+          args: { cli: "good", prompt: "Audit auth flow" },
+        },
+        fake.ctx,
+      );
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started", "EasyPuma", "task"));
+      bus.send(mainMessage("Audit auth flow"));
+      pi.handlers.get("tool_execution_end")!(
+        {
+          type: "tool_execution_end",
+          toolCallId: "spawn-1",
+          toolName: "vibe_spawn",
+          result: { details: { spawned: { id: "EasyPuma" } } },
+          isError: false,
+        },
+        fake.ctx,
+      );
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(card).toContain("WORKER task Audit");
+    expect(card).not.toContain("EasyPuma");
+  });
+
+  test("a director-named spawn keeps its name on the card", async () => {
+    const bus = fakeIrcSession();
+    const { pi, fake, command } = setup({ ircSession: () => bus.session });
+    let card = "";
+    fake.actions.push(async ({ view }) => {
+      pi.handlers.get("tool_execution_start")!(
+        {
+          type: "tool_execution_start",
+          toolCallId: "spawn-1",
+          toolName: "vibe_spawn",
+          args: { cli: "good", name: "pane-spacer", prompt: "Fix pane" },
+        },
+        fake.ctx,
+      );
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started", "pane-spacer", "task"));
+      bus.send(mainMessage("Fix pane"));
+      pi.handlers.get("tool_execution_end")!(
+        {
+          type: "tool_execution_end",
+          toolCallId: "spawn-1",
+          toolName: "vibe_spawn",
+          result: { details: { spawned: { id: "pane-spacer" } } },
+          isError: false,
+        },
+        fake.ctx,
+      );
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(card).toContain("WORKER pane-spacer task Fix");
+  });
+
+  test("an unnamed single task shows the agent label instead of its generated id", async () => {
+    const bus = fakeIrcSession();
+    const { pi, fake, command } = setup({ ircSession: () => bus.session });
+    let card = "";
+    fake.actions.push(async ({ view }) => {
+      pi.handlers.get("tool_execution_start")!(
+        {
+          type: "tool_execution_start",
+          toolCallId: "task-1",
+          toolName: "task",
+          args: { task: "Audit auth flow" },
+        },
+        fake.ctx,
+      );
+      pi.emit(
+        TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+        lifecycle("started", "EasyPuma", "task", { parentToolCallId: "task-1", index: 0 }),
+      );
+      bus.send(mainMessage("Audit auth flow"));
+      pi.handlers.get("tool_execution_end")!(
+        {
+          type: "tool_execution_end",
+          toolCallId: "task-1",
+          toolName: "task",
+          result: { details: { results: [{ id: "EasyPuma" }] } },
+          isError: false,
+        },
+        fake.ctx,
+      );
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(card).toContain("WORKER task Audit");
+    expect(card).not.toContain("EasyPuma");
+  });
+
+  test("unnamed task arrays show the agent label for every run", async () => {
+    const bus = fakeIrcSession();
+    const { pi, fake, command } = setup({ ircSession: () => bus.session });
+    let card = "";
+    fake.actions.push(async ({ view }) => {
+      pi.handlers.get("tool_execution_start")!(
+        {
+          type: "tool_execution_start",
+          toolCallId: "tasks-1",
+          toolName: "task",
+          args: { tasks: [{ task: "Audit auth" }, { task: "Read rows" }] },
+        },
+        fake.ctx,
+      );
+      pi.emit(
+        TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+        lifecycle("started", "0-First", "task", { parentToolCallId: "tasks-1", index: 0 }),
+      );
+      pi.emit(
+        TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+        lifecycle("started", "0-Second", "task", { parentToolCallId: "tasks-1", index: 1 }),
+      );
+      pi.handlers.get("tool_execution_end")!(
+        {
+          type: "tool_execution_end",
+          toolCallId: "tasks-1",
+          toolName: "task",
+          result: { details: { results: [{ id: "0-First" }, { id: "0-Second" }] } },
+          isError: false,
+        },
+        fake.ctx,
+      );
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(card.match(/WORKER task/g)).toHaveLength(2);
+    expect(card).not.toContain("0-First");
+    expect(card).not.toContain("0-Second");
+  });
+
+  test("a named task keeps its director-supplied name on the card", async () => {
+    const bus = fakeIrcSession();
+    const { pi, fake, command } = setup({ ircSession: () => bus.session });
+    let card = "";
+    fake.actions.push(async ({ view }) => {
+      pi.handlers.get("tool_execution_start")!(
+        {
+          type: "tool_execution_start",
+          toolCallId: "task-named",
+          toolName: "task",
+          args: { task: "Fix pane", name: "pane-spacer" },
+        },
+        fake.ctx,
+      );
+      pi.emit(
+        TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+        lifecycle("started", "pane-spacer", "task", { parentToolCallId: "task-named", index: 0 }),
+      );
+      bus.send(mainMessage("Fix pane"));
+      pi.handlers.get("tool_execution_end")!(
+        {
+          type: "tool_execution_end",
+          toolCallId: "task-named",
+          toolName: "task",
+          result: { details: { results: [{ id: "pane-spacer" }] } },
+          isError: false,
+        },
+        fake.ctx,
+      );
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(card).toContain("WORKER pane-spacer task Fix");
+  });
+
+  test("a nested task with no main spawn call falls back to the agent label", async () => {
+    const bus = fakeIrcSession();
+    const { pi, fake, command } = setup({ ircSession: () => bus.session });
+    let card = "";
+    fake.actions.push(async ({ view }) => {
+      pi.emit(
+        TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+        lifecycle("started", "0-Nested", "task", { parentToolCallId: "worker-call-9", index: 0 }),
+      );
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(card).toContain("WORKER task");
+    expect(card).not.toContain("0-Nested");
+  });
+
+  test("a started frame's description never becomes the card session name", async () => {
+    const bus = fakeIrcSession();
+    const { pi, fake, command } = setup({ ircSession: () => bus.session });
+    let card = "";
+    fake.actions.push(async ({ view }) => {
+      pi.emit(
+        TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+        lifecycle("started", "0-Described", "task", { description: "Quick audit label" }),
+      );
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(card).toContain("WORKER task");
+    expect(card).not.toContain("Quick audit label");
+    expect(card).not.toContain("0-Described");
   });
 
   test("one model side-turn names a mirror from its briefing and repaints", async () => {
@@ -7327,7 +8146,7 @@ expect(view.selectedThreadId).toBe("t2");
     });
     await command.handler("Fresh", fake.ctx);
     expect(asked).toBe(1);
-    expect(card).toContain("[t2] IRC 0-Explore Explore Auth");
+    expect(card).toContain("[t2] WORKER Explore Auth");
     expect(card).not.toContain("starting…");
   });
 
@@ -7352,8 +8171,8 @@ expect(view.selectedThreadId).toBe("t2");
     });
     await command.handler("Fresh", fake.ctx);
     expect(asked).toBe(1);
-    expect(card).toContain("IRC 0-Explore Explore Audi");
-    expect(pi.logger.warn.filter(message => message.includes("could not name IRC thread"))).toHaveLength(1);
+    expect(card).toContain("WORKER Explore Audi");
+    expect(pi.logger.warn.filter(message => message.includes("could not name Worker thread"))).toHaveLength(1);
   });
 
   test("settle frames keep the card, its history, and its selection", async () => {
@@ -7376,7 +8195,7 @@ expect(view.selectedThreadId).toBe("t2");
       });
       await command.handler("Fresh", fake.ctx);
 expect(selected).toBe("t2");
-    expect(after).toContain("[t2] IRC 0-Explore Explore");
+    expect(after).toContain("[t2] WORKER Explore");
       expect(after).toContain("Read src/auth.ts first.");
       expect(pi.entries).toHaveLength(1);
     }
@@ -7431,7 +8250,7 @@ expect(selected).toBe("t2");
       registry.unregister("0-Explore");
     }
 expect(selected).toBe("t2");
-  expect(after).not.toContain("IRC ");
+  expect(after).not.toContain("WORKER ");
     expect(pi.entries).toHaveLength(1);
   });
 
@@ -7462,7 +8281,7 @@ expect(selected).toBe("t2");
     expect(fake.notes).toEqual([]);
     expect(pi.sent).toHaveLength(1);
     expect(steerText).toContain(VIBOARD_IRC_STEER_MARKER);
-    expect(steerText).toContain("IRC thread t2 (worker session 0-Explore)");
+    expect(steerText).toContain("Worker thread t2 (worker session 0-Explore)");
     expect(steerText).toContain('"tighten the search"');
     expect(pi.sent[0]!.options).toBeUndefined();
     expect(entries).toBe(1);
@@ -7705,10 +8524,10 @@ expect(selected).toBe("t2");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(before).toContain("IRC 0-Explore Explore");
+      expect(before).toContain("WORKER Explore");
       expect(before).toContain("1 await");
       expect(before).not.toContain("irc");
-      expect(after).not.toContain("IRC 0-Explore Explore");
+      expect(after).not.toContain("WORKER Explore");
       expect(after).toContain("1 await");
       expect(after).not.toContain("irc");
       // The prune repaints the open board and refreshes the widget line.
@@ -7733,7 +8552,7 @@ expect(selected).toBe("t2");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(after).toContain("IRC 0-Explore Explore");
+      expect(after).toContain("WORKER Explore");
       expect(after).toContain("1 await");
       expect(after).not.toContain("irc");
     });
@@ -7757,7 +8576,7 @@ expect(selected).toBe("t2");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(after).toContain("IRC 0-Explore Explore");
+      expect(after).toContain("WORKER Explore");
       expect(after).toContain("Reading src/auth.ts.");
     });
 
@@ -7786,10 +8605,10 @@ expect(selected).toBe("t2");
           return undefined;
         });
         await command.handler("Fresh", fake.ctx);
-        expect(kept).toContain("IRC 0-Explore Explore");
+        expect(kept).toContain("WORKER Explore");
         expect(kept).toContain("1 await");
         expect(kept).not.toContain("irc");
-        expect(gone).not.toContain("IRC 0-Explore Explore");
+        expect(gone).not.toContain("WORKER Explore");
         expect(gone).toContain("1 await");
         expect(gone).not.toContain("irc");
       } finally {
@@ -8135,7 +8954,8 @@ describe("thread spend", () => {
     // Only the marked run lands on a card; the session's own spend plus all three runs is Oversight.
     expect(shown).toContain("[t2] $0.50 TOPIC Panes");
     expect(shown).toContain("$2.00 OVERSIGHT General");
-    expect(costEntries(pi).map(entry => entry.runId)).toEqual(["0-Marked"]);
+    // Detached spawn runs persist an Oversight-only settled event so replay can count them.
+    expect(costEntries(pi).map(entry => entry.runId)).toEqual(["0-Marked", "0-Bare", "0-Foreign"]);
   });
 
   test("a resumed board restores its cards' sums from the stored cost events", async () => {
@@ -8182,8 +9002,8 @@ describe("thread spend", () => {
     await pi.handlers.get("session_branch")!({}, fake.ctx);
     cost = 0.7;
     pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle("0-Fix"));
-    // Nothing lands on a card the run never served; numbers may under-report, never misattribute.
-    expect(costEntries(pi)).toHaveLength(0);
+    // Nothing lands on a card the run never served; the detached run persists on Oversight only.
+    expect(costEntries(pi).map(entry => entry.id)).toEqual(["t1"]);
     const shown = await renderBoard(pi, fake);
     expect(shown).not.toContain("$0.40");
     expect(shown).toContain("[t2] TOPIC Panes again");
@@ -8305,7 +9125,9 @@ describe("planning threads", () => {
   test("plan rejects a missing brief and a duplicate slug", async () => {
     const { tool, fake } = setup();
     const blank = await tool.execute("1", { action: "plan", title: "Auth refresh" }, undefined, undefined, fake.ctx);
-    expect(blank.content[0]!.text).toBe("ViBoard: plan needs a brief in text (what to plan).");
+    expect(blank.content[0]!.text).toBe(
+      'viboard_plan: missing required argument "text". viboard_plan takes: title (string, required), text (string, required), slug (string, optional).',
+    );
     await tool.execute("2", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
     const duplicate = await tool.execute("3", { action: "plan", title: "Auth refresh", text: "again" }, undefined, undefined, fake.ctx);
     expect(duplicate.content[0]!.text).toContain("already uses");
@@ -9251,8 +10073,8 @@ describe("planning threads", () => {
     const ack = (await tail()).split("\n\n").filter(block => block.includes(VIBOARD_ACK_PROMPT_MARKER));
     expect(ack).toHaveLength(1);
     expect(ack[0]).toContain("plan t1 was approved");
-    expect(ack[0]).toContain("close it with `viboard_close`");
-    expect(ack[0]).toContain("it stays open until you do");
+    expect(ack[0]).toContain("call `viboard_close`");
+    expect(ack[0]).toContain("after the operator's ctrl-r review it closes directly, otherwise they confirm");
     // One shot: the next turn carries no acknowledgment.
     await handler({ prompt: "next", systemPrompt: [] }, fake.ctx);
     expect((await tail()).split("\n\n").filter(block => block.includes(VIBOARD_ACK_PROMPT_MARKER))).toHaveLength(0);
@@ -9316,40 +10138,53 @@ describe("planning threads", () => {
   });
 
   test("the plan protocol scopes read-only to the plan worker and stops once approved", async () => {
-    const { pi, tool, fake } = setup({ agents: ["scout", "my-agent"] });
-    await seed(
-      pi,
-      fake,
-      [{ v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } }],
-    );
-    const handler = pi.handlers.get("before_agent_start")!;
-    const tail = async () => {
-      const result = (await pi.handlers.get("context")!({ type: "context", messages: [] }, fake.ctx)) as
-        | { messages: Array<{ content?: unknown }> }
-        | undefined;
-      return (result?.messages.at(-1)?.content as string | undefined) ?? "";
-    };
-    await handler({ prompt: "work", systemPrompt: ["base"] }, fake.ctx);
-    const text = await tail();
-    expect(text).toContain("ViBoard plan thread");
-    expect(text).toContain("read-only and answers only about the plan");
-    expect(text).toContain("other threads, workers, and changes continue normally");
-    expect(text).toContain("Never steer it into unrelated work");
-    expect(text).toContain("Never implement before the operator approves");
-    // The scoped rule replaces the old session-wide freeze.
-    expect(text).not.toContain("keep the repo read-only");
-    // No `task` tool in vibe, so no agent roster or plan marker recipe either.
-    expect(text).not.toContain("scout, my-agent");
-    // Approval is what settles the protocol; the thread survives until then and closes after.
-    await seed(pi, fake, [
-      { v: 1, kind: "propose", id: "t1", path: PLAN_PATH, text: "Plan: body", html: planChoiceHtml(), at: 20 },
-      { v: 1, kind: "reply", id: "t1", text: "answer", data: { decision: "execute" }, at: 30 },
-    ]);
-    await handler({ prompt: "work", systemPrompt: [] }, fake.ctx);
-    expect(await tail()).not.toContain(PLAN_PROMPT_MARKER);
-    const closed = await tool.execute("9", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
-    expect(closed.details).toMatchObject({ action: "close", id: "t1" });
-    expect(closed.content[0]!.text).not.toContain("has not been decided");
+    const { pi, fake, deps, close } = await openBoard({
+      agents: ["scout", "my-agent"],
+      seed: (pi, fake) =>
+        seed(pi, fake, [
+          { v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } },
+        ]),
+    });
+    try {
+      const handler = pi.handlers.get("before_agent_start")!;
+      const tail = async () => {
+        const result = (await pi.handlers.get("context")!({ type: "context", messages: [] }, fake.ctx)) as
+          | { messages: Array<{ content?: unknown }> }
+          | undefined;
+        return (result?.messages.at(-1)?.content as string | undefined) ?? "";
+      };
+      await handler({ prompt: "work", systemPrompt: ["base"] }, fake.ctx);
+      const text = await tail();
+      expect(text).toContain("ViBoard plan thread");
+      expect(text).toContain("read-only and answers only about the plan");
+      expect(text).toContain("other threads, workers, and changes continue normally");
+      expect(text).toContain("Never steer it into unrelated work");
+      expect(text).toContain("Never implement before the operator approves");
+      // The scoped rule replaces the old session-wide freeze.
+      expect(text).not.toContain("keep the repo read-only");
+      // No `task` tool in vibe, so no agent roster or plan marker recipe either.
+      expect(text).not.toContain("scout, my-agent");
+      // Approval is what settles the protocol; the thread survives until then and closes after agreement.
+      await seed(pi, fake, [
+        { v: 1, kind: "propose", id: "t1", path: PLAN_PATH, text: "Plan: body", html: planChoiceHtml(), at: 20 },
+        { v: 1, kind: "reply", id: "t1", text: "answer", data: { decision: "execute" }, at: 30 },
+      ]);
+      await handler({ prompt: "work", systemPrompt: [] }, fake.ctx);
+      expect(await tail()).not.toContain(PLAN_PROMPT_MARKER);
+      const requested = await viboardTool(pi).execute(
+        "9",
+        { action: "close", thread: "t1" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(requested.details).toMatchObject({ action: "close", id: "t1" });
+      expect(requested.content[0]!.text).not.toContain("has not been decided");
+      expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+    } finally {
+      await close();
+    }
   });
 
   test("/viboard plan opens a plan thread with the whole brief", async () => {
@@ -9796,7 +10631,7 @@ describe("plan gate", () => {
     const blocks = await gateBlocks(pi, fake.ctx);
     expect(blocks).toHaveLength(1);
     expect(blocks[0]).toContain(`t1 ("Auth refresh", ${PLAN_PATH})`);
-    expect(blocks[0]).toContain("approved: implement it, then close it with viboard_close when the work lands");
+    expect(blocks[0]).toContain("approved: implement it, then call viboard_close when the work lands; ctrl-r closes directly");
     expect(JSON.stringify(blocks)).not.toContain(PLAN_PROMPT_MARKER);
   });
 });
@@ -10320,7 +11155,7 @@ describe("host vibe context", () => {
     const content = result.messages[1]!.content as string;
     const toolsetLines = content.split("\n").filter(line => line.startsWith("Toolset: "));
     expect(toolsetLines).toEqual([
-      "Toolset: `viboard_open`, `viboard_post`, `viboard_list`, `viboard_read`, `viboard_close`, `viboard_plan`, `viboard_propose`, `read`, `todo`, `vibe_spawn`, `vibe_send`, `vibe_wait`, `vibe_kill`, `vibe_list`. That list is authoritative; do not reason about whether a tool exists.",
+      "Toolset: `viboard_open`, `viboard_post`, `viboard_list`, `viboard_read`, `viboard_close`, `viboard_plan`, `viboard_propose`, `viboard_budget`, `read`, `todo`, `vibe_spawn`, `vibe_send`, `vibe_wait`, `vibe_kill`, `vibe_list`. That list is authoritative; do not reason about whether a tool exists.",
     ]);
     expect(content).toContain("# Workers");
     // The message the host stored is untouched, and a second request rewrites to the same bytes.
@@ -10581,6 +11416,8 @@ describe("context control", () => {
 
 describe("prompt cache stability", () => {
   const STATIC_PROMPT = [VIBOARD_RULES, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, contextAvailabilityNote("on")];
+  // Compact mode's static prompt is the one compact block plus the same availability note.
+  const COMPACT_PROMPT = [VIBOARD_COMPACT_RULES, contextAvailabilityNote("on")];
 
   /** Run the per-request context hook and return the one reminder it appended, if any. */
   const tail = async (pi: FakePi, ctx: ExtensionContext) => {
@@ -10667,6 +11504,23 @@ describe("prompt cache stability", () => {
     expect(await tail(pi, fake.ctx)).toBeUndefined();
   });
 
+  test("keeps the compact system prompt byte-identical across turns and suppresses the nudge", async () => {
+    const { pi, fake } = setup({
+      model: { name: "small", contextWindow: 32_000 },
+      settings: async () => ({ promptNudgeGap: 0 }),
+    });
+    const run = async () =>
+      (await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, fake.ctx)) as {
+        systemPrompt: string[];
+      };
+    const first = await run();
+    expect(first.systemPrompt).toEqual(COMPACT_PROMPT);
+    const bytes = first.systemPrompt.join("\u0000");
+    const reminder = await tail(pi, fake.ctx);
+    expect(reminder?.content ?? "").not.toContain(VIBOARD_NUDGE);
+    expect((await run()).systemPrompt.join("\u0000")).toBe(bytes);
+  });
+
   test("never tails a subagent or one of the plugin's own side turns", async () => {
     const seen: unknown[] = [];
     const { pi, fake } = setup({
@@ -10740,6 +11594,29 @@ describe("prompt cache stability", () => {
     acceptsStrict("viboard_post", { text: "follow-up", thread: null, html: null });
     acceptsBase("viboard_read", {});
     acceptsStrict("viboard_read", { thread: null });
+    acceptsBase("viboard_budget", { thread: "t1" });
+    acceptsBase("viboard_budget", { thread: "t1", tokens: 200000, cost: 5, seconds: 600 });
+    acceptsStrict("viboard_budget", { thread: "t1", tokens: null, cost: null, seconds: null });
+    refuses("viboard_budget", false, {});
+  });
+
+  test("keeps the nine ViBoard tools strict while opting them into lenient argument validation", () => {
+    const pi = registerWithRealZod();
+    expect(pi.tools.map(candidate => candidate.name)).toEqual([
+      "viboard_open",
+      "viboard_post",
+      "viboard_list",
+      "viboard_read",
+      "viboard_close",
+      "viboard_plan",
+      "viboard_propose",
+      "viboard_budget",
+      "viboard_context",
+    ]);
+    for (const candidate of pi.tools) {
+      expect(candidate.strict).toBe(true);
+      expect(candidate.lenientArgValidation).toBe(true);
+    }
   });
 
   test("keeps the static surfaces inside their token budgets", () => {
@@ -10754,14 +11631,1819 @@ describe("prompt cache stability", () => {
       if (registered.name === "viboard_context") context = serialized;
       else viboard.push(serialized);
     }
-    // Measured at this content: seven tools 715 strict, viboard_context 472 strict, rules 376,
-    // delegation 185, worker note 140, static prompt 698.
+    // Measured at this content: eight tools 889 strict, viboard_context 472 strict, rules 448,
+    // toolset 38, delegation 147, availability 51, static prompt 684, compact rules 169,
+    // worker note 164, compact worker note 102, compact static prompt 220.
     // (The plan's 520/530 prototypes counted parameters alone, without name+description.)
-    expect(tokens(viboard.join("\n"))).toBeLessThanOrEqual(760);
+    expect(tokens(viboard.join("\n"))).toBeLessThanOrEqual(900);
     expect(tokens(context)).toBeLessThanOrEqual(530);
-    expect(tokens(VIBOARD_RULES)).toBeLessThanOrEqual(380);
-    expect(tokens(VIBE_WORKER_NOTE)).toBeLessThanOrEqual(140);
+    expect(tokens(VIBOARD_RULES)).toBeLessThanOrEqual(450);
+    expect(tokens(VIBE_WORKER_NOTE)).toBeLessThanOrEqual(170);
+    expect(tokens(VIBOARD_COMPACT_RULES)).toBeLessThanOrEqual(180);
+    expect(tokens(VIBE_WORKER_COMPACT_NOTE)).toBeLessThanOrEqual(115);
     const staticPrompt = [VIBOARD_RULES, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, contextAvailabilityNote("on")];
     expect(tokens(staticPrompt.join("\n"))).toBeLessThanOrEqual(700);
+    const compactPrompt = [VIBOARD_COMPACT_RULES, contextAvailabilityNote("on")];
+    expect(tokens(compactPrompt.join("\n"))).toBeLessThanOrEqual(235);
   });
 });
+
+describe("closing by agreement", () => {
+  const oneTopic = (): unknown[] => [
+    { v: 1, kind: "open", id: "t1", title: "Storage", text: "first", at: 10 },
+  ];
+  const eventsOf = (pi: FakePi): StoredEvent[] => pi.entries.map(entry => entry.data as StoredEvent);
+  const closeEvents = (pi: FakePi): StoredEvent[] =>
+    eventsOf(pi).filter(data => data.kind === "close");
+  const requestReview = async (deps: BoardViewDeps, threadId: string): Promise<void> => {
+    expect(await deps.sendReply(threadId, REVIEW_REQUEST)).toEqual({ ok: true });
+  };
+
+  test("viboard_close posts a close request and leaves the thread open", async () => {
+    const { pi, tool, fake } = setup();
+    await tool.execute("1", { action: "open", title: "Storage", text: "first" }, undefined, undefined, fake.ctx);
+    const requested = await tool.execute("2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(requested.details).toMatchObject({ action: "close", id: "t1" });
+    expect(requested.details.error).toBeUndefined();
+    expect(requested.content[0]!.text).toBe(formatCloseRequestResult("t1"));
+    expect(pi.entries).toHaveLength(2);
+    expect(stored(pi, 1)).toMatchObject({
+      kind: "post",
+      id: "t1",
+      text: CLOSE_REQUEST_TEXT,
+      html: closeRequestHtml(),
+      closeRequest: true,
+    });
+    expect(closeEvents(pi)).toHaveLength(0);
+    const read = await tool.execute("3", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain("(open, 2 messages)");
+    expect(read.content[0]!.text).toContain("[form]");
+  });
+
+  test("operator agreement records the answer row then closes and reaches the director", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      await viboardTool(pi).execute("c", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
+      const thread = deps.board().threads.get("t1")!;
+      expect(thread.status).toBe("closed");
+      const answerText = formatFormAnswer({ close_request: "close" });
+      const events = eventsOf(pi).filter(data => data.id === "t1");
+      expect(events.slice(-2)).toMatchObject([
+        { kind: "reply", id: "t1", data: { close_request: "close" } },
+        { kind: "close", id: "t1" },
+      ]);
+      expect(events.at(-2)!.text).toBe(answerText);
+      expect(thread.messages.at(-1)).toMatchObject({ author: "operator", data: { close_request: "close" } });
+      expect(thread.messages.at(-1)!.text).toBe(answerText);
+      expect(pi.sent.at(-1)!.text).toBe(formatReplyMessage(thread, answerText));
+      const rebuilt = rebuildBoard(fake.ctx.sessionManager.getBranch());
+      expect(rebuilt.threads.get("t1")!.status).toBe("closed");
+      expect(rebuilt.threads.get("t1")!.messages.at(-1)!.data).toEqual({ close_request: "close" });
+    } finally {
+      await close();
+    }
+  });
+
+  test("keep open leaves the thread open and a later close asks again", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      await viboardTool(pi).execute("c1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(await deps.sendForm("t1", { close_request: "keep" })).toEqual({ ok: true });
+      const thread = deps.board().threads.get("t1")!;
+      expect(thread.status).toBe("open");
+      expect(activeFormMessage(thread)).toBeUndefined();
+      expect(thread.messages.at(-1)).toMatchObject({ author: "operator", data: { close_request: "keep" } });
+      expect(closeEvents(pi)).toHaveLength(0);
+      expect(pi.sent.at(-1)!.text).toBe(
+        formatReplyMessage(thread, formatFormAnswer({ close_request: "keep" })),
+      );
+      const again = await viboardTool(pi).execute("c2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(again.details.error).toBeUndefined();
+      expect(again.content[0]!.text).toBe(formatCloseRequestResult("t1"));
+      expect(activeFormMessage(deps.board().threads.get("t1")!)?.closeRequest).toBe(true);
+      expect(
+        eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true),
+      ).toHaveLength(2);
+    } finally {
+      await close();
+    }
+  });
+
+  test("close refuses an open form, a pending request, permanent Oversight, and undecided plans", async () => {
+    const { pi, tool, fake, command } = setup({ actions: [{ kind: "close" }] });
+    await command.handler("", fake.ctx);
+    const permanent = await tool.execute("1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(permanent.details).toMatchObject({ action: "close", id: "t1", error: "permanent" });
+    await tool.execute(
+      "2",
+      {
+        action: "open",
+        title: "Ask",
+        text: "Which?",
+        html: '<form><input name="store" value="redis"></form>',
+      },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    const beforeForm = pi.entries.length;
+    const formOpen = await tool.execute("3", { action: "close", thread: "t2" }, undefined, undefined, fake.ctx);
+    expect(formOpen.details).toMatchObject({ action: "close", id: "t2", error: "form open" });
+    expect(pi.entries).toHaveLength(beforeForm);
+    await tool.execute("4", { action: "open", title: "Settled", text: "done" }, undefined, undefined, fake.ctx);
+    const first = await tool.execute("5", { action: "close", thread: "t3" }, undefined, undefined, fake.ctx);
+    expect(first.details).toMatchObject({ action: "close", id: "t3" });
+    expect(first.details.error).toBeUndefined();
+    const beforePending = pi.entries.length;
+    const pending = await tool.execute("6", { action: "close", thread: "t3" }, undefined, undefined, fake.ctx);
+    expect(pending.details).toMatchObject({ action: "close", id: "t3", error: "pending" });
+    expect(pi.entries).toHaveLength(beforePending);
+    await tool.execute("7", { action: "plan", title: "Plan it", text: "plan" }, undefined, undefined, fake.ctx);
+    const undecided = await tool.execute("8", { action: "close", thread: "t4" }, undefined, undefined, fake.ctx);
+    expect(undecided.details).toMatchObject({ action: "close", id: "t4", error: "undecided" });
+    expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(1);
+  });
+
+  test("only a board-authored close request can close; a spoofed form answer cannot", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      const tool = viboardTool(pi);
+      await tool.execute(
+        "p",
+        {
+          action: "post",
+          thread: "t1",
+          text: "Pick",
+          html: '<form><input type="radio" name="close_request" value="close" checked></form>',
+        },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(activeFormMessage(deps.board().threads.get("t1")!)?.closeRequest).toBeUndefined();
+      expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
+      const thread = deps.board().threads.get("t1")!;
+      expect(thread.status).toBe("open");
+      expect(closeEvents(pi)).toHaveLength(0);
+      expect(thread.messages.at(-1)).toMatchObject({ author: "operator", data: { close_request: "close" } });
+      // An invalid answer on a real close request changes nothing.
+      await tool.execute("p2", { action: "post", thread: "t1", text: "Quiet." }, undefined, undefined, fake.ctx);
+      const requested = await tool.execute("c", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(requested.details.error).toBeUndefined();
+      expect(await deps.sendForm("t1", { close_request: "maybe" })).toEqual({
+        ok: false,
+        error: "ViBoard: pick close or keep.",
+      });
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(activeFormMessage(deps.board().threads.get("t1")!)?.closeRequest).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  test("an approved plan posts a close request and closes only on agreement", async () => {
+    const events = [
+      { v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } },
+      { v: 1, kind: "propose", id: "t1", path: PLAN_PATH, text: "Plan: body", html: planChoiceHtml(), at: 20 },
+      { v: 1, kind: "reply", id: "t1", text: "go", data: { decision: "execute" }, at: 30 },
+    ];
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, events),
+    });
+    try {
+      const requested = await viboardTool(pi).execute("c", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(requested.details).toMatchObject({ action: "close", id: "t1" });
+      expect(requested.details.error).toBeUndefined();
+      expect(requested.content[0]!.text).toBe(formatCloseRequestResult("t1"));
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+      const settled = eventsOf(pi).filter(data => data.id === "t1");
+      expect(settled.slice(-3).map(data => data.kind)).toEqual(["post", "reply", "close"]);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a pending close request replays active and answerable after a reload", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      await viboardTool(pi).execute("c", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      const rebuilt = rebuildBoard(fake.ctx.sessionManager.getBranch());
+      const thread = rebuilt.threads.get("t1")!;
+      expect(thread.status).toBe("open");
+      expect(activeFormMessage(thread)?.closeRequest).toBe(true);
+      expect(activeFormMessage(thread)?.text).toBe(CLOSE_REQUEST_TEXT);
+      expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+    } finally {
+      await close();
+    }
+  });
+
+  test("a queued agreement closes at delivery, reaches the director, and refuses a held reply", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      const tool = viboardTool(pi);
+      await tool.execute("c", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendReply("t1", "held reply")).toEqual({ ok: true });
+      expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      const thread = deps.board().threads.get("t1")!;
+      expect(thread.status).toBe("closed");
+      const events = eventsOf(pi).filter(data => data.id === "t1");
+      expect(events.slice(-2)).toMatchObject([
+        { kind: "reply", data: { close_request: "close" } },
+        { kind: "close" },
+      ]);
+      expect(pi.sent).toHaveLength(1);
+      expect(pi.sent[0]!.text).toContain('"close_request": "close"');
+      expect(pi.sent.some(entry => entry.text.includes("held reply"))).toBe(false);
+      expect(fake.notes).toContainEqual({
+        message: "ViBoard: thread t1 is closed; the reply was not sent.",
+        type: "error",
+      });
+      expect(thread.messages.some(message => message.text.includes("held reply"))).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a second close while the operator's answer is queued refuses and keeps the answer", async () => {
+    for (const choice of ["close", "keep"] as const) {
+      const { pi, fake, deps, close } = await openBoard({
+        seed: (pi, fake) => seed(pi, fake, oneTopic()),
+      });
+      try {
+        const tool = viboardTool(pi);
+        await tool.execute("c1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        expect(await deps.sendForm("t1", { close_request: choice })).toEqual({ ok: true });
+        // The answered form is hidden, so the handler must see the queued answer itself.
+        expect(activeFormMessage(deps.board().threads.get("t1")!)).toBeUndefined();
+        const before = pi.entries.length;
+        const duplicate = await tool.execute("c2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+        expect(duplicate.details).toMatchObject({ action: "close", id: "t1", error: "pending" });
+        expect(duplicate.content[0]!.text).toContain("queued");
+        expect(pi.entries).toHaveLength(before);
+        expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(1);
+        await pi.handlers.get("agent_end")!({}, fake.ctx);
+        for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+        const thread = deps.board().threads.get("t1")!;
+        expect(thread.status).toBe(choice === "close" ? "closed" : "open");
+        const kinds = eventsOf(pi).filter(data => data.id === "t1").map(data => data.kind);
+        if (choice === "close") {
+          expect(kinds.slice(-2)).toEqual(["reply", "close"]);
+        } else {
+          expect(kinds.at(-1)).toBe("reply");
+          expect(kinds).not.toContain("close");
+        }
+        const answer = formatFormAnswer({ close_request: choice });
+        expect(thread.messages.at(-1)).toMatchObject({ author: "operator", data: { close_request: choice } });
+        expect(thread.messages.at(-1)!.text).toBe(answer);
+        expect(pi.sent).toHaveLength(1);
+        expect(pi.sent[0]!.text).toContain(`"close_request": "${choice}"`);
+      } finally {
+        await close();
+      }
+    }
+  });
+
+  test("a delivered ctrl-r request closes directly and clears reminders and ack", async () => {
+    const events = [
+      { v: 1, kind: "open", id: "t1", title: "Storage", text: "first", at: 10 },
+      { v: 1, kind: "reply", id: "t1", text: "operator reply", at: 20 },
+    ];
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, events),
+    });
+    try {
+      expect(deps.updateCountdown!("t1")).toBeDefined();
+      await requestReview(deps, "t1");
+      expect(stored(pi, pi.entries.length - 1)).toMatchObject({
+        kind: "reply",
+        id: "t1",
+        text: REVIEW_ROW,
+        notice: "review",
+      });
+      expect(operatorRequestedClose(deps.board().threads.get("t1")!)).toBe(true);
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(closeEvents(pi)).toHaveLength(0);
+      const tail = async (): Promise<string> => {
+        const result = (await pi.handlers.get("context")!({ type: "context", messages: [] }, fake.ctx)) as
+          | { messages: Array<{ content?: unknown }> }
+          | undefined;
+        return (result?.messages.at(-1)?.content as string | undefined) ?? "";
+      };
+      await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, fake.ctx);
+      expect(await tail()).toContain(VIBOARD_ACK_PROMPT_MARKER);
+      const result = await viboardTool(pi).execute(
+        "c",
+        { action: "close", thread: "t1" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(result.details).toMatchObject({ action: "close", id: "t1" });
+      expect(result.details.error).toBeUndefined();
+      expect(result.content[0]!.text).toBe(formatCloseByOperatorRequestResult("t1"));
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(0);
+      expect(closeEvents(pi)).toHaveLength(1);
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+      expect(deps.updateCountdown!("t1")).toBeUndefined();
+      expect(await tail()).not.toContain(VIBOARD_ACK_PROMPT_MARKER);
+      const rebuilt = rebuildBoard(fake.ctx.sessionManager.getBranch());
+      expect(rebuilt.threads.get("t1")!.status).toBe("closed");
+    } finally {
+      await close();
+    }
+  });
+
+  test("director rows after ctrl-r do not cancel the pending close request", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      await requestReview(deps, "t1");
+      await viboardTool(pi).execute(
+        "p",
+        { action: "post", thread: "t1", text: "Still checking the edge case." },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(operatorRequestedClose(deps.board().threads.get("t1")!)).toBe(true);
+      const result = await viboardTool(pi).execute(
+        "c",
+        { action: "close", thread: "t1" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(result.content[0]!.text).toBe(formatCloseByOperatorRequestResult("t1"));
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a later operator reply supersedes ctrl-r and viboard_close asks again", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      await requestReview(deps, "t1");
+      expect(await deps.sendReply("t1", "Wait, one more question.")).toEqual({ ok: true });
+      expect(operatorRequestedClose(deps.board().threads.get("t1")!)).toBe(false);
+      const result = await viboardTool(pi).execute(
+        "c",
+        { action: "close", thread: "t1" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(result.content[0]!.text).toBe(formatCloseRequestResult("t1"));
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(closeEvents(pi)).toHaveLength(0);
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(1);
+      expect(activeFormMessage(deps.board().threads.get("t1")!)?.closeRequest).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a later form answer supersedes ctrl-r and viboard_close asks again", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      await requestReview(deps, "t1");
+      const tool = viboardTool(pi);
+      await tool.execute(
+        "p",
+        {
+          action: "post",
+          thread: "t1",
+          text: "Which?",
+          html: '<form><input name="store" value="redis"></form>',
+        },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(await deps.sendForm("t1", { store: "redis" })).toEqual({ ok: true });
+      expect(operatorRequestedClose(deps.board().threads.get("t1")!)).toBe(false);
+      const result = await tool.execute("c", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(result.content[0]!.text).toBe(formatCloseRequestResult("t1"));
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(closeEvents(pi)).toHaveLength(0);
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(1);
+      expect(activeFormMessage(deps.board().threads.get("t1")!)?.closeRequest).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a queued ctrl-r request does not direct-close before its row commits", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendReply("t1", REVIEW_REQUEST)).toEqual({ ok: true });
+      expect(pi.sent).toHaveLength(0);
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.notice)).not.toContain("review");
+      expect(operatorRequestedClose(deps.board().threads.get("t1")!)).toBe(false);
+      const result = await viboardTool(pi).execute(
+        "c",
+        { action: "close", thread: "t1" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(result.content[0]!.text).toBe(formatCloseRequestResult("t1"));
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(closeEvents(pi)).toHaveLength(0);
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
+  test("ctrl-r on an approved plan closes directly", async () => {
+    const events = [
+      { v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } },
+      { v: 1, kind: "propose", id: "t1", path: PLAN_PATH, text: "Plan: body", html: planChoiceHtml(), at: 20 },
+      { v: 1, kind: "reply", id: "t1", text: "go", data: { decision: "execute" }, at: 30 },
+    ];
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, events),
+    });
+    try {
+      await requestReview(deps, "t1");
+      expect(operatorRequestedClose(deps.board().threads.get("t1")!)).toBe(true);
+      const result = await viboardTool(pi).execute(
+        "c",
+        { action: "close", thread: "t1" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(result.content[0]!.text).toBe(formatCloseByOperatorRequestResult("t1"));
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test("ctrl-r does not bypass the undecided-plan gate", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) =>
+        seed(pi, fake, [
+          { v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: PLAN_PATH } },
+        ]),
+    });
+    try {
+      await requestReview(deps, "t1");
+      expect(operatorRequestedClose(deps.board().threads.get("t1")!)).toBe(true);
+      const result = await viboardTool(pi).execute(
+        "c",
+        { action: "close", thread: "t1" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(result.details).toMatchObject({ action: "close", id: "t1", error: "undecided" });
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(closeEvents(pi)).toHaveLength(0);
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test("ctrl-r does not bypass the permanent Oversight gate", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) =>
+        seed(pi, fake, [{ v: 1, kind: "create", id: "t1", title: "General", oversight: true, at: 10 }]),
+    });
+    try {
+      await requestReview(deps, "t1");
+      expect(operatorRequestedClose(deps.board().threads.get("t1")!)).toBe(true);
+      const result = await viboardTool(pi).execute(
+        "c",
+        { action: "close", thread: "t1" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(result.details).toMatchObject({ action: "close", id: "t1", error: "permanent" });
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(closeEvents(pi)).toHaveLength(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test("ctrl-r closes directly even while another form is open", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      const tool = viboardTool(pi);
+      await tool.execute(
+        "p",
+        {
+          action: "post",
+          thread: "t1",
+          text: "Which?",
+          html: '<form><input name="store" value="redis"></form>',
+        },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      await requestReview(deps, "t1");
+      expect(activeFormMessage(deps.board().threads.get("t1")!)?.closeRequest).toBeUndefined();
+      expect(activeFormMessage(deps.board().threads.get("t1")!)).toBeDefined();
+      expect(operatorRequestedClose(deps.board().threads.get("t1")!)).toBe(true);
+      const result = await tool.execute("c", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(result.content[0]!.text).toBe(formatCloseByOperatorRequestResult("t1"));
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(0);
+      expect(closeEvents(pi)).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
+  test("ctrl-r closes directly even while a close request is pending", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      const tool = viboardTool(pi);
+      const first = await tool.execute("c1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(first.content[0]!.text).toBe(formatCloseRequestResult("t1"));
+      await requestReview(deps, "t1");
+      expect(activeFormMessage(deps.board().threads.get("t1")!)?.closeRequest).toBe(true);
+      expect(operatorRequestedClose(deps.board().threads.get("t1")!)).toBe(true);
+      const result = await tool.execute("c2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(result.content[0]!.text).toBe(formatCloseByOperatorRequestResult("t1"));
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(1);
+      expect(closeEvents(pi)).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a ctrl-r request alone leaves the thread open", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      await requestReview(deps, "t1");
+      await viboardTool(pi).execute(
+        "p",
+        { action: "post", thread: "t1", text: "One question remains." },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(closeEvents(pi)).toHaveLength(0);
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a queued keep answer blocks a ctrl-r direct close until it commits", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      const tool = viboardTool(pi);
+      const requested = await tool.execute("c1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(requested.content[0]!.text).toBe(formatCloseRequestResult("t1"));
+      await requestReview(deps, "t1");
+      expect(operatorRequestedClose(deps.board().threads.get("t1")!)).toBe(true);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendForm("t1", { close_request: "keep" })).toEqual({ ok: true });
+      const thread = deps.board().threads.get("t1")!;
+      expect(activeFormMessage(thread)).toBeUndefined();
+      expect(thread.messages.some(message => message.data !== undefined)).toBe(false);
+      const before = pi.entries.length;
+      const refused = await tool.execute("c2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(refused.details).toMatchObject({ action: "close", id: "t1", error: "pending" });
+      expect(refused.content[0]!.text).toContain("queued");
+      expect(pi.entries).toHaveLength(before);
+      expect(closeEvents(pi)).toHaveLength(0);
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(1);
+      expect(thread.status).toBe("open");
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      const settled = deps.board().threads.get("t1")!;
+      expect(settled.status).toBe("open");
+      expect(settled.messages.at(-1)).toMatchObject({ author: "operator", data: { close_request: "keep" } });
+      expect(pi.sent.at(-1)!.text).toContain('"close_request": "keep"');
+      expect(closeEvents(pi)).toHaveLength(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a queued close answer blocks a ctrl-r direct close, then commits and closes at yield", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      const tool = viboardTool(pi);
+      await tool.execute("c1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      await requestReview(deps, "t1");
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
+      const thread = deps.board().threads.get("t1")!;
+      expect(activeFormMessage(thread)).toBeUndefined();
+      const before = pi.entries.length;
+      const refused = await tool.execute("c2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(refused.details).toMatchObject({ action: "close", id: "t1", error: "pending" });
+      expect(refused.content[0]!.text).toContain("queued");
+      expect(pi.entries).toHaveLength(before);
+      expect(closeEvents(pi)).toHaveLength(0);
+      expect(thread.status).toBe("open");
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      const settled = deps.board().threads.get("t1")!;
+      expect(settled.status).toBe("closed");
+      const events = eventsOf(pi).filter(data => data.id === "t1");
+      expect(events.slice(-2)).toMatchObject([
+        { kind: "reply", data: { close_request: "close" } },
+        { kind: "close" },
+      ]);
+      expect(pi.sent.at(-1)!.text).toContain('"close_request": "close"');
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(1);
+      expect(closeEvents(pi)).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
+  test("queued ordinary operator input blocks ctrl-r direct close until it commits", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      const tool = viboardTool(pi);
+      await requestReview(deps, "t1");
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendReply("t1", "one more thing")).toEqual({ ok: true });
+      const before = pi.entries.length;
+      const refused = await tool.execute("c1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(refused.details).toMatchObject({ action: "close", id: "t1", error: "pending" });
+      expect(refused.content[0]!.text).toContain("queued input");
+      expect(pi.entries).toHaveLength(before);
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(closeEvents(pi)).toHaveLength(0);
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(0);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      const settled = deps.board().threads.get("t1")!;
+      expect(settled.status).toBe("open");
+      expect(settled.messages.map(message => message.text)).toContain("one more thing");
+      expect(operatorRequestedClose(settled)).toBe(false);
+      const requested = await tool.execute("c2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(requested.content[0]!.text).toBe(formatCloseRequestResult("t1"));
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(eventsOf(pi).filter(data => data.kind === "post" && data.closeRequest === true)).toHaveLength(1);
+      expect(activeFormMessage(deps.board().threads.get("t1")!)?.closeRequest).toBe(true);
+      expect(closeEvents(pi)).toHaveLength(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a pending close request on a thread that later closed refuses an answer without re-closing", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: (pi, fake) => seed(pi, fake, oneTopic()),
+    });
+    try {
+      await viboardTool(pi).execute("c", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      // A raw legacy close event still closes the thread.
+      pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "close", id: "t1", at: Date.now() + 1 } });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+      const before = pi.entries.length;
+      expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({
+        ok: false,
+        error: "ViBoard: thread t1 is closed.",
+      });
+      expect(pi.entries).toHaveLength(before);
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+      expect(closeEvents(pi)).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+});
+
+describe("per-thread budgets", () => {
+  const eventsOf = (pi: FakePi, kind: string) =>
+    pi.entries
+      .map(entry => entry.data as Record<string, unknown>)
+      .filter(data => data.kind === kind);
+
+  const usageMessage = (
+    calls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>,
+    tokens: number,
+    cost: number,
+  ) => ({
+    message: {
+      role: "assistant",
+      content: [
+        ...calls.map(call => ({ type: "toolCall", ...call })),
+        ...(calls.length === 0 ? [{ type: "text", text: "done" }] : []),
+      ],
+      usage: { input: tokens, output: 0, cacheWrite: 0, cacheRead: 0, cost: { total: cost }, reasoningTokens: 0 },
+      stopReason: "stop",
+    },
+  });
+
+  const snapshotEntry = (id: string): Record<string, unknown> | undefined => {
+    const store = Reflect.get(globalThis, BUDGET_GLOBAL_KEY);
+    if (!(store instanceof Map)) return undefined;
+    const snapshot = store.get("Main") as Record<string, Record<string, unknown>> | undefined;
+    return snapshot?.[id];
+  };
+
+  const tail = async (pi: FakePi, ctx: ExtensionContext) => {
+    const result = (await pi.handlers.get("context")!({ type: "context", messages: [] }, ctx)) as
+      | { messages: Array<{ role?: string; customType?: string; content?: unknown }> }
+      | undefined;
+    return result?.messages.at(-1) as { content?: unknown } | undefined;
+  };
+
+  afterEach(() => {
+    const store = Reflect.get(globalThis, BUDGET_GLOBAL_KEY);
+    if (store instanceof Map) store.clear();
+  });
+
+  test("viboard_budget sets, edits preserving elapsed, clears, and refuses bad calls", async () => {
+    const { pi, fake, tool } = setup({ idle: true });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tool.execute("1", { action: "open", title: "Work", text: "do it" }, undefined, undefined, fake.ctx);
+    let result = await tool.execute(
+      "2",
+      { action: "budget", thread: "t1", tokens: 200_000, cost: 5, seconds: 600 },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(result.details.error).toBeUndefined();
+    expect(eventsOf(pi, "budget").at(-1)).toMatchObject({ id: "t1", tokens: 200_000, cost: 5, seconds: 600 });
+    expect(snapshotEntry("t1")).toMatchObject({ budget: { tokens: 200_000, cost: 5, seconds: 600 } });
+    // An edit replaces caps and preserves elapsed; a clear removes the budget.
+    result = await tool.execute("3", { action: "budget", thread: "t1", tokens: 100_000 }, undefined, undefined, fake.ctx);
+    expect(result.details.error).toBeUndefined();
+    expect(eventsOf(pi, "budget").at(-1)).toMatchObject({ id: "t1", tokens: 100_000, cost: null, seconds: null });
+    result = await tool.execute("4", { action: "budget", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(result.details.error).toBeUndefined();
+    expect(eventsOf(pi, "budget").at(-1)).toMatchObject({ id: "t1", tokens: null, cost: null, seconds: null });
+    // Refusals: unknown thread, bad values, and capped magnitude.
+    expect((await tool.execute("5", { action: "budget", thread: "t9", tokens: 1 }, undefined, undefined, fake.ctx)).details.error).toBe("unknown thread");
+    expect((await tool.execute("6", { action: "budget", thread: "t1", tokens: -1 }, undefined, undefined, fake.ctx)).details.error).toBe("invalid budget");
+    expect((await tool.execute("7", { action: "budget", thread: "t1", tokens: 1.5 }, undefined, undefined, fake.ctx)).details.error).toBe("invalid budget");
+    expect((await tool.execute("8", { action: "budget", thread: "t1", seconds: 604_801 }, undefined, undefined, fake.ctx)).details.error).toBe("invalid budget");
+    await tool.execute("9", { action: "open", title: "Gone", text: "bye" }, undefined, undefined, fake.ctx);
+    // A raw legacy close event still closes the thread on replay.
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "close", id: "t2", at: Date.now() } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    expect((await tool.execute("11", { action: "budget", thread: "t2", tokens: 1 }, undefined, undefined, fake.ctx)).details.error).toBe("closed thread");
+  });
+
+  test("an Oversight budget is allowed and the bar command edits the selected thread", async () => {
+    const { pi, fake, deps, view, close } = await openBoard({ idle: true });
+    const threadId = view.selectedThreadId!;
+    // The anonymous open seeds General (Oversight); budget it and edit through /budget.
+    await deps.viBoardCommand!("/budget 200k", threadId);
+    expect(eventsOf(pi, "budget").at(-1)).toMatchObject({ id: threadId, tokens: 200_000 });
+    await deps.viBoardCommand!("/budget off", threadId);
+    expect(eventsOf(pi, "budget").at(-1)).toMatchObject({ id: threadId, tokens: null, cost: null, seconds: null });
+    await close();
+  });
+
+  test("director calls split across slots and bill plan adjacency to the plan alone", async () => {
+    const { pi, fake, tool } = setup({ idle: true });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tool.execute("1", { action: "open", title: "Topic", text: "hello" }, undefined, undefined, fake.ctx);
+    await tool.execute("2", { action: "plan", title: "Auth plan", text: "brief" }, undefined, undefined, fake.ctx);
+    const planPath = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t2")!.planPath!;
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(usageMessage([{ id: "a", name: "viboard_read", arguments: { thread: "t1" } }], 1, 0.1), fake.ctx);
+    await pi.handlers.get("message_end")!(usageMessage([{ id: "b", name: "read", arguments: { path: planPath } }], 2, 0.2), fake.ctx);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    const director = eventsOf(pi, "cost").filter(entry => entry.source === "director");
+    expect(director).toHaveLength(2);
+    expect(director.find(entry => entry.id === "t1")).toMatchObject({ tokens: 1, cost: 0.1 });
+    expect(director.find(entry => entry.id === "t2")).toMatchObject({ tokens: 2, cost: 0.2 });
+
+    // Subdivision: two t1 slots and one t2 slot bill 2/3 to t1 and 1/3 to t2.
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      usageMessage(
+        [
+          { id: "c", name: "viboard_read", arguments: { thread: "t1" } },
+          { id: "d", name: "viboard_read", arguments: { thread: "t1" } },
+          { id: "e", name: "viboard_read", arguments: { thread: "t2" } },
+        ],
+        3,
+        0.3,
+      ),
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    const split = eventsOf(pi, "cost").filter(entry => entry.source === "director").slice(2);
+    expect(split.find(entry => entry.id === "t1")).toMatchObject({ tokens: 2 });
+    expect(split.find(entry => entry.id === "t2")).toMatchObject({ tokens: 1 });
+    expect(split.find(entry => entry.id === "t1")!.cost).toBeCloseTo(0.2, 10);
+    expect(split.find(entry => entry.id === "t2")!.cost).toBeCloseTo(0.1, 10);
+
+    // Fallback: a no-tool call splits equally across the threads the turn touched.
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      usageMessage(
+        [
+          { id: "f", name: "viboard_read", arguments: { thread: "t1" } },
+          { id: "g", name: "viboard_read", arguments: { thread: "t2" } },
+        ],
+        0,
+        0,
+      ),
+      fake.ctx,
+    );
+    await pi.handlers.get("message_end")!(usageMessage([], 3, 0.3), fake.ctx);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    const fallback = eventsOf(pi, "cost").filter(entry => entry.source === "director").slice(4);
+    expect(fallback.find(entry => entry.id === "t1")).toMatchObject({ tokens: 2, cost: 0.15 });
+    expect(fallback.find(entry => entry.id === "t2")).toMatchObject({ tokens: 1, cost: 0.15 });
+
+    // A turn touching no thread writes no cost event.
+    const before = eventsOf(pi, "cost").length;
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(usageMessage([], 5, 0.5), fake.ctx);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    expect(eventsOf(pi, "cost")).toHaveLength(before);
+  });
+
+  test("warn and exhausted append one notice each, feed the prompt, and pause the plan", async () => {
+    const { pi, fake, tool } = setup({ idle: true });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tool.execute("1", { action: "plan", title: "Auth", text: "brief" }, undefined, undefined, fake.ctx);
+    await tool.execute("2", { action: "budget", thread: "t1", tokens: 10 }, undefined, undefined, fake.ctx);
+    const planPath = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t1")!.planPath!;
+    const slug = planSlug(planPath)!;
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      usageMessage([{ id: "a", name: "viboard_read", arguments: { thread: "t1" } }], 9, 0.01),
+      fake.ctx,
+    );
+    const notices = () =>
+      pi.entries
+        .map(entry => entry.data as { kind?: string; id?: string; notice?: string; label?: string; text?: string })
+        .filter(data => data.notice === "budget");
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]).toMatchObject({ label: "Budget", notice: "budget" });
+    expect(notices()[0]!.text).toContain("budget warning · 90% · 9/10 tokens");
+    expect((await tail(pi, fake.ctx))?.content).toContain(VIBOARD_BUDGET_MARKER);
+    await pi.handlers.get("message_end")!(
+      usageMessage([{ id: "b", name: "viboard_read", arguments: { thread: "t1" } }], 2, 0.01),
+      fake.ctx,
+    );
+    expect(notices()).toHaveLength(2);
+    expect(notices()[1]!.text).toBe("budget exhausted · 11/10 tokens · work paused until raised");
+    const prompt = (await tail(pi, fake.ctx))?.content as string;
+    expect(prompt).toContain("exhausted");
+    expect(prompt).toContain("wrap up");
+    // Spawning or steering a worker for the exhausted plan is refused; propose stays allowed.
+    const refusal = await pi.handlers.get("tool_call")!(
+      { toolName: "vibe_spawn", input: { prompt: `[ViBoard plan t1 ${slug}] work` } },
+      fake.ctx,
+    );
+    expect(refusal).toMatchObject({ block: true });
+    // The exhausted-plan refusal runs before argument normalization and wins over a malformed shape.
+    expect(
+      await pi.handlers.get("tool_call")!(
+        { toolName: "task", input: { task: `[ViBoard plan t1 ${slug}] work`, tasks: "not-an-array" } },
+        fake.ctx,
+      ),
+    ).toEqual(refusal);
+    expect((await pi.handlers.get("tool_call")!({ toolName: "viboard_propose", input: { thread: "t1" } }, fake.ctx))).toBeUndefined();
+    // Raising the cap clears the exhausted state without writing another notice.
+    await tool.execute("3", { action: "budget", thread: "t1", tokens: 1_000 }, undefined, undefined, fake.ctx);
+    expect(notices()).toHaveLength(2);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+  });
+
+  test("fake-clock wallclock accrues closed, pauses on idle and away, flushes, and resumes without a gap", async () => {
+    vi.useFakeTimers();
+    try {
+      const { pi, fake, tool } = setup({ idle: true });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      await tool.execute("1", { action: "open", title: "Clock", text: "run" }, undefined, undefined, fake.ctx);
+      await tool.execute("2", { action: "budget", thread: "t1", seconds: 1_000 }, undefined, undefined, fake.ctx);
+      vi.advanceTimersByTime(5_000);
+      // Board closed still accrues.
+      expect(snapshotEntry("t1")).toMatchObject({ remaining: { seconds: 995 } });
+      expect(eventsOf(pi, "budget-time")).toHaveLength(0);
+      // Ten idle minutes with the operator away pauses and flushes one checkpoint.
+      vi.advanceTimersByTime(595_000);
+      expect(eventsOf(pi, "budget-time").at(-1)).toMatchObject({ id: "t1" });
+      const elapsed = (eventsOf(pi, "budget-time").at(-1)!.elapsedMs as number);
+      expect(elapsed).toBeGreaterThanOrEqual(599_000);
+      // Time spent paused is not credited; focus-in resumes from the checked-in clock.
+      vi.advanceTimersByTime(100_000);
+      fake.terminalInput?.("\x1b[I");
+      vi.advanceTimersByTime(10_000);
+      await tool.execute("3", { action: "budget", thread: "t1", seconds: 1_000 }, undefined, undefined, fake.ctx);
+      const resumed = eventsOf(pi, "budget-time").at(-1)!.elapsedMs as number;
+      expect(resumed - elapsed).toBeLessThan(20_000);
+      expect(resumed - elapsed).toBeGreaterThanOrEqual(9_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("wallclock freezes at its seconds cap and raising resumes from the frozen elapsed", async () => {
+    vi.useFakeTimers();
+    try {
+      const { pi, fake, tool } = setup({ idle: true });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      await tool.execute("1", { action: "open", title: "Capped", text: "run" }, undefined, undefined, fake.ctx);
+      await tool.execute("2", { action: "budget", thread: "t1", seconds: 30 }, undefined, undefined, fake.ctx);
+      vi.advanceTimersByTime(30_000);
+      expect(snapshotEntry("t1")).toMatchObject({ remaining: { seconds: 0 }, budget: { elapsedMs: 30_000 } });
+      expect(eventsOf(pi, "budget-time").at(-1)).toMatchObject({ id: "t1", elapsedMs: 30_000 });
+      const checkpoints = eventsOf(pi, "budget-time").length;
+      // Hours past the cap neither accrue nor write overage checkpoints.
+      vi.advanceTimersByTime(3_600_000);
+      expect(snapshotEntry("t1")).toMatchObject({ remaining: { seconds: 0 }, budget: { elapsedMs: 30_000 } });
+      expect(eventsOf(pi, "budget-time")).toHaveLength(checkpoints);
+      // An edit that leaves no headroom keeps the clock frozen.
+      await tool.execute("3", { action: "budget", thread: "t1", tokens: 100_000, seconds: 30 }, undefined, undefined, fake.ctx);
+      vi.advanceTimersByTime(10_000);
+      expect(snapshotEntry("t1")).toMatchObject({ remaining: { seconds: 0 }, budget: { elapsedMs: 30_000 } });
+      // Raising past the frozen elapsed resumes ticking from 30s, not from zero or overage. The idle
+      // hour paused accrual, so operator activity restarts the clock from the frozen value.
+      await tool.execute("4", { action: "budget", thread: "t1", seconds: 60 }, undefined, undefined, fake.ctx);
+      expect(eventsOf(pi, "budget").at(-1)).toMatchObject({ seconds: 60, elapsedMs: 30_000 });
+      fake.terminalInput?.("\x1b[I");
+      vi.advanceTimersByTime(5_000);
+      expect(snapshotEntry("t1")).toMatchObject({ remaining: { seconds: 25 }, budget: { elapsedMs: 35_000 } });
+      vi.advanceTimersByTime(30_000);
+      expect(snapshotEntry("t1")).toMatchObject({ remaining: { seconds: 0 }, budget: { elapsedMs: 60_000 } });
+      expect(eventsOf(pi, "budget-time").at(-1)).toMatchObject({ elapsedMs: 60_000 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("focus-out counts as away while the operator was present, and activity blocks pause", async () => {
+    vi.useFakeTimers();
+    try {
+      const { pi, fake, tool } = setup({ idle: true });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      await tool.execute("1", { action: "open", title: "Clock", text: "run" }, undefined, undefined, fake.ctx);
+      await tool.execute("2", { action: "budget", thread: "t1", seconds: 1_000 }, undefined, undefined, fake.ctx);
+      vi.advanceTimersByTime(9 * 60_000);
+      // Operator interaction keeps away false even as agent-idle time passes.
+      await pi.handlers.get("input")!({ source: "interactive", text: "hi" }, fake.ctx);
+      vi.advanceTimersByTime(60_000);
+      expect(eventsOf(pi, "budget-time")).toHaveLength(0);
+      fake.terminalInput?.("\x1b[O");
+      expect(eventsOf(pi, "budget-time").length).toBeGreaterThan(0);
+      // An active turn blocks the pause even with focus away.
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      vi.advanceTimersByTime(300_000);
+      const flushed = eventsOf(pi, "budget-time").length;
+      expect(flushed).toBeGreaterThan(0);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("Oversight counts S plus spawn, caps legacy, and excludes director/task", async () => {
+    const { pi, fake } = setup({
+      idle: true,
+      usage: { ...ZERO_USAGE, input: 100, output: 0, cacheWrite: 0, cost: 1, subagentCost: 0.5 },
+    });
+    pi.entries.push(
+      { customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "General", oversight: true, at: 1 } },
+      { customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t2", title: "Work", text: "go", at: 2 } },
+      { customType: EVENT_TYPE, data: { v: 1, kind: "cost", id: "t2", runId: "old", cost: 0.8, tokens: 50, at: 3 } },
+      { customType: EVENT_TYPE, data: { v: 1, kind: "cost", id: "t2", runId: "spawned", cost: 0.5, tokens: 20, source: "spawn", at: 4 } },
+      { customType: EVENT_TYPE, data: { v: 1, kind: "cost", id: "t2", runId: "director:1:t2", cost: 9, tokens: 999, source: "director", at: 5 } },
+      { customType: EVENT_TYPE, data: { v: 1, kind: "cost", id: "t2", runId: "tasked", cost: 7, tokens: 700, source: "task", at: 6 } },
+    );
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    const oversight = snapshotEntry("t1")!;
+    expect(oversight.spend).toEqual({ tokens: 100 + 20 + 50, cost: 1 + 0.5 + (0.8 - 0.5) });
+  });
+
+  test("budget snapshot answers queries and clears on shutdown", async () => {
+    const { pi, fake, tool } = setup({ idle: true });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tool.execute("1", { action: "open", title: "Snap", text: "go" }, undefined, undefined, fake.ctx);
+    await tool.execute("2", { action: "budget", thread: "t1", tokens: 50 }, undefined, undefined, fake.ctx);
+    expect(snapshotEntry("t1")).toMatchObject({ level: "ok", exhausted: false });
+    let seen: unknown;
+    pi.events.on(BUDGET_CHANNEL, value => {
+      seen = value;
+    });
+    pi.emit(BUDGET_QUERY, { rootId: "Main" });
+    expect(seen).toMatchObject({ t1: { level: "ok" } });
+    pi.handlers.get("session_shutdown")!({}, fake.ctx);
+    expect(snapshotEntry("t1")).toBeUndefined();
+  });
+
+  test("spawn, task, and vibe_send slots bill their marked or served thread over touched fallbacks", async () => {
+    const { pi, fake, tool } = setup({ idle: true });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tool.execute("o1", { action: "open", title: "First", text: "one" }, undefined, undefined, fake.ctx);
+    await tool.execute("o2", { action: "open", title: "Second", text: "two" }, undefined, undefined, fake.ctx);
+    await tool.execute("p3", { action: "plan", title: "Auth plan", text: "brief" }, undefined, undefined, fake.ctx);
+    const planPath = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t3")!.planPath!;
+    const slug = planSlug(planPath)!;
+    const directorCost = () => eventsOf(pi, "cost").filter(entry => entry.source === "director");
+    const touch = async (...ids: string[]) => {
+      for (const id of ids) {
+        await pi.handlers.get("message_end")!(
+          usageMessage([{ id: `touch-${id}`, name: "viboard_read", arguments: { thread: id } }], 0, 0),
+          fake.ctx,
+        );
+      }
+    };
+
+    // A vibe_spawn brief marker wins over the other touched thread and an equal split.
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await touch("t1", "t2");
+    await pi.handlers.get("message_end")!(
+      usageMessage([{ id: "sp-a", name: "vibe_spawn", arguments: { prompt: "[ViBoard thread t2] work" } }], 10, 1),
+      fake.ctx,
+    );
+    pi.handlers.get("tool_execution_start")!(
+      { type: "tool_execution_start", toolCallId: "sp-a", toolName: "vibe_spawn", args: { prompt: "[ViBoard thread t2] work" } },
+      fake.ctx,
+    );
+    pi.handlers.get("tool_execution_end")!(
+      {
+        type: "tool_execution_end",
+        toolCallId: "sp-a",
+        toolName: "vibe_spawn",
+        result: { details: { spawned: { id: "run-2" } } },
+        isError: false,
+      },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    let turn = directorCost();
+    expect(turn).toHaveLength(1);
+    expect(turn[0]).toMatchObject({ id: "t2", tokens: 10, cost: 1 });
+
+    // A task brief's plan marker bills the plan alone, not the topic touched alongside it.
+    const beforeTask = directorCost().length;
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await touch("t1", "t3");
+    await pi.handlers.get("message_end")!(
+      usageMessage(
+        [{ id: "task-a", name: "task", arguments: { tasks: [{ task: `[ViBoard plan t3 ${slug}] research` }] } }],
+        5,
+        0.5,
+      ),
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    turn = directorCost().slice(beforeTask);
+    expect(turn).toHaveLength(1);
+    expect(turn[0]).toMatchObject({ id: "t3", tokens: 5, cost: 0.5 });
+
+    // A vibe_send slot resolves the run id from the spawn result to its served thread.
+    const beforeSend = directorCost().length;
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await touch("t1", "t2");
+    await pi.handlers.get("message_end")!(
+      usageMessage([{ id: "send-a", name: "vibe_send", arguments: { session: "run-2", message: "status?" } }], 6, 0.6),
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    turn = directorCost().slice(beforeSend);
+    expect(turn).toHaveLength(1);
+    expect(turn[0]).toMatchObject({ id: "t2", tokens: 6, cost: 0.6 });
+    expect(directorCost().some(entry => entry.id === "t1")).toBe(false);
+  });
+
+  test("a queued reply seeds the next turn so a no-tool call bills that thread", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "create", id: "t1", title: "Storage choice", at: 1 },
+        });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    const drain = async () => {
+      for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    };
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    expect(await deps.sendReply("t1", "hello")).toEqual({ ok: true });
+    expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await drain();
+    expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nhello"]);
+    // The delivered reply seeds the next turn; a no-tool assistant call falls back to it.
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(usageMessage([], 4, 0.4), fake.ctx);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    const director = eventsOf(pi, "cost").filter(entry => entry.source === "director");
+    expect(director).toHaveLength(1);
+    expect(director[0]).toMatchObject({ id: "t1", tokens: 4 });
+    expect(director[0]!.cost).toBeCloseTo(0.4, 10);
+    await close();
+  });
+
+  test("vibe_send to a worker on an exhausted plan is refused until the budget is raised or cleared", async () => {
+    const { pi, fake, tool } = setup({ idle: true });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tool.execute("p1", { action: "plan", title: "Auth", text: "brief" }, undefined, undefined, fake.ctx);
+    await tool.execute("o2", { action: "open", title: "Topic", text: "hello" }, undefined, undefined, fake.ctx);
+    const planPath = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t1")!.planPath!;
+    const slug = planSlug(planPath)!;
+    // Pair one worker with the plan and one with the topic from their spawn results.
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    pi.handlers.get("tool_execution_start")!(
+      {
+        type: "tool_execution_start",
+        toolCallId: "sp-plan",
+        toolName: "vibe_spawn",
+        args: { prompt: `[ViBoard plan t1 ${slug}] work` },
+      },
+      fake.ctx,
+    );
+    pi.handlers.get("tool_execution_end")!(
+      {
+        type: "tool_execution_end",
+        toolCallId: "sp-plan",
+        toolName: "vibe_spawn",
+        result: { details: { spawned: { id: "run-plan" } } },
+        isError: false,
+      },
+      fake.ctx,
+    );
+    pi.handlers.get("tool_execution_start")!(
+      {
+        type: "tool_execution_start",
+        toolCallId: "sp-topic",
+        toolName: "vibe_spawn",
+        args: { prompt: "[ViBoard thread t2] work" },
+      },
+      fake.ctx,
+    );
+    pi.handlers.get("tool_execution_end")!(
+      {
+        type: "tool_execution_end",
+        toolCallId: "sp-topic",
+        toolName: "vibe_spawn",
+        result: { details: { spawned: { id: "run-topic" } } },
+        isError: false,
+      },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await tool.execute("b0", { action: "budget", thread: "t1", tokens: 10 }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      usageMessage([{ id: "read-plan", name: "viboard_read", arguments: { thread: "t1" } }], 11, 0.01),
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    const refusal = await pi.handlers.get("tool_call")!(
+      { toolName: "vibe_send", input: { session: "run-plan", message: "status?" } },
+      fake.ctx,
+    );
+    expect(refusal).toMatchObject({ block: true });
+    expect(typeof refusal === "object" && refusal !== null && "reason" in refusal ? refusal.reason : "").toContain(
+      "plan thread t1 is over its budget",
+    );
+    expect(
+      await pi.handlers.get("tool_call")!(
+        { toolName: "vibe_send", input: { session: "run-topic", message: "status?" } },
+        fake.ctx,
+      ),
+    ).toBeUndefined();
+    // Raising the cap lifts the block; re-exhausting reinstates it, and clearing lifts it too.
+    await tool.execute("b1", { action: "budget", thread: "t1", tokens: 1_000 }, undefined, undefined, fake.ctx);
+    expect(
+      await pi.handlers.get("tool_call")!(
+        { toolName: "vibe_send", input: { session: "run-plan", message: "go" } },
+        fake.ctx,
+      ),
+    ).toBeUndefined();
+    await tool.execute("b2", { action: "budget", thread: "t1", tokens: 10 }, undefined, undefined, fake.ctx);
+    expect(
+      await pi.handlers.get("tool_call")!(
+        { toolName: "vibe_send", input: { session: "run-plan", message: "go" } },
+        fake.ctx,
+      ),
+    ).toMatchObject({ block: true });
+    await tool.execute("b3", { action: "budget", thread: "t1" }, undefined, undefined, fake.ctx);
+    expect(
+      await pi.handlers.get("tool_call")!(
+        { toolName: "vibe_send", input: { session: "run-plan", message: "go" } },
+        fake.ctx,
+      ),
+    ).toBeUndefined();
+  });
+
+  test("exhausted threads skip deadline waits and re-arm when the budget is raised", async () => {
+    vi.useFakeTimers();
+    try {
+      const { pi, fake, deps, close } = await openBoard({
+        settings: async () => ({
+          initialReplyDeadlineMode: "turn",
+          successiveReplyDeadlineMode: "nudge",
+        }),
+        seed: async (pi, fake) => {
+          pi.entries.push({
+            customType: EVENT_TYPE,
+            data: { v: 1, kind: "create", id: "t1", title: "Storage choice", at: Date.now() },
+          });
+          pi.entries.push({
+            customType: EVENT_TYPE,
+            data: { v: 1, kind: "reply", id: "t1", text: "Which one?", at: Date.now() },
+          });
+          pi.entries.push({
+            customType: EVENT_TYPE,
+            data: { v: 1, kind: "cost", id: "t1", runId: "seed", cost: 0.5, tokens: 100, at: Date.now() },
+          });
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      });
+      const drain = async () => {
+        for (let step = 0; step < 10; step += 1) await Promise.resolve();
+      };
+      const tick = async (ms: number) => {
+        vi.advanceTimersByTime(ms);
+        await drain();
+      };
+      const nudges = () => pi.sent.filter(entry => entry.text.includes(VIBE_DEADLINE_MARKER));
+      const deadlineBlocks = async (): Promise<string[]> => {
+        await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, fake.ctx);
+        const result = (await pi.handlers.get("context")!({ type: "context", messages: [] }, fake.ctx)) as
+          | { messages: Array<{ content?: unknown }> }
+          | undefined;
+        const content = (result?.messages.at(-1)?.content as string | undefined) ?? "";
+        return content.split("\n\n").filter(block => block.includes(VIBE_DEADLINE_MARKER));
+      };
+      const tool = viboardTool(pi);
+      const set = await tool.execute("b1", { action: "budget", thread: "t1", tokens: 10 }, undefined, undefined, fake.ctx);
+      expect(set.details.error).toBeUndefined();
+      await drain();
+      expect(snapshotEntry("t1")).toMatchObject({ exhausted: true });
+      expect(deps.updateCountdown?.("t1")).toBeUndefined();
+      // A reply on the exhausted thread still queues and delivers, but arms nothing.
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendReply("t1", "more")).toEqual({ ok: true });
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      expect(pi.sent.map(entry => entry.text).join("\n")).toContain("more");
+      expect(deps.updateCountdown?.("t1")).toBeUndefined();
+      await tick(30_000);
+      expect(nudges()).toHaveLength(0);
+      expect(await deadlineBlocks()).toHaveLength(0);
+      await tick(600_000);
+      expect(nudges()).toHaveLength(0);
+      expect(deps.updateCountdown?.("t1")).toBeUndefined();
+      // Raising the cap re-arms the initial turn block, then the hard and successive nudges.
+      await tool.execute("b2", { action: "budget", thread: "t1", tokens: 1_000 }, undefined, undefined, fake.ctx);
+      await drain();
+      expect(deps.updateCountdown?.("t1")).toBeDefined();
+      const rearmed = await deadlineBlocks();
+      expect(rearmed).toHaveLength(1);
+      expect(rearmed[0]).toContain('t1 "Storage choice"');
+      await tick(600_000);
+      expect(nudges()).toHaveLength(1);
+      await tick(5 * 60_000);
+      expect(nudges()).toHaveLength(2);
+      await close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+/** Conversation pane rows of a rendered board frame. */
+function rightPaneRows(lines: readonly string[]): string[] {
+  const top = plain(lines[0]!);
+  const div = top.indexOf("┬");
+  return lines.slice(1, -1).map(line => plain(line).slice(div + 1, -1));
+}
+
+describe("plan review anchoring", () => {
+  const longPlan = (tag: string): string =>
+    `# Plan ${tag}\n\n${Array.from({ length: 60 }, (_, i) => `${tag} step ${i}: change the thing`).join("\n\n")}`;
+
+  test("a review landing on another selected thread opens at its first row when the plan thread is shown", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      await mkdir(join(dir, "local"), { recursive: true });
+      await writeFile(join(dir, "local", "Auth-refresh-plan.md"), longPlan("FIRST"));
+      let tool!: FakeTool;
+      const { pi, fake, command } = setup({
+        artifactsDir: dir,
+        actions: [
+          async ({ view }) => {
+            view.render(120);
+            await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+            expect(view.selectedThreadId).not.toBe("t1");
+            expect(rightPaneRows(view.render(120))[0]).toContain("Operator");
+            // Showing the unseen review opens Conversation at the plan's first row.
+            view.reveal("t1", "input");
+            let rows = rightPaneRows(view.render(120));
+            expect(rows[0]).toContain("Director");
+            expect(rows[1]).toContain("Plan: local://Auth-refresh-plan.md");
+            expect(rows.join("\n")).not.toContain("[form]");
+            // Once shown, switching away and back baselines at the newest row.
+            view.reveal("t2", "input");
+            view.render(120);
+            view.reveal("t1", "input");
+            rows = rightPaneRows(view.render(120));
+            expect(rows[0]).not.toContain("Director");
+            expect(rows.join("\n")).toContain("[form]");
+            return { kind: "close" };
+          },
+        ],
+      });
+      tool = viboardTool(pi);
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      await command.handler("Topic", fake.ctx);
+      expect(fake.actionErrors).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a review landing while the board is closed opens at its first row on reopen", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      await mkdir(join(dir, "local"), { recursive: true });
+      await writeFile(join(dir, "local", "Auth-refresh-plan.md"), longPlan("FIRST"));
+      let tool!: FakeTool;
+      const { pi, fake, command } = setup({
+        artifactsDir: dir,
+        actions: [
+          async ({ view }) => {
+            const rows = rightPaneRows(view.render(120));
+            expect(view.selectedThreadId).toBe("t1");
+            expect(rows[0]).toContain("Director");
+            expect(rows[1]).toContain("Plan: local://Auth-refresh-plan.md");
+            expect(rows.join("\n")).not.toContain("[form]");
+            return { kind: "close" };
+          },
+        ],
+      });
+      tool = viboardTool(pi);
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+      await command.handler("", fake.ctx);
+      expect(fake.actionErrors).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a revised plan after a real form-UI refine opens at the new plan's first row", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
+    try {
+      await mkdir(join(dir, "local"), { recursive: true });
+      const file = join(dir, "local", "Auth-refresh-plan.md");
+      await writeFile(file, longPlan("FIRST"));
+      const { pi, tool, fake, command } = setup({ artifactsDir: dir });
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+      fake.actions.push(async ({ view }) => {
+        await focusPlanForm(view, "Execute the plan now");
+        view.handleInput("\x1b[B");
+        view.handleInput("\r");
+        for (const char of "Add a rollback step.") view.handleInput(char);
+        view.handleInput("\t");
+        view.handleInput("\r");
+        for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+        await writeFile(file, longPlan("SECOND"));
+        await tool.execute("3", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+        const rows = rightPaneRows(view.render(120));
+        expect(rows[0]).toContain("Director");
+        expect(rows[1]).toContain("Plan: local://Auth-refresh-plan.md");
+        expect(rows.join("\n")).not.toContain("[form]");
+        expect(view.focus).toBe("form");
+        return { kind: "close" };
+      });
+      await command.handler("", fake.ctx);
+      expect(fake.actionErrors).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("argument tolerance", () => {
+  const hookOf = (pi: FakePi) => pi.handlers.get("tool_call")!;
+
+  test("tool_call normalizes ViBoard aliases, blocks missing args, and leaves canonical calls alone", async () => {
+    const { pi, fake } = setup();
+    const hook = hookOf(pi);
+    expect(await hook({ type: "tool_call", toolName: "viboard_post", input: { message: "Hi", thread_id: "t1" } }, fake.ctx)).toEqual({
+      input: { text: "Hi", thread: "t1" },
+    });
+    expect(await hook({ type: "tool_call", toolName: "viboard_context", input: { op: "status" } }, fake.ctx)).toEqual({
+      input: { action: "status" },
+    });
+    expect(await hook({ type: "tool_call", toolName: "viboard_post", input: { thread: "t1", text: "Hi" } }, fake.ctx)).toBeUndefined();
+    expect(await hook({ type: "tool_call", toolName: "viboard_open", input: { title: "T", text: "B" } }, fake.ctx)).toBeUndefined();
+    expect(await hook({ type: "tool_call", toolName: "viboard_post", input: { channel: "x" } }, fake.ctx)).toEqual({
+      block: true,
+      reason:
+        'viboard_post: missing required argument "text". Unknown argument "channel". viboard_post takes: text (string, required), thread (string, optional), html (string, optional).',
+    });
+  });
+
+  test("tool_call normalizes built-in aliases from the live declared keys", async () => {
+    const { pi, fake } = setup();
+    const hook = hookOf(pi);
+    expect(await hook({ type: "tool_call", toolName: "read", input: { file_path: "src/app.ts" } }, fake.ctx)).toEqual({
+      input: { path: "src/app.ts" },
+    });
+    expect(await hook({ type: "tool_call", toolName: "read", input: { path: "src/app.ts" } }, fake.ctx)).toBeUndefined();
+    expect(
+      await hook({ type: "tool_call", toolName: "bash", input: { cmd: "ls", timeoutSeconds: "5" } }, fake.ctx),
+    ).toEqual({ input: { command: "ls", timeout: 5 } });
+    expect(
+      await hook({ type: "tool_call", toolName: "write", input: { file_path: "src/a.ts", text: "body" } }, fake.ctx),
+    ).toEqual({ input: { path: "src/a.ts", content: "body" } });
+    expect(
+      await hook(
+        { type: "tool_call", toolName: "edit", input: { file_path: "src/a.ts", edits: [{ diff: "@@ -1 +1 @@" }] } },
+        fake.ctx,
+      ),
+    ).toEqual({ input: { path: "src/a.ts", edits: [{ diff: "@@ -1 +1 @@" }] } });
+    expect(await hook({ type: "tool_call", toolName: "write", input: { file_path: "src/a.ts" } }, fake.ctx)).toEqual({
+      block: true,
+      reason:
+        'write: missing required argument "content". write takes: path (string, required), content (string, required).',
+    });
+    expect(await hook({ type: "tool_call", toolName: "read", input: {} }, fake.ctx)).toEqual({
+      block: true,
+      reason: 'read: missing required argument "path". read takes: path (string, required).',
+    });
+  });
+
+  test("a missing host seam warns once, installs no proxies, and keeps hook-only optional aliases", async () => {
+    const { pi, fake } = setup({ builtinHost: () => undefined });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    expect(pi.logger.warn.filter(line => line.includes("built-in argument proxies unavailable"))).toHaveLength(1);
+    expect(pi.tools.some(tool => ["read", "bash", "write", "edit"].includes(tool.name))).toBe(false);
+    const hook = hookOf(pi);
+    expect(
+      await hook({ type: "tool_call", toolName: "bash", input: { command: "ls", timeout_seconds: "5" } }, fake.ctx),
+    ).toEqual({ input: { command: "ls", timeout: 5 } });
+    expect(
+      await hook({ type: "tool_call", toolName: "read", input: { path: "src/a.ts", line: 10, max_lines: 2 } }, fake.ctx),
+    ).toEqual({ input: { path: "src/a.ts", offset: 10, limit: 2 } });
+    // Required aliases fall back to host validation: the hook leaves the call unchanged.
+    expect(
+      await hook({ type: "tool_call", toolName: "write", input: { file_path: "src/a.ts", content: "x" } }, fake.ctx),
+    ).toBeUndefined();
+    expect(await hook({ type: "tool_call", toolName: "viboard_close", input: { id: "t1" } }, fake.ctx)).toEqual({
+      input: { thread: "t1" },
+    });
+  });
+
+  test("tool_call fails open on a throwing argument getter", async () => {
+    const { pi, fake } = setup();
+    const input = {
+      get path(): string {
+        throw new Error("arg boom");
+      },
+      content: "",
+    };
+    expect(await hookOf(pi)({ type: "tool_call", toolName: "write", input }, fake.ctx)).toBeUndefined();
+    expect(pi.logger.warn.at(-1)).toBe("ViBoard: plan workspace gate failed open: arg boom");
+  });
+
+  test("plan gate blocks a subagent write through file_path aliases and sees hashline derived paths", async () => {
+    const artifacts = "/tmp/viboard-t28-artifacts";
+    const editNative = fakeBuiltinNative("edit", {
+      type: "object",
+      properties: { input: { type: "string" } },
+      required: ["input"],
+    });
+    Object.assign(editNative, { mode: "hashline" });
+    const customHost = fakeBuiltinHost({ edit: editNative });
+    const worker = setup({
+      kind: "sub",
+      agentId: "0-Plan",
+      parentId: "Main",
+      artifactsDir: artifacts,
+      builtinHost: () => customHost.host,
+    });
+    await worker.pi.handlers.get("before_agent_start")!(
+      { ...startEvent, prompt: "[ViBoard plan t1 auth-refresh] research" },
+      worker.fake.ctx,
+    );
+    const handle = hookOf(worker.pi);
+    expect(
+      await handle(
+        { type: "tool_call", toolName: "write", input: { file_path: "src/auth.ts", contents: "hack" } },
+        worker.fake.ctx,
+      ),
+    ).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("ViBoard: plan t1 (auth-refresh) is not approved yet"),
+    });
+    expect(
+      await handle(
+        { type: "tool_call", toolName: "write", input: { file_path: "local://notes.md", contents: "ok" } },
+        worker.fake.ctx,
+      ),
+    ).toEqual({ input: { path: "local://notes.md", content: "ok" } });
+    const hashline = { input: "[src/auth.ts#abcd]\n+evil", path: "src/auth.ts", paths: ["src/auth.ts"] };
+    expect(
+      await handle({ type: "tool_call", toolName: "edit", input: hashline }, worker.fake.ctx),
+    ).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("ViBoard: plan t1 (auth-refresh) is not approved yet"),
+    });
+
+    // Main keeps the gate view but executes the input-only edit with synthetic paths stripped.
+    const main = setup({ builtinHost: () => customHost.host });
+    expect(
+      await hookOf(main.pi)({ type: "tool_call", toolName: "edit", input: hashline }, main.fake.ctx),
+    ).toEqual({ input: { input: "[src/auth.ts#abcd]\n+evil" } });
+  });
+
+  test("execute guards normalize aliases and block missing arguments without mutating input", async () => {
+    const { pi, tool, fake } = setup({ contextView: async () => undefined });
+    await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
+    const postInput = { action: "post", thread_id: "t1", message: "through alias" };
+    const snapshot = structuredClone(postInput);
+    const posted = await tool.execute("2", postInput, undefined, undefined, fake.ctx);
+    expect(posted.details).toMatchObject({ action: "post", id: "t1" });
+    expect(postInput).toEqual(snapshot);
+    const bad = await tool.execute("3", { action: "post", thread_id: "t1" }, undefined, undefined, fake.ctx);
+    expect(bad.details).toMatchObject({ action: "post", error: "invalid arguments" });
+    expect(bad.content[0]!.text).toBe(
+      'viboard_post: missing required argument "text". viboard_post takes: text (string, required), thread (string, optional), html (string, optional).',
+    );
+    const contextTool = pi.tools.find(candidate => candidate.name === "viboard_context")!;
+    const blocked = await contextTool.execute("4", { text: "x" }, undefined, undefined, fake.ctx);
+    expect(blocked.details).toMatchObject({ action: "undefined", error: "invalid arguments" });
+    expect(blocked.content[0]!.text).toContain('missing required argument "action"');
+    const status = await contextTool.execute("5", { op: "status" }, undefined, undefined, fake.ctx);
+    expect(status.details).toEqual({ action: "status", error: "no context" });
+  });
+
+  test("alias hook revisions give result rewrites canonical paths and native diffs land once", async () => {
+    const { pi, fake } = setup();
+    const callHook = hookOf(pi);
+    const resultHook = pi.handlers.get("tool_result")!;
+    const readRevision = await callHook(
+      { type: "tool_call", toolName: "read", input: { file_path: "shots/frame.png" } },
+      fake.ctx,
+    );
+    expect(readRevision).toEqual({ input: { path: "shots/frame.png" } });
+    const readInput =
+      readRevision !== null && typeof readRevision === "object" && "input" in readRevision
+        ? readRevision.input
+        : undefined;
+    const image = { type: "image", data: "AAAA", mimeType: "image/png" };
+    expect(
+      resultHook(
+        {
+          type: "tool_result",
+          toolName: "read",
+          toolCallId: "call-img",
+          input: readInput,
+          content: [{ type: "text", text: "Read image file [image/png]" }, image],
+          details: {},
+          isError: false,
+        },
+        fake.ctx,
+      ),
+    ).toEqual({ content: [{ type: "text", text: "Image shots/frame.png [image/png]" }, image] });
+
+    const edits = [{ diff: "@@ -1 +1 @@" }];
+    const editRevision = await callHook(
+      { type: "tool_call", toolName: "edit", input: { file_path: "src/app.ts", edits } },
+      fake.ctx,
+    );
+    expect(editRevision).toEqual({ input: { path: "src/app.ts", edits } });
+    const editInput =
+      editRevision !== null && typeof editRevision === "object" && "input" in editRevision
+        ? editRevision.input
+        : undefined;
+    const editEvent = {
+      type: "tool_result",
+      toolName: "edit",
+      toolCallId: "call-edit",
+      input: editInput,
+      content: [{ type: "text", text: "Edited src/app.ts (1 hunk, +1 -1)" }],
+      details: { diff: "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-a\n+b" },
+      isError: false,
+    };
+    expect(resultHook(editEvent, fake.ctx)).toEqual({
+      content: [
+        { type: "text", text: "Edited src/app.ts (1 hunk, +1 -1)" },
+        { type: "text", text: editEvent.details.diff },
+      ],
+    });
+    expect(editEvent.details).toEqual({ diff: "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-a\n+b" });
+  });
+});
+
+describe("tool result rewrites", () => {
+  const editResult = {
+    type: "tool_result",
+    toolName: "edit",
+    toolCallId: "call-1",
+    input: { path: "src/app.ts", old_string: "a", new_string: "b" },
+    content: [{ type: "text", text: "Edited src/app.ts (1 hunk, +1 -1)" }],
+    details: { diff: "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-a\n+b" },
+    isError: false,
+  };
+
+  test("registers the tool_result hook and appends an edit diff without touching the summary", () => {
+    const { pi, fake } = setup();
+    const handler = pi.handlers.get("tool_result");
+    expect(typeof handler).toBe("function");
+    const rewritten = handler!(editResult, fake.ctx) as
+      | { content: Array<{ type: string; text?: string }> }
+      | undefined;
+    expect(rewritten?.content).toEqual([
+      { type: "text", text: "Edited src/app.ts (1 hunk, +1 -1)" },
+      { type: "text", text: editResult.details.diff },
+    ]);
+    expect(Object.keys(rewritten!)).toEqual(["content"]);
+    expect(pi.logger.warn).toEqual([]);
+    expect(handler!({ ...editResult, details: { diff: "" } }, fake.ctx)).toBeUndefined();
+    expect(handler!({ ...editResult, toolName: "bash" }, fake.ctx)).toBeUndefined();
+  });
+
+  test("rewrites image reads and applies for subagent sessions alike", () => {
+    const { pi, fake } = setup({ kind: "sub", agentId: "0-Worker", parentId: "Main" });
+    const handler = pi.handlers.get("tool_result")!;
+    const image = { type: "image", data: "AAAA", mimeType: "image/png" };
+    const rewritten = handler(
+      {
+        type: "tool_result",
+        toolName: "read",
+        toolCallId: "call-2",
+        input: { path: "shots/frame.png" },
+        content: [{ type: "text", text: "Read image file [image/png]" }, image],
+        details: {},
+        isError: false,
+      },
+      fake.ctx,
+    ) as { content: Array<{ type: string; text?: string }> } | undefined;
+    expect(rewritten?.content).toEqual([
+      { type: "text", text: "Image shots/frame.png [image/png]" },
+      image,
+    ]);
+  });
+
+  test("collapses bash progress runs and annotates write results without touching details", () => {
+    const { pi, fake } = setup();
+    const handler = pi.handlers.get("tool_result")!;
+    const bashEvent = {
+      type: "tool_result",
+      toolName: "bash",
+      toolCallId: "call-progress",
+      input: { command: "run" },
+      content: [
+        {
+          type: "text",
+          text: [" 10%|█     | 1/5", " 20%|██    | 2/5", " 30%|███   | 3/5"].join("\n"),
+        },
+      ],
+      details: { exitCode: 0, stdout: "raw" },
+      isError: false,
+    };
+    const bashRewritten = handler(bashEvent, fake.ctx) as
+      | { content: Array<{ type: string; text?: string }> }
+      | undefined;
+    expect(bashRewritten).toEqual({
+      content: [
+        {
+          type: "text",
+          text: "[… 2 earlier progress lines collapsed]\n 30%|███   | 3/5",
+        },
+      ],
+    });
+    expect(Object.keys(bashRewritten!)).toEqual(["content"]);
+    expect(bashEvent.details).toEqual({ exitCode: 0, stdout: "raw" });
+    expect(bashEvent.isError).toBe(false);
+
+    const writeEvent = {
+      type: "tool_result",
+      toolName: "write",
+      toolCallId: "call-write",
+      input: { path: "src/app.ts", content: "one\ntwo\n" },
+      content: [{ type: "text", text: "Successfully wrote 8 bytes to src/app.ts" }],
+      details: { resolvedPath: "/repo/src/app.ts" },
+      isError: false,
+    };
+    const writeRewritten = handler(writeEvent, fake.ctx) as
+      | { content: Array<{ type: string; text?: string }> }
+      | undefined;
+    expect(writeRewritten).toEqual({
+      content: [{ type: "text", text: "Successfully wrote 8 bytes to src/app.ts (2 lines)" }],
+    });
+    expect(Object.keys(writeRewritten!)).toEqual(["content"]);
+    expect(writeEvent.details).toEqual({ resolvedPath: "/repo/src/app.ts" });
+    expect(writeEvent.isError).toBe(false);
+    expect(pi.logger.warn).toEqual([]);
+  });
+
+  test("applies bash and write rewrites in subagent sessions alike", () => {
+    const { pi, fake } = setup({ kind: "sub", agentId: "0-Worker", parentId: "Main" });
+    const handler = pi.handlers.get("tool_result")!;
+    const bashRewritten = handler(
+      {
+        type: "tool_result",
+        toolName: "bash",
+        toolCallId: "call-progress-sub",
+        input: { command: "run" },
+        content: [
+          {
+            type: "text",
+            text: [" 10%|█     | 1/5", " 20%|██    | 2/5", " 30%|███   | 3/5"].join("\n"),
+          },
+        ],
+        details: {},
+        isError: false,
+      },
+      fake.ctx,
+    ) as { content: Array<{ type: string; text?: string }> } | undefined;
+    expect(bashRewritten?.content).toEqual([
+      { type: "text", text: "[… 2 earlier progress lines collapsed]\n 30%|███   | 3/5" },
+    ]);
+    const writeRewritten = handler(
+      {
+        type: "tool_result",
+        toolName: "write",
+        toolCallId: "call-write-sub",
+        input: { path: "src/app.ts", content: "one\ntwo\n" },
+        content: [{ type: "text", text: "Successfully wrote 8 bytes to src/app.ts" }],
+        details: {},
+        isError: false,
+      },
+      fake.ctx,
+    ) as { content: Array<{ type: string; text?: string }> } | undefined;
+    expect(writeRewritten?.content).toEqual([
+      { type: "text", text: "Successfully wrote 8 bytes to src/app.ts (2 lines)" },
+    ]);
+    expect(pi.logger.warn).toEqual([]);
+  });
+
+  test("degrades to the unchanged result with one warning when the rewrite throws", () => {
+    const { pi, fake } = setup();
+    const handler = pi.handlers.get("tool_result")!;
+    const broken = {};
+    Object.defineProperty(broken, "toolName", {
+      get() {
+        throw new Error("rewrite boom");
+      },
+    });
+    expect(handler(broken, fake.ctx)).toBeUndefined();
+    expect(pi.logger.warn).toEqual(["ViBoard: could not rewrite a tool result: rewrite boom"]);
+  });
+});
+
