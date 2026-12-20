@@ -4,6 +4,7 @@ import {
   EVENT_TYPE,
   MAX_HTML,
   MAX_MESSAGE,
+  MAX_READ_CHARS,
   MAX_PLAN_PARTS,
   MAX_QUERY_LENGTH,
   MAX_RUN_ID,
@@ -16,14 +17,26 @@ import {
   advisorNotesOf,
   applyEvent,
   askPhrase,
+  billableTokens,
+  budgetState,
+  budgetWallclockMs,
+  buildBudgetEvent,
+  buildBudgetTimeEvent,
+  formatBudgetClock,
+  formatBudgetTokens,
+  parseBudgetArgs,
+  parseBudgetField,
+  splitThreadSpend,
   asksQuestion,
   authorLabel,
   awaitingInput,
   awaitsOperator,
   buildAdvisorEvent,
   buildCloseEvent,
+  buildCloseRequestEvent,
   buildCostEvent,
   buildCreateEvent,
+  buildDeadlineEvent,
   buildDraftEvent,
   buildOpenEvent,
   buildPostEvent,
@@ -32,11 +45,16 @@ import {
   buildRecallEvent,
   buildReplyEvent,
   buildSplitEvent,
+  CLOSE_REQUEST_FIELD,
+  CLOSE_REQUEST_TEXT,
+  closeRequestChoice,
+  closeRequestHtml,
   compareText,
   createBoard,
   enqueueQueued,
   formatAdvisorNotes,
-  formatCloseResult,
+  formatCloseByOperatorRequestResult,
+  formatCloseRequestResult,
   formatFormAnswer,
   formatFormInput,
   formatList,
@@ -65,6 +83,7 @@ import {
   normalizeMessage,
   normalizeTitle,
   openThreads,
+  operatorRequestedClose,
   orderedOpenThreads,
   orderedThreads,
   parseDraftEvent,
@@ -464,9 +483,9 @@ describe("events", () => {
     // Spend outlives the card: a closed thread keeps what its workers already cost.
     applyEvent(state, buildCloseEvent("t2", 30));
     applyEvent(state, buildCostEvent("t2", "sonic", 0.25, 31));
-    expect(state.costs.get("t1")).toBeCloseTo(0.45, 10);
-    expect(state.costs.get("t2")).toBeCloseTo(1.75, 10);
-    expect(state.costs.get("t3")).toBeUndefined();
+    expect(state.spend.get("t1")!.cost).toBeCloseTo(0.45, 10);
+    expect(state.spend.get("t2")!.cost).toBeCloseTo(1.75, 10);
+    expect(state.spend.get("t3")).toBeUndefined();
 
     const rebuilt = rebuildBoard([
       entry({ v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 }),
@@ -474,7 +493,7 @@ describe("events", () => {
       entry({ v: 1, kind: "cost", id: "t1", runId: "pane-spacer", cost: 0.05, at: 21 }),
       entry({ v: 1, kind: "cost", id: "t9", runId: "ghost", cost: 0.1, at: 22 }),
     ]);
-    expect(rebuilt.costs.get("t1")).toBeCloseTo(0.45, 10);
+    expect(rebuilt.spend.get("t1")!.cost).toBeCloseTo(0.45, 10);
     // A cost naming no known thread folds nothing into the board's cards.
     expect(rebuilt.threads.has("t9")).toBe(false);
   });
@@ -588,10 +607,10 @@ describe("ordering and formats", () => {
       messages: [{ author: "director", text: "plan it", at: 200 }],
       kind: "plan",
     };
-    // Kind groups are fixed: plan before topic before IRC, whatever the inner sort.
+    // Kind groups are fixed: plan before topic before Worker, whatever the inner sort.
     expect(orderedThreads([irc, plan, topic], "created").map(thread => thread.id)).toEqual(["t2", "t1", "0-Explore"]);
     expect(orderedThreads([irc, plan, topic], "activity").map(thread => thread.id)).toEqual(["t2", "t1", "0-Explore"]);
-    // Activity mode sorts each group newest first; an empty IRC thread's activity is its creation.
+    // Activity mode sorts each group newest first; an empty Worker thread's activity is its creation.
     expect(orderedThreads([{ ...topic, messages: [{ author: "director", text: "x", at: 900 }] }, irc], "activity").map(thread => thread.id)).toEqual(["t1", "0-Explore"]);
   });
 
@@ -624,11 +643,11 @@ describe("ordering and formats", () => {
     expect(orderedThreads([topicOld, topicNew], "activity").map(item => item.id)).toEqual(["t2", "t1"]);
   });
 
-  test("session entries never yield an IRC thread", () => {
+  test("session entries never yield a Worker thread", () => {
     const state = createBoard();
     open(state, "One", "first", 10);
     applyEvent(state, buildPostEvent("t1", "more", undefined, 20));
-    // A hand-made IRC-shaped entry is rejected: ids are agent ids, not t<N>.
+    // A hand-made Worker-shaped entry is rejected: ids are agent ids, not t<N>.
     expect(parseEvent({ v: 1, kind: "open", id: "0-Explore", title: "x", text: "y", at: 30 })).toBeUndefined();
     const rebuilt = rebuildBoard([entry({ v: 1, kind: "open", id: "0-Explore", title: "x", text: "y", at: 30 })]);
     expect(rebuilt.threads.size).toBe(0);
@@ -729,6 +748,116 @@ describe("ordering and formats", () => {
     expect(formatReadThread(thread)).toContain('(closed, 2 messages)');
   });
 
+  test("formatReadThread keeps under-ceiling output exact even with a spill URL", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    const thread = state.threads.get("t1")!;
+    const expected = 'Thread t1 "One" (open, 1 message):\n[1] Director: first';
+    expect(formatReadThread(thread, { fullUrl: "local://7.log" })).toBe(expected);
+    expect(formatReadThread(thread, { fullUrl: "local://7.log" })).not.toContain("local://");
+  });
+
+  test("formatReadThread bounds long threads with head/tail messages and an omission marker", () => {
+    const state = createBoard();
+    const body = (label: string) => `${label} ${"x".repeat(800 - label.length - 1)}`;
+    open(state, "Bounded", body("OPENING"), 1);
+    for (let n = 2; n <= 41; n += 1) {
+      applyEvent(state, buildPostEvent("t1", body(`MIDDLE-${n}`), undefined, n));
+    }
+    applyEvent(state, buildPostEvent("t1", body("NEWEST"), undefined, 42));
+    const thread = state.threads.get("t1")!;
+    const text = formatReadThread(thread, { fullUrl: "local://7.log" });
+    expect(text.length).toBeLessThanOrEqual(MAX_READ_CHARS);
+    expect(text).toContain('Thread t1 "Bounded" (open, 42 messages):');
+    expect(text).toContain("OPENING");
+    expect(text).toContain("NEWEST");
+    expect(text).not.toContain("MIDDLE-20");
+    const omittedLines = Array.from({ length: 29 }, (_, k) => {
+      const n = 5 + k;
+      return `[${n}] Director: ${body(`MIDDLE-${n}`)}`;
+    });
+    const omittedChars = omittedLines.reduce((sum, line) => sum + line.length, 0).toLocaleString("en-US");
+    expect(text).toContain(
+      `[... messages 5-33 omitted (29 messages, ${omittedChars} chars). Full transcript: local://7.log — read it with line selectors, e.g. read local://7.log:1-200. ...]`,
+    );
+  });
+
+  test("formatReadThread elides the middle of one oversized message inline", () => {
+    const state = createBoard();
+    const message = `START-${"x".repeat(MAX_MESSAGE - 8)}END`;
+    open(state, "Huge", message, 10);
+    const thread = state.threads.get("t1")!;
+    const text = formatReadThread(thread, { fullUrl: "local://7.log" });
+    expect(text.length).toBeLessThanOrEqual(MAX_READ_CHARS);
+    expect(text).toContain("START-");
+    expect(text).toContain("END");
+    expect(text).toMatch(/\[\.\.\. [\d,]+ chars of message 1 omitted\. Full transcript: local:\/\/7\.log \.\.\.\]/);
+    expect(text.split("\n").length).toBeGreaterThan(2);
+  });
+
+  test("formatReadThread omits the link clause when no transcript URL is available", () => {
+    const state = createBoard();
+    const body = (label: string) => `${label} ${"x".repeat(800 - label.length - 1)}`;
+    open(state, "Bounded", body("OPENING"), 1);
+    for (let n = 2; n <= 41; n += 1) {
+      applyEvent(state, buildPostEvent("t1", body(`MIDDLE-${n}`), undefined, n));
+    }
+    applyEvent(state, buildPostEvent("t1", body("NEWEST"), undefined, 42));
+    const text = formatReadThread(state.threads.get("t1")!);
+    expect(text.length).toBeLessThanOrEqual(MAX_READ_CHARS);
+    expect(text).toContain("messages 5-33 omitted (29 messages,");
+    expect(text).toContain("; the full transcript was not saved. ...]");
+    expect(text).not.toContain("local://");
+    expect(text).not.toContain("undefined");
+  });
+
+  test("formatReadThread leaves text exactly at the ceiling unchanged", () => {
+    const probe = createBoard();
+    open(probe, "Boundary", "x", 10);
+    const baseLength = formatReadThread(probe.threads.get("t1")!).length;
+    const body = "x".repeat(1 + (MAX_READ_CHARS - baseLength));
+    const state = createBoard();
+    open(state, "Boundary", body, 10);
+    const thread = state.threads.get("t1")!;
+    const exact = `Thread t1 "Boundary" (open, 1 message):\n[1] Director: ${body}`;
+    expect(exact.length).toBe(MAX_READ_CHARS);
+    expect(formatReadThread(thread)).toBe(exact);
+    expect(formatReadThread(thread, { fullUrl: "local://7.log" })).toBe(exact);
+  });
+
+  test("formatReadThread with an infinite limit returns the complete old-format transcript", () => {
+    const state = createBoard();
+    const body = (label: string) => `${label} ${"x".repeat(800 - label.length - 1)}`;
+    open(state, "Bounded", body("OPENING"), 1);
+    for (let n = 2; n <= 41; n += 1) {
+      applyEvent(state, buildPostEvent("t1", body(`MIDDLE-${n}`), undefined, n));
+    }
+    applyEvent(state, buildPostEvent("t1", body("NEWEST"), undefined, 42));
+    const thread = state.threads.get("t1")!;
+    const full = formatReadThread(thread, { limit: Infinity });
+    expect(full.length).toBeGreaterThan(MAX_READ_CHARS);
+    expect(full).toContain('Thread t1 "Bounded" (open, 42 messages):\n[1] Director: OPENING');
+    expect(full).toContain(`[20] Director: ${body("MIDDLE-20")}`);
+    expect(full).toContain(`[42] Director: ${body("NEWEST")}`);
+    expect(full).not.toContain("omitted");
+  });
+
+  test("formatList still names every open thread with bounded snippets", () => {
+    const state = createBoard();
+    for (let n = 1; n <= 50; n += 1) open(state, `Thread ${n}`, `${"x".repeat(300)}`, n);
+    const lines = formatList(state).split("\n");
+    expect(lines[0]).toBe("Open ViBoard threads (50):");
+    expect(lines).toHaveLength(51);
+    for (let n = 1; n <= 50; n += 1) {
+      const row = lines[n]!;
+      expect(row).toContain(`- t${n} "Thread ${n}"`);
+      expect(row).not.toContain("omitted");
+      const snippet = /"([^"]*)"$/.exec(row);
+      expect(snippet).toBeTruthy();
+      expect(snippet![1]!.length).toBeLessThanOrEqual(160);
+    }
+  });
+
   test("formatReplyMessage is exact", () => {
     const state = createBoard();
     open(state, "Migration storage", "first", 10);
@@ -749,7 +878,12 @@ describe("ordering and formats", () => {
     );
     expect(formatOpenResult("t2", 2)).toContain("(2 threads open)");
     expect(formatPostResult("t1")).toBe("Posted to ViBoard thread t1.");
-    expect(formatCloseResult("t1")).toBe("Closed ViBoard thread t1.");
+    expect(formatCloseRequestResult("t1")).toBe(
+      "Close request posted on ViBoard thread t1; pending the operator's answer — it stays open until they agree.",
+    );
+    expect(formatCloseByOperatorRequestResult("t1")).toBe(
+      "Closed ViBoard thread t1; the operator's ctrl-r review request supplied their agreement.",
+    );
     const size = { width: 68, height: 26 };
     const hint =
       " Conversation size: 68 character columns × 26 visible rows (terminal cells). Avoid tables wider than 68 columns; prefer lists.";
@@ -982,13 +1116,15 @@ describe("oversight thread", () => {
       JSON.stringify({
         seq: replayed.seq,
         threads: [...replayed.threads.values()],
-        costs: [...replayed.costs.entries()].sort(),
+        spend: [...replayed.spend.entries()].sort(),
+        runs: [...replayed.runs.entries()].sort(),
       }),
     ).toBe(
       JSON.stringify({
         seq: live.seq,
         threads: [...live.threads.values()],
-        costs: [...live.costs.entries()].sort(),
+        spend: [...live.spend.entries()].sort(),
+        runs: [...live.runs.entries()].sort(),
       }),
     );
   });
@@ -1212,6 +1348,85 @@ describe("plan threads", () => {
     expect(state.threads.get("t1")!.planStage).toBeUndefined();
   });
 
+  test("a close request post round-trips its marker and replays as the active form", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    const event = buildCloseRequestEvent("t1", 20);
+    expect(event).toMatchObject({
+      kind: "post",
+      id: "t1",
+      text: CLOSE_REQUEST_TEXT,
+      html: closeRequestHtml(),
+      closeRequest: true,
+    });
+    expect(parseEvent(event)).toEqual(event);
+    expect(parseEvent({ ...event, closeRequest: "true" })).toBeUndefined();
+    expect(parseEvent({ ...event, html: undefined })).toBeUndefined();
+    expect(applyEvent(state, event)).toBe(true);
+    const thread = state.threads.get("t1")!;
+    const form = thread.messages[1]!;
+    expect(form.closeRequest).toBe(true);
+    expect(activeFormMessage(thread)).toBe(form);
+    expect(formHtml(form)).toContain(`name="${CLOSE_REQUEST_FIELD}"`);
+    expect(closeRequestChoice({ [CLOSE_REQUEST_FIELD]: "close" })).toBe("close");
+    expect(closeRequestChoice({ [CLOSE_REQUEST_FIELD]: "keep" })).toBe("keep");
+    expect(closeRequestChoice({ [CLOSE_REQUEST_FIELD]: "maybe" })).toBeUndefined();
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 }),
+      entry(event),
+    ]);
+    const replayed = rebuilt.threads.get("t1")!.messages[1]!;
+    expect(replayed.closeRequest).toBe(true);
+    expect(activeFormMessage(rebuilt.threads.get("t1")!)).toBe(replayed);
+  });
+
+  test("operatorRequestedClose reads the newest durable operator row", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    const thread = state.threads.get("t1")!;
+    expect(operatorRequestedClose(thread)).toBe(false);
+    // The ctrl-r row the board stores: a short operator notice row with notice `review`.
+    applyEvent(state, buildReplyEvent("t1", REVIEW_ROW, 20, undefined, "review"));
+    expect(operatorRequestedClose(thread)).toBe(true);
+    // Director posts, session notices, and advisor notes after the request do not cancel it.
+    applyEvent(state, buildPostEvent("t1", "director follow-up", undefined, 25));
+    applyEvent(state, buildReplyEvent("t1", "worker 0-X made changes before the plan decision", 26, undefined, "gate"));
+    applyEvent(state, buildPostEvent("t1", "compacted", undefined, 27, COMPACTION_LABEL, "compaction"));
+    applyEvent(state, buildAdvisorEvent("t1", "note", 28));
+    expect(operatorRequestedClose(thread)).toBe(true);
+    // A later ordinary operator reply, form answer, or ctrl-u update row supersedes it.
+    applyEvent(state, buildReplyEvent("t1", "one more thing", 30));
+    expect(operatorRequestedClose(thread)).toBe(false);
+    applyEvent(state, buildReplyEvent("t1", REVIEW_ROW, 40, undefined, "review"));
+    applyEvent(state, buildReplyEvent("t1", "User answers:\n{}", 50, { store: "redis" }));
+    expect(operatorRequestedClose(thread)).toBe(false);
+    applyEvent(state, buildReplyEvent("t1", REVIEW_ROW, 60, undefined, "review"));
+    expect(operatorRequestedClose(thread)).toBe(true);
+    applyEvent(state, buildReplyEvent("t1", "status update requested", 70, undefined, "update"));
+    expect(operatorRequestedClose(thread)).toBe(false);
+    // The predicate is replayed from durable messages, not runtime state.
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 }),
+      entry(buildReplyEvent("t1", REVIEW_ROW, 20, undefined, "review")),
+      entry(buildPostEvent("t1", "director follow-up", undefined, 25)),
+    ]);
+    expect(operatorRequestedClose(rebuilt.threads.get("t1")!)).toBe(true);
+  });
+
+  test("an agreeing reply leaves the close to the close event, and a closed thread ignores late events", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    applyEvent(state, buildCloseRequestEvent("t1", 20));
+    applyEvent(state, buildReplyEvent("t1", 'User answers:\n{\n  "close_request": "close"\n}', 30, { close_request: "close" }));
+    expect(state.threads.get("t1")!.status).toBe("open");
+    expect(applyEvent(state, buildCloseEvent("t1", 40))).toBe(true);
+    expect(state.threads.get("t1")!.status).toBe("closed");
+    // A pending close-request form on a thread that later closed must not re-close or crash.
+    expect(applyEvent(state, buildReplyEvent("t1", "late", 50, { close_request: "close" }))).toBe(false);
+    expect(applyEvent(state, buildCloseEvent("t1", 60))).toBe(false);
+    expect(state.threads.get("t1")!.status).toBe("closed");
+  });
+
   test("promote parses a valid plan path and rejects malformed ones", () => {
     const valid: BoardEvent = { v: 1, kind: "promote", id: "t1", plan: { path: planPath }, at: 5 };
     expect(parseEvent(valid)).toEqual(valid);
@@ -1226,6 +1441,29 @@ describe("plan threads", () => {
       { ...valid, v: 2 },
     ];
     for (const value of bad) expect(parseEvent(value)).toBeUndefined();
+  });
+
+  test("deadline toggle mutes an open thread, replays, and re-arms it", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    const mute = buildDeadlineEvent("t1", true, 20);
+    expect(mute).toEqual({ v: 1, kind: "deadline", id: "t1", muted: true, at: 20 });
+    expect(parseEvent(mute)).toEqual(mute);
+    expect(applyEvent(state, mute)).toBe(true);
+    expect(state.threads.get("t1")!.deadlineMuted).toBe(true);
+    expect(
+      rebuildBoard([
+        entry({ v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 }),
+        entry(mute),
+      ]).threads.get("t1")!.deadlineMuted,
+    ).toBe(true);
+    for (const bad of [{ ...mute, muted: "yes" }, { ...mute, muted: undefined }, { ...mute, v: 2 }, { ...mute, id: "x1" }]) {
+      expect(parseEvent(bad)).toBeUndefined();
+    }
+    expect(applyEvent(state, buildDeadlineEvent("t1", false, 25))).toBe(true);
+    expect(state.threads.get("t1")!.deadlineMuted).toBeUndefined();
+    applyEvent(state, buildCloseEvent("t1", 30));
+    expect(applyEvent(state, buildDeadlineEvent("t1", true, 40))).toBe(false);
   });
 
   test("promote turns an open topic into a drafting plan with the same messages", () => {
@@ -1756,5 +1994,155 @@ describe("near-duplicate text", () => {
   test("a short pair never collapses by the near rule", () => {
     expect(nearDuplicate("ok", "ok")).toBe(false);
     expect(nearDuplicate("ok", "**ok**")).toBe(false);
+  });
+});
+
+describe("budgets", () => {
+  test("budget set/edit/clear validates caps and replays elapsed monotonically", () => {
+    const state = createBoard();
+    open(state, "Work", "start", 10);
+    const set = buildBudgetEvent("t1", { tokens: 200_000, cost: 5, seconds: 600 }, 20, 0);
+    expect(parseEvent(set)).toEqual(set);
+    expect(applyEvent(state, set)).toBe(true);
+    expect(state.threads.get("t1")!.budget).toMatchObject({ tokens: 200_000, cost: 5, seconds: 600, elapsedMs: 0 });
+    expect(parseEvent(buildBudgetTimeEvent("t1", 8_000, 30))).toEqual(buildBudgetTimeEvent("t1", 8_000, 30));
+    applyEvent(state, buildBudgetTimeEvent("t1", 8_000, 30));
+    applyEvent(state, buildBudgetTimeEvent("t1", 5_000, 31));
+    expect(state.threads.get("t1")!.budget!.elapsedMs).toBe(8_000);
+    // An edit keeps elapsed; clearing removes the budget; a fresh set starts at zero.
+    applyEvent(state, buildBudgetEvent("t1", { tokens: 100_000, cost: null, seconds: null }, 40, 8_000));
+    expect(state.threads.get("t1")!.budget).toMatchObject({ tokens: 100_000, cost: null, seconds: null, elapsedMs: 8_000 });
+    applyEvent(state, buildBudgetEvent("t1", null, 50));
+    expect(state.threads.get("t1")!.budget).toBeUndefined();
+    applyEvent(state, buildBudgetEvent("t1", { tokens: 50_000, cost: null, seconds: null }, 60));
+    expect(state.threads.get("t1")!.budget!.elapsedMs).toBe(0);
+    // Oversight is a board thread too.
+    const board = createBoard();
+    applyEvent(board, buildCreateEvent(board, "General", 10, undefined, true));
+    expect(applyEvent(board, buildBudgetEvent("t1", { tokens: 10, cost: null, seconds: null }, 20))).toBe(true);
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "open", id: "t1", title: "Work", text: "start", at: 10 }),
+      entry(set),
+      entry(buildBudgetTimeEvent("t1", 8_000, 30)),
+      entry(buildBudgetTimeEvent("t1", 5_000, 31)),
+    ]);
+    expect(rebuilt.threads.get("t1")!.budget!.elapsedMs).toBe(8_000);
+  });
+
+  test("wallclock clamps at its seconds cap, freezes the anchor, and keeps the frozen value on raise", () => {
+    expect(budgetWallclockMs({ elapsedMs: 29_000, anchorAt: 1_000, seconds: 30 }, 101_000)).toBe(30_000);
+    expect(budgetWallclockMs({ elapsedMs: 100_000, seconds: 30 }, 1_000)).toBe(30_000);
+    expect(budgetWallclockMs({ elapsedMs: 100_000, seconds: null }, 1_000)).toBe(100_000);
+    const state = createBoard();
+    open(state, "Work", "start", 10);
+    applyEvent(state, buildBudgetEvent("t1", { tokens: null, cost: null, seconds: 30 }, 20, 0));
+    state.threads.get("t1")!.budget!.anchorAt = 20;
+    // A checkpoint that would cross the cap clamps and drops the anchor.
+    applyEvent(state, buildBudgetTimeEvent("t1", 45_000, 45_020));
+    const budget = state.threads.get("t1")!.budget!;
+    expect(budget.elapsedMs).toBe(30_000);
+    expect(budget.anchorAt).toBeUndefined();
+    expect(budgetWallclockMs(budget, 1_000_000)).toBe(30_000);
+    // Raising the cap past elapsed keeps the frozen value and leaves the clock unanchored for resume.
+    applyEvent(state, buildBudgetEvent("t1", { tokens: null, cost: null, seconds: 60 }, 50_000, 30_000));
+    expect(budget.elapsedMs).toBe(30_000);
+    expect(budget.anchorAt).toBeUndefined();
+    expect(budgetWallclockMs(budget, 1_000_000)).toBe(30_000);
+    // Legacy persisted over-cap elapsed clamps to its old cap before a raise.
+    const legacy = createBoard();
+    open(legacy, "Work", "start", 10);
+    applyEvent(legacy, buildBudgetEvent("t1", { tokens: null, cost: null, seconds: 30 }, 20, 100_000));
+    expect(legacy.threads.get("t1")!.budget!.elapsedMs).toBe(30_000);
+    applyEvent(legacy, buildBudgetEvent("t1", { tokens: null, cost: null, seconds: 60 }, 30, 30_000));
+    expect(legacy.threads.get("t1")!.budget).toMatchObject({ elapsedMs: 30_000, seconds: 60 });
+  });
+
+  test("budget events reject over-cap, non-integer, negative, and unknown threads", () => {
+    const bad = [
+      { tokens: 1.5 },
+      { tokens: 1_000_000_000_001 },
+      { cost: 1_000_001 },
+      { seconds: 604_801 },
+      { seconds: 1.5 },
+      { tokens: -1 },
+      { tokens: "10" },
+    ];
+    for (const caps of bad) {
+      expect(parseEvent({ v: 1, kind: "budget", id: "t1", tokens: null, cost: null, seconds: null, elapsedMs: 0, at: 1, ...caps })).toBeUndefined();
+    }
+    expect(parseEvent({ v: 1, kind: "budget-time", id: "t1", elapsedMs: -1, at: 1 })).toBeUndefined();
+    expect(parseEvent({ v: 1, kind: "budget-time", id: "t1", elapsedMs: 1, at: Number.NaN })).toBeUndefined();
+    const state = createBoard();
+    expect(applyEvent(state, buildBudgetEvent("t1", { tokens: 10, cost: null, seconds: null }, 1))).toBe(false);
+  });
+
+  test("cost events carry tokens and source; legacy normalization and tagged wins", () => {
+    const state = createBoard();
+    open(state, "Work", "start", 10);
+    applyEvent(state, buildCostEvent("t1", "legacy-run", 0.4, 20));
+    applyEvent(state, buildCostEvent("t1", "legacy-run", 0.1, 21));
+    applyEvent(state, buildCostEvent("t1", "spawn-run", 0.3, 22, 120, "spawn"));
+    expect(state.spend.get("t1")).toEqual({ tokens: 120, cost: 0.8 });
+    expect(state.runs.get("legacy-run")).toEqual({ tokens: 0, cost: 0.5, source: "legacy" });
+    expect(state.runs.get("spawn-run")).toEqual({ tokens: 120, cost: 0.3, source: "spawn" });
+    // A tagged entry for a run id wins over its legacy residue; legacy after tagged is ignored.
+    applyEvent(state, buildCostEvent("t1", "dual", 0.2, 23));
+    applyEvent(state, buildCostEvent("t1", "dual", 0.5, 24, 50, "task"));
+    applyEvent(state, buildCostEvent("t1", "dual", 0.1, 25));
+    expect(state.runs.get("dual")).toEqual({ tokens: 50, cost: 0.5, source: "task" });
+    expect(parseEvent({ v: 1, kind: "cost", id: "t1", runId: "r", cost: 1, tokens: 10, source: "director", at: 1 })).toEqual({
+      v: 1,
+      kind: "cost",
+      id: "t1",
+      runId: "r",
+      cost: 1,
+      tokens: 10,
+      source: "director",
+      at: 1,
+    });
+    expect(parseEvent({ v: 1, kind: "cost", id: "t1", runId: "r", cost: 1, source: "bogus", at: 1 })).toBeUndefined();
+  });
+
+  test("billableTokens, budgetState, splitThreadSpend and parsers", () => {
+    expect(billableTokens({ input: 100, cacheWrite: 300, output: 50, cacheRead: 999 })).toBe(450);
+    expect(billableTokens(undefined)).toBe(0);
+    const budget = { tokens: 200_000, cost: 5, seconds: 600, elapsedMs: 0 };
+    const warn = budgetState(budget, { tokens: 164_000, cost: 1 }, 480_000);
+    expect(warn.tightest).toBe("tokens");
+    expect(warn.level).toBe("warn");
+    expect(warn.exhausted).toBe(false);
+    expect(budgetState(budget, { tokens: 200_000, cost: 0 }, 0).level).toBe("exhausted");
+    expect(budgetState(budget, { tokens: 0, cost: 6 }, 0).tightest).toBe("cost");
+    expect(budgetState(budget, { tokens: 0, cost: 0 }, 600_000).tightest).toBe("seconds");
+    expect(budgetState({ tokens: null, cost: null, seconds: null }, { tokens: 9, cost: 9 }, 9).level).toBe("ok");
+    expect(budgetWallclockMs({ elapsedMs: 1_000, anchorAt: 500 }, 1_500)).toBe(2_000);
+    expect(budgetWallclockMs({ elapsedMs: 1_000 }, 1_500)).toBe(1_000);
+    const split = splitThreadSpend({ tokens: 10, cost: 1 }, ["t10", "t2", "t12"]);
+    expect([...split.entries()]).toEqual([
+      ["t2", { tokens: 4, cost: 1 / 3 }],
+      ["t10", { tokens: 3, cost: 1 / 3 }],
+      ["t12", { tokens: 3, cost: 1 - (1 / 3) * 2 }],
+    ]);
+    const slots = splitThreadSpend({ tokens: 6, cost: 0.6 }, ["t12", "t12", "t8"]);
+    expect(slots.get("t8")!.tokens).toBe(2);
+    expect(slots.get("t8")!.cost).toBeCloseTo(0.2, 10);
+    expect(slots.get("t12")!.tokens).toBe(4);
+    expect(slots.get("t12")!.cost).toBeCloseTo(0.4, 10);
+    expect([...splitThreadSpend({ tokens: 10, cost: 2 }, ["t1"])]).toEqual([["t1", { tokens: 10, cost: 2 }]]);
+    expect(parseBudgetField("tokens", "200k")).toEqual({ ok: true, value: 200_000 });
+    expect(parseBudgetField("tokens", "")).toEqual({ ok: true, value: null });
+    expect(parseBudgetField("tokens", "0")).toEqual({ ok: true, value: null });
+    expect(parseBudgetField("tokens", "1.5")).toMatchObject({ ok: false });
+    expect(parseBudgetField("cost", "$5")).toEqual({ ok: true, value: 5 });
+    expect(parseBudgetField("seconds", "10m")).toEqual({ ok: true, value: 600 });
+    expect(parseBudgetField("seconds", "01:30")).toEqual({ ok: true, value: 90 });
+    expect(parseBudgetArgs("200k $5 90s")).toEqual({ ok: true, caps: { tokens: 200_000, cost: 5, seconds: 90 } });
+    expect(parseBudgetArgs("10m")).toEqual({ ok: true, caps: { tokens: 10_000_000, cost: null, seconds: null } });
+    expect(parseBudgetArgs("90 bogus")).toMatchObject({ ok: false });
+    expect(parseBudgetArgs("off")).toEqual({ ok: true, caps: null });
+    expect(parseBudgetArgs("0 0 0")).toEqual({ ok: true, caps: null });
+    expect(parseBudgetArgs("bogus")).toMatchObject({ ok: false });
+    expect(formatBudgetTokens(164_000)).toBe("164k");
+    expect(formatBudgetClock(480_000)).toBe("8m");
   });
 });

@@ -230,6 +230,33 @@ export function localMainSession(agentId: string = MAIN_AGENT_ID): AgentSession 
   return handle && isLocalAgentSession(handle) ? handle : undefined;
 }
 
+/** Feature-detected slice of the local AgentSession used by built-in argument proxies and hooks. */
+export interface BuiltinHostSession {
+  getToolByName?(name: string): unknown;
+  setToolBuiltIn?(name: string, builtIn: boolean): void;
+  proposeHeadRefresh?(commitIf?: () => boolean): Promise<void>;
+}
+
+/**
+ * shortcut: local AgentSession through AgentRegistry for the built-in alias proxies; every method is
+ * feature-detected by callers, so an older host degrades to ViBoard-only normalization.
+ */
+export function localBuiltinHost(agentId: string): BuiltinHostSession | undefined {
+  const session = localMainSession(agentId);
+  if (session === undefined) return undefined;
+  const host: BuiltinHostSession = {};
+  if (typeof session.getToolByName === "function") {
+    host.getToolByName = name => session.getToolByName(name);
+  }
+  if (typeof session.setToolBuiltIn === "function") {
+    host.setToolBuiltIn = (name, builtIn) => session.setToolBuiltIn(name, builtIn);
+  }
+  if (typeof session.proposeHeadRefresh === "function") {
+    host.proposeHeadRefresh = commitIf => session.proposeHeadRefresh(commitIf);
+  }
+  return host;
+}
+
 /**
  * The live `/context` snapshot for one agent: the same guarded modules and local-handle check as the
  * compaction map, plus the per-entry view the `viboard_context` tool names anchors from. Undefined on a

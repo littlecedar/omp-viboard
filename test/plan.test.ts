@@ -149,10 +149,10 @@ describe("decision replies", () => {
 
   test("an approved decision names the thread to close, and save stays silent about it", () => {
     const text = formatDecisionReply("t3", "local://x-plan.md", "execute", "");
-    expect(text).toContain("close thread t3 with `viboard_close`");
-    expect(text).toContain("it stays open until you do");
+    expect(text).toContain("call `viboard_close` on thread t3");
+    expect(text).toContain("a ctrl-r review request closes directly, otherwise the operator confirms");
     expect(formatDecisionReply("t3", "local://x-plan.md", "execute", "")).toContain("Do not re-plan.");
-    expect(formatDecisionReply("t3", "local://x-plan.md", "save", "")).not.toContain("close thread t3");
+    expect(formatDecisionReply("t3", "local://x-plan.md", "save", "")).not.toContain("close` on thread t3");
   });
 });
 
@@ -181,6 +181,9 @@ describe("markers and prompts", () => {
     expect(prompt).toContain("returns changes nobody approved");
     expect(prompt).toContain("Commit to the cleanest structural design your research supports");
     expect(prompt).toContain("do not talk yourself down into a timid workaround");
+    expect(prompt).toContain("Use facts from the brief and its files over assumptions");
+    expect(prompt).toContain("record assumptions in the plan's Assumptions section");
+    expect(prompt).toContain("ask the director in your result");
     // The size rule: a soft drafting target, with the review cap as the only enforced number.
     expect(prompt).toContain(`aim for about ${PLAN_SOFT_TARGET} characters`);
     expect(prompt).toContain("only the cap is enforced");
@@ -247,7 +250,7 @@ describe("markers and prompts", () => {
     expect(gate).toContain("t2 (");
     expect(gate).toContain(`review: waiting on the operator's decision; ${PLAN_GATE_WORKER_SENTENCE}`);
     expect(gate).toContain("t3 (");
-    expect(gate).toContain("approved: implement it, then close it with viboard_close");
+    expect(gate).toContain("approved: implement it, then call viboard_close when the work lands; ctrl-r closes directly");
     // Drafting and review carry the spawn/steer sentence; the approved thread does not.
     expect(gate.match(/do not spawn or steer implementation workers/g)).toHaveLength(2);
     // A title cannot smuggle terminal escapes into the prompt.
@@ -262,7 +265,7 @@ describe("markers and prompts", () => {
     expect(planStageNote(planThread("t1", "review"))).toContain("Plan stage: review");
     expect(planStageNote(planThread("t1", "review"))).toContain("do not implement");
     expect(planStageNote(planThread("t1", "approved"))).toBe(
-      "Plan stage: approved — implement it, then close thread t1 with `viboard_close`.",
+      "Plan stage: approved — implement it, then call `viboard_close` on thread t1 (direct after ctrl-r, otherwise the operator confirms).",
     );
     // A legacy plan event without a stage is drafting; any other kind carries no stage.
     const { planStage: _stage, ...legacy } = planThread("t1", "drafting");

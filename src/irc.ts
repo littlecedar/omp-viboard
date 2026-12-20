@@ -16,6 +16,8 @@ export interface IrcRun {
   id: string;
   /** The run's session name, which is the run id itself (e.g. `card-activity-rows`); defaults to `id`. */
   name?: string;
+  /** True when `name` is a host-generated default (no director-supplied name); the card falls back to `agent`. */
+  generated?: boolean;
   /** The agent definition label the run spawned as, e.g. `task` or `sonic`. */
   agent: string;
 }
@@ -96,8 +98,12 @@ export class IrcThreads {
   /** Open one thread per run; a later turn's start keeps the history and follows its new session. */
   start(run: IrcRun, session: IrcSession | null): boolean {
     this.#parked.delete(run.id);
-    // Session name is the run id; the agent label is only a last resort for a corrupt empty id.
-    const sessionName = oneLine(run.name ?? run.id) || oneLine(run.agent) || undefined;
+    // Session name is the run id; a host-generated default never names the card, and the agent label
+    // is the last resort for a corrupt empty id.
+    const sessionName =
+      run.generated === true
+        ? oneLine(run.agent) || oneLine(run.id) || undefined
+        : oneLine(run.name ?? run.id) || oneLine(run.agent) || undefined;
     const agentType = oneLine(run.agent) || undefined;
     const existing = this.#threads.get(run.id);
     if (existing) {
@@ -124,6 +130,17 @@ export class IrcThreads {
     this.#runByThread.set(thread.id, run.id);
     this.#feeds.set(run.id, new StreamFeed());
     if (session) this.#subscribe(run.id, session);
+    return true;
+  }
+
+  /** Set the card name: an explicit non-empty name wins; blank or undefined falls back to the agent label. */
+  setSessionName(runId: string, name: string | undefined): boolean {
+    const thread = this.#threads.get(runId);
+    if (thread === undefined) return false;
+    const next = oneLine(name ?? "") || oneLine(thread.agentType ?? "") || undefined;
+    if (thread.agentName === next) return false;
+    if (next === undefined) delete thread.agentName;
+    else thread.agentName = next;
     return true;
   }
 

@@ -290,6 +290,31 @@ describe("irc threads", () => {
     expect(thread.title).toBe("starting…");
   });
 
+  test("a host-generated run id leaves the card name to the agent label", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "EasyPuma", name: "EasyPuma", agent: "task", generated: true }, null);
+    expect(irc.threads()[0]!).toMatchObject({ agentName: "task", agentType: "task" });
+  });
+
+  test("setSessionName names an open card explicitly and falls back to the agent label", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "EasyPuma", name: "EasyPuma", agent: "task" }, null);
+    expect(irc.threads()[0]!.agentName).toBe("EasyPuma");
+    expect(irc.setSessionName("EasyPuma", undefined)).toBe(true);
+    expect(irc.threads()[0]!.agentName).toBe("task");
+    expect(irc.setSessionName("EasyPuma", "   ")).toBe(false);
+    expect(irc.setSessionName("EasyPuma", "named-worker")).toBe(true);
+    expect(irc.threads()[0]!.agentName).toBe("named-worker");
+    expect(irc.setSessionName("EasyPuma", "named-worker")).toBe(false);
+    expect(irc.setSessionName("missing", "x")).toBe(false);
+    // With no agent label to fall back to, the fallback deletes the name rather than drawing empty.
+    const bare = new IrcThreads();
+    bare.start({ id: "0-Explore", agent: "task" }, null);
+    bare.threads()[0]!.agentType = undefined;
+    expect(bare.setSessionName("0-Explore", "")).toBe(true);
+    expect(bare.threads()[0]!.agentName).toBeUndefined();
+  });
+
   test("a card leads with the session name and keeps the agent label beside it", () => {
     const irc = new IrcThreads();
     const bus = fakeSession();

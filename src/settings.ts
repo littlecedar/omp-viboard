@@ -17,6 +17,8 @@ export const DEFAULT_PANE_LAYOUT: PaneLayout = {
 
 /** How a reply deadline reaches the director: mid-turn aside, or the next turn's prompt. */
 export type DeadlineMode = "nudge" | "turn";
+/** Whether small-context compact mode is automatic, forced on, or forced off. */
+export type CompactPrompt = "auto" | "on" | "off";
 export interface ViboardKnobs extends PaneLayout {
   /** Deprecated: `draftSaveDelaySeconds` is still parsed so old configs load, but nothing reads it. */
   draftSaveDelayMs: number;
@@ -35,6 +37,8 @@ export interface ViboardKnobs extends PaneLayout {
   awaitJudgeThreshold: number;
   /** The `viboard_context` tool, its skill and its marks; off registers the tool but refuses every action. */
   contextTool: boolean;
+  /** Small-context compact prompt: auto trims blocks, nudges and reads at <=64k; on forces; off disables. */
+  compactPrompt: CompactPrompt;
 }
 
 export const DEFAULT_KNOBS: ViboardKnobs = {
@@ -52,6 +56,7 @@ export const DEFAULT_KNOBS: ViboardKnobs = {
   awaitNudge: true,
   awaitJudgeThreshold: 70,
   contextTool: true,
+  compactPrompt: "auto",
 };
 
 /** Raw merged plugin settings (global + project overrides). */
@@ -108,6 +113,9 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   else if (raw.awaitNudge === "true" || raw.awaitNudge === "false") knobs.awaitNudge = raw.awaitNudge === "true";
   if (typeof raw.contextTool === "boolean") knobs.contextTool = raw.contextTool;
   else if (raw.contextTool === "true" || raw.contextTool === "false") knobs.contextTool = raw.contextTool === "true";
+  if (raw.compactPrompt === "auto" || raw.compactPrompt === "on" || raw.compactPrompt === "off") {
+    knobs.compactPrompt = raw.compactPrompt;
+  }
   const percent = (value: unknown, fallback: number): number => {
     const parsed = numeric(value);
     return parsed === undefined ? fallback : Math.max(20, Math.min(80, Math.floor(parsed)));

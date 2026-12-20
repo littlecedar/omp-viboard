@@ -57,8 +57,11 @@ import {
 import {
   activeFormMessage,
   awaitsOperator,
+  budgetState,
   COMPACTION_LABEL,
   formHtml,
+  formatBudgetClock,
+  formatBudgetTokens,
   formatFormInput,
   hasFormNote,
   hasQueueMarker,
@@ -66,16 +69,21 @@ import {
   normalizeMessage,
   openThreads,
   orderedThreads,
+  parseBudgetField,
   QUEUE_MARKER,
   REVIEW_REQUEST,
   sanitizeText,
   splitComposer,
   type BoardState,
+  type BudgetCaps,
+  type BudgetLevel,
+  type BudgetState,
   type ConversationSize,
   type Message,
   type NoticeKind,
   type Thread,
   type ThreadSort,
+  type ThreadSpend,
 } from "./state";
 import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "./composer";
 import { DEFAULT_PANE_LAYOUT, type PaneLayout } from "./settings";
@@ -113,6 +121,10 @@ const TOP_RIGHT_INSET = 1;
 function topRunWidth(frameWidth: number): number {
   return Math.max(0, Math.max(3, frameWidth) - 2 - TOP_RUN_INSET);
 }
+
+const BUDGET_FIELDS = ["tokens", "cost", "seconds"] as const;
+type BudgetField = (typeof BUDGET_FIELDS)[number];
+const BUDGET_FIELD_LABEL: Record<BudgetField, string> = { tokens: "tokens", cost: "cost", seconds: "time" };
 
 const REVIEW_ACTION = "ctrl-r review & close";
 const COMPACT_ACTION = "ctrl-k compact";
@@ -160,6 +172,13 @@ export interface PendingReply {
   notice?: NoticeKind;
 }
 
+export interface ThreadBudgetView {
+  caps: BudgetCaps;
+  spend: ThreadSpend;
+  wallclockMs: number;
+  state: BudgetState;
+}
+
 export interface BoardViewDeps {
   host: BoardViewHost;
   theme: Theme;
@@ -174,10 +193,18 @@ export interface BoardViewDeps {
   board(): BoardState;
   /** Settled spend accrued for a thread, as the card title shows it; absent draws no cost segment. */
   threadCost?: (id: string) => number | undefined;
+  /** Per-thread budget caps, spend and wallclock for the bar and card meter. */
+  budget?: (id: string) => ThreadBudgetView | undefined;
+  /** Commit one bar edit; the extension writes one budget event only when caps changed. */
+  setBudget?: (id: string, caps: BudgetCaps | null) => { ok: true } | { ok: false; error: string };
+  /** Operator interaction with the board (keys, clicks, pastes, submits) for away detection. */
+  onActivity?: () => void;
   /** Milliseconds until a thread's next nudge, or a parked IRC mirror's expiry; the card draws `mm:ss`. */
   updateCountdown?: (threadId: string) => number | undefined;
   /** Ask the selected thread for a status update; the extension owns the aside and ignores unknown ids. */
   requestUpdate?: (threadId: string) => void;
+  /** Toggle a thread's automatic update countdown; returns its new muted state, undefined for no-op. */
+  toggleDeadlines?: (threadId: string) => boolean | undefined;
   /** Compact the session; the extension owns the host call and its failure notice. */
   compact?: () => Promise<void> | void;
   /** The live compaction run (board and host), or undefined when idle. */
@@ -195,6 +222,10 @@ export interface BoardViewDeps {
   seenCounts?: () => ReadonlyMap<string, number>;
   /** Record a thread as read at `count` messages. */
   markSeen?: (threadId: string, count: number) => void;
+  /** Latest plan-review message index already shown per thread, owned by the extension so a reopen keeps it. */
+  planRevealed?: () => ReadonlyMap<string, number>;
+  /** Record the plan-review message index a thread has now shown. */
+  markPlanRevealed?: (threadId: string, index: number) => void;
   stream(): StreamSnapshot;
   saveDraft(threadId: string, text: string): void;
   /** Host autocomplete for the composer; absent disables the suggestion popup. */
@@ -360,7 +391,7 @@ const IRC_SUBJECT_MAX = 32;
 /** Kind word on the card's first line; a plan's stage lives on its status row, never here. */
 export function threadKindLabel(thread: Thread): string {
   if (thread.kind === "plan") return "PLAN";
-  if (thread.kind === "irc") return "IRC";
+  if (thread.kind === "irc") return "WORKER";
   if (thread.kind === "oversight") return "OVERSIGHT";
   return "TOPIC";
 }
@@ -995,6 +1026,12 @@ export class BoardView {
   #scrollDrag: { view: Viewport; width: number; grab: number; origin: number } | undefined;
   #lastWidth = 0;
   #lastHeight = 0;
+  /** Budget bar hit rectangles and body row from the last render. */
+  #budgetHits: Array<{ field: "tokens" | "cost" | "seconds"; start: number; end: number }> = [];
+  #budgetBarRow = -1;
+  #budgetEdit:
+    | { threadId: string; field: "tokens" | "cost" | "seconds"; draft: string; selectAll: boolean; error: boolean }
+    | undefined;
   /** Threads content width from the last render; the reveal runs before the next one. */
   #threadsWidth = 1;
   /** This render's session accent stops; absent leaves every gradient on today's tokens. */
@@ -1017,8 +1054,8 @@ export class BoardView {
   #conversationHeight = 1;
   #conversationSize: ConversationSize | undefined;
   #pendingScroll: "bottom" | number | undefined;
-  /** Latest plan-review message shown on the selected thread; a newer one opens at its first row. */
-  #planSeen: { threadId: string; index: number } | undefined;
+  /** Fallback plan-review reveal record when the extension does not supply shared state. */
+  #planRevealed = new Map<string, number>();
   #conversationCache: { key: string; epoch: number; lines: string[] } | undefined;
   /** Rendered Markdown bodies by `width | epoch | textStyle | text`; content-keyed, so it never goes stale. */
   #markdownCache = new Map<string, readonly string[]>();
@@ -1125,34 +1162,66 @@ export class BoardView {
     });
     this.#inputPane = new Pane({
       body: (width, height) => {
+        this.#budgetHits = [];
+        this.#budgetBarRow = -1;
         const overlay = this.#renderCompactOverlay(width, height);
-        if (overlay !== undefined) return overlay;
-        if (this.#formVisible && this.#form) return this.#form.render(width, height, this.#paint);
+        if (overlay !== undefined) {
+          this.#budgetEdit = undefined;
+          return overlay;
+        }
+        if (this.#formVisible && this.#form) {
+          this.#budgetEdit = undefined;
+          return this.#form.render(width, height, this.#paint);
+        }
+        if (this.#budgetEdit !== undefined && this.#budgetEdit.threadId !== this.#selected) this.#blurBudget();
+        const bar = this.#budgetRow(width, height);
+        const composerHeight = bar === undefined ? height : Math.max(1, height - 2);
         const popup =
           this.focused && this.#focus === "input" && this.#titlePrompt === false
             ? this.#editor.autocompleteView()
             : { items: [], selected: 0, offset: 0 };
         // The mention palette's scope strip takes one popup row of its own.
         const stripRows = popup.mention === undefined ? 0 : 1;
-        const popupRows = Math.min(popup.items.length + stripRows, Math.max(0, height - 1));
-        const editorRows = Math.max(1, height - popupRows);
+        const popupRows = Math.min(popup.items.length + stripRows, Math.max(0, composerHeight - 1));
+        const editorRows = Math.max(1, composerHeight - popupRows);
         this.#editor.setMaxLines(editorRows);
         this.#editor.setPageRows(editorRows);
         // A large paste draws as one chip row (display only; the draft keeps the text) until an edit.
         const chip = popupRows === 0 ? this.#editor.chip() : undefined;
-        if (chip !== undefined) return [truncateToWidth(this.#style("accent", chip), Math.max(1, width), Ellipsis.Omit)];
-        // Prompt pip from the theme's nav cursor symbol: ❯ unicode, nerd chevron, > ascii.
-        const prefix = this.#style("accent", `${this.#deps.theme.symbols.symbol("nav.cursor")} `);
-        const painted = this.#editor.paint(Math.max(1, width - visibleWidth(prefix)), this.#paint);
-        const [first = "", ...rest] = this.#composerRows(painted.rows, painted.cursor);
-        const composer = [`${prefix}${first}`, ...rest];
-        return popupRows === 0 ? composer : [...this.#renderSuggestions(popup, width, popupRows), ...composer];
+        let content: string[];
+        if (chip !== undefined) {
+          content = [truncateToWidth(this.#style("accent", chip), Math.max(1, width), Ellipsis.Omit)];
+        } else {
+          // Prompt pip from the theme's nav cursor symbol: ❯ unicode, nerd chevron, > ascii.
+          const prefix = this.#style("accent", `${this.#deps.theme.symbols.symbol("nav.cursor")} `);
+          const painted = this.#editor.paint(Math.max(1, width - visibleWidth(prefix)), this.#paint);
+          const [first = "", ...rest] = this.#composerRows(painted.rows, painted.cursor);
+          const composer = [`${prefix}${first}`, ...rest];
+          content =
+            popupRows === 0 ? composer : [...this.#renderSuggestions(popup, width, popupRows), ...composer];
+        }
+        if (bar === undefined) return content;
+        const rows = content.slice(0, composerHeight);
+        while (rows.length < composerHeight) rows.push("");
+        if (height >= 3) rows.push("");
+        rows.push(bar);
+        return rows;
       },
-      fill: () => this.#compactionCovering() || (this.#formVisible && this.#form !== undefined),
-      onMouse: (event, line) => {
+      fill: () =>
+        this.#compactionCovering() ||
+        (this.#formVisible && this.#form !== undefined) ||
+        this.#selectedBudget() !== undefined,
+      onMouse: (event, line, col) => {
         if (this.#compactionCovering()) return true;
         if (event.wheel !== null && this.#formVisible && this.#form) {
           this.#form.wheel(event.wheel);
+          this.#deps.host.requestRender();
+          return true;
+        }
+        if (event.leftClick && line === this.#budgetBarRow && this.#budgetHits.length > 0) {
+          const hit = this.#budgetHits.find(entry => col >= entry.start && col < entry.end);
+          if (hit !== undefined) this.#budgetClick(hit.field);
+          else if (this.#budgetEdit !== undefined) this.#blurBudget();
           this.#deps.host.requestRender();
           return true;
         }
@@ -1674,6 +1743,7 @@ export class BoardView {
 
   /** Raw terminal input, as the rows contract and the tests feed it: every event decoded and dispatched. */
   handleInput(data: string): void {
+    this.#deps.onActivity?.();
     for (const event of decodeInput(data, { kitty: true })) {
       if (event.type === "key") this.#handleKey(event.key);
       else if (event.type === "paste") this.#handlePaste(event.paste);
@@ -1695,6 +1765,7 @@ export class BoardView {
       this.#deps.host.requestRender();
       return true;
     }
+    if (this.#budgetEdit !== undefined && this.#budgetKey(key)) return true;
     // The open composer popup owns up/down/tab/enter/escape; every other key flows as today.
     if (this.#focus === "input" && !(this.#formVisible && this.#form) && this.#editor.autocompleteKey(key)) {
       this.#deps.host.requestRender();
@@ -1758,6 +1829,17 @@ export class BoardView {
         this.#deps.requestUpdate(thread.id);
         return true;
       }
+    }
+    if (key.id === "ctrl+t") {
+      const thread = this.#thread();
+      if (thread && thread.kind !== "irc" && this.#deps.toggleDeadlines !== undefined) {
+        const muted = this.#deps.toggleDeadlines(thread.id);
+        if (muted !== undefined) {
+          this.#showNotice(`ViBoard: update countdown ${muted ? "off" : "on"} for ${thread.id}.`, thread.id);
+        }
+        this.#deps.host.requestRender();
+      }
+      return true;
     }
     const visibleForm = this.#formVisible ? this.#form : undefined;
     const formFocused = visibleForm !== undefined && (this.#focus === "form" || this.#focus === "input");
@@ -1883,6 +1965,7 @@ export class BoardView {
       this.#scrollDrag === undefined
     )
       return;
+    this.#deps.onActivity?.();
     if (this.#dragMouse(board)) {
       this.#deps.host.requestRender();
       return;
@@ -1891,13 +1974,30 @@ export class BoardView {
       this.#deps.host.requestRender();
       return;
     }
+    const budgetHit = this.#budgetHitAt(board);
+    if (budgetHit !== undefined) {
+      this.#budgetClick(budgetHit);
+      this.#deps.host.requestRender();
+      return;
+    }
     if (this.#sortClick(board)) return;
     if (this.#reviewClick(board)) {
       this.#requestReview();
       return;
     }
+    if (board.leftClick && this.#budgetEdit !== undefined) this.#blurBudget();
     this.#root.routeMouse(board, board.row, board.col);
     this.#deps.host.requestRender();
+  }
+
+  /** The bar field under a board-cell click, from the rectangles recorded by the last render. */
+  #budgetHitAt(event: BoardMouseEvent): BudgetField | undefined {
+    if (!event.leftClick || this.#budgetHits.length === 0 || this.#budgetBarRow < 0) return undefined;
+    const rect = this.#paneRect(this.#right, 2, false, this.#lastWidth);
+    if (rect === undefined) return undefined;
+    if (event.row !== rect.top + this.#budgetBarRow) return undefined;
+    const col = event.col - (rect.left + 1);
+    return this.#budgetHits.find(hit => col >= hit.start && col < hit.end)?.field;
   }
 
   #focusOrder(): PaneFocus[] {
@@ -1977,6 +2077,7 @@ export class BoardView {
       if (requestRender) this.#deps.host.requestRender();
       return;
     }
+    if (this.#budgetEdit !== undefined && this.#budgetEdit.threadId !== id) this.#blurBudget();
     // A selection is a look: the card is read from here on; only rows arriving later can mark it.
     const target = id === undefined ? undefined : this.#threads().find(thread => thread.id === id);
     if (target !== undefined) this.#deps.markSeen?.(target.id, target.messages.length);
@@ -1984,8 +2085,6 @@ export class BoardView {
     this.#selected = id;
     this.#threadsCache = undefined;
     this.#conversationCache = undefined;
-    // A switch only baselines: a proposal seen later on this thread still opens at its first row.
-    this.#planSeen = undefined;
     this.#notice = undefined;
     this.#autoFocusForm = false;
     this.#loadText(id === undefined ? "" : (this.#deps.drafts().get(id) ?? ""));
@@ -2318,8 +2417,8 @@ export class BoardView {
       form = createRoot(dispose => {
         this.#formRoot = dispose;
         return new BoardForm(parseHtmlForm(decodeFormEntities(html)), {
-          title: message.choice === "plan" ? "Plan review" : "Form",
-          otherRow: message.choice !== "plan" && !isPlanOfferForm(html),
+          title: message.choice === "plan" ? "Plan review" : message.closeRequest === true ? "Close thread" : "Form",
+          otherRow: message.choice !== "plan" && message.closeRequest !== true && !isPlanOfferForm(html),
           answers: this.#formAnswers.get(thread.id),
           theme: this.#deps.theme,
           accent: () => this.#accent,
@@ -2765,6 +2864,249 @@ export class BoardView {
     return true;
   }
 
+  /** The selected thread's budget view; mirrors and unset budgets synthesize a blank read. */
+  #selectedBudget(): { thread: Thread; view: ThreadBudgetView } | undefined {
+    const thread = this.#thread();
+    if (thread === undefined) return undefined;
+    const view = this.#deps.budget?.(thread.id);
+    if (view !== undefined) return { thread, view };
+    const spend = { tokens: 0, cost: 0 };
+    return {
+      thread,
+      view: {
+        caps: { tokens: null, cost: null, seconds: null },
+        spend,
+        wallclockMs: 0,
+        state: budgetState(null, spend, 0),
+      },
+    };
+  }
+
+  #budgetEditable(thread: Thread): boolean {
+    return thread.status === "open" && thread.kind !== "irc" && this.#deps.setBudget !== undefined;
+  }
+
+  #budgetDraftFor(caps: BudgetCaps, field: BudgetField): string {
+    if (field === "tokens") return caps.tokens === null ? "" : String(caps.tokens);
+    if (field === "cost") return caps.cost === null ? "" : String(caps.cost);
+    return caps.seconds === null ? "" : `${caps.seconds}s`;
+  }
+
+  #budgetFieldValue(view: ThreadBudgetView, field: BudgetField): string {
+    if (field === "tokens") {
+      const cap = view.caps.tokens === null ? "" : formatBudgetTokens(view.caps.tokens);
+      return `tokens ${formatBudgetTokens(view.spend.tokens)}/${cap}`;
+    }
+    if (field === "cost") {
+      const cap = view.caps.cost === null ? "" : `$${view.caps.cost.toFixed(2)}`;
+      return `cost $${view.spend.cost.toFixed(2)}/${cap}`;
+    }
+    const cap = view.caps.seconds === null ? "" : formatBudgetClock(view.caps.seconds * 1_000);
+    return `time ${formatBudgetClock(view.wallclockMs)}/${cap}`;
+  }
+
+  /** The one-row budget bar on the Input body's bottom row, recording hit rectangles. */
+  #budgetRow(width: number, height: number): string | undefined {
+    if (height < 2) return undefined;
+    const selected = this.#selectedBudget();
+    if (selected === undefined) return undefined;
+    const { thread, view } = selected;
+    const editable = this.#budgetEditable(thread);
+    const editing = this.#budgetEdit?.threadId === thread.id ? this.#budgetEdit : undefined;
+    const prefixText = thread.kind === "oversight" ? "budget session-wide" : "budget";
+    const prefix = this.#style("muted", prefixText);
+    const parts: string[] = [];
+    const hits: Array<{ field: BudgetField; start: number; end: number }> = [];
+    let col = visibleWidth(prefixText) + 2;
+    const level: BudgetLevel = view.state.level;
+    for (const field of BUDGET_FIELDS) {
+      const label = BUDGET_FIELD_LABEL[field];
+      const text =
+        editing?.field === field
+          ? `${label} ${editing.draft}`
+          : this.#budgetFieldValue(view, field);
+      const start = col;
+      const end = col + visibleWidth(text);
+      hits.push({ field, start, end });
+      let tone: ThemeColor;
+      if (editing?.field === field) tone = editing.error ? "error" : "accent";
+      else if (!editable && editing === undefined) tone = "muted";
+      else if (!editing && level === "exhausted") tone = "error";
+      else if (!editing && level === "warn") tone = "warning";
+      else tone = "muted";
+      parts.push(this.#style(tone, text));
+      col = end + 2;
+    }
+    const rendered = `${prefix}  ${parts.join("  ")}`;
+    if (col - 2 > width) return truncateToWidth(rendered, width, Ellipsis.Omit);
+    this.#budgetHits = hits;
+    this.#budgetBarRow = height - 1;
+    return rendered;
+  }
+
+  #budgetClick(field: BudgetField): void {
+    const selected = this.#selectedBudget();
+    if (selected === undefined || !this.#budgetEditable(selected.thread)) return;
+    if (this.#budgetEdit !== undefined && !this.#commitBudgetField()) return;
+    const view = this.#deps.budget?.(selected.thread.id);
+    if (view === undefined) return;
+    this.#focus = "input";
+    this.#budgetEdit = {
+      threadId: selected.thread.id,
+      field,
+      draft: this.#budgetDraftFor(view.caps, field),
+      selectAll: true,
+      error: false,
+    };
+    this.#deps.host.requestRender();
+  }
+
+  #commitBudgetField(): boolean {
+    const edit = this.#budgetEdit;
+    if (edit === undefined) return true;
+    const view = this.#deps.budget?.(edit.threadId);
+    const thread = this.#threads().find(entry => entry.id === edit.threadId);
+    if (view === undefined || thread === undefined) {
+      this.#budgetEdit = undefined;
+      return true;
+    }
+    const parsed = parseBudgetField(edit.field, edit.draft);
+    if (!parsed.ok) {
+      this.#showNotice(parsed.error, edit.threadId);
+      this.#budgetEdit = {
+        ...edit,
+        draft: this.#budgetDraftFor(view.caps, edit.field),
+        selectAll: false,
+        error: true,
+      };
+      this.#deps.host.requestRender();
+      return false;
+    }
+    const caps: BudgetCaps = { ...view.caps, [edit.field]: parsed.value };
+    const changed =
+      caps.tokens !== view.caps.tokens || caps.cost !== view.caps.cost || caps.seconds !== view.caps.seconds;
+    if (changed) {
+      if (this.#deps.setBudget === undefined) return false;
+      const result = this.#deps.setBudget(
+        edit.threadId,
+        caps.tokens === null && caps.cost === null && caps.seconds === null ? null : caps,
+      );
+      if (!result.ok) {
+        this.#showNotice(result.error, edit.threadId);
+        this.#budgetEdit = {
+          ...edit,
+          draft: this.#budgetDraftFor(view.caps, edit.field),
+          selectAll: false,
+          error: true,
+        };
+        this.#deps.host.requestRender();
+        return false;
+      }
+    }
+    this.#budgetEdit = {
+      ...edit,
+      draft: this.#budgetDraftFor(caps, edit.field),
+      selectAll: false,
+      error: false,
+    };
+    return true;
+  }
+
+  #moveBudgetField(field: BudgetField): void {
+    const edit = this.#budgetEdit;
+    if (edit === undefined) return;
+    const view = this.#deps.budget?.(edit.threadId);
+    if (view === undefined) {
+      this.#budgetEdit = undefined;
+      return;
+    }
+    this.#budgetEdit = {
+      threadId: edit.threadId,
+      field,
+      draft: this.#budgetDraftFor(view.caps, field),
+      selectAll: true,
+      error: false,
+    };
+    this.#deps.host.requestRender();
+  }
+
+  #blurBudget(): void {
+    if (this.#budgetEdit === undefined) return;
+    this.#commitBudgetField();
+    this.#budgetEdit = undefined;
+    this.#deps.host.requestRender();
+  }
+
+  #budgetKey(key: KeyEvent): boolean {
+    const edit = this.#budgetEdit;
+    if (edit === undefined) return false;
+    if (key.id === "escape") {
+      this.#budgetEdit = undefined;
+      this.#focus = "input";
+      this.#deps.host.requestRender();
+      return true;
+    }
+    if (key.id === "enter") {
+      if (!this.#commitBudgetField()) return true;
+      if (edit.field === "seconds") {
+        this.#budgetEdit = undefined;
+        this.#focus = "input";
+        this.#deps.host.requestRender();
+      } else {
+        const next = BUDGET_FIELDS[BUDGET_FIELDS.indexOf(edit.field) + 1]!;
+        this.#moveBudgetField(next);
+      }
+      return true;
+    }
+    if (key.id === "tab" || key.id === "shift+tab" || key.id === "right" || key.id === "left") {
+      const reverse = key.id === "shift+tab" || key.id === "left";
+      if (!this.#commitBudgetField()) return true;
+      const at = BUDGET_FIELDS.indexOf(edit.field);
+      const next = BUDGET_FIELDS[(at + (reverse ? -1 : 1) + BUDGET_FIELDS.length) % BUDGET_FIELDS.length]!;
+      this.#moveBudgetField(next);
+      return true;
+    }
+    if (key.id === "backspace") {
+      const draft = edit.selectAll ? "" : edit.draft.slice(0, -1);
+      this.#budgetEdit = { ...edit, draft, selectAll: false, error: false };
+      this.#deps.host.requestRender();
+      return true;
+    }
+    if (key.text !== undefined && key.text !== "") {
+      const allowed =
+        edit.field === "tokens"
+          ? /[0-9.km]/i
+          : edit.field === "cost"
+            ? /[0-9.$]/
+            : /[0-9.:smh]/i;
+      let typed = "";
+      for (const char of key.text) if (allowed.test(char)) typed += char;
+      if (typed === "") return true;
+      const draft = `${edit.selectAll ? "" : edit.draft}${typed}`;
+      this.#budgetEdit = { ...edit, draft, selectAll: false, error: false };
+      this.#deps.host.requestRender();
+      return true;
+    }
+    return true;
+  }
+
+  /** A card's tightest-measure meter when the thread carries a budget; the cost slot keeps it. */
+  #cardBudgetMeter(thread: Thread): string | undefined {
+    const view = this.#deps.budget?.(thread.id);
+    if (view === undefined || view.state.tightest === null) return undefined;
+    const measure = view.state.tightest;
+    if (measure === "tokens") {
+      const limit = view.caps.tokens === null ? 0 : view.caps.tokens;
+      return `${formatBudgetTokens(view.spend.tokens)}/${formatBudgetTokens(limit)} tok`;
+    }
+    if (measure === "cost") {
+      const limit = view.caps.cost === null ? 0 : view.caps.cost;
+      return `$${view.spend.cost.toFixed(2)}/$${limit.toFixed(2)}`;
+    }
+    const limit = view.caps.seconds === null ? 0 : view.caps.seconds * 1_000;
+    return `${formatBudgetClock(view.wallclockMs)}/${formatBudgetClock(limit)}`;
+  }
+
   #renderThreads(width: number, height: number): readonly string[] {
     // Reserve auto-scrollbar column so content never hits the viewport's truncation.
     const contentWidth = Math.max(1, width - 1);
@@ -2783,6 +3125,7 @@ export class BoardView {
           : thread.kind === "irc"
             ? this.#deps.factsForThread?.(thread.id)?.working
             : undefined;
+      const budgetMeter = this.#cardBudgetMeter(thread);
       lines.push(
         ...cardLines(
           thread,
@@ -2790,7 +3133,9 @@ export class BoardView {
           contentWidth,
           this.#style,
           now,
-          threadCostText(this.#deps.threadCost?.(thread.id), this.#deps.theme),
+          budgetMeter === undefined
+            ? threadCostText(this.#deps.threadCost?.(thread.id), this.#deps.theme)
+            : `${budgetMeter} `,
           countdown,
           threadStatus(thread, activity, this.#deps.queuedReplies?.(thread.id) ?? 0),
           text => this.#workingText(text),
@@ -2918,10 +3263,17 @@ export class BoardView {
     return ["", noticeRow(notice.text, width, this.#style, glyph, rule, "error")];
   }
 
+  #markPlanRevealed(threadId: string, index: number): void {
+    const mark = this.#deps.markPlanRevealed;
+    if (mark !== undefined) mark(threadId, index);
+    else this.#planRevealed.set(threadId, index);
+  }
+
   /**
-   * The Conversation row of a plan review that just landed while its thread was on screen.
-   * A fresh view baselines on its first render, and `#select` re-baselines on every switch, so
-   * only a new `choice:"plan"` message — set by `propose` alone — moves the view.
+   * The Conversation row of a plan review shown for the first time on this view: a proposal that
+   * landed while its thread was selected, while another thread was selected, or before the board
+   * opened all open at the plan's first row. Once shown, only a newer proposal re-anchors; a
+   * switch back baselines at the newest row and later replies follow the tail-distance rule.
    */
   #planAnchor(thread: Thread | undefined, width: number, bodyRows: number): number | undefined {
     if (!thread || thread.kind !== "plan") return undefined;
@@ -2933,9 +3285,15 @@ export class BoardView {
         break;
       }
     }
-    const seen = this.#planSeen;
-    this.#planSeen = { threadId: thread.id, index };
-    if (seen?.threadId !== thread.id || seen.index >= index) return undefined;
+    const seen = (this.#deps.planRevealed?.() ?? this.#planRevealed).get(thread.id);
+    if (seen === undefined) {
+      // No review yet still records the baseline so the first proposal anchors when it lands.
+      if (index < 0) this.#markPlanRevealed(thread.id, -1);
+      else this.#markPlanRevealed(thread.id, index);
+    } else if (index > seen) {
+      this.#markPlanRevealed(thread.id, index);
+    } else return undefined;
+    if (index < 0) return undefined;
     // Rows concatenate per message, so the tail's own row count gives the message's first row.
     const rows = conversationLines(
       { ...thread, messages: thread.messages.slice(index) },
@@ -3438,7 +3796,7 @@ export class BoardView {
     this.#deps.host.requestRender();
   }
 
-  /** Ctrl-R / the footer action: ask the director to review this thread and close it if settled. */
+  /** Ctrl-R / the footer action: ask the director to review this thread and request its close if settled. */
   #requestReview(): void {
     const threadId = this.#selected;
     if (threadId === undefined || this.#busy || !this.#reviewable()) return;
@@ -3547,6 +3905,8 @@ export class BoardView {
     if (this.#deps.compact !== undefined) actions.push(COMPACT_ACTION);
     if (this.#deps.createPlanThread !== undefined) actions.push(PLAN_ACTION);
     if (this.#deps.createThread !== undefined) actions.push(NEW_ACTION);
+    const timer = this.#deadlineAction();
+    if (timer !== "") actions.push(timer);
     // Navigation first (the pane's arrows and Tab), then the pane's primary action, then the
     // state-changing actions, then `esc`, then view-only toggles that drop first.
     const update = this.#updateAction();
@@ -3556,7 +3916,7 @@ export class BoardView {
           ? ["↑/↓ select", "tab pane", update, "enter or type to steer", ...actions, "esc exit", "ctrl-s sort"]
           : ["↑/↓ select", "tab pane", update, "enter or type to reply", ...actions, "esc exit", "ctrl-s sort"]
         : this.#focus === "conversation" || this.#focus === "stream"
-          ? ["↑/↓ scroll", "tab pane", update, ...actions, "esc exit", "pgup/pgdn page", "home/end"]
+          ? ["↑/↓ pgup pgdn home end scroll", "tab pane", update, ...actions, "esc exit"]
           : this.#focus === "form"
             ? ["↑/↓ move", "tab fields", update, "enter submit", ...actions, "esc back", "space pick"]
             : ["tab pane", update, ...actions, "esc exit"];
@@ -3572,6 +3932,13 @@ export class BoardView {
   #updateAction(): string {
     const thread = this.#thread();
     return thread && thread.kind !== "irc" && this.#deps.requestUpdate !== undefined ? UPDATE_ACTION : "";
+  }
+
+  /** The `ctrl-t` hint only when the key does something: a board thread and the wiring seam. */
+  #deadlineAction(): string {
+    const thread = this.#thread();
+    if (thread === undefined || thread.kind === "irc" || this.#deps.toggleDeadlines === undefined) return "";
+    return thread.deadlineMuted === true ? "ctrl-t unmute timer" : "ctrl-t mute timer";
   }
 
   /** Clicking the `sort <mode>` run flips the mode exactly like ctrl-s. */

@@ -2,6 +2,12 @@ export const EVENT_TYPE = "omp-viboard";
 export const EVENT_VERSION = 1;
 export const MAX_TITLE = 120;
 export const MAX_MESSAGE = 20_000;
+/** Whole `viboard_read` output ceiling; past it the transcript keeps 1/3 head and 2/3 newest tail. */
+export const MAX_READ_CHARS = 12_000;
+/** Compact-mode `viboard_read` ceiling: small-context sessions spill sooner while still saving the full transcript. */
+export const COMPACT_READ_CHARS = 4_000;
+/** Room for omission markers and their joining newlines inside the read ceiling. */
+const READ_MARKER_ALLOWANCE = 480;
 export const MAX_HTML = 20_000;
 export const MAX_SLUG = 64;
 /** Child plans one split may create; the side turn is asked for 2..this many. */
@@ -16,6 +22,17 @@ export const MAX_QUERY_ANSWER = 1_000;
 export const MAX_QUERY_FEEDBACK = 4_000;
 /** Cap on a run id a cost event may name; registry ids are short, so anything long is corrupt. */
 export const MAX_RUN_ID = 200;
+/** Budget ceilings and the warning band; all caps enforce together and `0` means unset. */
+export const BUDGET_WARN_RATIO = 0.8;
+export const MAX_BUDGET_TOKENS = 1_000_000_000_000;
+export const MAX_BUDGET_COST = 1_000_000;
+export const MAX_BUDGET_SECONDS = 604_800;
+/** Speaker label of the budget notice rows. */
+export const BUDGET_LABEL = "Budget";
+/** Cross-factory budget snapshot seam: main publishes, workers read synchronously. */
+export const BUDGET_GLOBAL_KEY = Symbol.for("omp-viboard.budget");
+export const BUDGET_CHANNEL = "omp-viboard:budget";
+export const BUDGET_QUERY = "omp-viboard:budget-query";
 /** Speaker label of the compaction notice rows; they mark the session and never speak for a side. */
 export const COMPACTION_LABEL = "Compaction";
 /** Speaker label of the context-control notice rows; a mark on the request, never a side's words. */
@@ -26,7 +43,7 @@ export const PLAN_URL = new RegExp(`^local://[A-Za-z0-9_-]{1,${MAX_SLUG}}-plan\\
 
 export type Author = "director" | "operator" | "advisor";
 /** A row that marks the session or records an operator gesture; it never speaks for a side. */
-export type NoticeKind = "compaction" | "update" | "review" | "gate" | "error";
+export type NoticeKind = "compaction" | "update" | "review" | "gate" | "error" | "budget";
 export type ThreadKind = "topic" | "plan" | "irc" | "oversight";
 export type PlanStage = "drafting" | "review" | "approved";
 
@@ -58,6 +75,8 @@ export interface Message {
   notice?: NoticeKind;
   /** Runtime-only: the form's answer is queued, not yet delivered; never persisted or replayed. */
   answered?: boolean;
+  /** Board-authored close request: the only form whose `close` answer closes the thread. */
+  closeRequest?: true;
 }
 
 export interface Thread {
@@ -75,13 +94,48 @@ export interface Thread {
   agentName?: string;
   /** IRC threads carry the worker's agent definition label (`task`, `sonic`), shown after the session name. */
   agentType?: string;
+  /** `ctrl+t` muted this thread's automatic update countdown and deadline reminders. */
+  deadlineMuted?: true;
+  /** Per-thread budget; absent means none. `anchorAt` is runtime-only accrual start. */
+  budget?: ThreadBudget;
 }
+
+export type BudgetMeasure = "tokens" | "cost" | "seconds";
+export type BudgetLevel = "ok" | "warn" | "exhausted";
+export interface BudgetCaps {
+  tokens: number | null;
+  cost: number | null;
+  seconds: number | null;
+}
+export interface ThreadBudget extends BudgetCaps {
+  /** Accumulated active wallclock checkpointed in the transcript. */
+  elapsedMs: number;
+  /** Epoch ms accrual started; absent while paused or closed. Runtime-only. */
+  anchorAt?: number;
+}
+export interface ThreadSpend {
+  tokens: number;
+  cost: number;
+}
+export interface BudgetSnapshotEntry {
+  budget: ThreadBudget | null;
+  spend: ThreadSpend;
+  level: BudgetLevel;
+  exhausted: boolean;
+  remaining: { tokens: number | null; cost: number | null; seconds: number | null };
+  at: number;
+}
+export type BudgetSnapshot = Record<string, BudgetSnapshotEntry>;
+export type CostEventSource = "director" | "task" | "spawn";
+export type CostSource = CostEventSource | "legacy";
 
 export interface BoardState {
   seq: number;
   threads: Map<string, Thread>;
-  /** Thread id → settled subagent spend accrued for it; live runs are added by the caller. */
-  costs: Map<string, number>;
+  /** Thread id → settled spend accrued for it; live runs are added by the caller. */
+  spend: Map<string, ThreadSpend>;
+  /** Run id → settled spend and its source, for Oversight's detached ledger. */
+  runs: Map<string, ThreadSpend & { source: CostSource }>;
 }
 
 export interface OpenEvent {
@@ -104,6 +158,8 @@ export interface PostEvent {
   /** Speaker label for a notice row that is not the director's own words (`Compaction`). */
   label?: string;
   notice?: NoticeKind;
+  /** Board-authored close request form; only the operator's `close` answer closes the thread. */
+  closeRequest?: true;
   at: number;
 }
 
@@ -200,6 +256,40 @@ export interface CostEvent {
   id: string;
   runId: string;
   cost: number;
+  /** Billable tokens for the same delta; absent on legacy events. */
+  tokens?: number;
+  /** Who spent it; absent reads as legacy on replay. */
+  source?: CostEventSource;
+  at: number;
+}
+
+/** Sets or clears one thread's budget caps; `elapsedMs` preserves checked-in wallclock. */
+export interface BudgetEvent {
+  v: 1;
+  kind: "budget";
+  id: string;
+  tokens: number | null;
+  cost: number | null;
+  seconds: number | null;
+  elapsedMs: number;
+  at: number;
+}
+
+/** Checkpoints accumulated active wallclock; replay keeps the largest value. */
+export interface BudgetTimeEvent {
+  v: 1;
+  kind: "budget-time";
+  id: string;
+  elapsedMs: number;
+  at: number;
+}
+
+export interface DeadlineEvent {
+  v: 1;
+  kind: "deadline";
+  id: string;
+  /** True mutes the thread's countdown and automatic reminders; false re-arms them. */
+  muted: boolean;
   at: number;
 }
 
@@ -214,7 +304,10 @@ export type BoardEvent =
   | PromoteEvent
   | SplitEvent
   | RecallEvent
-  | CostEvent;
+  | CostEvent
+  | DeadlineEvent
+  | BudgetEvent
+  | BudgetTimeEvent;
 
 export type Validation = { ok: true; text: string } | { ok: false; error: string };
 export type HtmlValidation = { ok: true; html: string | undefined } | { ok: false; error: string };
@@ -237,9 +330,246 @@ function optionalString(value: unknown, max: number): string | undefined | false
 
 /** Exactly the five notice kinds; anything else reads as absent, so an old build drops the field. */
 function optionalNotice(value: unknown): NoticeKind | undefined {
-  return value === "compaction" || value === "update" || value === "review" || value === "gate" || value === "error"
+  return value === "compaction" ||
+    value === "update" ||
+    value === "review" ||
+    value === "gate" ||
+    value === "error" ||
+    value === "budget"
     ? value
     : undefined;
+}
+
+/** Validate one stored budget cap; `false` rejects the event, `null` means unset. */
+function parseBudgetCapValue(field: BudgetMeasure, value: unknown): number | null | false {
+  if (value === null || value === undefined || value === 0) return null;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return false;
+  if (field === "tokens") {
+    return Number.isInteger(value) && value <= MAX_BUDGET_TOKENS ? value : false;
+  }
+  if (field === "cost") return value <= MAX_BUDGET_COST ? value : false;
+  return Number.isInteger(value) && value <= MAX_BUDGET_SECONDS ? value : false;
+}
+
+export type BudgetFieldParse = { ok: true; value: number | null } | { ok: false; error: string };
+
+function normalizeBudgetTokenCount(raw: string): number | null | { error: string } {
+  const text = raw.trim().toLowerCase();
+  if (text === "" || text === "0") return null;
+  const suffix = /^([0-9]+(?:\.[0-9]+)?)([km]?)$/.exec(text);
+  if (suffix === null) return { error: `ViBoard: bad token budget "${raw}"; use digits with k or m.` };
+  const base = Number(suffix[1]);
+  const scale = suffix[2] === "k" ? 1_000 : suffix[2] === "m" ? 1_000_000 : 1;
+  const value = base * scale;
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0 || value > MAX_BUDGET_TOKENS) {
+    return { error: `ViBoard: token budget must be a whole number up to ${MAX_BUDGET_TOKENS}.` };
+  }
+  return value === 0 ? null : value;
+}
+
+function normalizeBudgetCost(raw: string): number | null | { error: string } {
+  const text = raw.trim().replace(/^\$/, "");
+  if (text === "" || text === "0") return null;
+  if (!/^[0-9]+(?:\.[0-9]+)?$/.test(text)) return { error: `ViBoard: bad cost budget "${raw}"; use dollars like $5.` };
+  const value = Number(text);
+  if (!Number.isFinite(value) || value < 0 || value > MAX_BUDGET_COST) {
+    return { error: `ViBoard: cost budget must be at most $${MAX_BUDGET_COST}.` };
+  }
+  return value === 0 ? null : value;
+}
+
+function normalizeBudgetSeconds(raw: string): number | null | { error: string } {
+  const text = raw.trim().toLowerCase();
+  if (text === "" || text === "0") return null;
+  const colon = /^([0-9]+):([0-5][0-9])$/.exec(text);
+  if (colon !== null) {
+    const value = Number(colon[1]) * 60 + Number(colon[2]);
+    if (value < 0 || value > MAX_BUDGET_SECONDS) {
+      return { error: `ViBoard: time budget must be at most ${MAX_BUDGET_SECONDS} seconds.` };
+    }
+    return value === 0 ? null : value;
+  }
+  const match = /^([0-9]+(?:\.[0-9]+)?)([smh]?)$/.exec(text);
+  if (match === null) return { error: `ViBoard: bad time budget "${raw}"; use 30s, 5m, 1h or mm:ss.` };
+  const base = Number(match[1]);
+  const scale = match[2] === "h" ? 3_600 : match[2] === "m" ? 60 : 1;
+  const value = base * scale;
+  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0 || value > MAX_BUDGET_SECONDS) {
+    return { error: `ViBoard: time budget must be a whole number of seconds up to ${MAX_BUDGET_SECONDS}.` };
+  }
+  return value === 0 ? null : value;
+}
+
+/** Parse one bar field or cap string; blank and zero clear the cap. */
+export function parseBudgetField(field: BudgetMeasure, raw: string): BudgetFieldParse {
+  const parsed =
+    field === "tokens"
+      ? normalizeBudgetTokenCount(raw)
+      : field === "cost"
+        ? normalizeBudgetCost(raw)
+        : normalizeBudgetSeconds(raw);
+  if (typeof parsed === "object" && parsed !== null && "error" in parsed) return { ok: false, error: parsed.error };
+  return { ok: true, value: parsed };
+}
+
+export type BudgetArgsParse = { ok: true; caps: BudgetCaps | null } | { ok: false; error: string };
+
+/** Parse a `/budget` argument string: off, tokens (bare or k/m), $cost, and time (s/m/h or mm:ss). */
+export function parseBudgetArgs(args: string): BudgetArgsParse {
+  const parts = args.trim().split(/\s+/).filter(part => part !== "");
+  if (parts.length === 0 || (parts.length === 1 && parts[0]!.toLowerCase() === "off")) {
+    return { ok: true, caps: null };
+  }
+  const caps: BudgetCaps = { tokens: null, cost: null, seconds: null };
+  for (const part of parts) {
+    const lower = part.toLowerCase();
+    if (lower === "off") return { ok: false, error: "ViBoard: off clears the budget by itself." };
+    let field: BudgetMeasure;
+    let value: BudgetFieldParse;
+    if (part.startsWith("$")) {
+      field = "cost";
+      value = parseBudgetField("cost", part);
+    } else if (part.includes(":") || /^[0-9]+(?:\.[0-9]+)?[sh]$/i.test(part)) {
+      field = "seconds";
+      value = parseBudgetField("seconds", part);
+    } else {
+      field = "tokens";
+      value = parseBudgetField("tokens", part);
+    }
+    if (!value.ok) return { ok: false, error: value.error };
+    caps[field] = value.value;
+  }
+  if (caps.tokens === null && caps.cost === null && caps.seconds === null) return { ok: true, caps: null };
+  return { ok: true, caps };
+}
+
+export function billableTokens(usage: unknown): number {
+  if (typeof usage !== "object" || usage === null) return 0;
+  const count = (key: string): number => {
+    const value = Reflect.get(usage, key);
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+  };
+  return count("input") + count("cacheWrite") + count("output");
+}
+
+/** Clamp checked-in wallclock to the seconds cap; unset or non-positive caps are unbounded. */
+function cappedElapsedMs(elapsedMs: number, seconds: number | null): number {
+  const elapsed = Math.max(0, elapsedMs);
+  return seconds === null || seconds <= 0 ? elapsed : Math.min(elapsed, seconds * 1_000);
+}
+
+/** Accumulated active wallclock, including the open anchor, frozen at the budget's seconds cap. */
+export function budgetWallclockMs(
+  budget: (Pick<ThreadBudget, "elapsedMs"> & Partial<Pick<ThreadBudget, "anchorAt" | "seconds">>) | null | undefined,
+  now: number,
+): number {
+  if (budget === null || budget === undefined) return 0;
+  const anchored = budget.anchorAt === undefined ? 0 : Math.max(0, now - budget.anchorAt);
+  return cappedElapsedMs(budget.elapsedMs + anchored, budget.seconds ?? null);
+}
+
+export interface BudgetState {
+  used: { tokens: number; cost: number; seconds: number };
+  remaining: { tokens: number | null; cost: number | null; seconds: number | null };
+  ratios: { tokens: number | null; cost: number | null; seconds: number | null };
+  /** Tightest used/limit ratio; 0 with no cap. */
+  ratio: number;
+  /** Remaining fraction of the tightest cap, clamped to 0..1; 1 with no cap. */
+  remainingRatio: number;
+  tightest: BudgetMeasure | null;
+  level: BudgetLevel;
+  exhausted: boolean;
+}
+
+/** Evaluate all caps together; the tightest remaining ratio governs the level. */
+export function budgetState(
+  budget: BudgetCaps | ThreadBudget | null | undefined,
+  spend: ThreadSpend,
+  wallclockMs: number,
+): BudgetState {
+  const used = { tokens: spend.tokens, cost: spend.cost, seconds: wallclockMs / 1_000 };
+  const caps: BudgetCaps = {
+    tokens: budget?.tokens ?? null,
+    cost: budget?.cost ?? null,
+    seconds: budget?.seconds ?? null,
+  };
+  const measures: BudgetMeasure[] = ["tokens", "cost", "seconds"];
+  const ratios: BudgetState["ratios"] = { tokens: null, cost: null, seconds: null };
+  const remaining: BudgetState["remaining"] = { tokens: null, cost: null, seconds: null };
+  let tightest: BudgetMeasure | null = null;
+  let ratio = 0;
+  for (const measure of measures) {
+    const cap = caps[measure];
+    if (cap === null || cap <= 0) continue;
+    ratios[measure] = used[measure] / cap;
+    remaining[measure] = Math.max(0, cap - used[measure]);
+    if (tightest === null || ratios[measure]! > ratio) {
+      tightest = measure;
+      ratio = ratios[measure]!;
+    }
+  }
+  const level: BudgetLevel =
+    tightest === null ? "ok" : ratio >= 1 ? "exhausted" : ratio >= BUDGET_WARN_RATIO ? "warn" : "ok";
+  return {
+    used,
+    remaining,
+    ratios,
+    ratio,
+    remainingRatio: tightest === null ? 1 : Math.max(0, Math.min(1, 1 - ratio)),
+    tightest,
+    level,
+    exhausted: level === "exhausted",
+  };
+}
+
+/** Split spend across ordered slots; duplicate targets sum. Remainders favor sorted numeric ids. */
+export function splitThreadSpend(spend: ThreadSpend, threadIds: readonly string[]): Map<string, ThreadSpend> {
+  const result = new Map<string, ThreadSpend>();
+  if (threadIds.length === 0) return result;
+  const numeric = (id: string): number | undefined => (/^t\d+$/.test(id) ? Number(id.slice(1)) : undefined);
+  const sorted = [...threadIds].sort((a, b) => {
+    const na = numeric(a);
+    const nb = numeric(b);
+    if (na !== undefined && nb !== undefined) return na - nb;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+  const n = sorted.length;
+  if (n === 1) {
+    result.set(sorted[0]!, { tokens: spend.tokens, cost: spend.cost });
+    return result;
+  }
+  const base = Math.floor(spend.tokens / n);
+  const rem = spend.tokens - base * n;
+  const unit = spend.cost / n;
+  sorted.forEach((id, index) => {
+    const tokens = base + (index < rem ? 1 : 0);
+    const cost = index < n - 1 ? unit : spend.cost - unit * (n - 1);
+    const prior = result.get(id);
+    result.set(id, { tokens: (prior?.tokens ?? 0) + tokens, cost: (prior?.cost ?? 0) + cost });
+  });
+  return result;
+}
+
+/** Compact token count for budget warnings and the bar: 164000 becomes 164k. */
+export function formatBudgetTokens(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "0";
+  if (value >= 1_000_000) return `${Number((value / 1_000_000).toFixed(1))}m`;
+  if (value >= 1_000) return `${Number((value / 1_000).toFixed(1))}k`;
+  return String(Math.floor(value));
+}
+
+/** Compact clock for budget warnings and the bar: 480000 becomes 8m. */
+export function formatBudgetClock(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1_000));
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3_600) {
+    const minutes = Math.floor(seconds / 60);
+    const rest = seconds % 60;
+    return rest === 0 ? `${minutes}m` : `${minutes}m${String(rest).padStart(2, "0")}s`;
+  }
+  const hours = Math.floor(seconds / 3_600);
+  const rest = Math.floor((seconds % 3_600) / 60);
+  return rest === 0 ? `${hours}h` : `${hours}h${String(rest).padStart(2, "0")}m`;
 }
 
 function optionalData(value: unknown): Record<string, unknown> | undefined | false {
@@ -291,7 +621,7 @@ function splitParts(value: unknown, parentId: string): SplitPart[] | undefined {
 }
 
 export function createBoard(): BoardState {
-  return { seq: 0, threads: new Map(), costs: new Map() };
+  return { seq: 0, threads: new Map(), spend: new Map(), runs: new Map() };
 }
 
 /**
@@ -352,6 +682,8 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       const label = optionalString(value.label, MAX_TITLE);
       if (label === false) return undefined;
       const notice = optionalNotice(value.notice);
+      if (value.closeRequest !== undefined && value.closeRequest !== true) return undefined;
+      if (value.closeRequest === true && html === undefined) return undefined;
       return {
         v: EVENT_VERSION,
         kind: "post",
@@ -361,6 +693,7 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
         ...(html === undefined ? {} : { html }),
         ...(label === undefined ? {} : { label }),
         ...(notice === undefined ? {} : { notice }),
+        ...(value.closeRequest === true ? { closeRequest: true as const } : {}),
       };
     }
     case "reply": {
@@ -420,7 +753,52 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
     case "cost": {
       if (typeof value.runId !== "string" || value.runId.length < 1 || value.runId.length > MAX_RUN_ID) return undefined;
       if (typeof value.cost !== "number" || !Number.isFinite(value.cost) || value.cost < 0) return undefined;
-      return { v: EVENT_VERSION, kind: "cost", id, runId: value.runId, cost: value.cost, at };
+      const tokens = value.tokens;
+      if (tokens !== undefined && (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0)) {
+        return undefined;
+      }
+      const source = value.source;
+      if (source !== undefined && source !== "director" && source !== "task" && source !== "spawn") {
+        return undefined;
+      }
+      return {
+        v: EVENT_VERSION,
+        kind: "cost",
+        id,
+        runId: value.runId,
+        cost: value.cost,
+        at,
+        ...(tokens === undefined ? {} : { tokens }),
+        ...(source === undefined ? {} : { source }),
+      };
+    }
+    case "deadline": {
+      if (typeof value.muted !== "boolean") return undefined;
+      return { v: EVENT_VERSION, kind: "deadline", id, muted: value.muted, at };
+    }
+    case "budget": {
+      const tokens = parseBudgetCapValue("tokens", value.tokens);
+      const cost = parseBudgetCapValue("cost", value.cost);
+      const seconds = parseBudgetCapValue("seconds", value.seconds);
+      if (tokens === false || cost === false || seconds === false) return undefined;
+      const elapsedMs = value.elapsedMs === undefined ? 0 : value.elapsedMs;
+      if (typeof elapsedMs !== "number" || !Number.isFinite(elapsedMs) || elapsedMs < 0) return undefined;
+      return {
+        v: EVENT_VERSION,
+        kind: "budget",
+        id,
+        tokens,
+        cost,
+        seconds,
+        elapsedMs: Math.floor(elapsedMs),
+        at,
+      };
+    }
+    case "budget-time": {
+      if (typeof value.elapsedMs !== "number" || !Number.isFinite(value.elapsedMs) || value.elapsedMs < 0) {
+        return undefined;
+      }
+      return { v: EVENT_VERSION, kind: "budget-time", id, elapsedMs: Math.floor(value.elapsedMs), at };
     }
     default:
       return undefined;
@@ -453,7 +831,28 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
 
   // Spend folds without the open guard: a settled run's cost survives the card it accumulated under.
   if (event.kind === "cost") {
-    state.costs.set(event.id, (state.costs.get(event.id) ?? 0) + event.cost);
+    const tokens = event.tokens ?? 0;
+    const source: CostSource = event.source ?? "legacy";
+    const prior = state.spend.get(event.id);
+    state.spend.set(event.id, {
+      tokens: (prior?.tokens ?? 0) + tokens,
+      cost: (prior?.cost ?? 0) + event.cost,
+    });
+    const run = state.runs.get(event.runId);
+    if (run === undefined) {
+      state.runs.set(event.runId, { tokens, cost: event.cost, source });
+    } else if (run.source === "legacy" && source !== "legacy") {
+      // A new tagged entry wins over a legacy source-less event for the same run.
+      state.runs.set(event.runId, { tokens, cost: event.cost, source });
+    } else if (run.source !== "legacy" && source === "legacy") {
+      // Legacy residue of a run already classified by a tagged event is not counted twice.
+    } else {
+      state.runs.set(event.runId, {
+        tokens: run.tokens + tokens,
+        cost: run.cost + event.cost,
+        source,
+      });
+    }
     return true;
   }
   // A recall removes the queued row from the conversation, so a thread closed after queueing it
@@ -473,6 +872,37 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
 
   const thread = state.threads.get(event.id);
   if (!thread || thread.status !== "open") return false;
+  if (event.kind === "budget") {
+    if (event.tokens === null && event.cost === null && event.seconds === null) {
+      delete thread.budget;
+      return true;
+    }
+    const prior = thread.budget;
+    // Edits keep the accumulated clock; a fresh set after a clear starts at zero. Legacy
+    // over-cap values clamp to their old cap first, then to the new one.
+    const kept = prior === undefined ? 0 : cappedElapsedMs(prior.elapsedMs, prior.seconds);
+    const elapsedMs = cappedElapsedMs(Math.max(kept, event.elapsedMs), event.seconds);
+    const atCap = event.seconds !== null && event.seconds > 0 && elapsedMs >= event.seconds * 1_000;
+    thread.budget = {
+      tokens: event.tokens,
+      cost: event.cost,
+      seconds: event.seconds,
+      elapsedMs,
+      ...(prior?.anchorAt === undefined || atCap ? {} : { anchorAt: prior.anchorAt }),
+    };
+    return true;
+  }
+  if (event.kind === "budget-time") {
+    const budget = thread.budget;
+    if (budget === undefined) return false;
+    const elapsedMs = cappedElapsedMs(Math.max(budget.elapsedMs, event.elapsedMs), budget.seconds);
+    budget.elapsedMs = elapsedMs;
+    if (budget.anchorAt !== undefined) {
+      if (budget.seconds !== null && budget.seconds > 0 && elapsedMs >= budget.seconds * 1_000) delete budget.anchorAt;
+      else budget.anchorAt = event.at;
+    }
+    return true;
+  }
   // A split closes its unapproved parent and opens one drafting plan per child.
   if (event.kind === "split") {
     if (thread.kind !== "plan") return false;
@@ -492,6 +922,11 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       });
     }
     state.seq = Math.max(state.seq, ...event.parts.map(part => Number(part.id.slice(1))));
+    return true;
+  }
+  if (event.kind === "deadline") {
+    if (event.muted) thread.deadlineMuted = true;
+    else delete thread.deadlineMuted;
     return true;
   }
   // A topic promotes in place: same id, history and queue; only the plan contract changes. The
@@ -531,6 +966,7 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       ...(event.html ? { html: event.html } : {}),
       ...(event.label === undefined ? {} : { label: event.label }),
       ...(event.notice === undefined ? {} : { notice: event.notice }),
+      ...(event.closeRequest === true ? { closeRequest: true as const } : {}),
     });
     return true;
   }
@@ -653,6 +1089,10 @@ export function buildProposeEvent(
   };
 }
 
+export function buildDeadlineEvent(id: string, muted: boolean, now: number): DeadlineEvent {
+  return { v: EVENT_VERSION, kind: "deadline", id, muted, at: now };
+}
+
 export function buildPromoteEvent(id: string, path: string, now: number): PromoteEvent {
   return { v: EVENT_VERSION, kind: "promote", id, plan: { path }, at: now };
 }
@@ -707,12 +1147,63 @@ export function buildAdvisorEvent(id: string, text: string, now: number): Adviso
   return { v: EVENT_VERSION, kind: "advisor", id, text, at: now };
 }
 
+/** The board's own close-request form: only this message marker makes a `close` answer close. */
+export function buildCloseRequestEvent(id: string, now: number): PostEvent {
+  return {
+    v: EVENT_VERSION,
+    kind: "post",
+    id,
+    text: CLOSE_REQUEST_TEXT,
+    html: closeRequestHtml(),
+    closeRequest: true,
+    at: now,
+  };
+}
+
 export function buildCloseEvent(id: string, now: number): CloseEvent {
   return { v: EVENT_VERSION, kind: "close", id, at: now };
 }
 
-export function buildCostEvent(id: string, runId: string, cost: number, now: number): CostEvent {
-  return { v: EVENT_VERSION, kind: "cost", id, runId, cost, at: now };
+export function buildCostEvent(
+  id: string,
+  runId: string,
+  cost: number,
+  now: number,
+  tokens?: number,
+  source?: CostEventSource,
+): CostEvent {
+  return {
+    v: EVENT_VERSION,
+    kind: "cost",
+    id,
+    runId,
+    cost,
+    at: now,
+    ...(tokens === undefined ? {} : { tokens }),
+    ...(source === undefined ? {} : { source }),
+  };
+}
+
+export function buildBudgetEvent(
+  id: string,
+  caps: BudgetCaps | null,
+  now: number,
+  elapsedMs = 0,
+): BudgetEvent {
+  return {
+    v: EVENT_VERSION,
+    kind: "budget",
+    id,
+    tokens: caps?.tokens ?? null,
+    cost: caps?.cost ?? null,
+    seconds: caps?.seconds ?? null,
+    elapsedMs: Math.max(0, Math.floor(elapsedMs)),
+    at: now,
+  };
+}
+
+export function buildBudgetTimeEvent(id: string, elapsedMs: number, now: number): BudgetTimeEvent {
+  return { v: EVENT_VERSION, kind: "budget-time", id, elapsedMs: Math.max(0, Math.floor(elapsedMs)), at: now };
 }
 
 export const DRAFT_TYPE = "omp-viboard-draft";
@@ -1148,6 +1639,28 @@ export const REVIEW_REQUEST =
 /** The stored row of a review request: the delivered message carries `REVIEW_REQUEST`, the thread reads this. */
 export const REVIEW_ROW = "review requested";
 
+/**
+ * Whether the operator's newest durable row is a ctrl-r review request. Director posts/replies,
+ * advisor rows, and session notices (compaction, gate, error) do not speak for the operator and are
+ * skipped; a later operator reply, form answer, or ctrl-u update row supersedes the request. Queued
+ * requests are not in `thread.messages`, so they count only after their row commits.
+ */
+export function operatorRequestedClose(thread: Thread): boolean {
+  for (let index = thread.messages.length - 1; index >= 0; index -= 1) {
+    const message = thread.messages[index]!;
+    if (message.author === "advisor") continue;
+    if (
+      message.notice === "compaction" ||
+      message.notice === "gate" ||
+      message.notice === "error" ||
+      message.label === COMPACTION_LABEL
+    ) continue;
+    if (message.author !== "operator") continue;
+    return message.notice === "review";
+  }
+  return false;
+}
+
 export function hasForm(thread: Thread): boolean {
   return latestFormMessage(thread) !== undefined;
 }
@@ -1203,20 +1716,155 @@ export function formatList(state: BoardState, sort: ThreadSort = "created"): str
   return lines.join("\n");
 }
 
-export function formatReadThread(thread: Thread): string {
+export interface ReadThreadOptions {
+  /** Character ceiling for the whole transcript; `Infinity` disables bounding. Default `MAX_READ_CHARS`. */
+  limit?: number;
+  /** The `local://` spill URL of the complete transcript, named by the omission marker. */
+  fullUrl?: string;
+}
+
+/** Comma-grouped character count for omission markers. */
+function formatChars(count: number): string {
+  return String(count).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function omissionRangeMarker(
+  first: number,
+  last: number,
+  count: number,
+  chars: number,
+  fullUrl: string | undefined,
+): string {
+  const range = first === last ? `message ${first}` : `messages ${first}-${last}`;
+  const headline = `[... ${range} omitted (${plural(count, "message")}, ${formatChars(chars)} chars)`;
+  return fullUrl === undefined
+    ? `${headline}; the full transcript was not saved. ...]`
+    : `${headline}. Full transcript: ${fullUrl} — read it with line selectors, e.g. read ${fullUrl}:1-200. ...]`;
+}
+
+function inlineOmissionMarker(messageNumber: number, chars: number, fullUrl: string | undefined): string {
+  const headline = `[... ${formatChars(chars)} chars of message ${messageNumber} omitted`;
+  return fullUrl === undefined
+    ? `${headline}; the full transcript was not saved. ...]`
+    : `${headline}. Full transcript: ${fullUrl} ...]`;
+}
+
+interface LineSlice {
+  /** The kept slice, with a trailing ellipsis when the end was cut. */
+  text: string;
+  /** Characters of the original formatted line kept in the text. */
+  kept: number;
+}
+
+/** Opening slice of an oversized formatted message line; cuts at a newline when one fits. */
+function clipHeadLine(line: string, budget: number): LineSlice {
+  const contentBudget = Math.max(0, budget - 3);
+  if (line.length <= contentBudget) return { text: line, kept: line.length };
+  const raw = line.slice(0, contentBudget);
+  const newline = raw.lastIndexOf("\n");
+  const kept = newline > 0 ? raw.slice(0, newline) : raw;
+  return { text: `${kept}...`, kept: kept.length };
+}
+
+/** Newest tail slice of an oversized formatted message line; cuts at a newline when one fits. */
+function clipTailLine(line: string, budget: number): LineSlice {
+  if (line.length <= budget) return { text: line, kept: line.length };
+  const raw = line.slice(Math.max(0, line.length - budget));
+  const newline = raw.indexOf("\n");
+  const kept = newline >= 0 && newline < raw.length - 1 ? raw.slice(newline + 1) : raw;
+  return { text: kept, kept: kept.length };
+}
+
+/**
+ * The transcript for one thread. Under `limit` (default `MAX_READ_CHARS`) this is the exact
+ * historical format; over it, the header survives, complete messages are taken 1/3 from the
+ * opening and 2/3 from the newest end, oversized boundary messages are clipped inline, and the
+ * omitted middle range is named with the full transcript's `local://` URL when one exists.
+ */
+export function formatReadThread(thread: Thread, options: ReadThreadOptions = {}): string {
   const count = thread.messages.length;
   const planSuffix = thread.kind === "plan" ? `, plan ${thread.planPath} · ${thread.planStage ?? "drafting"}` : "";
   const kindSuffix = thread.kind === "oversight" ? ", oversight" : "";
-  const lines = [
-    `Thread ${thread.id} "${thread.title}" (${thread.status}${kindSuffix}${planSuffix}, ${plural(count, "message")}):`,
-  ];
-  thread.messages.forEach((message, index) => {
+  const header = `Thread ${thread.id} "${thread.title}" (${thread.status}${kindSuffix}${planSuffix}, ${plural(count, "message")}):`;
+  const lines = thread.messages.map((message, index) => {
     const body = messageText(message);
-    lines.push(
-      `[${index + 1}] ${speakerWord(message)}:${body ? ` ${body}` : ""}${formHtml(message) ? " [form]" : ""}`,
-    );
+    return `[${index + 1}] ${speakerWord(message)}:${body ? ` ${body}` : ""}${formHtml(message) ? " [form]" : ""}`;
   });
-  return lines.join("\n");
+  const full = [header, ...lines].join("\n");
+  const limit = options.limit ?? MAX_READ_CHARS;
+  if (full.length <= limit) return full;
+  const available = limit - header.length - 1;
+  if (available <= READ_MARKER_ALLOWANCE) return header;
+  const bodyBudget = available - READ_MARKER_ALLOWANCE;
+  const headBudget = Math.floor(bodyBudget / 3);
+  const tailBudget = bodyBudget - headBudget;
+
+  let headCount = 0;
+  let headUsed = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const cost = (headCount === 0 ? 0 : 1) + lines[index]!.length;
+    if (headUsed + cost > headBudget) break;
+    headUsed += cost;
+    headCount += 1;
+  }
+  let tailCount = 0;
+  let tailUsed = 0;
+  for (let index = lines.length - 1; index >= headCount; index -= 1) {
+    const cost = (tailCount === 0 ? 0 : 1) + lines[index]!.length;
+    if (tailUsed + cost > tailBudget) break;
+    tailUsed += cost;
+    tailCount += 1;
+  }
+
+  const blocks: string[] = [];
+  for (let index = 0; index < headCount; index += 1) blocks.push(lines[index]!);
+  const tailBlocks: string[] = [];
+  for (let index = lines.length - tailCount; index < lines.length; index += 1) tailBlocks.push(lines[index]!);
+
+  if (headCount === 0 && tailCount === 0 && lines.length === 1) {
+    const line = lines[0]!;
+    const head = clipHeadLine(line, headBudget);
+    const tail = clipTailLine(line, tailBudget);
+    const omitted = Math.max(0, line.length - head.kept - tail.kept);
+    blocks.push(head.text);
+    blocks.push(inlineOmissionMarker(1, omitted, options.fullUrl));
+    blocks.push(tail.text);
+    return [header, ...blocks].join("\n");
+  }
+
+  let uncoveredStart = headCount;
+  let uncoveredEnd = lines.length - tailCount - 1;
+  if (headCount === 0) {
+    const line = lines[0]!;
+    const head = clipHeadLine(line, headBudget);
+    blocks.push(head.text);
+    blocks.push(inlineOmissionMarker(1, line.length - head.kept, options.fullUrl));
+    uncoveredStart = 1;
+  }
+  let tailClip: { marker: string; text: string } | undefined;
+  if (tailCount === 0) {
+    const index = lines.length - 1;
+    const line = lines[index]!;
+    const tail = clipTailLine(line, tailBudget);
+    tailClip = {
+      marker: inlineOmissionMarker(index + 1, line.length - tail.kept, options.fullUrl),
+      text: tail.text,
+    };
+    uncoveredEnd = lines.length - 2;
+  }
+  if (uncoveredStart <= uncoveredEnd) {
+    const omitted = lines.slice(uncoveredStart, uncoveredEnd + 1);
+    const chars = omitted.reduce((sum, line) => sum + line.length, 0);
+    blocks.push(
+      omissionRangeMarker(uncoveredStart + 1, uncoveredEnd + 1, omitted.length, chars, options.fullUrl),
+    );
+  }
+  if (tailClip !== undefined) {
+    blocks.push(tailClip.marker);
+    blocks.push(tailClip.text);
+  }
+  blocks.push(...tailBlocks);
+  return [header, ...blocks].join("\n");
 }
 
 export function formatReplyMessage(thread: Thread, text: string): string {
@@ -1245,8 +1893,33 @@ export function formatPostResult(id: string, size?: ConversationSize): string {
   return `Posted to ViBoard thread ${id}.${conversationHint(size)}`;
 }
 
-export function formatCloseResult(id: string): string {
-  return `Closed ViBoard thread ${id}.`;
+/** The form control whose presence marks the board's close request, like `plan_offer`. */
+export const CLOSE_REQUEST_FIELD = "close_request";
+export type CloseRequestChoice = "close" | "keep";
+export const CLOSE_REQUEST_TEXT =
+  "Close this thread? The director thinks it is settled; agree to close it, or keep it open.";
+
+/** One radio group; `keep` is preselected so Enter never closes a thread by accident. */
+export function closeRequestHtml(): string {
+  return `<form>
+  <p>Close this thread?</p>
+  <label><input type="radio" name="${CLOSE_REQUEST_FIELD}" value="close"> Close the thread</label>
+  <label><input type="radio" name="${CLOSE_REQUEST_FIELD}" value="keep" checked> Keep it open</label>
+</form>`;
+}
+
+/** The answer this form accepts; anything else is a refusal the caller reports without state change. */
+export function closeRequestChoice(data: Record<string, unknown>): CloseRequestChoice | undefined {
+  const value = data[CLOSE_REQUEST_FIELD];
+  return value === "close" || value === "keep" ? value : undefined;
+}
+
+export function formatCloseRequestResult(id: string): string {
+  return `Close request posted on ViBoard thread ${id}; pending the operator's answer — it stays open until they agree.`;
+}
+
+export function formatCloseByOperatorRequestResult(id: string): string {
+  return `Closed ViBoard thread ${id}; the operator's ctrl-r review request supplied their agreement.`;
 }
 
 export function formatPlanOpenResult(id: string, path: string, open: number, size?: ConversationSize): string {
@@ -1328,6 +2001,8 @@ export interface QueuedInput {
   data?: Record<string, unknown>;
   /** The row's notice kind (`review`); committed at delivery. */
   notice?: NoticeKind;
+  /** A close-request form answer; `close` closes the thread at commit after the reply row. */
+  closeRequest?: CloseRequestChoice;
   /** When it entered the queue; the pending band's age counts from here. */
   queuedAt?: number;
   /** The composer text it carries, restored by a recall; absent for form answers and steers. */

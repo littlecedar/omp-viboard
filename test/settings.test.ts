@@ -40,6 +40,12 @@ describe("settings", () => {
     expect(defaults.awaitJudgeThreshold).toBe(DEFAULT_KNOBS.awaitJudgeThreshold);
     expect(defaults.contextTool).toBe(DEFAULT_KNOBS.contextTool);
     expect(manifest.omp.settings.contextTool).toMatchObject({ type: "boolean", default: true });
+    expect(defaults.compactPrompt).toBe(DEFAULT_KNOBS.compactPrompt);
+    expect(manifest.omp.settings.compactPrompt).toMatchObject({
+      type: "enum",
+      values: ["auto", "on", "off"],
+      default: "auto",
+    });
     expect(defaults.leftColumnPercent).toBe(DEFAULT_KNOBS.leftColumnPercent);
     expect(defaults.threadsPercent).toBe(DEFAULT_KNOBS.threadsPercent);
     expect(defaults.conversationPercent).toBe(DEFAULT_KNOBS.conversationPercent);
@@ -49,7 +55,8 @@ describe("settings", () => {
     expect(enums.threadSort).toMatchObject({ type: "enum", values: ["created", "activity"] });
     expect(enums.initialReplyDeadlineMode).toMatchObject({ type: "enum", values: ["nudge", "turn"] });
     expect(enums.successiveReplyDeadlineMode).toMatchObject({ type: "enum", values: ["nudge", "turn"] });
-    for (const key of ["threadSort", "initialReplyDeadlineMode", "successiveReplyDeadlineMode"]) {
+    expect(enums.compactPrompt).toMatchObject({ type: "enum", values: ["auto", "on", "off"] });
+    for (const key of ["threadSort", "initialReplyDeadlineMode", "successiveReplyDeadlineMode", "compactPrompt"]) {
       expect(enums[key]!.enum).toBeUndefined();
       expect(enums[key]!.values).toContain(defaults[key] as string);
     }
@@ -129,7 +136,7 @@ describe("settings", () => {
 test("the manifest no longer exposes single-deadline key", () => {
     expect(manifest.omp.settings.responseDeadlineMinutes).toBeUndefined();
     expect(manifest.omp.settings.successiveReplyDeadlineMinutes).toBeUndefined();
-    expect(Object.keys(manifest.omp.settings)).toHaveLength(16);
+    expect(Object.keys(manifest.omp.settings)).toHaveLength(17);
   });
 
   test("initialReplyDeadlineSeconds floors, accepts numeric strings, and clamps", () => {
@@ -220,6 +227,16 @@ test("the manifest no longer exposes single-deadline key", () => {
     expect(readKnobs({ awaitJudgeThreshold: 999 }).awaitJudgeThreshold).toBe(100);
     for (const junk of [Number.NaN, "abc", null, undefined, true, {}]) {
       expect(readKnobs({ awaitJudgeThreshold: junk }).awaitJudgeThreshold).toBe(70);
+    }
+  });
+
+  test("compactPrompt defaults to auto and accepts only auto, on, or off", () => {
+    expect(readKnobs({}).compactPrompt).toBe("auto");
+    expect(readKnobs({ compactPrompt: "on" }).compactPrompt).toBe("on");
+    expect(readKnobs({ compactPrompt: "off" }).compactPrompt).toBe("off");
+    expect(readKnobs({ compactPrompt: "auto" }).compactPrompt).toBe("auto");
+    for (const junk of ["ON", "enabled", "", null, undefined, 1, true, {}]) {
+      expect(readKnobs({ compactPrompt: junk }).compactPrompt).toBe("auto");
     }
   });
 
