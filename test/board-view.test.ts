@@ -52,6 +52,7 @@ import {
 } from "../src/state";
 import { blendHex } from "../src/tui/theme";
 import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "../src/composer";
+import type { ContextDetailSnapshot } from "../src/context-detail";
 import { PLAN_OFFER_TEXT, planChoiceHtml, planOfferHtml } from "../src/plan";
 import type { PaneLayout } from "../src/settings";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type StatusSettings } from "../src/status";
@@ -221,6 +222,9 @@ interface HarnessOptions {
   compact?: () => Promise<void> | void;
   compactRun?: () => CompactRun | undefined;
   shimmer?: BoardViewDeps["shimmer"];
+  readContextDetail?: BoardViewDeps["readContextDetail"];
+  cancelPendingCompaction?: BoardViewDeps["cancelPendingCompaction"];
+  onThreadSelect?: BoardViewDeps["onThreadSelect"];
   factsForThread?: (threadId: string) => BoardStatusFacts | undefined;
   threadSort?: ThreadSort;
   /** Leave the dep unset so the board's own fallback decides the order. */
@@ -305,6 +309,9 @@ function harness(options: HarnessOptions): Harness {
     toggleDeadlines: options.toggleDeadlines,
     compact: options.compact,
     compactRun: options.compactRun,
+    readContextDetail: options.readContextDetail,
+    cancelPendingCompaction: options.cancelPendingCompaction,
+    onThreadSelect: options.onThreadSelect,
     factsForThread: options.factsForThread,
     budget: options.budget,
     setBudget: options.setBudget,
@@ -11023,6 +11030,731 @@ describe("budget bar", () => {
     h.view.handleInput("5");
     h.view.handleInput("\r");
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("context meter extras", () => {
+  const GLYPHS = presetSymbols("unicode");
+  const SHRINK = GLYPHS["context.shrink"]!;
+  const SPEC = GLYPHS["context.speculation"]!;
+  const THRESHOLD = GLYPHS["context.compaction"]!;
+  const LONG_BODY = Array.from({ length: 40 }, (_, index) => `Body line ${index + 1}`).join("\n");
+
+  function mainFacts(overrides: Partial<BoardStatusFacts> = {}): BoardStatusFacts {
+    return {
+      cwd: "/tmp/viboard",
+      model: "demo-model",
+      contextPercent: 42,
+      contextTokens: 84_000,
+      contextWindow: 200_000,
+      compactionPercent: 85,
+      speculationPercent: 70,
+      ...overrides,
+    };
+  }
+
+  function workerThread(id = "0-Explore"): Thread {
+    return {
+      id,
+      title: "Explore #1",
+      status: "open",
+      createdAt: 5_000,
+      messages: [{ author: "operator", text: "Audit", at: 5_000, label: "Director" }],
+      kind: "irc",
+      agentId: id,
+      agentName: "Explore",
+    };
+  }
+
+  function workerFacts(overrides: Partial<BoardStatusFacts> = {}): BoardStatusFacts {
+    return {
+      cwd: "/tmp/viboard",
+      model: "worker-model",
+      thinkingLevel: "low",
+      contextPercent: 12,
+      contextTokens: 12_000,
+      contextWindow: 100_000,
+      compactionPercent: 80,
+      speculationPercent: 60,
+      compactionCount: 3,
+      speculationState: "running",
+      ...overrides,
+    };
+  }
+
+  function detailSnapshot(): ContextDetailSnapshot {
+    return {
+      breakdown: {
+        contextWindow: 200_000,
+        usedTokens: 84_000,
+        autoCompactBufferTokens: 16_000,
+        freeTokens: 100_000,
+        thresholdTokens: 170_000,
+        snapcompact: {
+          visionCapable: true,
+          systemPrompt: {
+            applied: true,
+            textTokens: 20_000,
+            frames: 2,
+            imageTokens: 8_000,
+            savedTokens: 12_000,
+            scope: "agents-md",
+          },
+          toolResults: {
+            total: 3,
+            swapped: 2,
+            textTokens: 15_000,
+            frames: 2,
+            imageTokens: 7_000,
+            savedTokens: 7_000,
+          },
+          savedTokens: 19_000,
+        },
+      },
+      view: {
+        categories: [
+          {
+            id: "system-prompt",
+            label: "System Prompt",
+            tokens: 10_000,
+            entries: [{ id: "sys", label: "System Prompt", text: "Base instructions", tokens: 10_000 }],
+          },
+          {
+            id: "assistant-messages",
+            label: "Assistant Messages",
+            tokens: 60_000,
+            entries: [
+              {
+                id: "a1",
+                label: "Reply one",
+                text: LONG_BODY,
+                tokens: 45_000,
+                info: "assistant",
+                path: "/tmp/project/src/file.ts",
+                callId: "call_1",
+              },
+              { id: "a2", label: "Reply two", text: "Second reply body", tokens: 15_000 },
+            ],
+          },
+          {
+            id: "tool-output",
+            label: "Tool Output",
+            tokens: 6_000,
+            entries: Array.from({ length: 12 }, (_, index) => ({
+              id: `tool-${index}`,
+              label: `Result ${index}`,
+              text: index === 0 ? LONG_BODY : `Tool body ${index}`,
+              tokens: 500,
+            })),
+          },
+          {
+            id: "user-messages",
+            label: "User / Developer Messages",
+            tokens: 8_000,
+            entries: [
+              { id: "u1", label: "User one", text: "First user request", tokens: 5_000 },
+              { id: "u2", label: "User two", text: "Second user request", tokens: 3_000 },
+            ],
+          },
+        ],
+        notices: ["Notice line"],
+      },
+    };
+  }
+
+  function stripRow(lines: readonly string[]): number {
+    return stripRows(lines)[0]!;
+  }
+
+  /** Plain text of the right pane's Input strip row. */
+  function inputStripText(lines: readonly string[]): string {
+    const row = stripRow(lines);
+    const divider = dividerColumn(lines);
+    return plain(inner(lines)[row]!).slice(divider + 1, -1);
+  }
+
+  function clickInputCell(view: BoardView, localCol: number, width = 120): readonly string[] {
+    const lines = view.render(width);
+    const divider = dividerColumn(lines);
+    const x = divider + 2 + localCol;
+    const y = stripRow(lines) + 2;
+    view.handleInput(`\x1b[<0;${x};${y}M`);
+    return lines;
+  }
+
+  /** Click a row showing `text` in the Input pane. */
+  function clickDetailRow(view: BoardView, text: string, width = 120): void {
+    const lines = view.render(width);
+    const divider = dividerColumn(lines);
+    const strip = stripRow(lines);
+    const index = lines.findIndex((line, at) => {
+      if (at < strip + 2) return false;
+      return plain(line).slice(divider + 1, -1).includes(text);
+    });
+    expect(index).toBeGreaterThanOrEqual(0);
+    view.handleInput(`\x1b[<0;${divider + 4};${index + 1}M`);
+  }
+
+  async function flush(): Promise<void> {
+    for (let step = 0; step < 8; step += 1) await Promise.resolve();
+  }
+
+  test("gauge paints mark, ×2 and speculation states at 120 and 85 columns without changing height", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    let facts = mainFacts({
+      compactionCount: 2,
+      pendingCompaction: { method: "snapcompact", targetTokens: 120_000 },
+      speculationState: "armed",
+    });
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 40,
+      theme: frameTheme,
+      status: () => facts,
+    });
+    const armed = new Map<number, readonly string[]>();
+    for (const width of [120, 85]) {
+      const lines = h.view.render(width);
+      expect(lines).toHaveLength(40);
+      for (const line of lines) expect(visibleWidth(line)).toBe(width);
+      const strip = inputStripText(lines);
+      expect(strip).toContain("200K ×2");
+      expect(strip).toContain(SHRINK);
+      expect(strip).toContain(SPEC);
+      expect(strip).toContain(THRESHOLD);
+      armed.set(width, lines);
+      // The extra marks and count never change the height of the frame.
+      expect(lines).toHaveLength(h.view.render(width).length);
+    }
+    // Baseline without extras keeps the same frame height.
+    facts = mainFacts();
+    for (const width of [120, 85]) expect(h.view.render(width)).toHaveLength(40);
+    // Running speculation repaints the strip differently from the armed accent, at both widths.
+    for (const width of [120, 85]) {
+      facts = mainFacts({
+        compactionCount: 2,
+        pendingCompaction: { method: "snapcompact", targetTokens: 120_000 },
+        speculationState: "running",
+      });
+      const running = h.view.render(width);
+      expect(running).toHaveLength(40);
+      for (const line of running) expect(visibleWidth(line)).toBe(width);
+      expect(plain(running.join("\n"))).toBe(plain(armed.get(width)!.join("\n")));
+      expect(running.join("\n")).not.toBe(armed.get(width)!.join("\n"));
+      expect(inputStripText(running)).toContain(SPEC);
+    }
+  });
+
+  test("shrink click cancels the viewed thread's pending compaction and opens no panel", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const cancelled: Array<string | undefined> = [];
+    const facts = mainFacts({
+      pendingCompaction: { method: "snapcompact", targetTokens: 120_000 },
+    });
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 40,
+      status: () => facts,
+      cancelPendingCompaction: threadId => cancelled.push(threadId),
+    });
+    const lines = h.view.render(120);
+    const strip = inputStripText(lines);
+    const at = strip.indexOf(SHRINK);
+    expect(at).toBeGreaterThanOrEqual(0);
+    const localCol = visibleWidth(strip.slice(0, at));
+    clickInputCell(h.view, localCol);
+    expect(cancelled).toEqual([id]);
+    const after = h.view.render(120);
+    expect(rightText(after)).not.toContain("↑↓ browse · enter open · esc close");
+    expect(rightText(after)).toContain("Reply to this thread");
+    expect(h.results).toEqual([]);
+  });
+
+  test("gauge click opens Context detail with loading facts then the full director overview", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const deferred = Promise.withResolvers<ContextDetailSnapshot | undefined>();
+    const calls: string[] = [];
+    const facts = mainFacts({
+      compactionCount: 2,
+      pendingCompaction: { method: "remote", reason: "model-switch", targetTokens: 64_000 },
+      speculationState: "armed",
+    });
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 90,
+      status: () => facts,
+      readContextDetail: threadId => {
+        calls.push(threadId);
+        return deferred.promise;
+      },
+    });
+    const initial = clickInputCell(h.view, 3);
+    expect(inputStripText(initial)).toContain(THRESHOLD);
+    expect(calls).toEqual([id]);
+    const loading = h.view.render(120);
+    const loadingRight = rightText(loading);
+    expect(loadingRight).toContain("Context · loading…");
+    expect(loadingRight).toContain("84K of 200K tokens");
+    expect(loadingRight).toContain("Compacted 2 times");
+    expect(loadingRight).toContain("Auto-compact at 85%");
+    expect(loadingRight).toContain("Compaction summary ready");
+    expect(loadingRight.replace(/\s+/g, " ")).toContain(
+      "Server compaction to <64k tokens on send (model switch) · click ⇲ to cancel",
+    );
+    expect(loadingRight).not.toContain("Reply to this thread");
+    expect(calls).toEqual([id]);
+
+    deferred.resolve(detailSnapshot());
+    await flush();
+    const overview = h.view.render(120);
+    const right = rightText(overview);
+    expect(right).toContain("Context · 42% used · 84K of 200K");
+    expect(right).toContain("86K left before auto-compaction at 85%");
+    expect(right).toContain("System Prompt");
+    expect(right).toContain("Assistant Messages");
+    expect(right).toContain("Auto-Compact Buffer");
+    expect(right).toContain("Free Space");
+    expect(right).toContain("Snapcompact (estimated wire savings)");
+    expect(right).toContain("Next request: ~65K tokens on the wire");
+    expect(right).toContain("Notice line");
+    expect(right).toContain("↑↓ browse · enter open · esc close");
+    expect(right).not.toContain("Reply to this thread");
+    expect(calls).toEqual([id]);
+  });
+
+  test("missing, undefined or failing detail reads paint facts plus the unavailable note", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const facts = mainFacts({ compactionCount: 2, speculationState: "armed" });
+    const cases: Array<(() => Promise<ContextDetailSnapshot | undefined>) | undefined> = [
+      undefined,
+      async () => undefined,
+      async () => {
+        throw new Error("snapshot failed");
+      },
+    ];
+    for (const reader of cases) {
+      const h = harness({
+        board,
+        initialThreadId: id,
+        initialFocus: "input",
+        rows: 70,
+        status: () => facts,
+        readContextDetail: reader,
+      });
+      h.view.openContextDetail();
+      await flush();
+      const right = rightText(h.view.render(120));
+      expect(right).toContain("84K of 200K tokens");
+      expect(right).toContain("Compacted 2 times");
+      expect(right).toContain("Auto-compact at 85%");
+      expect(right).toContain("Compaction summary ready");
+      expect(right).toContain("Full breakdown unavailable on this host.");
+      expect(right).toContain("↑↓ browse · enter open · esc close");
+      expect(right).not.toContain("Auto-Compact Buffer");
+      expect(right).not.toContain("Reply to this thread");
+    }
+  });
+
+  test("overview, category and entry views navigate by keys, row clicks and back, Restoring the composer", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const drafts = new Map([[id, "draft text"]]);
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 90,
+      drafts,
+      status: () => mainFacts(),
+      readContextDetail: async () => detailSnapshot(),
+    });
+    h.view.openContextDetail();
+    await flush();
+    let right = rightText(h.view.render(120));
+    expect(right).toContain("Context · 42% used · 84K of 200K");
+    expect(right).toContain("↑↓ browse · enter open · esc close");
+    const selectedRow = right.split("\n").find(row => row.includes("System Prompt") && row.includes("▌"));
+    expect(selectedRow).toBeDefined();
+
+    h.view.handleInput("\x1b[B");
+    right = rightText(h.view.render(120));
+    expect(right.split("\n").find(row => row.includes("Assistant Messages") && row.includes("▌"))).toBeDefined();
+    h.view.handleInput("\r");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("Context · Assistant Messages · 60K tokens · 30.0%");
+    expect(right).toContain("↑↓ select · enter view · esc back");
+    expect(right).toContain("[Reply one] 45,000 tokens");
+    expect(right).toContain("[Reply two] 15,000 tokens");
+    expect(right).toContain("assistant · /tmp/project/src/file.ts");
+    expect(right).toContain("call_1");
+    expect(right).toContain("… more · enter view");
+    h.view.handleInput("\x1b[B");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("Second reply body");
+    h.view.handleInput("\r");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("Context · Assistant Messages · Reply two");
+    expect(right).toContain("↑↓ scroll · esc back");
+    expect(right).toContain("Second reply body");
+    h.view.handleInput("\x1b[D");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ select · enter view · esc back");
+    h.view.handleInput("\x1b[D");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ browse · enter open · esc close");
+    // Right opens the selected category again; Esc backs out, then closes from the overview.
+    h.view.handleInput("\x1b[C");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ select · enter view · esc back");
+    h.view.handleInput("\x1b");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ browse · enter open · esc close");
+    h.view.handleInput("\x1b");
+    expect(h.results).toEqual([]);
+    expect(composerText(h.view.render(120))).toBe("draft text");
+    expect(rightText(h.view.render(120))).not.toContain("↑↓ browse · enter open · esc close");
+
+    // Row clicks: click selects, clicking the selected row opens; same for entries.
+    h.view.openContextDetail();
+    await flush();
+    clickDetailRow(h.view, "Assistant Messages");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ browse · enter open · esc close");
+    expect(right.split("\n").find(row => row.includes("Assistant Messages") && row.includes("▌"))).toBeDefined();
+    clickDetailRow(h.view, "Assistant Messages");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ select · enter view · esc back");
+    clickDetailRow(h.view, "[Reply two]");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("Second reply body");
+    clickDetailRow(h.view, "[Reply two]");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("Context · Assistant Messages · Reply two");
+    h.view.handleInput("\x1b[D");
+    h.view.handleInput("\x1b");
+    h.view.handleInput("\x1b");
+
+    // Back at the composer with the draft intact; Esc closed the panel, not the board.
+    expect(h.results).toEqual([]);
+    expect(h.view.focus).toBe("input");
+    expect(composerText(h.view.render(120))).toBe("draft text");
+    expect(drafts.get(id)).toBe("draft text");
+  });
+
+  test("modal keys swallow typing and paste, tab still moves focus, and Esc restores the form", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "Which?", 10, FORM_HTML);
+    const drafts = new Map<string, string>();
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 70,
+      drafts,
+      status: () => mainFacts(),
+      readContextDetail: async () => detailSnapshot(),
+    });
+    h.view.render(120);
+    tabToForm(h.view);
+    h.view.openContextDetail();
+    await flush();
+    expect(rightText(h.view.render(120))).toContain("↑↓ browse · enter open · esc close");
+    // Typing and paste are swallowed while the panel is modal.
+    h.view.handleInput("abc");
+    h.view.handleInput(`\x1b[200~pasted\x1b[201~`);
+    expect(drafts.get(id)).toBeUndefined();
+    // Tab passes through: focus moves, while the panel stays mounted.
+    h.view.handleInput("\t");
+    expect(h.view.focus).not.toBe("form");
+    expect(rightText(h.view.render(120))).toContain("↑↓ browse · enter open · esc close");
+    expect(h.view.selectedThreadId).toBe(id);
+    // Escape closes only the panel and returns focus to the form with answers intact.
+    h.view.handleInput("\x1b");
+    const after = h.view.render(120);
+    expect(h.results).toEqual([]);
+    expect(h.view.focus).toBe("form");
+    expect(rightText(after)).toContain("Which database?");
+    expect(rightText(after)).toContain("Submit");
+    expect(rightText(after)).not.toContain("↑↓ browse · enter open · esc close");
+  });
+
+  test("category list and entry body scroll with Page, Home, End, arrows and the wheel", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 70,
+      status: () => mainFacts(),
+      readContextDetail: async () => detailSnapshot(),
+    });
+    h.view.openContextDetail();
+    await flush();
+    // Select Tool Output (fourth overview row; arrows skip non-openable buffer/free).
+    clickDetailRow(h.view, "Tool Output");
+    clickDetailRow(h.view, "Tool Output");
+    let right = rightText(h.view.render(120));
+    expect(right).toContain("Context · Tool Output · 6K tokens · 3.0%");
+    expect(right).toContain("[Result 0] 500 tokens");
+    expect(right).toContain("… more · enter view");
+    expect(right).not.toContain("Body line 40");
+    // PageDown scrolls a category with many entries.
+    const beforePage = right;
+    h.view.handleInput("\x1b[6~");
+    right = rightText(h.view.render(120));
+    expect(right).not.toBe(beforePage);
+    expect(right).toContain("↑↓ select · enter view · esc back");
+    // Home jumps the list back and the arrow moves selection, revealing Result 0.
+    h.view.handleInput("\x1b[H");
+    h.view.handleInput("\x1b[A");
+    h.view.handleInput("\x1b[A");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("[Result 0] 500 tokens");
+    h.view.handleInput("\r");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("Context · Tool Output · Result 0");
+    expect(right).toContain("↑↓ scroll · esc back");
+    const showsBodyLine = (text: string, line: number): boolean =>
+      text.split("\n").some(row => row.trim() === `Body line ${line}`);
+    expect(showsBodyLine(right, 1)).toBe(true);
+    expect(showsBodyLine(right, 40)).toBe(false);
+
+    // PageDown / End / Home / Down move the entry body.
+    h.view.handleInput("\x1b[6~");
+    right = rightText(h.view.render(120));
+    expect(showsBodyLine(right, 1)).toBe(false);
+    h.view.handleInput("\x1b[F");
+    right = rightText(h.view.render(120));
+    expect(showsBodyLine(right, 40)).toBe(true);
+    h.view.handleInput("\x1b[H");
+    right = rightText(h.view.render(120));
+    expect(showsBodyLine(right, 1)).toBe(true);
+    h.view.handleInput("\x1b[B");
+    right = rightText(h.view.render(120));
+    expect(showsBodyLine(right, 1)).toBe(false);
+    expect(showsBodyLine(right, 2)).toBe(true);
+    // Wheel down over the body scrolls by three rows and repaints.
+    const wheelLine = h.view.render(120).findIndex(line => plain(line).includes("Context · Tool Output · Result 0"));
+    expect(wheelLine).toBeGreaterThan(0);
+    const divider = dividerColumn(h.view.render(120));
+    const beforeWheel = rightText(h.view.render(120));
+    h.view.handleInput(`\x1b[<65;${divider + 4};${wheelLine + 1}M`);
+    const afterWheel = rightText(h.view.render(120));
+    expect(afterWheel).not.toBe(beforeWheel);
+  });
+
+  test("compaction overlay outranks Context detail and keeps its Escape behavior", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    let run: CompactRun | undefined;
+    let compacts = 0;
+    let compactsStarted = 0;
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 70,
+      status: () => mainFacts(),
+      readContextDetail: async () => detailSnapshot(),
+      compactRun: () => run,
+      compact: async () => {
+        compactsStarted += 1;
+      },
+    });
+    h.view.openContextDetail();
+    await flush();
+    expect(rightText(h.view.render(120))).toContain("↑↓ browse · enter open · esc close");
+
+    run = { initiator: "board", phase: "running", startedAt: Date.now() - 500, map: compactMapFixture() };
+    let lines = h.view.render(120);
+    expect(rightText(lines)).toContain("Compacting");
+    expect(rightText(lines)).not.toContain("↑↓ browse · enter open · esc close");
+    // Escape on the covering overlay moves focus to Threads without closing the board.
+    h.view.handleInput("\x1b");
+    expect(h.view.focus).toBe("threads");
+    expect(h.results).toEqual([]);
+    lines = h.view.render(120);
+    expect(rightText(lines)).toContain("Compacting");
+    run = undefined;
+    // The detail was dismissed by compaction and stays closed afterward.
+    lines = h.view.render(120);
+    expect(rightText(lines)).not.toContain("↑↓ browse · enter open · esc close");
+    expect(rightText(lines)).toContain("Reply to this thread");
+
+    // Ctrl+K closes the detail and starts a board compaction.
+    h.view.openContextDetail();
+    await flush();
+    expect(rightText(h.view.render(120))).toContain("↑↓ browse · enter open · esc close");
+    h.view.handleInput("\x0b");
+    await flush();
+    expect(compactsStarted).toBe(1);
+    expect(compacts).toBe(0);
+    expect(rightText(h.view.render(120))).not.toContain("↑↓ browse · enter open · esc close");
+  });
+
+  test("strips follow the viewed agent, restore the director, and clear a gone worker", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    let worker: BoardStatusFacts | undefined = workerFacts();
+    const selected: Array<string | undefined> = [];
+    const main = mainFacts({
+      compactionCount: 2,
+      pendingCompaction: { method: "remote", targetTokens: 120_000 },
+      speculationState: "armed",
+    });
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "threads",
+      rows: 40,
+      status: () => main,
+      statusSettings: { ...DEFAULT_STATUS_SETTINGS, stream: ["context_total"] },
+      ircThreads: () => [workerThread()],
+      factsForThread: threadId => (threadId === "0-Explore" ? worker : undefined),
+      onThreadSelect: threadId => selected.push(threadId),
+    });
+    const director = h.view.render(120);
+    expect(leftText(director)).toContain("200K ×2");
+    const directorStrip = inputStripText(director);
+    expect(directorStrip).toContain("42%");
+    expect(directorStrip).toContain("200K ×2");
+    expect(directorStrip).toContain(SHRINK);
+    expect(directorStrip).toContain(SPEC);
+    expect(directorStrip).toContain(THRESHOLD);
+
+    h.view.handleInput("\x1b[B");
+    expect(h.view.selectedThreadId).toBe("0-Explore");
+    expect(selected).toContain("0-Explore");
+    const mirror = h.view.render(120);
+    expect(leftText(mirror)).toContain("100K ×3");
+    expect(leftText(mirror)).not.toContain("200K ×2");
+    const mirrorStrip = inputStripText(mirror);
+    expect(mirrorStrip).toContain("12%");
+    expect(mirrorStrip).toContain("100K ×3");
+    expect(mirrorStrip).toContain(SPEC);
+    expect(mirrorStrip).toContain(THRESHOLD);
+    // The worker has no pending compaction, so main's shrink mark never leaks onto its strip.
+    expect(mirrorStrip).not.toContain(SHRINK);
+    expect(mirrorStrip).not.toContain("42%");
+
+    h.view.handleInput("\x1b[A");
+    const restored = h.view.render(120);
+    expect(leftText(restored)).toContain("200K ×2");
+    expect(inputStripText(restored)).toContain("42%");
+    expect(inputStripText(restored)).toContain(SHRINK);
+
+    // A gone worker clears its own context reading without borrowing main's.
+    worker = undefined;
+    h.view.handleInput("\x1b[B");
+    const gone = h.view.render(120);
+    expect(leftText(gone)).not.toContain("100K ×3");
+    expect(leftText(gone)).not.toContain("200K ×2");
+    const goneStrip = inputStripText(gone);
+    expect(goneStrip).not.toContain("12%");
+    expect(goneStrip).not.toContain("42%");
+    expect(goneStrip).not.toContain(SHRINK);
+    expect(goneStrip).not.toContain(SPEC);
+  });
+
+  test("worker overlay is meter-only; gone worker is unavailable; director loads full snapshot once per open", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    let worker: BoardStatusFacts | undefined = workerFacts();
+    const calls: string[] = [];
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 90,
+      status: () => mainFacts(),
+      ircThreads: () => [workerThread()],
+      factsForThread: threadId => (threadId === "0-Explore" ? worker : undefined),
+      readContextDetail: async threadId => {
+        calls.push(threadId);
+        return detailSnapshot();
+      },
+    });
+    h.view.openContextDetail();
+    await flush();
+    let right = rightText(h.view.render(120));
+    expect(calls).toEqual([id]);
+    expect(right).toContain("Context · 42% used · 84K of 200K");
+    expect(right).toContain("86K left before auto-compaction at 85%");
+    expect(right).toContain("Auto-Compact Buffer");
+    expect(right).toContain("Snapcompact (estimated wire savings)");
+    h.view.handleInput("\x1b");
+    expect(h.results).toEqual([]);
+
+    // Select the worker while the board is open, then open detail: no snapshot read, meter only.
+    h.view.reveal("0-Explore", "input");
+    expect(h.view.selectedThreadId).toBe("0-Explore");
+    h.view.openContextDetail();
+    await flush();
+    right = rightText(h.view.render(120));
+    expect(calls).toEqual([id]);
+    expect(right).toContain("Context · 12% used · 12K of 100K");
+    expect(right).toContain("12K of 100K tokens");
+    expect(right).toContain("Compacted 3 times");
+    expect(right).toContain("Auto-compact at 80%");
+    expect(right).toContain("Compaction summary in progress");
+    expect(right).toContain("Category breakdown unavailable for worker sessions on this host.");
+    expect(right).not.toContain("Auto-Compact Buffer");
+    expect(right).not.toContain("Free Space");
+    expect(right).not.toContain("Snapcompact");
+    expect(right).not.toContain("left before auto-compaction");
+    h.view.handleInput("\x1b");
+    expect(h.results).toEqual([]);
+
+    // A gone worker paints the unavailable-context note, never the director's numbers.
+    worker = undefined;
+    h.view.openContextDetail();
+    await flush();
+    right = rightText(h.view.render(120));
+    expect(calls).toEqual([id]);
+    expect(right).toContain("Context unavailable for this worker session.");
+    expect(right).not.toContain("12K of 100K tokens");
+    expect(right).not.toContain("84K of 200K tokens");
+    expect(right).not.toContain("Category breakdown unavailable for worker sessions on this host.");
+  });
+
+  test("plain fallback strip is inert to clicks", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const cancelled: Array<string | undefined> = [];
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 40,
+      status: () => mainFacts({ pendingCompaction: { method: "soft" } }),
+      cancelPendingCompaction: threadId => cancelled.push(threadId),
+    });
+    const lines = h.view.render(14);
+    const divider = dividerColumn(lines);
+    const stripLine = plain(inner(lines)[stripRow(lines)]!).slice(divider + 1, -1);
+    expect(stripLine).toContain("42.0%");
+    expect(stripLine).not.toContain(SHRINK);
+    expect(stripLine).not.toContain(SPEC);
+    // Any local strip cell is inert: neither the cancel mark nor the gauge is hit.
+    for (const localCol of [0, 1, 2]) {
+      const x = divider + 2 + localCol;
+      const y = stripRow(lines) + 2;
+      h.view.handleInput(`\x1b[<0;${x};${y}M`);
+    }
+    expect(cancelled).toEqual([]);
+    expect(rightText(h.view.render(14))).not.toContain("↑↓ browse · enter open · esc close");
+    expect(h.results).toEqual([]);
   });
 });
 

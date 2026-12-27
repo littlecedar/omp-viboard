@@ -3,6 +3,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { shimmerText, type ShimmerMode } from "@oh-my-pi/pi-tui/text/shimmer";
 import { FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { staticEnvironment, type StaticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { adjustHsv } from "@oh-my-pi/pi-utils/color";
 import { parseHtmlForm } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 import type { HtmlFormData } from "@oh-my-pi/pi-coding-agent/tools/html-form/data";
 import { sessionAccentSgr, sessionAccentStops, type SessionAccentStops } from "./tui/accent";
@@ -92,7 +93,7 @@ import { brandWord, gradientWord, scrollbarPaints } from "./brand";
 import { isPlanOfferForm } from "./plan";
 import {
   DEFAULT_STATUS_SETTINGS,
-  inlineContextText,
+  inlineContextGauge,
   statusGitText,
   statusPathText,
   statusSeparator,
@@ -104,6 +105,18 @@ import {
   type StatusSettings,
   type StyleFn,
 } from "./status";
+import {
+  ContextDetailModel,
+  categoryColor,
+  detailMeterCells,
+  entryBodyLines,
+  entryHeaderText,
+  entryMetaLines,
+  entryPreviewLines,
+  groupHeaderText,
+  type ContextDetailSnapshot,
+  type ContextOverviewRow,
+} from "./context-detail";
 import type { StreamSnapshot } from "./stream";
 
 export type { StyleFn };
@@ -211,6 +224,12 @@ export interface BoardViewDeps {
   compactRun?: () => CompactRun | undefined;
   /** A selected IRC mirror's own facts for the model and context segments; undefined keeps the session's. */
   factsForThread?: (threadId: string) => BoardStatusFacts | undefined;
+  /** A director thread's guarded `/context` snapshot for the Context detail overlay. */
+  readContextDetail?: (threadId: string) => Promise<ContextDetailSnapshot | undefined>;
+  /** Cancel the viewed handle's queued cold-resume/model-switch compaction. */
+  cancelPendingCompaction?: (threadId: string) => void;
+  /** The selected thread changed, so the extension refreshes its per-agent meter cache. */
+  onThreadSelect?: (threadId: string | undefined) => void;
   /** Runtime-only IRC threads mirroring running subagents (never session entries). */
   ircThreads?: () => readonly Thread[];
   /** A mirror's own worker stream for the Stream pane; undefined once the mirror is gone. */
@@ -864,10 +883,17 @@ class Pane {
 
 /** One-row labelled rule above pane. */
 class StatusStrip {
-  constructor(private readonly line: (width: number) => string) {}
+  constructor(
+    private readonly line: (width: number) => string,
+    private readonly onMouse?: (event: BoardMouseEvent, col: number) => void,
+  ) {}
 
   render(width: number): readonly string[] {
     return [this.line(Math.max(1, width))];
+  }
+
+  routeMouse(event: BoardMouseEvent, _line: number, col: number): void {
+    this.onMouse?.(event, col);
   }
 }
 
@@ -988,6 +1014,24 @@ class BoardFrame {
   }
 }
 
+type ContextDetailPhase = "idle" | "loading" | "ready" | "unavailable";
+
+interface ContextDetailOpenState {
+  model: ContextDetailModel;
+  phase: ContextDetailPhase;
+  returnFocus: PaneFocus;
+  threadId: string | undefined;
+}
+
+type ContextDetailHit =
+  | { line: number; kind: "overview"; rowKey: string; selectable: boolean }
+  | { line: number; kind: "entry"; entryId: string };
+
+interface ContextDetailBodyItem {
+  text: string;
+  hit?: { kind: "overview"; rowKey: string; selectable: boolean } | { kind: "entry"; entryId: string };
+}
+
 /** Fullscreen four-pane board: threads, stream, conversation, input. */
 export class BoardView {
   /** Set by the host mount; the board routes focus internally. */
@@ -1079,6 +1123,16 @@ export class BoardView {
   #formAnswered: Message | undefined;
   #formVisible = false;
   #autoFocusForm = false;
+  /** The open Context detail overlay: model, load phase, viewed thread, and focus to restore. */
+  #contextDetail: ContextDetailOpenState | undefined;
+  /** Per-render hit rows of the Context detail body, in pane body rows. */
+  #contextDetailHits: ContextDetailHit[] = [];
+  /** Last detail render's body row count, for page keys. */
+  #contextDetailBodyHeight = 1;
+  /** Whether the next detail render should reveal its selected row or entry block. */
+  #contextDetailReveal = true;
+  /** Input strip gauge hit columns from the last render; zero/negative when inert. */
+  #stripHits: { gaugeWidth: number; shrinkCol: number } = { gaugeWidth: 0, shrinkCol: -1 };
 
   constructor(deps: BoardViewDeps) {
     this.#deps = deps;
@@ -1164,10 +1218,15 @@ export class BoardView {
       body: (width, height) => {
         this.#budgetHits = [];
         this.#budgetBarRow = -1;
+        if (this.#compactionRun() !== undefined) this.#closeContextDetail(false);
         const overlay = this.#renderCompactOverlay(width, height);
         if (overlay !== undefined) {
           this.#budgetEdit = undefined;
           return overlay;
+        }
+        if (this.#contextDetail !== undefined) {
+          this.#budgetEdit = undefined;
+          return this.#renderContextDetail(width, height);
         }
         if (this.#formVisible && this.#form) {
           this.#budgetEdit = undefined;
@@ -1209,10 +1268,12 @@ export class BoardView {
       },
       fill: () =>
         this.#compactionCovering() ||
+        this.#contextDetail !== undefined ||
         (this.#formVisible && this.#form !== undefined) ||
         this.#selectedBudget() !== undefined,
       onMouse: (event, line, col) => {
         if (this.#compactionCovering()) return true;
+        if (this.#contextDetail !== undefined) return this.#contextDetailMouse(event, line, col);
         if (event.wheel !== null && this.#formVisible && this.#form) {
           this.#form.wheel(event.wheel);
           this.#deps.host.requestRender();
@@ -1253,7 +1314,10 @@ export class BoardView {
     });
 
     this.#leftStrip = new StatusStrip(width => this.#streamStrip(width));
-    this.#rightStrip = new StatusStrip(width => this.#inputStrip(width));
+    this.#rightStrip = new StatusStrip(
+      width => this.#inputStrip(width),
+      (event, col) => this.#inputStripMouse(event, col),
+    );
     this.#left = new RowStack();
     this.#right = new RowStack();
     this.#split = new ColumnSplit(this.#left, this.#right, () =>
@@ -1627,6 +1691,8 @@ export class BoardView {
     this.#disposed = true;
     this.#flushDraft();
     this.#releaseForm();
+    this.#contextDetail = undefined;
+    this.#contextDetailHits = [];
     this.#titlePrompt = false;
     this.#titleError = undefined;
     this.#editor.dispose();
@@ -1714,8 +1780,10 @@ export class BoardView {
     this.#paint.setTheme(this.#deps.theme);
     this.#editor.setPlaceholder(this.#placeholder());
     // The Input pane draws the form while one is visible: its editor, not the hidden composer, holds the caret.
-    const formVisible = this.#formVisible && this.#form !== undefined;
+    const contextDetailOpen = this.#contextDetail !== undefined;
+    const formVisible = !contextDetailOpen && this.#formVisible && this.#form !== undefined;
     const formFocused =
+      !contextDetailOpen &&
       this.focused &&
       this.#titlePrompt === false &&
       (this.#focus === "form" || (formVisible && this.#focus === "input"));
@@ -1755,6 +1823,14 @@ export class BoardView {
   #handleKey(key: KeyEvent): boolean {
     // The overlay covers the composer: typing waits for it; escape keeps its normal meaning.
     if (this.#compactionCovering() && key.id !== "escape") return true;
+    if (this.#contextDetail !== undefined && !this.#compactionCovering()) {
+      const passThrough = key.id === "tab" || key.id === "shift+tab" || key.id.startsWith("ctrl+");
+      if (!passThrough) {
+        this.#contextDetailKey(key);
+        this.#deps.host.requestRender();
+        return true;
+      }
+    }
     if (this.#titlePrompt) {
       if (key.id === "escape") {
         this.#closeTitlePrompt();
@@ -1820,6 +1896,7 @@ export class BoardView {
       !this.#busy &&
       this.#deps.compactRun?.() === undefined
     ) {
+      this.#closeContextDetail(false);
       void this.#deps.compact();
       return true;
     }
@@ -1942,6 +2019,7 @@ export class BoardView {
   /** A paste goes where the cursor is: the title prompt, the form's field, or the composer. */
   #handlePaste(paste: PasteEvent): boolean {
     if (this.#compactionCovering()) return true;
+    if (this.#contextDetail !== undefined) return true;
     if (this.#titlePrompt) return this.#titleEditor.handlePaste(paste);
     const form = this.#formVisible ? this.#form : undefined;
     if (form && (this.#focus === "form" || this.#focus === "input")) return form.handlePaste(paste);
@@ -1966,6 +2044,11 @@ export class BoardView {
     )
       return;
     this.#deps.onActivity?.();
+    const stripHit = this.#inputStripHit(board);
+    if (stripHit !== undefined) {
+      this.#inputStripMouse(board, stripHit);
+      return;
+    }
     if (this.#dragMouse(board)) {
       this.#deps.host.requestRender();
       return;
@@ -2093,6 +2176,11 @@ export class BoardView {
     // The feed resumes at its tail too; the next frame's lines re-arm followTail from this offset.
     this.#streamView.scrollToBottom();
     this.#revealSelection();
+    if (this.#contextDetail !== undefined) {
+      this.#contextDetailReveal = true;
+      this.#syncContextDetail(true);
+    }
+    this.#deps.onThreadSelect?.(id);
     if (requestRender) this.#deps.host.requestRender();
   }
 
@@ -3342,7 +3430,7 @@ export class BoardView {
     const session = this.#status();
     const thread = this.#thread();
     if (thread?.kind !== "irc") return session;
-    const own = this.#deps.factsForThread?.(thread.id);
+    const own = this.#factsForFrame(thread.id);
     // A worker whose handle is gone must not impersonate the director: identity facts stay, the
     // model and everything derived from its context read as unknown.
     if (!own) {
@@ -3355,6 +3443,9 @@ export class BoardView {
         contextWindow: undefined,
         compactionPercent: undefined,
         speculationPercent: undefined,
+        compactionCount: undefined,
+        pendingCompaction: undefined,
+        speculationState: undefined,
       };
     }
     return {
@@ -3367,6 +3458,9 @@ export class BoardView {
       contextWindow: own.contextWindow,
       compactionPercent: own.compactionPercent,
       speculationPercent: own.speculationPercent,
+      compactionCount: own.compactionCount,
+      pendingCompaction: own.pendingCompaction,
+      speculationState: own.speculationState,
     };
   }
 
@@ -3392,6 +3486,8 @@ export class BoardView {
   }
 
   #inputStrip(width: number): string {
+    const mode = this.#deps.shimmer?.();
+    const animation = mode === undefined ? undefined : { now: Date.now(), mode };
     const input = {
       facts: this.#stripFacts(),
       settings: this.#statusSettings,
@@ -3399,6 +3495,7 @@ export class BoardView {
       accent: this.#accent,
       theme: this.#deps.theme,
       style: this.#style,
+      ...(animation === undefined ? {} : { animation }),
     };
     const glyphs = this.#frameGlyphs();
     const right = this.#queueSegment(glyphs);
@@ -3410,14 +3507,456 @@ export class BoardView {
       // Skip the phase when the strip is too narrow to keep the context reading beside it.
       if (visibleWidth(candidate) < bodyRoom) phase = candidate;
     }
-    const hasContext = inlineContextText(input, bodyRoom) !== "";
-    let context = inlineContextText(input, Math.max(0, bodyRoom - visibleWidth(phase)));
-    if (context === "" && hasContext && phase !== "") {
-      phase = "";
-      context = inlineContextText(input, bodyRoom);
+    let gauge = inlineContextGauge(input, Math.max(0, bodyRoom - visibleWidth(phase)));
+    if (gauge.text === "" && phase !== "") {
+      const fullGauge = inlineContextGauge(input, bodyRoom);
+      if (fullGauge.text !== "") {
+        phase = "";
+        gauge = fullGauge;
+      } else {
+        phase = stage;
+      }
     }
-    if (context === "" && phase !== "") phase = stage;
-    return statusStripLine(`${context}${phase}`, width, this.#style, glyphs.horizontal, true, right);
+    this.#stripHits = { gaugeWidth: gauge.gaugeWidth, shrinkCol: gauge.shrinkCol };
+    return statusStripLine(`${gauge.text}${phase}`, width, this.#style, glyphs.horizontal, true, right);
+  }
+
+  /**
+   * Input strip interactive cell for a left click, or undefined to leave the rest of the strip
+   * row to the pane-resize drag handles. The real gauge span and painted shrink mark only.
+   */
+  #inputStripHit(event: BoardMouseEvent): number | undefined {
+    if (!event.leftClick) return undefined;
+    const rightRow = this.#right.childRect(1)?.row;
+    if (rightRow === undefined || event.row !== rightRow + 1) return undefined;
+    const divider = this.#split.measure(Math.max(1, this.#lastWidth - 2)).dividerCol + 1;
+    const local = event.col - divider - 1;
+    if (local < 0) return undefined;
+    const hits = this.#stripHits;
+    if (hits.shrinkCol >= 0 && local === hits.shrinkCol) return local;
+    if (hits.gaugeWidth > 0 && local < hits.gaugeWidth) return local;
+    return undefined;
+  }
+
+  /** Input strip clicks: the pending-compaction mark cancels; the gauge toggles Context detail. */
+  #inputStripMouse(event: BoardMouseEvent, col: number): void {
+    if (!event.leftClick) return;
+    const hits = this.#stripHits;
+    if (hits.shrinkCol >= 0 && col === hits.shrinkCol) {
+      if (this.#selected !== undefined) this.#deps.cancelPendingCompaction?.(this.#selected);
+      this.#deps.host.requestRender();
+      return;
+    }
+    if (hits.gaugeWidth > 0 && col >= 0 && col < hits.gaugeWidth) {
+      if (this.#compactionRun() !== undefined) return;
+      if (this.#contextDetail !== undefined) this.#closeContextDetail(false);
+      else this.openContextDetail();
+      this.#deps.host.requestRender();
+    }
+  }
+
+  /** Open the Context detail overlay for the viewed thread; gauge clicks toggle it. */
+  openContextDetail(): void {
+    if (this.#disposed) return;
+    if (this.#contextDetail !== undefined) {
+      this.#focus = "input";
+      this.#deps.host.requestRender();
+      return;
+    }
+    if (this.#compactionCovering()) return;
+    this.#selection = undefined;
+    this.#selectionCandidate = undefined;
+    const returnFocus: PaneFocus = this.#focus === "form" ? "form" : "input";
+    this.#contextDetail = {
+      model: new ContextDetailModel({ facts: this.#stripFacts() }),
+      phase: "idle",
+      returnFocus,
+      threadId: this.#selected,
+    };
+    this.#focus = "input";
+    this.#contextDetailReveal = true;
+    this.#syncContextDetail(true);
+    this.#deps.host.requestRender();
+  }
+
+  #closeContextDetail(requestRender = true): void {
+    const state = this.#contextDetail;
+    if (state === undefined) return;
+    this.#contextDetail = undefined;
+    this.#contextDetailHits = [];
+    this.#contextDetailReveal = true;
+    this.#focus = state.returnFocus === "form" && this.#formVisible && this.#form !== undefined ? "form" : "input";
+    if (requestRender) this.#deps.host.requestRender();
+  }
+
+  /** Refresh the detail model's live facts/flags; `startLoad` may launch the one snapshot read. */
+  #syncContextDetail(startLoad: boolean): void {
+    const state = this.#contextDetail;
+    if (state === undefined) return;
+    const thread = this.#thread();
+    const worker = thread?.kind === "irc";
+    const model = state.model;
+    model.facts = this.#stripFacts();
+    model.worker = worker;
+    model.gone = worker && thread !== undefined && this.#factsForFrame(thread.id) === undefined;
+    if (worker) {
+      model.loading = false;
+      model.unavailable = false;
+      return;
+    }
+    if (state.phase === "idle" && startLoad) {
+      state.phase = "loading";
+      model.loading = true;
+      model.unavailable = false;
+      void this.#loadContextDetail(state);
+      return;
+    }
+    model.loading = state.phase === "loading";
+    model.unavailable = state.phase === "unavailable";
+  }
+
+  async #loadContextDetail(state: ContextDetailOpenState): Promise<void> {
+    const reader = this.#deps.readContextDetail;
+    if (reader === undefined) {
+      state.phase = "unavailable";
+      state.model.loading = false;
+      state.model.unavailable = true;
+      this.#deps.host.requestRender();
+      return;
+    }
+    let snapshot: ContextDetailSnapshot | undefined;
+    try {
+      snapshot = await reader(this.#selected ?? state.threadId ?? "");
+    } catch {
+      snapshot = undefined;
+    }
+    if (this.#disposed || this.#contextDetail !== state) return;
+    if (snapshot === undefined) {
+      state.phase = "unavailable";
+      state.model.loading = false;
+      state.model.unavailable = true;
+    } else {
+      state.phase = "ready";
+      state.model.loading = false;
+      state.model.unavailable = false;
+      state.model.setData({
+        breakdown: snapshot.breakdown,
+        categories: snapshot.view.categories,
+        ...(snapshot.view.notices === undefined ? {} : { notices: snapshot.view.notices }),
+      });
+    }
+    this.#deps.host.requestRender();
+  }
+
+  #contextDetailKey(key: KeyEvent): void {
+    const state = this.#contextDetail;
+    if (state === undefined) return;
+    const model = state.model;
+    switch (key.id) {
+      case "escape":
+      case "left":
+        if (model.back()) this.#closeContextDetail(false);
+        else this.#contextDetailReveal = true;
+        return;
+      case "right":
+      case "enter":
+        model.activate();
+        this.#contextDetailReveal = true;
+        return;
+      case "up":
+        model.move(-1);
+        this.#contextDetailReveal = true;
+        return;
+      case "down":
+        model.move(1);
+        this.#contextDetailReveal = true;
+        return;
+      case "pageUp":
+        model.page(-1, Math.max(1, this.#contextDetailBodyHeight - 1));
+        this.#contextDetailReveal = false;
+        return;
+      case "pageDown":
+        model.page(1, Math.max(1, this.#contextDetailBodyHeight - 1));
+        this.#contextDetailReveal = false;
+        return;
+      case "home":
+        model.home();
+        this.#contextDetailReveal = false;
+        return;
+      case "end":
+        model.end();
+        this.#contextDetailReveal = false;
+        return;
+      default:
+        return;
+    }
+  }
+
+  #contextDetailMouse(event: BoardMouseEvent, line: number, _col: number): boolean {
+    const state = this.#contextDetail;
+    if (state === undefined) return true;
+    const model = state.model;
+    if (event.wheel !== null) {
+      model.scroll(event.wheel * 3);
+      this.#contextDetailReveal = false;
+      this.#deps.host.requestRender();
+      return true;
+    }
+    if (!event.leftClick) return true;
+    this.#focus = "input";
+    const hit = this.#contextDetailHits.find(candidate => candidate.line === line);
+    if (hit?.kind === "overview") {
+      if (!hit.selectable) return true;
+      if (model.overviewKey === hit.rowKey) model.activate();
+      else model.selectOverviewRow(hit.rowKey);
+      this.#contextDetailReveal = true;
+      this.#deps.host.requestRender();
+      return true;
+    }
+    if (hit?.kind === "entry") {
+      if (model.entryId === hit.entryId) model.activate();
+      else model.selectEntry(hit.entryId);
+      this.#contextDetailReveal = true;
+      this.#deps.host.requestRender();
+      return true;
+    }
+    return true;
+  }
+
+  #paintContextDetailTitle(model: ContextDetailModel): string {
+    const plain = model.title();
+    const cut = plain.indexOf(" · ");
+    if (cut < 0) return this.#style("accent", plain);
+    return `${this.#style("accent", plain.slice(0, cut))}${this.#style("dim", plain.slice(cut))}`;
+  }
+
+  #paintStrong(color: string, text: string): string {
+    try {
+      return this.#deps.theme.style(`${color} strong`, text);
+    } catch {
+      return this.#style(color, text);
+    }
+  }
+
+  #dimmedColorPaint(color: string, text: string): string {
+    const theme = this.#deps.theme;
+    try {
+      if (theme.has(color)) {
+        const hex = theme.hex(color);
+        if (hex !== undefined) return `${fgSgr(adjustHsv(hex, { s: 0.7, v: 0.75 }), theme.depth)}${text}\x1b[39m`;
+      }
+    } catch {
+      // A theme without hex/ANSI helpers still draws the mark in its token.
+    }
+    return this.#style(color, text);
+  }
+
+  #paintOverviewRow(row: ContextOverviewRow, selected: boolean, width: number): string {
+    const glyph = this.#deps.theme.symbols.symbol(row.symbol) || "·";
+    const lead = selected ? "▌ " : "  ";
+    const indent = row.child ? "  " : "";
+    const prefixPlain = `${lead}${indent}${glyph} `;
+    const suffixPlain = ` ${row.tokenColumn}${row.shareColumn}`;
+    const labelRoom = Math.max(0, width - visibleWidth(prefixPlain) - visibleWidth(suffixPlain));
+    const label = truncateToWidth(row.label.replace(/\n/g, " "), labelRoom, Ellipsis.Omit);
+    const pad = " ".repeat(Math.max(0, labelRoom - visibleWidth(label)));
+    const prefixStyled = `${selected ? this.#style("accent", lead) : lead}${indent}${this.#style(row.color, glyph)} `;
+    const labelStyled = selected ? this.#paintStrong(row.color, label) : label;
+    const suffixStyled = ` ${
+      selected ? this.#style(row.color, row.tokenColumn) : row.tokenColumn
+    }${selected ? this.#style(row.color, row.shareColumn) : this.#style("dim", row.shareColumn)}`;
+    return truncateToWidth(`${prefixStyled}${labelStyled}${pad}${suffixStyled}`, width, Ellipsis.Omit);
+  }
+
+  #renderContextDetail(width: number, height: number): readonly string[] {
+    const state = this.#contextDetail;
+    if (state === undefined) return [];
+    this.#contextDetailHits = [];
+    this.#syncContextDetail(false);
+    const model = state.model;
+    const widthSafe = Math.max(1, Math.floor(width));
+    const rows = Math.max(0, Math.floor(height));
+    if (rows === 0) return [];
+    const title = truncateToWidth(this.#paintContextDetailTitle(model), widthSafe, Ellipsis.Omit);
+    const hint = truncateToWidth(this.#style("dim", model.hint()), widthSafe, Ellipsis.Omit);
+    if (rows === 1) {
+      this.#contextDetailBodyHeight = 1;
+      return [title];
+    }
+    if (rows === 2) {
+      this.#contextDetailBodyHeight = 1;
+      return [title, hint];
+    }
+    const bodyHeight = Math.max(1, rows - 2);
+    this.#contextDetailBodyHeight = bodyHeight;
+    const items: ContextDetailBodyItem[] = [];
+    const dim = (text: string): string => this.#style("dim", text);
+    const pushWrapped = (
+      text: string,
+      paint?: (line: string) => string,
+      hit?: ContextDetailBodyItem["hit"],
+    ): void => {
+      const key = `${widthSafe}\u0000${paint === undefined ? 0 : 1}\u0000${text}`;
+      let rendered = this.#contextWrapCache.get(key);
+      if (rendered === undefined) {
+        const wrapped = text === "" ? [""] : wrapTextWithAnsi(text, widthSafe);
+        rendered = wrapped.map(line =>
+          truncateToWidth(paint === undefined ? line : paint(line), widthSafe, Ellipsis.Omit),
+        );
+        if (this.#contextWrapCache.size >= 500) this.#contextWrapCache.clear();
+        this.#contextWrapCache.set(key, rendered);
+      }
+      for (const line of rendered) {
+        items.push({ text: line, ...(hit === undefined ? {} : { hit }) });
+      }
+    };
+    const finish = (offset: number): readonly string[] => {
+      const visible = items.slice(offset, offset + bodyHeight);
+      const rendered: string[] = [];
+      for (let index = 0; index < visible.length; index += 1) {
+        const item = visible[index]!;
+        rendered.push(item.text);
+        if (item.hit?.kind === "overview") {
+          this.#contextDetailHits.push({
+            line: 1 + index,
+            kind: "overview",
+            rowKey: item.hit.rowKey,
+            selectable: item.hit.selectable,
+          });
+        } else if (item.hit?.kind === "entry") {
+          this.#contextDetailHits.push({ line: 1 + index, kind: "entry", entryId: item.hit.entryId });
+        }
+      }
+      while (rendered.length < bodyHeight) rendered.push("");
+      return [title, ...rendered, hint];
+    };
+    if (model.state === "overview") {
+      for (const line of model.factLines()) pushWrapped(line);
+      for (const line of model.noticeLines()) pushWrapped(line, dim);
+      let selectedIndex = -1;
+      if (model.hasFull() && model.data !== undefined) {
+        const data = model.data;
+        const meterRows = rows >= 18 ? 2 : 1;
+        const geometry = compactMapGeometry(widthSafe, meterRows);
+        const columns = geometry?.columns ?? Math.max(1, widthSafe);
+        const gap = geometry?.gap ?? "";
+        const gridRows = geometry?.rows ?? meterRows;
+        const cells = detailMeterCells(data.breakdown, data.categories, columns, gridRows);
+        for (let row = 0; row < gridRows; row += 1) {
+          const slice = cells.slice(row * columns, (row + 1) * columns);
+          if (slice.length === 0) continue;
+          const painted = slice
+            .map(cell => {
+              const glyph = this.#deps.theme.symbols.symbol(cell.symbol) || "·";
+              return cell.id === "threshold"
+                ? this.#dimmedColorPaint("warning", glyph)
+                : this.#style(cell.color, glyph);
+            })
+            .join(gap);
+          items.push({ text: truncateToWidth(painted, widthSafe, Ellipsis.Omit) });
+        }
+        for (const row of model.rows) {
+          const selected = row.key === model.overviewKey;
+          items.push({
+            text: this.#paintOverviewRow(row, selected, widthSafe),
+            hit: { kind: "overview", rowKey: row.key, selectable: row.category !== undefined },
+          });
+          if (selected) selectedIndex = items.length - 1;
+        }
+        for (const line of model.tailLines()) pushWrapped(line, dim);
+      }
+      const max = Math.max(0, items.length - bodyHeight);
+      model.overviewMax = max;
+      let offset = Math.min(max, Math.max(0, model.overviewOffset));
+      if (this.#contextDetailReveal && selectedIndex >= 0) {
+        if (selectedIndex < offset) offset = selectedIndex;
+        else if (selectedIndex >= offset + bodyHeight) offset = selectedIndex - bodyHeight + 1;
+        offset = Math.min(max, Math.max(0, offset));
+        this.#contextDetailReveal = false;
+      }
+      model.overviewOffset = offset;
+      return finish(offset);
+    }
+    if (model.state === "category" && model.category !== undefined) {
+      const category = model.category;
+      const color = categoryColor(category.id);
+      const groups = new Set<string>();
+      const previewBudget = Math.max(1, Math.min(10, bodyHeight - 2));
+      let selectedRange: { start: number; end: number } | undefined;
+      for (const entry of category.entries) {
+        const selected = entry.id === model.entryId;
+        const group = entry.thinkingGroup;
+        const indent = group === undefined ? "" : "  ";
+        const gutter = selected ? this.#style("accent", "▌ ") : "  ";
+        const hit = { kind: "entry" as const, entryId: entry.id };
+        if (selected) selectedRange = { start: items.length, end: items.length };
+        if (group !== undefined && !groups.has(group.id)) {
+          groups.add(group.id);
+          for (const line of wrapTextWithAnsi(groupHeaderText(group), Math.max(1, widthSafe - 2))) {
+            items.push({ text: truncateToWidth(`  ${dim(line)}`, widthSafe, Ellipsis.Omit), hit });
+            if (selected && selectedRange !== undefined) selectedRange.end = items.length;
+          }
+        }
+        items.push({
+          text: truncateToWidth(`${gutter}${indent}${this.#style(color, entryHeaderText(entry))}`, widthSafe, Ellipsis.Omit),
+          hit,
+        });
+        if (selected && selectedRange !== undefined) selectedRange.end = items.length;
+        if (!selected) continue;
+        const previewWidth = Math.max(1, widthSafe - 2 - indent.length);
+        const preview = entryPreviewLines(entry, {
+          width: previewWidth,
+          rows: Math.max(1, previewBudget - (group === undefined ? 0 : 1)),
+        });
+        for (const meta of preview.meta) {
+          for (const line of wrapTextWithAnsi(meta, previewWidth)) {
+            items.push({
+              text: truncateToWidth(`${gutter}${indent}${dim(line)}`, widthSafe, Ellipsis.Omit),
+              hit,
+            });
+          }
+        }
+        for (const line of preview.body) {
+          items.push({ text: truncateToWidth(`${gutter}${indent}${line}`, widthSafe, Ellipsis.Omit), hit });
+        }
+        if (!preview.complete) {
+          items.push({
+            text: truncateToWidth(`${gutter}${indent}${dim(" … more · enter view")}`, widthSafe, Ellipsis.Omit),
+            hit,
+          });
+        }
+        if (selectedRange !== undefined) selectedRange.end = items.length;
+      }
+      const max = Math.max(0, items.length - bodyHeight);
+      model.categoryMax = max;
+      let offset = Math.min(max, Math.max(0, model.categoryOffset));
+      if (this.#contextDetailReveal && selectedRange !== undefined) {
+        const range = selectedRange;
+        if (range.end - range.start >= bodyHeight) offset = range.start;
+        else if (range.start < offset) offset = range.start;
+        else if (range.end > offset + bodyHeight) offset = range.end - bodyHeight;
+        offset = Math.min(max, Math.max(0, offset));
+        this.#contextDetailReveal = false;
+      }
+      model.categoryOffset = offset;
+      return finish(offset);
+    }
+    if (model.entry !== undefined) {
+      for (const meta of entryMetaLines(model.entry, { withGroup: true })) {
+        for (const line of wrapTextWithAnsi(meta, widthSafe)) {
+          items.push({ text: truncateToWidth(dim(line), widthSafe, Ellipsis.Omit) });
+        }
+      }
+      for (const line of entryBodyLines(model.entry, widthSafe)) {
+        items.push({ text: truncateToWidth(line, widthSafe, Ellipsis.Omit) });
+      }
+    }
+    const max = Math.max(0, items.length - bodyHeight);
+    model.entryMax = max;
+    const offset = Math.min(max, Math.max(0, model.entryOffset));
+    model.entryOffset = offset;
+    if (this.#contextDetailReveal) this.#contextDetailReveal = false;
+    return finish(offset);
   }
 
   /** The live compaction stage for the Input strip, shimmered left-to-right; empty without a run. */

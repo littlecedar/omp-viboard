@@ -89,6 +89,7 @@ export const COMPACT_PRESENTATION: Record<string, { color: string; symbol: strin
   "assistant-thinking": { color: "customMessageLabel", symbol: "context.content" },
   "tool-calls": { color: "warning", symbol: "context.content" },
   "tool-output": { color: "muted", symbol: "context.messages" },
+  buffer: { color: "warning", symbol: "context.buffer" },
   free: { color: "dim", symbol: "context.free" },
 };
 
@@ -104,6 +105,7 @@ export const COMPACT_SHORT_LABEL: Record<string, string> = {
   "assistant-thinking": "Thinking",
   "tool-calls": "Calls",
   "tool-output": "Output",
+  buffer: "Buffer",
   free: "Free",
 };
 

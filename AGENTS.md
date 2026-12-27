@@ -622,9 +622,13 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   steered, never queued, and keeps its activity row.
 - Stream strip: form marker (`● ask form` / `● plan review`), model with the compact effort glyph,
   advisor icon when configured, thinking-level word, preset extras, and the live `t/s` segment at
-  the right edge. Cost is never drawn. Input strip: the context reading (host gauge ladder), the
-  shimmering compaction phase to its right while a run paints, and the held-input indicator
-  (`─┤ 1 oversight  3 queued ├─`).
+  the right edge. Cost is never drawn. Input strip: the context reading (host gauge ladder, with
+  `×N` compactions, the queued-compaction shrink mark and dotted cut share, and armed/running
+  speculation tones), the shimmering compaction phase to its right while a run paints, and the
+  held-input indicator (`─┤ 1 oversight  3 queued ├─`). Clicking the shrink mark cancels the
+  viewed agent's queued compaction; clicking the gauge toggles the Context detail overlay. Both
+  strips and the overlay follow the viewed agent — main for director threads, the worker handle
+  for Worker mirrors, never borrowing the other's facts; a gone worker clears its reading.
 - Top border: left `ViBoard · N open · K await · sort <mode> · subagent badge`; right path, git
   branch, session name. Git drops first, then path, then the name. `ctrl-s` flips the sort mode on a
   Threads-focused board, and the drawn `sort <mode>` segment is clickable. Bottom chrome from 7 rows:
@@ -680,10 +684,12 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   where it is, and End or scrolling back to the tail re-arms the follow. A covering compaction
   clears the Stream body and centers the category key horizontally and vertically in the pane body;
   the feed returns when the run ends.
-- Timers: one contained 66 ms shimmer tick while any activity row, a drafting plan card, or a
-  running compaction's phase/sweep is live; one 1 s countdown tick while a deadline or parked
-  mirror counts down; the Worker expiry clock; compaction holds; the contained budget tick/expiry
-  clock (1 s while running, paused with the budget, cleared on shutdown).
+- Timers: one contained 66 ms shimmer tick while any activity row, a drafting plan card, a viewed
+  running speculation tick, or a running compaction's phase/sweep is live; one 1 s countdown tick
+  while a deadline or parked mirror counts down; one 1 s meter refresh while the board is open
+  (main and live mirrors, cleared on close/shutdown); the Worker expiry clock; compaction holds;
+  the contained budget tick/expiry clock (1 s while running, paused with the budget, cleared on
+  shutdown).
 - Compaction overlay: while a compaction covers Input (past a 150 ms reveal), the host `/context`
   map is painted on the terminal background — no panel tint, foreground colors only — with ten
   categories, largest-remainder allocation, and a grid
@@ -721,6 +727,21 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   auto-compaction starts with no map and paints the bar until the snapshot load lands. Keys,
   paste, and Input clicks are swallowed except `escape`. A failed host-module load degrades to
   status bands.
+- Context detail overlay: `src/context-detail.ts` is the host-free model; `BoardView` paints it in
+  Input below the compaction overlay and above forms/TODO/budget/composer. It opens from a gauge
+  click, bare `/context` while the board is open (arguments still hand off to the host), or
+  `BoardView.openContextDetail()`. Director threads load one `readContextDetail` snapshot per open
+  and paint the `/context` overview: usage/room/count/speculation/pending lines, stacked meter,
+  category legend, snapcompact savings and notices; categories open entry lists with selected
+  previews, and entries open the full sanitized body with Up/Down/Page/Home/End/wheel scroll.
+  Seam absent/undefined/throw shows meter lines plus `Full breakdown unavailable on this host.`
+  Worker mirrors skip loading (meter-only facts + `Category breakdown unavailable for worker
+  sessions on this host.`; a gone handle paints `Context unavailable for this worker session.`).
+  Modal keys except tab/shift+tab/ctrl chords; Esc closes only the panel, restoring composer/form
+  focus, and compaction start dismisses it. Per-agent meter extras live in `meterByAgent` (main and
+  live mirrors), refreshed on board open, reloads, compaction/mode/message/turn/tool/agent hooks,
+  thread selection, and the board-open 1 s timer; cancel calls the viewed handle's
+  `cancelPendingColdCompaction` feature-detected through `src/host.ts`.
 
 ### Settings and style
 
@@ -922,6 +943,7 @@ is a regression even when the suite is green.
 |`src/plan.ts`|Plan copy: review form HTML, decision replies, plan prompt/gate/markers (prompts brief through `viboard_spawn`), split prompt/parser/result|
 |`src/stream.ts`|`StreamFeed` (text/thinking/tool blocks, budgets) + `TokenRateMeter` delegation + shared tool-row helpers (`toolDetail`, `resultText`, `toolSummary`)|
 |`src/compaction.ts`|Host-free compaction-overlay model: categories, map geometry/allocation, scan/delete timing, result text, `formatContextMove`|
+|`src/context-detail.ts`|Host-free Context detail overlay model: overview rows/meter allocation, snapcompact/facts/room lines, entry previews/bodies, `ContextDetailModel` navigation and worker/gone modes|
 |`src/context-control.ts`|Host-free context-control model: mark types/parse, `applyMarks` request rewrite, turn ledger and misuse trips, prompt/notice text, discipline state|
 |`src/context-snapshot.ts`|Host-free `status` body: anchors, top entries, category totals, marks line, move details|
 |`src/status.ts`|Status-strip settings and segment formatters; inline context gauge; path/git formatters reused by the top border|

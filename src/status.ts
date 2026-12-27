@@ -1,6 +1,7 @@
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
+import { shimmerText, type ShimmerMode } from "@oh-my-pi/pi-tui/text/shimmer";
 import { adjustHsv } from "@oh-my-pi/pi-utils/color";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
@@ -20,7 +21,7 @@ import {
   thinkingToken,
 } from "./tui/format";
 import { Ellipsis, truncateToWidth, visibleWidth } from "./tui/text";
-import { blendHex, type StyleFn } from "./tui/theme";
+import { blendHex, shimmerTiers, type StyleFn } from "./tui/theme";
 import type { SessionAccentStops } from "./tui/accent";
 import {
   cfgGitEnabled,
@@ -73,6 +74,16 @@ export interface BoardGit {
   untracked: number;
 }
 
+/** Live speculative-compaction state of the viewed agent's session. */
+export type SpeculationState = "idle" | "running" | "armed";
+
+/** Compaction queued for the next send: the gauge marks its target and cut share. */
+export interface PendingCompactionFact {
+  method: string;
+  reason?: string;
+  targetTokens?: number;
+}
+
 export interface BoardStatusFacts {
   cwd: string;
   model?: string;
@@ -89,6 +100,12 @@ export interface BoardStatusFacts {
   compactionPercent?: number;
   /** Where background speculative compaction starts; absent hides the soft marker. */
   speculationPercent?: number;
+  /** Active-branch compaction count; absent or 0 hides the ` ×N` mark. */
+  compactionCount?: number;
+  /** Compaction queued for the next send; absent hides the cut mark and cancel target. */
+  pendingCompaction?: PendingCompactionFact;
+  /** Live speculative-compaction state; absent reads idle. */
+  speculationState?: SpeculationState;
   usage?: BoardUsage;
   activeMs?: number;
   sessionName?: string;
@@ -226,6 +243,8 @@ export interface StatusTextInput {
   formKind?: "ask" | "plan";
   /** Render's session accent stops; absent keeps today's flat tokens. */
   accent?: SessionAccentStops;
+  /** Live clock and shimmer mode for animated marks; absent renders static tones. */
+  animation?: { now: number; mode: ShimmerMode };
   theme: Theme;
   style: StyleFn;
 }
@@ -336,10 +355,12 @@ function segment(id: StripSegmentId, input: StatusTextInput, contextLine: Contex
             : usage;
       return style(contextColor(contextLevel(facts.contextPercent ?? 0, facts.contextWindow)), text);
     }
-    case "context_total":
-      return facts.contextWindow
-        ? style("statusLineContext", withIcon(contextIcon(theme), formatNumber(facts.contextWindow)))
-        : undefined;
+    case "context_total": {
+      if (!facts.contextWindow) return undefined;
+      const base = style("statusLineContext", withIcon(contextIcon(theme), formatNumber(facts.contextWindow)));
+      const mark = compactionMark(facts);
+      return mark === "" ? base : `${base}${style("dim", mark)}`;
+    }
     case "token_in":
       return usage
         ? style("statusLineSpend", withIcon(theme.symbols.icon("input"), formatNumber(usage.input)))
@@ -471,13 +492,23 @@ const CONTEXT_GAUGE_MIN_CELLS = 8;
 /** The strip has no editor to starve: once the reading has this much room, draw the gauge. */
 const CONTEXT_STRIP_GAUGE_MIN_CELLS = 15;
 
+/** ` ×N` after the context window (`200K ×2`); empty before the first compaction. */
+function compactionMark(facts: BoardStatusFacts): string {
+  const count = facts.compactionCount;
+  return count !== undefined && Number.isFinite(count) && count > 0 ? ` ×${Math.floor(count)}` : "";
+}
+
 function embeddedContextPercent(percent: number): string {
   return `${percent > 0 && percent < 1 ? percent.toFixed(1) : Math.round(percent)}%`;
 }
 
-function contextGaugeMinWidth(percent: number | undefined, contextWindow: number): number {
+function contextGaugeMinWidth(percent: number | undefined, contextWindow: number, compactionCount?: number): number {
   const percentWidth = percent === undefined ? 0 : embeddedContextPercent(percent).length + 2;
-  return percentWidth + formatNumber(contextWindow).length + 2;
+  const mark =
+    compactionCount !== undefined && Number.isFinite(compactionCount) && compactionCount > 0
+      ? ` ×${Math.floor(compactionCount)}`
+      : "";
+  return percentWidth + formatNumber(contextWindow).length + mark.length + 2;
 }
 
 /** Plain fallback when the pane is too narrow for a gauge: percent/window, then percent, then nothing. */
@@ -510,29 +541,46 @@ function gaugeAccentRamp(
   }
 }
 
+export interface InlineContextGauge {
+  readonly text: string;
+  /** Cells the gauge occupies from the strip's first cell; 0 for the plain fallback. */
+  readonly gaugeWidth: number;
+  /** Cell column of the pending shrink mark inside the gauge; -1 when not painted. */
+  readonly shrinkCol: number;
+}
+
 /**
  * Styled inline context gauge for the Input strip; empty at `off` or with no window. Mirrors pi-tui
- * `status-line/component.ts` `#buildContextGaugeFill` (≈3378–3525): embedded labels, used/unused
- * runs, and speculation/compaction ticks at the host's own percentages.
+ * `status-line/component.ts` `#buildContextGaugeFill` (≈3378–3525): embedded labels (`×N`
+ * included), used/unused runs, the queued-compaction cut, and speculation/threshold ticks at the
+ * host's own percentages.
  */
-export function inlineContextText(input: StatusTextInput, width: number): string {
+export function inlineContextGauge(input: StatusTextInput, width: number): InlineContextGauge {
   const { facts, theme, style } = input;
   const mode = input.settings.contextLine;
-  if (mode === "off" || !facts.contextWindow || facts.contextWindow <= 0) return "";
+  const plain = (): InlineContextGauge => ({
+    text: plainContextText(facts, Math.max(0, Math.floor(width))),
+    gaugeWidth: 0,
+    shrinkCol: -1,
+  });
+  if (mode === "off" || !facts.contextWindow || facts.contextWindow <= 0) {
+    return { text: "", gaugeWidth: 0, shrinkCol: -1 };
+  }
   const maxWidth = Math.max(0, Math.floor(width));
-  if (maxWidth < CONTEXT_STRIP_GAUGE_MIN_CELLS) return plainContextText(facts, maxWidth);
+  if (maxWidth < CONTEXT_STRIP_GAUGE_MIN_CELLS) return plain();
   const gaugeWidth = Math.min(maxWidth, CONTEXT_GAUGE_CELLS);
-  if (gaugeWidth < CONTEXT_GAUGE_MIN_CELLS) return plainContextText(facts, maxWidth);
+  if (gaugeWidth < CONTEXT_GAUGE_MIN_CELLS) return plain();
 
   const horizontal = theme.symbols.box.horizontal;
-  if (horizontal === "") return plainContextText(facts, maxWidth);
+  if (horizontal === "") return plain();
 
   const usedPaint = (text: string): string => style("borderAccent", text);
   const unusedPaint = (text: string): string => style("border", text);
-  const speculationPaint = (text: string): string => style("muted", text);
   const overflowPaint = (text: string): string => style("error", text);
   const bands = 8;
   const ramp = input.accent ? gaugeAccentRamp(input.accent, theme, bands) : undefined;
+  const brightAccentPaint = (text: string): string =>
+    ramp ? `${ramp.bright}${text}\x1b[39m` : style("accent", text);
   const thresholdPaint = (text: string): string => {
     try {
       const hex = theme.has("borderAccent") ? theme.hex("borderAccent") : undefined;
@@ -542,23 +590,35 @@ export function inlineContextText(input: StatusTextInput, width: number): string
     }
     return style("borderAccent", text);
   };
+  const shrinkPaint = (text: string): string => style("accent", text);
+  const specState: SpeculationState = facts.speculationState ?? "idle";
+  const speculationPaint = (text: string): string => {
+    if (specState === "running") {
+      const animation = input.animation;
+      return animation === undefined
+        ? style("accent", text)
+        : shimmerText(text, animation.now, animation.mode, shimmerTiers(theme));
+    }
+    return specState === "armed" ? style("accent", text) : style("muted", text);
+  };
+  const dotted = theme.symbols.symbol("boxDotted.horizontal") || horizontal;
 
   const contextWindow = facts.contextWindow;
   const percent = facts.contextPercent;
   const clampedPct = percent === undefined ? 0 : Math.min(100, Math.max(0, percent));
   const percentOverflow = percent !== undefined && percent > 100;
+  const windowText = formatNumber(contextWindow);
+  const windowLabel = `${windowText}${compactionMark(facts)}`;
+  const windowTextEndOffset = windowText.length;
   let percentLabel = "";
-  let windowLabel = "";
   let percentStart = -1;
   let windowStart = -1;
   let scaleWidth = gaugeWidth;
 
   if (mode === "embedded") {
     const candidatePercent = percent === undefined ? "" : embeddedContextPercent(percentOverflow ? percent : clampedPct);
-    const candidateWindow = formatNumber(contextWindow);
-    if (gaugeWidth >= contextGaugeMinWidth(percent, contextWindow)) {
+    if (gaugeWidth >= contextGaugeMinWidth(percent, contextWindow, facts.compactionCount)) {
       percentLabel = candidatePercent;
-      windowLabel = candidateWindow;
       if (percentOverflow) {
         percentStart = gaugeWidth - percentLabel.length;
         windowStart = percentStart - 1 - windowLabel.length;
@@ -572,24 +632,38 @@ export function inlineContextText(input: StatusTextInput, width: number): string
   const usedCount = Math.min(scaleWidth, Math.max(1, Math.round((clampedPct / 100) * scaleWidth)));
   const bandCells = Math.max(1, Math.ceil(usedCount / bands));
   const thresholdPercent = facts.compactionPercent;
+  const marked = (mode === "annotated" || mode === "embedded") && gaugeWidth >= CONTEXT_GAUGE_MIN_CELLS;
+  const cellFor = (value: number): number =>
+    Math.min(scaleWidth - 1, Math.max(0, Math.round((value / 100) * scaleWidth)));
   let speculationIdx = -1;
   let thresholdIdx = -1;
-  if ((mode === "annotated" || mode === "embedded") && thresholdPercent !== undefined && gaugeWidth >= 8) {
-    const cellFor = (value: number): number =>
-      Math.min(scaleWidth - 1, Math.max(0, Math.round((value / 100) * scaleWidth)));
+  let shrinkIdx = -1;
+  if (marked && thresholdPercent !== undefined) {
     thresholdIdx = cellFor(thresholdPercent);
     if (facts.speculationPercent !== undefined) speculationIdx = cellFor(facts.speculationPercent);
     if (speculationIdx === thresholdIdx) speculationIdx = -1;
   }
+  if (marked && facts.pendingCompaction !== undefined) {
+    const target = facts.pendingCompaction.targetTokens;
+    shrinkIdx =
+      target !== undefined && target > 0 && contextWindow > 0
+        ? cellFor((target / contextWindow) * 100)
+        : usedCount - 1;
+    shrinkIdx = Math.min(scaleWidth - 1, Math.max(0, shrinkIdx));
+    if (thresholdIdx === shrinkIdx) thresholdIdx = -1;
+    if (speculationIdx === shrinkIdx) speculationIdx = -1;
+  }
+
+  const windowTextEnd = windowStart >= 0 ? windowStart + windowTextEndOffset : -1;
+  const windowEnd = windowStart >= 0 ? windowStart + windowLabel.length : -1;
 
   if (percentLabel && percentStart < 0) {
     const maxStart = scaleWidth - percentLabel.length - 1;
     const preferredStart = Math.min(maxStart, Math.max(1, usedCount));
+    const marks = [speculationIdx, thresholdIdx, shrinkIdx];
     const overlapsBoundary = (start: number): boolean => {
       const end = start + percentLabel.length;
-      return (
-        (speculationIdx >= start && speculationIdx < end) || (thresholdIdx >= start && thresholdIdx < end)
-      );
+      return marks.some(mark => mark >= start && mark < end);
     };
     for (let distance = 0; distance <= maxStart; distance++) {
       const left = preferredStart - distance;
@@ -607,8 +681,10 @@ export function inlineContextText(input: StatusTextInput, width: number): string
 
   const speculationGlyph = theme.symbols.symbol("context.speculation");
   const thresholdGlyph = theme.symbols.symbol("context.compaction");
+  const shrinkGlyph = theme.symbols.symbol("context.shrink");
   const percentEnd = percentStart >= 0 ? percentStart + percentLabel.length : -1;
-  const windowEnd = windowStart >= 0 ? windowStart + windowLabel.length : -1;
+  const specAccentActive = (specState === "armed" || specState === "running") && speculationIdx >= 0;
+  let shrinkPainted = false;
   let out = "";
   let i = 0;
   while (i < gaugeWidth) {
@@ -616,9 +692,14 @@ export function inlineContextText(input: StatusTextInput, width: number): string
     let text: string;
     if (i >= percentStart && i < percentEnd) {
       const end = Math.min(percentEnd, gaugeWidth);
-      paint = percentOverflow ? overflowPaint : ramp ? text => `${ramp.bright}${text}\x1b[39m` : usedPaint;
+      paint = percentOverflow ? overflowPaint : ramp ? brightAccentPaint : usedPaint;
       text = percentLabel.slice(i - percentStart, end - percentStart);
       i = end;
+    } else if (i === shrinkIdx) {
+      shrinkPainted = true;
+      paint = shrinkPaint;
+      text = shrinkGlyph;
+      i++;
     } else if (i === thresholdIdx) {
       paint = thresholdPaint;
       text = thresholdGlyph;
@@ -631,25 +712,47 @@ export function inlineContextText(input: StatusTextInput, width: number): string
       const inWindow = i >= windowStart && i < windowEnd;
       let end = Math.min(inWindow ? windowEnd : i < usedCount ? usedCount : gaugeWidth, gaugeWidth);
       if (percentStart > i && percentStart < end) end = percentStart;
+      if (shrinkIdx > i && shrinkIdx < end) end = shrinkIdx;
       if (thresholdIdx > i && thresholdIdx < end) end = thresholdIdx;
       if (speculationIdx > i && speculationIdx < end) end = speculationIdx;
       if (!inWindow && windowStart > i && windowStart < end) end = windowStart;
       if (inWindow) {
-        paint = thresholdPaint;
-        text = windowLabel.slice(i - windowStart, end - windowStart);
+        // The window number keeps the dimmed threshold paint; its ` ×N` suffix is dim.
+        if (i < windowTextEnd && windowTextEnd < end) end = windowTextEnd;
+        if (i >= windowTextEnd) {
+          paint = (segment: string): string => style("dim", segment);
+          text = windowLabel.slice(i - windowStart, end - windowStart);
+        } else {
+          paint = thresholdPaint;
+          text = windowText.slice(i - windowStart, end - windowStart);
+        }
       } else {
+        const pastShrink = shrinkIdx >= 0 && i > shrinkIdx && i < usedCount;
+        const accentShare = specAccentActive && i >= speculationIdx && i < usedCount && !pastShrink;
         // One SGR per band keeps a full used run to a handful of escapes.
-        const band = ramp && i < usedCount ? Math.min(bands - 1, Math.floor(i / bandCells)) : -1;
+        const band = ramp && i < usedCount && !accentShare ? Math.min(bands - 1, Math.floor(i / bandCells)) : -1;
         if (band >= 0) end = Math.min(end, usedCount, (band + 1) * bandCells);
-        paint =
-          band >= 0 ? text => `${ramp!.bands[band]!}${text}\x1b[39m` : i < usedCount ? usedPaint : unusedPaint;
-        text = horizontal.repeat(end - i);
+        // The shrink cell splits the run, so one character covers this whole segment.
+        const char = pastShrink ? dotted : horizontal;
+        text = char.repeat(end - i);
+        paint = accentShare
+          ? brightAccentPaint
+          : band >= 0
+            ? segment => `${ramp!.bands[band]!}${segment}\x1b[39m`
+            : i < usedCount
+              ? usedPaint
+              : unusedPaint;
       }
       i = end;
     }
     out += paint(text);
   }
-  return out;
+  return { text: out, gaugeWidth, shrinkCol: shrinkPainted ? shrinkIdx : -1 };
+}
+
+/** The Input strip's context gauge text; see {@link inlineContextGauge} for hit columns. */
+export function inlineContextText(input: StatusTextInput, width: number): string {
+  return inlineContextGauge(input, width).text;
 }
 
 /** The Input strip's own path and git segments, reused verbatim by the top border. */

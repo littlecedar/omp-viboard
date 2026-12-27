@@ -57,7 +57,13 @@ import type { WorkerEvent, WorkerHost } from "../src/worker-runtime";
 import { conversationLines, summaryText, type BoardView, type BoardViewDeps, type BoardViewResult } from "../src/board-view";
 import { CONTEXT_PROMPT_MARKER, CONTEXT_WARNING_MARKER } from "../src/extension";
 import { CONTEXT_DISCIPLINE_TYPE, CONTEXT_ENTRY_TYPE, contextAvailabilityNote } from "../src/context-control";
-import type { BuiltinHostSession, ContextViewSnapshot } from "../src/host";
+import {
+  readAgentMeter,
+  type BuiltinHostSession,
+  type ContextViewSnapshot,
+  type MainFollowUpBridge,
+  type MainFollowUpSnapshot,
+} from "../src/host";
 import { DEFAULT_COMPOSER_SETTINGS } from "../src/composer";
 import { COMPACT_DELETE_MS, COMPACT_LANDING_MS, type CompactMap, type CompactRun } from "../src/compaction";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type BoardUsage } from "../src/status";
@@ -407,6 +413,7 @@ interface FakeCtxOptions {
   compact?: () => Promise<void>;
   compactMap?: () => CompactMap | undefined | Promise<CompactMap | undefined>;
   contextView?: () => Promise<ContextViewSnapshot | undefined>;
+  contextDetail?: () => Promise<ContextViewSnapshot | undefined>;
   shake?: (ctx: ExtensionContext, mode: ShakeMode) => Promise<ShakeResult>;
   /** The captured host autocomplete provider, for inline and argument-row cases. */
   autocompleteProvider?: unknown;
@@ -837,6 +844,7 @@ function setup(options: FakeCtxOptions = {}) {
     shake: options.shake,
     compactMap: options.compactMap,
     contextView: options.contextView,
+    contextDetail: options.contextDetail,
     workerHost: options.workerHost,
   });
   const tool = viboardTool(pi);
@@ -7744,7 +7752,8 @@ describe("deadline", () => {
     await viboardTool(pi).execute("1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
     expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
     await tick(0);
-    expect(fake.timers.size).toBe(0);
+    // The countdown clock stops; the board's 1s meter refresh stays armed while open.
+    expect(fake.timers.size).toBe(1);
     const frozen = fake.renders;
     await tick(1_000);
     expect(fake.renders).toBe(frozen);
@@ -7821,7 +7830,8 @@ describe("deadline", () => {
         await pi.handlers.get("session_start")!({}, fake.ctx);
       },
     });
-    expect(fake.timers.size).toBe(0);
+    // Only the board's 1s meter refresh is armed; no countdown clock ticks.
+    expect(fake.timers.size).toBe(1);
     const before = fake.renders;
     await tick(60_000);
     expect(fake.renders).toBe(before);
@@ -9134,7 +9144,8 @@ expect(selected).toBe("t2");
         bus.send({ type: "agent_end", yielded: true });
         before = view.render(120).join("\n");
         widgets = fake.widget.length;
-        expect(fake.timers.size).toBe(1);
+        // Mirror sweep plus the board's 1s meter refresh.
+        expect(fake.timers.size).toBe(2);
         vi.advanceTimersByTime(10_000);
         after = view.render(120).join("\n");
         return undefined;
@@ -9162,8 +9173,9 @@ expect(selected).toBe("t2");
         await tool.execute("seed", { action: "post", thread: "t1", text: "Which database?", html: "<form><input name=db></form>" }, undefined, undefined, fake.ctx);
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         bus.send({ type: "agent_end", yielded: true });
-        expect(fake.timers.size).toBe(0);
-        vi.advanceTimersByTime(24 * 60 * 60_000);
+        // No mirror sweep timer; only the board's 1s meter refresh.
+        expect(fake.timers.size).toBe(1);
+        vi.advanceTimersByTime(60_000);
         after = view.render(120).join("\n");
         return undefined;
       });
@@ -9320,7 +9332,8 @@ expect(selected).toBe("t2");
       pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
       bus.send({ type: "agent_end", yielded: true });
       expect(deps.updateCountdown?.("t2")).toBeUndefined();
-      expect(fake.timers.size).toBe(0);
+      // No countdown clock; only the board's 1s meter refresh stays armed.
+      expect(fake.timers.size).toBe(1);
       await close();
     });
 
@@ -14379,6 +14392,649 @@ describe("tool result rewrites", () => {
     });
     expect(handler(broken, fake.ctx)).toBeUndefined();
     expect(pi.logger.warn).toEqual(["ViBoard: could not rewrite a tool result: rewrite boom"]);
+  });
+});
+
+describe("context meter extras (extension)", () => {
+  function busSession(): { session: IrcSession } {
+    const entries = new Set<(event: AgentSessionEvent) => void>();
+    return {
+      session: {
+        subscribe: listener => {
+          entries.add(listener);
+          return () => entries.delete(listener);
+        },
+      },
+    };
+  }
+
+  function lifecycle(status: string, id = "0-Explore", agent = "Explore"): unknown {
+    return { id, agent, agentSource: "user", status, index: 0 };
+  }
+
+  function settingsScope(): Settings {
+    return {
+      revision: 0,
+      valueCache: [],
+      warnState: { invalid: new Map() },
+      rawValue: () => undefined,
+    } as unknown as Settings;
+  }
+
+  function registerMain(handle: unknown): () => void {
+    const registry = AgentRegistry.global();
+    registry.unregister(MAIN_AGENT_ID);
+    registry.register({ id: MAIN_AGENT_ID, displayName: "Main", kind: "main", session: handle as never });
+    return () => registry.unregister(MAIN_AGENT_ID);
+  }
+
+  function makeWorker(bus: { session: IrcSession }, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    const worker: Record<string, unknown> = {
+      subscribe: bus.session.subscribe,
+      model: { name: "worker/model", thinking: true, provider: "test", id: "worker/model", input: ["text"] },
+      thinkingLevel: "low",
+      getContextUsage: () => ({ percent: 12.5, tokens: 25_000, contextWindow: 200_000 }),
+      sessionManager: { getCompactionCount: () => 2 },
+      compactionSpeculation: "running",
+      getPendingColdCompaction: () => ({ method: "snapcompact", reason: "model-switch", targetTokens: 64_000 }),
+      settings: settingsScope(),
+    };
+    // Keep accessor descriptors from overrides (a spread would snapshot getters like speculation).
+    Object.defineProperties(worker, Object.getOwnPropertyDescriptors(overrides));
+    return worker;
+  }
+
+  async function seedThread(pi: FakePi, fake: FakeCtx, options: { two?: boolean } = {}): Promise<void> {
+    pi.entries.push({
+      customType: EVENT_TYPE,
+      data: { v: 1, kind: "create", id: "t1", title: "Storage choice", at: Date.now() },
+    });
+    if (options.two === true) {
+      pi.entries.push({
+        customType: EVENT_TYPE,
+        data: { v: 1, kind: "create", id: "t2", title: "Second topic", at: Date.now() + 1 },
+      });
+    }
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+  }
+
+  function toolEnd(pi: FakePi, fake: FakeCtx): void {
+    pi.handlers.get("tool_execution_end")!(
+      {
+        type: "tool_execution_end",
+        toolCallId: "call-read",
+        toolName: "read",
+        result: { content: [{ type: "text", text: "ok" }] },
+        isError: false,
+      },
+      fake.ctx,
+    );
+  }
+
+  async function flush(): Promise<void> {
+    for (let step = 0; step < 14; step += 1) await Promise.resolve();
+  }
+
+  function typeThenEnter(view: BoardView, line: string): void {
+    view.render(120);
+    view.handleInput(line);
+    view.handleInput("\r");
+  }
+
+  function detailSnapshot(): ContextViewSnapshot {
+    const breakdown = {
+      model: undefined,
+      contextWindow: 200_000,
+      categories: [],
+      usedTokens: 84_000,
+      autoCompactBufferTokens: 16_000,
+      freeTokens: 100_000,
+      thresholdTokens: 170_000,
+    };
+    return {
+      breakdown,
+      view: {
+        breakdown,
+        categories: [
+          {
+            id: "system-prompt",
+            label: "System Prompt",
+            tokens: 10_000,
+            entries: [{ id: "sys", label: "System Prompt", text: "Base instructions", tokens: 10_000 }],
+          },
+        ],
+        notices: ["Notice line"],
+      },
+    } as unknown as ContextViewSnapshot;
+  }
+
+  test("readAgentMeter guards each surface, falls back to the branch, and validates fields", () => {
+    expect(readAgentMeter(undefined)).toEqual({ compactionCount: 0, speculationState: "idle" });
+    expect(readAgentMeter(null, [{ type: "compaction" }, { type: "message" }, { type: "compaction" }])).toEqual({
+      compactionCount: 2,
+      speculationState: "idle",
+    });
+    expect(
+      readAgentMeter(
+        { getCompactionCount: () => 3, sessionManager: { getCompactionCount: () => 8 }, compactionSpeculation: "armed" },
+        [{ type: "compaction" }],
+      ),
+    ).toEqual({ compactionCount: 3, speculationState: "armed" });
+    expect(readAgentMeter({}, () => [{ type: "compaction" }])).toEqual({
+      compactionCount: 1,
+      speculationState: "idle",
+    });
+    expect(
+      readAgentMeter({
+        getCompactionCount: () => {
+          throw new Error("count failed");
+        },
+        compactionSpeculation: "running",
+      }),
+    ).toEqual({ compactionCount: 0, speculationState: "running" });
+    expect(
+      readAgentMeter({
+        get compactionSpeculation(): string {
+          throw new Error("spec failed");
+        },
+        getCompactionCount: () => 2,
+      }),
+    ).toEqual({ compactionCount: 2, speculationState: "idle" });
+    expect(readAgentMeter({ compactionSpeculation: "weird" })).toEqual({
+      compactionCount: 0,
+      speculationState: "idle",
+    });
+    expect(
+      readAgentMeter({ getPendingColdCompaction: () => ({ method: "handoff", reason: "model-switch", targetTokens: 64_000 }) }),
+    ).toEqual({
+      compactionCount: 0,
+      speculationState: "idle",
+      pendingCompaction: { method: "handoff", reason: "model-switch", targetTokens: 64_000 },
+    });
+    expect(
+      readAgentMeter({ getPendingColdCompaction: () => ({ method: "handoff", reason: "", targetTokens: Number.NaN }) }),
+    ).toEqual({
+      compactionCount: 0,
+      speculationState: "idle",
+      pendingCompaction: { method: "handoff" },
+    });
+    expect(readAgentMeter({ getPendingColdCompaction: () => ({ reason: "x" }) })).toEqual({
+      compactionCount: 0,
+      speculationState: "idle",
+    });
+    expect(
+      readAgentMeter({
+        getPendingColdCompaction: () => {
+          throw new Error("pending failed");
+        },
+        getCompactionCount: () => 1,
+        compactionSpeculation: "armed",
+      }),
+    ).toEqual({ compactionCount: 1, speculationState: "armed" });
+    expect(
+      readAgentMeter({}, () => {
+        throw new Error("branch failed");
+      }),
+    ).toEqual({ compactionCount: 0, speculationState: "idle" });
+  });
+
+  test("mirrorFacts uses the worker's own values and boundaries, never main extras", async () => {
+    const mainHandle = {
+      getCompactionCount: () => 9,
+      get compactionSpeculation(): string {
+        return "armed";
+      },
+      getPendingColdCompaction: () => ({ method: "remote", targetTokens: 32_000 }),
+    };
+    const unregister = registerMain(mainHandle);
+    const bus = busSession();
+    const worker = makeWorker(bus);
+    try {
+      const { pi, fake, deps, close } = await openBoard({
+        ircSession: () => worker as unknown as IrcSession,
+        sessionName: "Main session",
+        contextUsage: { percent: 42, tokens: 84_000, contextWindow: 200_000 },
+        model: { name: "main-model", thinking: true },
+        seed: (pi, fake) => seedThread(pi, fake),
+      });
+      try {
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+        const facts = deps.factsForThread!("t3");
+        expect(facts?.model).toBe("worker/model");
+        expect(facts?.thinkingLevel).toBe("low");
+        expect(facts?.contextPercent).toBe(12.5);
+        expect(facts?.contextTokens).toBe(25_000);
+        expect(facts?.contextWindow).toBe(200_000);
+        expect(facts?.compactionCount).toBe(2);
+        expect(facts?.pendingCompaction).toEqual({
+          method: "snapcompact",
+          reason: "model-switch",
+          targetTokens: 64_000,
+        });
+        expect(facts?.speculationState).toBe("running");
+        // Boundaries come from the worker handle's own settings/model.
+        expect(facts?.compactionPercent).toBeCloseTo(85, 6);
+        expect(facts?.speculationPercent).toBeCloseTo(74.375, 6);
+        expect(facts?.sessionName).toBe("Main session");
+
+        const main = deps.status!();
+        expect(main.contextPercent).toBe(42);
+        expect(main.contextTokens).toBe(84_000);
+        expect(main.contextWindow).toBe(200_000);
+        expect(main.compactionCount).toBe(9);
+        expect(main.pendingCompaction).toEqual({ method: "remote", targetTokens: 32_000 });
+        expect(main.speculationState).toBe("armed");
+
+        // Removing the worker's pending surface clears it and never borrows main's pending.
+        delete (worker as { getPendingColdCompaction?: unknown }).getPendingColdCompaction;
+        toolEnd(pi, fake);
+        const after = deps.factsForThread!("t3");
+        expect(after?.pendingCompaction).toBeUndefined();
+        expect(after?.compactionCount).toBe(2);
+        expect(after?.speculationState).toBe("running");
+        expect(deps.status!().pendingCompaction).toEqual({ method: "remote", targetTokens: 32_000 });
+      } finally {
+        await close();
+      }
+    } finally {
+      unregister();
+    }
+  });
+
+  test("main meter refreshes on hooks, selection and session reload", async () => {
+    let spec = "idle";
+    const handle = {
+      getCompactionCount: () => 0,
+      get compactionSpeculation(): string {
+        return spec;
+      },
+      getPendingColdCompaction: () => undefined,
+    };
+    const unregister = registerMain(handle);
+    try {
+      const { pi, fake, deps, view, close } = await openBoard({
+        contextUsage: { percent: 42, tokens: 84_000, contextWindow: 200_000 },
+        model: { name: "main-model", thinking: true },
+        seed: (pi, fake) => seedThread(pi, fake, { two: true }),
+      });
+      try {
+        expect(deps.status!().speculationState).toBeUndefined();
+        spec = "armed";
+        toolEnd(pi, fake);
+        expect(deps.status!().speculationState).toBe("armed");
+        spec = "running";
+        pi.handlers.get("message_end")!(
+          { type: "message_end", message: { role: "user", content: [], timestamp: Date.now() } },
+          fake.ctx,
+        );
+        expect(deps.status!().speculationState).toBe("running");
+        spec = "armed";
+        pi.handlers.get("turn_end")!({ type: "turn_end", message: { role: "user" } }, fake.ctx);
+        expect(deps.status!().speculationState).toBe("armed");
+        spec = "running";
+        pi.handlers.get("agent_end")!({ type: "agent_end", yielded: false }, fake.ctx);
+        expect(deps.status!().speculationState).toBe("running");
+        spec = "armed";
+        pi.handlers.get("session_compact")!(
+          { type: "session_compact", compactionEntry: { tokensBefore: 100, tokensAfter: 50 } },
+          fake.ctx,
+        );
+        expect(deps.status!().speculationState).toBe("armed");
+        spec = "running";
+        pi.handlers.get("auto_compaction_start")!({ type: "auto_compaction_start" }, fake.ctx);
+        expect(deps.status!().speculationState).toBe("running");
+        spec = "armed";
+        pi.handlers.get("auto_compaction_end")!({ type: "auto_compaction_end" }, fake.ctx);
+        expect(deps.status!().speculationState).toBe("armed");
+        spec = "running";
+        await pi.handlers.get("mode_changed")!({ type: "mode_changed" }, fake.ctx);
+        expect(deps.status!().speculationState).toBe("running");
+        // Selecting another thread refreshes the meter cache immediately.
+        spec = "armed";
+        view.reveal("t2", "input");
+        expect(deps.status!().speculationState).toBe("armed");
+        // Session reload refreshes main meter too.
+        spec = "running";
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+        expect(deps.status!().speculationState).toBe("running");
+      } finally {
+        await close();
+      }
+    } finally {
+      unregister();
+    }
+  });
+
+  test("the board-open 1s timer refreshes main and live mirrors", async () => {
+    vi.useFakeTimers();
+    let mainSpec = "idle";
+    let workerSpec = "idle";
+    const unregister = registerMain({
+      getCompactionCount: () => 0,
+      get compactionSpeculation(): string {
+        return mainSpec;
+      },
+      getPendingColdCompaction: () => undefined,
+    });
+    const bus = busSession();
+    const worker = makeWorker(bus, {
+      get compactionSpeculation(): string {
+        return workerSpec;
+      },
+      getPendingColdCompaction: () => undefined,
+    });
+    try {
+      const { pi, fake, deps, view, close } = await openBoard({
+        ircSession: () => worker as unknown as IrcSession,
+        seed: (pi, fake) => seedThread(pi, fake),
+      });
+      try {
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+        expect(deps.status!().speculationState).toBeUndefined();
+        expect(deps.factsForThread!("t3")?.speculationState).toBeUndefined();
+        // Selection refresh picks up the worker's meter immediately.
+        workerSpec = "armed";
+        view.reveal("t3", "input");
+        expect(deps.factsForThread!("t3")?.speculationState).toBe("armed");
+        // The 1s board-open timer picks up changes with no hook.
+        mainSpec = "running";
+        workerSpec = "running";
+        expect(deps.status!().speculationState).toBeUndefined();
+        expect(deps.factsForThread!("t3")?.speculationState).toBe("armed");
+        const renders = fake.renders;
+        vi.advanceTimersByTime(1_000);
+        expect(deps.status!().speculationState).toBe("running");
+        expect(deps.factsForThread!("t3")?.speculationState).toBe("running");
+        expect(fake.renders).toBeGreaterThan(renders);
+      } finally {
+        await close();
+      }
+    } finally {
+      unregister();
+      vi.useRealTimers();
+    }
+  });
+
+  test("cancelPendingCompaction targets main or worker, clears the pending fact, and degrades safely", async () => {
+    let mainPending: { method: string; targetTokens?: number } | undefined = {
+      method: "remote",
+      targetTokens: 64_000,
+    };
+    let mainCalls = 0;
+    const mainHandle: Record<string, unknown> = {
+      getCompactionCount: () => 0,
+      get compactionSpeculation(): string {
+        return "idle";
+      },
+      getPendingColdCompaction: () => mainPending,
+      cancelPendingColdCompaction: () => {
+        mainCalls += 1;
+        mainPending = undefined;
+        return true;
+      },
+    };
+    const unregister = registerMain(mainHandle);
+    const bus = busSession();
+    let workerPending: { method: string; targetTokens?: number } | undefined = {
+      method: "snapcompact",
+      targetTokens: 64_000,
+    };
+    let workerCalls = 0;
+    const worker = makeWorker(bus, {
+      getPendingColdCompaction: () => workerPending,
+      cancelPendingColdCompaction: () => {
+        workerCalls += 1;
+        workerPending = undefined;
+        return true;
+      },
+    });
+    try {
+      const { pi, fake, deps, close } = await openBoard({
+        ircSession: () => worker as unknown as IrcSession,
+        seed: (pi, fake) => seedThread(pi, fake),
+      });
+      try {
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+        expect(deps.status!().pendingCompaction).toBeDefined();
+        deps.cancelPendingCompaction!("t1");
+        expect(mainCalls).toBe(1);
+        expect(deps.status!().pendingCompaction).toBeUndefined();
+
+        // False result refreshes but leaves a pending handle fact in place.
+        mainPending = { method: "remote" };
+        mainHandle.cancelPendingColdCompaction = () => {
+          mainCalls += 1;
+          return false;
+        };
+        deps.cancelPendingCompaction!("t1");
+        expect(mainCalls).toBe(2);
+        expect(deps.status!().pendingCompaction).toEqual({ method: "remote" });
+
+        // Absent cancel method is a no-op.
+        delete mainHandle.cancelPendingColdCompaction;
+        mainPending = { method: "soft" };
+        expect(() => deps.cancelPendingCompaction!("t1")).not.toThrow();
+        expect(mainCalls).toBe(2);
+
+        // Worker handle is targeted by its mirror id and never calls main's cancel.
+        expect(deps.factsForThread!("t3")?.pendingCompaction).toBeDefined();
+        deps.cancelPendingCompaction!("t3");
+        expect(workerCalls).toBe(1);
+        expect(mainCalls).toBe(2);
+        expect(deps.factsForThread!("t3")?.pendingCompaction).toBeUndefined();
+
+        // Worker without the cancel method is a no-op; the bound meter cache stays intact.
+        workerPending = { method: "soft" };
+        toolEnd(pi, fake);
+        expect(deps.factsForThread!("t3")?.pendingCompaction).toEqual({ method: "soft" });
+        delete (worker as { cancelPendingColdCompaction?: unknown }).cancelPendingColdCompaction;
+        expect(workerCalls).toBe(1);
+        expect(() => deps.cancelPendingCompaction!("t3")).not.toThrow();
+        expect(workerCalls).toBe(1);
+        expect(deps.factsForThread!("t3")?.pendingCompaction).toEqual({ method: "soft" });
+
+        // A throwing cancel logs once and does not throw to the board.
+        mainPending = { method: "remote" };
+        mainHandle.cancelPendingColdCompaction = () => {
+          mainCalls += 1;
+          throw new Error("refused");
+        };
+        expect(() => deps.cancelPendingCompaction!("t1")).not.toThrow();
+        expect(() => deps.cancelPendingCompaction!("t1")).not.toThrow();
+        expect(mainCalls).toBe(4);
+        expect(
+          pi.logger.warn.filter(message => message.includes("could not cancel the queued compaction")),
+        ).toHaveLength(1);
+      } finally {
+        await close();
+      }
+    } finally {
+      unregister();
+    }
+  });
+
+  test("a running viewed speculation pulses the 66 ms shimmer clock for main and worker", async () => {
+    vi.useFakeTimers();
+    let spec = "running";
+    const unregister = registerMain({
+      getCompactionCount: () => 0,
+      get compactionSpeculation(): string {
+        return spec;
+      },
+      getPendingColdCompaction: () => undefined,
+    });
+    try {
+      const { fake, close } = await openBoard({
+        seed: (pi, fake) => seedThread(pi, fake),
+      });
+      try {
+        const before = fake.renders;
+        vi.advanceTimersByTime(66);
+        expect(fake.renders).toBeGreaterThan(before);
+        spec = "idle";
+      } finally {
+        await close();
+      }
+    } finally {
+      unregister();
+      vi.useRealTimers();
+    }
+
+    vi.useFakeTimers();
+    let workerSpec = "idle";
+    const bus = busSession();
+    const worker = makeWorker(bus, {
+      get compactionSpeculation(): string {
+        return workerSpec;
+      },
+      getPendingColdCompaction: () => undefined,
+    });
+    try {
+      const { pi, fake, view, close } = await openBoard({
+        ircSession: () => worker as unknown as IrcSession,
+        seed: (pi, fake) => seedThread(pi, fake),
+      });
+      try {
+        pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+        view.reveal("t3", "input");
+        workerSpec = "running";
+        toolEnd(pi, fake);
+        const before = fake.renders;
+        vi.advanceTimersByTime(66);
+        expect(fake.renders).toBeGreaterThan(before);
+      } finally {
+        await close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("reduced motion keeps a running speculation static with no 66 ms repaint", async () => {
+    vi.useFakeTimers();
+    const unregister = registerMain({
+      getCompactionCount: () => 0,
+      get compactionSpeculation(): string {
+        return "running";
+      },
+      getPendingColdCompaction: () => undefined,
+      settings: settingsScope(),
+      model: { name: "main-model", thinking: true, provider: "test", id: "main-model", input: ["text"] },
+      activeToolExecutionUpdates: () => [],
+    });
+    try {
+      const { fake, view, close } = await openBoard({
+        shimmer: async () => undefined,
+        contextUsage: { percent: 42, tokens: 84_000, contextWindow: 200_000 },
+        model: { name: "main-model", thinking: true },
+        seed: (pi, fake) => seedThread(pi, fake),
+      });
+      try {
+        const renders = fake.renders;
+        vi.advanceTimersByTime(200);
+        expect(fake.renders).toBe(renders);
+        expect(plain(view.render(120).join("\n"))).toContain(
+          identityTheme.symbols.symbol("context.speculation"),
+        );
+      } finally {
+        await close();
+      }
+    } finally {
+      unregister();
+      vi.useRealTimers();
+    }
+  });
+
+  test("options.contextDetail loads once per director open and never for a worker", async () => {
+    let loads = 0;
+    const bus = busSession();
+    const worker = makeWorker(bus);
+    const { pi, fake, deps, view, close } = await openBoard({
+      ircSession: () => worker as unknown as IrcSession,
+      contextUsage: { percent: 42, tokens: 84_000, contextWindow: 200_000 },
+      model: { name: "main-model", thinking: true },
+      contextDetail: async () => {
+        loads += 1;
+        return detailSnapshot();
+      },
+      seed: (pi, fake) => seedThread(pi, fake),
+    });
+    try {
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
+      expect(deps.factsForThread!("t3")).toBeDefined();
+      view.reveal("t1", "input");
+      view.openContextDetail();
+      await flush();
+      expect(loads).toBe(1);
+      expect(plain(view.render(120).join("\n"))).toContain("Context · 42% used · 84K of 200K");
+      // Re-render and navigation do not re-read the snapshot.
+      view.handleInput("\x1b[B");
+      view.render(120);
+      expect(loads).toBe(1);
+      view.handleInput("\x1b");
+      expect(plain(view.render(120).join("\n"))).not.toContain("↑↓ browse · enter open · esc close");
+      view.openContextDetail();
+      await flush();
+      expect(loads).toBe(2);
+      view.handleInput("\x1b");
+      // Worker overlay is meter-only and never calls the snapshot loader.
+      view.reveal("t3", "input");
+      view.openContextDetail();
+      await flush();
+      expect(loads).toBe(2);
+      const workerText = plain(view.render(120).join("\n"));
+      expect(workerText).toContain("Category breakdown unavailable for worker sessions on this host.");
+      expect(workerText).toContain("13% used · 25K of 200K");
+      expect(workerText).not.toContain("Snapcompact (estimated wire savings)");
+      expect(workerText).not.toContain("Auto-Compact Buffer");
+      view.handleInput("\x1b");
+      expect(fake.editorText).toBeUndefined();
+    } finally {
+      await close();
+    }
+  });
+
+  test("/context opens the panel in place and hands arguments off to the host", async () => {
+    const { pi, fake, deps, view, close } = await openBoard({
+      contextDetail: async () => detailSnapshot(),
+      seed: async (pi, fake) => {
+        await seedThread(pi, fake);
+        pi.hostCommands.push("context");
+      },
+    });
+    view.reveal("t1", "input");
+    typeThenEnter(view, "/context");
+    await flush();
+    expect(fake.editorText).toBeUndefined();
+    expect(pi.sent).toEqual([]);
+    let rendered = plain(view.render(120).join("\n"));
+    expect(rendered).toContain("↑↓ browse · enter open · esc close");
+    // Esc closes the panel only, leaving the board mounted.
+    view.handleInput("\x1b");
+    rendered = plain(view.render(120).join("\n"));
+    expect(rendered).not.toContain("↑↓ browse · enter open · esc close");
+    // Arguments return false from the shadow and hand off to the host composer.
+    typeThenEnter(view, "/context some argument");
+    await flush();
+    expect(fake.editorText).toBe("/context some argument");
+    expect(pi.sent).toEqual([]);
+    expect(fake.notes.some(note => note.message.includes("runs in the host composer"))).toBe(true);
+    await close();
+    // Once the board is closed the shadow is inert.
+    expect(await deps.viBoardCommand!("/context", "t1")).toBe(false);
+  });
+
+  test("session_shutdown clears the board-open meter timer", async () => {
+    const { pi, fake, close } = await openBoard({
+      seed: (pi, fake) => seedThread(pi, fake),
+    });
+    try {
+      expect(fake.timers.size).toBe(1);
+      pi.handlers.get("session_shutdown")!({}, fake.ctx);
+      expect(fake.timers.size).toBe(0);
+    } finally {
+      await close();
+    }
   });
 });
 

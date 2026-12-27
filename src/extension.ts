@@ -43,15 +43,21 @@ import {
   askPlanSplit,
   askTelegraphicJudge,
   borrowMouseCaptureFor,
+  cancelPendingColdCompaction,
   createWorkerHost,
+  getBranchView,
   localBuiltinHost,
   localMainSession,
+  readAgentMeter,
   readAgentNames,
   readCompactionMap,
+  readContextDetail as readContextDetailSnapshot,
   readContextView,
   workerHostAvailable,
   type BuiltinHostSession,
   type ContextViewSnapshot,
+  type HostMeterExtras,
+  type HostPendingCompaction,
 } from "./host";
 import { TelegraphicGuard, detectTelegraphic, telegraphicExcerpt, telegraphicNote } from "./telegraphic";
 
@@ -757,14 +763,22 @@ type BoundarySession = {
  */
 export function compactionBoundaryFacts(
   contextWindow: number | undefined,
-  getRef: (id: string) => { session: BoundarySession | null } | undefined = id => {
-    const session = AgentRegistry.global().get(id)?.session;
-    return session && isAgentViewSession(session) ? { session } : undefined;
-  },
+  source?:
+    | ((id: string) => { session: BoundarySession | null } | undefined)
+    | BoundarySession
+    | null,
 ): CompactionFacts {
   if (contextWindow === undefined || contextWindow <= 0) return {};
   try {
-    const session = getRef(MAIN_AGENT_ID)?.session;
+    let session: BoundarySession | null | undefined;
+    if (typeof source === "function") {
+      session = source(MAIN_AGENT_ID)?.session;
+    } else if (source !== undefined) {
+      session = source;
+    } else {
+      const handle = AgentRegistry.global().get(MAIN_AGENT_ID)?.session;
+      session = handle && isAgentViewSession(handle) ? handle : undefined;
+    }
     if (!session) return {};
     const boundaries = getSessionCompactionBoundaries(session.settings, contextWindow, session.model);
     if (!boundaries) return {};
@@ -846,6 +860,8 @@ export interface ViboardExtensionOptions {
   compactMap?: () => CompactMap | undefined | Promise<CompactMap | undefined>;
   /** The `/context` snapshot the `viboard_context` tool reads; default reads the main session. */
   contextView?: () => Promise<ContextViewSnapshot | undefined>;
+  /** The `/context` snapshot the Context detail overlay reads; default reads main with savings. */
+  contextDetail?: () => Promise<ContextViewSnapshot | undefined>;
   /** Worker host seam for the worker tools; absent means worker tools are unavailable. */
   workerHost?: (ctx: ExtensionContext) => WorkerHost | undefined;
 }
@@ -949,6 +965,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
   let statusSettings: StatusSettings = DEFAULT_STATUS_SETTINGS;
   let styleSettings: StyleSettings = DEFAULT_STYLE_SETTINGS;
+  /** Per-agent meter extras: `main` and each live worker run id, refreshed on hooks and a 1s board timer. */
+  const MAIN_METER_KEY = "main";
+  const meterByAgent = new Map<string, HostMeterExtras>();
   let activeMs = 0;
   let activeSince: number | undefined;
   let gitFacts: BoardGit | null = null;
@@ -1193,6 +1212,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (model?.thinking === undefined) return undefined;
     return typeof level === "string" && level !== "" ? level : "off";
   };
+  const meterFactFields = (
+    meter: HostMeterExtras | undefined,
+  ): Pick<BoardStatusFacts, "compactionCount" | "pendingCompaction" | "speculationState"> => ({
+    ...(meter !== undefined && meter.compactionCount > 0 ? { compactionCount: meter.compactionCount } : {}),
+    ...(meter?.pendingCompaction === undefined ? {} : { pendingCompaction: meter.pendingCompaction }),
+    ...(meter !== undefined && meter.speculationState !== "idle" ? { speculationState: meter.speculationState } : {}),
+  });
   const statusFacts = (ctx: ExtensionContext): BoardStatusFacts => {
     const usage = ctx.sessionManager.getUsageStatistics();
     const context = ctx.getContextUsage?.();
@@ -1206,6 +1232,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       contextTokens: context?.tokens,
       contextWindow: context?.contextWindow,
       ...compactionBoundaryFacts(context?.contextWindow),
+      ...meterFactFields(meterByAgent.get(MAIN_METER_KEY)),
       usage,
       activeMs: activeMs + (activeSince === undefined ? 0 : Date.now() - activeSince),
       sessionName: ctx.sessionManager.getSessionName(),
@@ -1220,8 +1247,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
   const bump = (): void => {
     openView?.invalidate();
-    // A mirror's own frames also decide a card's activity row, so re-evaluate the shimmer.
-    if (shimmerCtx !== undefined) armShimmer(shimmerCtx);
+    // Re-evaluate the shimmer only when no tick is pending: an active clock re-checks itself.
+    if (shimmerMode !== undefined && shimmerTimer === undefined && shimmerCtx !== undefined) armShimmer(shimmerCtx);
   };
   // Reply deadlines: one host timer for the earliest nudge, one anchor per thread. The timer is
   // bound to the context that armed it, because a later event's context cannot clear it.
@@ -1504,19 +1531,32 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     options.ircSession ??
     ((id: string): IrcSession | null => AgentRegistry.global().get(id)?.session ?? null);
 
-  /** What a mirror's own handle can answer about its model, level and context; every read guarded. */
-  interface MirrorReading {
+  /** What a mirror's own handle can answer about its model, level, context and meter; every read guarded. */
+  interface MirrorReading extends HostMeterExtras {
     model?: string;
     thinkingLevel?: string;
     percent?: number;
     tokens?: number;
     contextWindow?: number;
   }
+  const EMPTY_METER: HostMeterExtras = { compactionCount: 0, speculationState: "idle" };
   const finite = (value: unknown): number | undefined =>
     typeof value === "number" && Number.isFinite(value) ? value : undefined;
-  const readMirror = (handle: unknown): MirrorReading => {
+  const branchSourceFor = (handle: unknown): (() => readonly unknown[] | undefined) | undefined => {
     try {
-      if (typeof handle !== "object" || handle === null) return {};
+      if (typeof handle !== "object" || handle === null) return undefined;
+      const manager = Reflect.get(handle, "sessionManager");
+      if (typeof manager !== "object" || manager === null) return undefined;
+      const read = Reflect.get(manager, "getBranch");
+      if (typeof read !== "function") return undefined;
+      return () => Reflect.apply(read, manager, []) as readonly unknown[];
+    } catch {
+      return undefined;
+    }
+  };
+  const readMirror = (handle: unknown, meter: HostMeterExtras = EMPTY_METER): MirrorReading => {
+    try {
+      if (typeof handle !== "object" || handle === null) return { ...EMPTY_METER };
       const model = Reflect.get(handle, "model") as StripSession["state"]["model"];
       const named = model?.name ?? model?.id;
       // The host's own word, same adapter as `statusFacts`: capability gate, `off` default.
@@ -1525,6 +1565,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       const read = Reflect.get(handle, "getContextUsage");
       if (typeof read === "function") context = Reflect.apply(read, handle, []) as typeof context;
       return {
+        ...meter,
         model: typeof named === "string" && named !== "" ? named : undefined,
         thinkingLevel,
         percent: finite(context?.percent),
@@ -1533,13 +1574,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       };
     } catch {
       // A parked or replaced worker's handle throws on every read; the caller falls back to nothing.
-      return {};
+      return { ...EMPTY_METER };
     }
   };
   /**
-   * The selected mirror's own model, level, context and activity reading over the session's other facts.
-   * The mirror's model, level, context fields and activity line change; name, git, spend, and the rest
-   * stay the session's own.
+   * The selected mirror's own model, level, context, meter and activity reading over the session's
+   * other facts. Name, git, spend, and the rest stay the session's own; no director context or meter
+   * field leaks through when the worker lacks a reading.
    * A non-mirror thread, a pruned mirror, or a handle that throws all read as `undefined`.
    */
   const mirrorFacts = (threadId: string, ctx: ExtensionContext): BoardStatusFacts | undefined => {
@@ -1553,17 +1594,150 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       return undefined;
     }
     if (handle === null || handle === undefined) return undefined;
-    const reading = readMirror(handle);
+    // The render path reads the warmed meter cache; only a cold entry reads the handle's meter once.
+    let meter = meterByAgent.get(runId);
+    if (meter === undefined) {
+      meter = readAgentMeter(handle, branchSourceFor(handle));
+      meterByAgent.set(runId, meter);
+    }
+    const reading = readMirror(handle, meter);
+    const base = statusFacts(ctx);
+    const {
+      model: _model,
+      thinkingLevel: _thinkingLevel,
+      contextPercent: _contextPercent,
+      contextTokens: _contextTokens,
+      contextWindow: _contextWindow,
+      compactionPercent: _compactionPercent,
+      speculationPercent: _speculationPercent,
+      compactionCount: _compactionCount,
+      pendingCompaction: _pendingCompaction,
+      speculationState: _speculationState,
+      working: _working,
+      ...rest
+    } = base;
     return {
-      ...statusFacts(ctx),
+      ...rest,
       model: reading.model,
       thinkingLevel: reading.thinkingLevel,
       contextPercent: reading.percent,
       contextTokens: reading.tokens,
       contextWindow: reading.contextWindow,
-      ...compactionBoundaryFacts(reading.contextWindow),
+      ...compactionBoundaryFacts(reading.contextWindow, handle as BoundarySession),
+      ...meterFactFields(meter),
       working: runActivity(runId),
     };
+  };
+
+  const samePendingCompaction = (left: HostPendingCompaction | undefined, right: HostPendingCompaction | undefined): boolean =>
+    left === right ||
+    (left !== undefined &&
+      right !== undefined &&
+      left.method === right.method &&
+      left.reason === right.reason &&
+      left.targetTokens === right.targetTokens);
+  const sameMeter = (left: HostMeterExtras | undefined, right: HostMeterExtras): boolean => {
+    if (left === undefined) {
+      return (
+        right.compactionCount === 0 &&
+        right.speculationState === "idle" &&
+        right.pendingCompaction === undefined
+      );
+    }
+    return (
+      left.compactionCount === right.compactionCount &&
+      left.speculationState === right.speculationState &&
+      samePendingCompaction(left.pendingCompaction, right.pendingCompaction)
+    );
+  };
+
+  /**
+   * Refresh the main and live-mirror meter entries; bump the board only when a field changed.
+   * Missing or throwing handles write neutral entries so a gone worker never borrows the director.
+   */
+  const refreshMeterExtras = (ctx: ExtensionContext): void => {
+    if (ctx.agent.kind !== "main" || openView === undefined) return;
+    let changed = false;
+    const apply = (key: string, meter: HostMeterExtras): void => {
+      const previous = meterByAgent.get(key);
+      if (sameMeter(previous, meter)) return;
+      changed = true;
+      meterByAgent.set(key, meter);
+    };
+    let mainHandle: unknown;
+    try {
+      mainHandle = localMainSession();
+    } catch {
+      mainHandle = undefined;
+    }
+    const mainBranch = () => getBranchView(ctx);
+    apply(MAIN_METER_KEY, readAgentMeter(mainHandle, mainBranch));
+    const live = new Set<string>();
+    let threads: Thread[] = [];
+    try {
+      threads = irc.threads();
+    } catch {
+      threads = [];
+    }
+    for (const thread of threads) {
+      const runId = irc.runId(thread.id);
+      if (runId === undefined) continue;
+      live.add(runId);
+      let handle: unknown;
+      try {
+        handle = ircSessionFor(runId);
+      } catch {
+        handle = undefined;
+      }
+      apply(runId, readAgentMeter(handle, branchSourceFor(handle)));
+    }
+    for (const key of [...meterByAgent.keys()]) {
+      if (key === MAIN_METER_KEY || live.has(key)) continue;
+      meterByAgent.delete(key);
+      changed = true;
+    }
+    if (changed) bump();
+  };
+
+  const viewedMeter = (): HostMeterExtras | undefined => {
+    if (openView === undefined) return undefined;
+    const selected = openView.selectedThreadId;
+    if (selected !== undefined) {
+      const runId = irc.runId(selected);
+      if (runId !== undefined) return meterByAgent.get(runId);
+      if (irc.has(selected)) return undefined;
+    }
+    return meterByAgent.get(MAIN_METER_KEY);
+  };
+
+  let cancelCompactionWarned = false;
+  /** Cancel the viewed handle's queued cold compaction, refresh its meter entry, and repaint. */
+  const cancelPendingCompactionFor = (ctx: ExtensionContext, threadId: string): void => {
+    let handle: unknown;
+    try {
+      if (irc.has(threadId)) {
+        const runId = irc.runId(threadId);
+        handle = runId === undefined ? undefined : ircSessionFor(runId);
+      } else {
+        handle = localMainSession();
+      }
+    } catch {
+      handle = undefined;
+    }
+    if (handle === null || handle === undefined) return;
+    let cancelled: boolean | undefined;
+    try {
+      cancelled = cancelPendingColdCompaction(handle);
+    } catch (error) {
+      if (!cancelCompactionWarned) {
+        cancelCompactionWarned = true;
+        pi.logger.warn(`ViBoard: could not cancel the queued compaction (${messageOf(error)}).`);
+      }
+      return;
+    }
+    if (cancelled === undefined) return;
+    refreshMeterExtras(ctx);
+    if (cancelled) bump();
   };
 
   /**
@@ -3826,7 +4000,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   // The card activity shimmer animates on our own ticks: the board repaints only on host events otherwise.
   // 15 fps cap (host's loader runs 33 ms); every tick is a whole-board render.
   const SHIMMER_REPAINT_MS = 66;
-  let shimmerTimer: Timer | undefined;
+  let shimmerTimer: { timer: Timer; ctx: ExtensionContext } | undefined;
   let shimmerCtx: ExtensionContext | undefined;
   /** The board's shimmer style for this open board; undefined paints the rows statically. */
   let shimmerMode: ShimmerMode | undefined;
@@ -3836,6 +4010,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let compactStarting = false;
   /** The contained timer that clears a settled run after its hold. */
   let compactHold: { timer: Timer; ctx: ExtensionContext } | undefined;
+  /** One 1 s host timer while the board is open: refreshes the main and live-mirror meter entries. */
+  let meterTimer: { timer: Timer; ctx: ExtensionContext } | undefined;
   /**
    * Whether any card's live activity line is animating: the main session's streaming turn, or a
    * displayed mirror whose run still works — selected or not, since every mirror carries its own row.
@@ -3848,6 +4024,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (openView.composerShimmer()) return true;
     // A plan card still drafting shimmers its `drafting plan` row while the board is open.
     if (openView.draftingPlanVisible()) return true;
+    // The viewed agent's running speculative-compaction tick pulses on the same 66 ms clock.
+    if (viewedMeter()?.speculationState === "running") return true;
     // The compaction overlay's scan and delete sweep are time-derived: these ticks are their clock.
     if (compactRun?.phase === "running") return true;
     if (compactDeleteActive(compactRun, Date.now())) return true;
@@ -3868,20 +4046,47 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     });
   };
 
-  /** One timer while a displayed activity line animates and the board is open; cleared the moment neither holds. */
+  const clearShimmerTimer = (): void => {
+    if (shimmerTimer !== undefined) shimmerTimer.ctx.clearTimer(shimmerTimer.timer);
+    shimmerTimer = undefined;
+  };
+
+  /** One timer while a displayed activity line animates and the board is open; idempotent while it ticks. */
   const armShimmer = (ctx: ExtensionContext): void => {
     shimmerCtx = ctx;
-    if (shimmerTimer !== undefined) ctx.clearTimer(shimmerTimer);
-    shimmerTimer = undefined;
-    if (!shimmerWorking()) return;
+    if (!shimmerWorking()) {
+      clearShimmerTimer();
+      return;
+    }
+    if (shimmerTimer !== undefined) return;
+    const armCtx = ctx;
     const tick = (): void => {
       shimmerTimer = undefined;
       // Paint before deciding: a gate that went quiet mid-run (missed run-end, ended mirror)
       // still redraws once, so the idle frame replaces the last shimmer frame.
       openView?.invalidate();
-      if (shimmerWorking()) armShimmer(ctx);
+      if (shimmerWorking()) armShimmer(armCtx);
     };
-    shimmerTimer = ctx.setTimeout(tick, SHIMMER_REPAINT_MS);
+    shimmerTimer = { timer: armCtx.setTimeout(tick, SHIMMER_REPAINT_MS), ctx: armCtx };
+  };
+
+  const clearMeterTimer = (): void => {
+    if (meterTimer !== undefined) meterTimer.ctx.clearTimer(meterTimer.timer);
+    meterTimer = undefined;
+  };
+  /** Refresh meter extras every second while the board is open, so transitions with no hook land. */
+  const armMeterTimer = (ctx: ExtensionContext): void => {
+    clearMeterTimer();
+    if (openView === undefined) return;
+    const tick = (): void => {
+      meterTimer = undefined;
+      if (openView === undefined) return;
+      runUsageReads.clear();
+      bumpCardEpoch();
+      refreshMeterExtras(ctx);
+      armMeterTimer(ctx);
+    };
+    meterTimer = { timer: ctx.setTimeout(tick, 1_000), ctx };
   };
 
   /** Whether any mirror is parked, i.e. a card is counting down to its expiry. */
@@ -6121,6 +6326,11 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   const VIBOARD_COMMANDS: Readonly<
     Record<string, (ctx: ExtensionContext, args: string, threadId: string) => Promise<boolean> | boolean>
   > = {
+    context: (_ctx, args) => {
+      if (openView === undefined || args.trim() !== "") return false;
+      openView.openContextDetail();
+      return true;
+    },
     viboard: (ctx, args) => openFromBoard(ctx, args),
     goal: runGoalCommand,
     vibe: runVibeCommand,
@@ -6265,6 +6475,22 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               factsForThread: id => mirrorFacts(id, ctx),
               ircThreads: () => irc.threads(),
               ircStream: id => irc.stream(id),
+              readContextDetail: threadId => {
+                try {
+                  if (irc.has(threadId)) return Promise.resolve(undefined);
+                  const thread = board.threads.get(threadId);
+                  if (thread?.kind === "irc") return Promise.resolve(undefined);
+                  const read = options.contextDetail ?? (() => readContextDetailSnapshot(MAIN_AGENT_ID));
+                  return Promise.resolve(read()).catch(() => undefined);
+                } catch {
+                  return Promise.resolve(undefined);
+                }
+              },
+              cancelPendingCompaction: threadId => cancelPendingCompactionFor(ctx, threadId),
+              onThreadSelect: () => {
+                refreshMeterExtras(ctx);
+                armShimmer(ctx);
+              },
               threadSort: knobs.threadSort,
               drafts: () => drafts,
               stream: () => feed.snapshot(),
@@ -6315,7 +6541,9 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               requestRender();
               ui.requestRender();
             });
+            refreshMeterExtras(ctx);
             armShimmer(ctx);
+            armMeterTimer(ctx);
             // A card's countdown needs a frame each second; the clock is board-gated for deadlines.
             armClock(ctx);
             return view.node;
@@ -6345,9 +6573,10 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
         openView = undefined;
         // A deadline no longer needs frames; the mirror sweep (if any) keeps its own cadence.
         armClock();
+        clearMeterTimer();
         shimmerMode = undefined;
-        if (shimmerTimer !== undefined && shimmerCtx !== undefined) shimmerCtx.clearTimer(shimmerTimer);
-        shimmerTimer = undefined;
+        clearShimmerTimer();
+        shimmerCtx = undefined;
       }
   };
 
@@ -6639,6 +6868,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     await syncTool(ctx);
     void refreshGit(ctx);
     await reloadDeadlines(ctx);
+    refreshMeterExtras(ctx);
     armShimmer(ctx);
     publishPlanGate(ctx, true);
     evaluateBudgets(ctx, false);
@@ -6852,6 +7082,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
+    refreshMeterExtras(ctx);
     if (ctx.agent.kind === "main") {
       activeToolCalls = Math.max(0, activeToolCalls - 1);
       noteActivity();
@@ -6977,6 +7208,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   });
 
   pi.on("message_end", (event, ctx) => {
+    refreshMeterExtras(ctx);
     if (event.message.role !== "assistant") {
       if (ctx.agent.kind === "main" && event.message.role === "custom" && event.message.customType === "advisor") {
         noteActivity();
@@ -7019,6 +7251,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   });
 
   pi.on("turn_end", (event, ctx) => {
+    refreshMeterExtras(ctx);
     // A working session can run many turns before its loop ever ends, so the interval is also
     // checked here; `renameWhenDue` skips when the same turn's `agent_end` already claimed it.
     void renameWhenDue(ctx, event.message.role === "assistant" && event.message.usage.output > 0);
@@ -7043,7 +7276,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     armHandoffReturn();
     return undefined;
   });
-  pi.on("agent_end", (event, ctx) => {
+  pi.on("agent_end", async (event, ctx) => {
+    refreshMeterExtras(ctx);
     // Capture this turn's prose before the turn clock clears; the mirror appends after it, so
     // the new rows never read as the turn's own tool posts and arm no deadline.
     const main = ctx.agent.kind === "main";
@@ -7123,6 +7357,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     if (ctx.agent.kind === "main") returnAfterHandoff(ctx);
   });
   pi.on("session_compact", (event, ctx) => {
+    refreshMeterExtras(ctx);
     // Subagent sessions appends nothing; no UI still writes the entry because the board is event-sourced.
     mirrorCompaction(ctx, event.compactionEntry.tokensBefore, event.compactionEntry.tokensAfter);
     if (ctx.agent.kind === "main") {
@@ -7154,6 +7389,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   // context. The `/context` map loads off the hook so the host's own compaction is not delayed,
   // and only for an open board: a closed board must not pay a whole-history tokenize it cannot paint.
   pi.on("auto_compaction_start", (_event, ctx) => {
+    refreshMeterExtras(ctx);
     // Never skipped while a board start awaits its map: creating the run is what makes that start
     // bail on any-run, because `ctx.compact()` does not consult the host's auto controller.
     if (ctx.agent.kind !== "main" || compactRun?.initiator === "board") return;
@@ -7183,6 +7419,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     })();
   });
   pi.on("auto_compaction_end", (event, ctx) => {
+    refreshMeterExtras(ctx);
     if (ctx.agent.kind !== "main") return;
     flushAllBudgets();
     evaluateBudgets(ctx);
@@ -7211,6 +7448,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     finishCompaction(ctx, run, "done");
   });
   pi.on("mode_changed", async (_event, ctx) => {
+    refreshMeterExtras(ctx);
     await syncTool(ctx);
     // A flip changes what a new worker's turn-1 latch reads, so the snapshot must follow it.
     if (ctx.agent.kind === "main" && vibeActive(ctx) !== planGateVibe) publishPlanGate(ctx);
@@ -7395,6 +7633,15 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     pendingTelegraphicNote = undefined;
     telegraphicJudgeFailureLogged = false;
     disarmHandoff();
+    clearMeterTimer();
+    clearShimmerTimer();
+    shimmerCtx = undefined;
+    if (ircTimer !== undefined && ircCtx !== undefined) ircCtx.clearTimer(ircTimer);
+    ircTimer = undefined;
+    dropDeadlineTimer();
+    clearCompactHold();
+    meterByAgent.clear();
+    cancelCompactionWarned = false;
     subagentVibeWorker = undefined;
     subagentCompact = undefined;
     compactPromptLatched = undefined;

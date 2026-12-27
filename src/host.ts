@@ -1,6 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { resolveJudge } from "@oh-my-pi/pi-coding-agent/judgment";
-import type { computeSessionContextBreakdown as computeContextBreakdownType } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
+import type {
+  computeSessionContextBreakdown as computeContextBreakdownType,
+  computeSessionContextBreakdownWithSavings as computeSavingsBreakdownType,
+} from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
 import type { ContextBreakdown } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { buildSessionContextView as buildContextViewType } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import type { ContextViewData } from "@oh-my-pi/pi-coding-agent/session/context-view-model";
@@ -227,6 +230,7 @@ export function borrowMouseCaptureFor(cwd: string): () => void {
 
 interface ContextViewModules {
   computeSessionContextBreakdown: typeof computeContextBreakdownType;
+  computeSessionContextBreakdownWithSavings?: typeof computeSavingsBreakdownType;
   buildSessionContextView: typeof buildContextViewType;
 }
 
@@ -248,6 +252,9 @@ function loadContextView(): Promise<ContextViewModules | undefined> {
   ])
     .then(([runtime, view]) => ({
       computeSessionContextBreakdown: runtime.computeSessionContextBreakdown,
+      ...(typeof runtime.computeSessionContextBreakdownWithSavings === "function"
+        ? { computeSessionContextBreakdownWithSavings: runtime.computeSessionContextBreakdownWithSavings }
+        : {}),
       buildSessionContextView: view.buildSessionContextView,
     }))
     .catch(error => {
@@ -966,3 +973,202 @@ export async function readCompactionMap(
   if (snapshot === undefined) return undefined;
   return compactMapFromView(snapshot.view.breakdown, snapshot.view.categories);
 }
+
+/** Savings planning can resolve native fonts; the detail overlay falls back to the plain breakdown. */
+const CONTEXT_DETAIL_TIMEOUT_MS = 1_500;
+
+function contextWindowValid(breakdown: ContextBreakdown | undefined): breakdown is ContextBreakdown {
+  return breakdown !== undefined && breakdown.contextWindow > 0 && Number.isFinite(breakdown.contextWindow);
+}
+
+/**
+ * The full `/context` snapshot for the detail overlay: the savings-capable breakdown raced against a
+ * bounded timeout, then the plain breakdown fallback, plus the entry view. Undefined on a failed
+ * load, a missing or non-local handle, an unknown window, or any throw.
+ *
+ * shortcut: `computeSessionContextBreakdownWithSavings` plans snapcompact inline images and can
+ * stall on native font work; the race caps it and the caller shows the plain breakdown instead.
+ */
+export async function readContextDetail(
+  agentId: string,
+  load: () => Promise<ContextViewModules | undefined> = loadContextView,
+  timeoutMs = CONTEXT_DETAIL_TIMEOUT_MS,
+): Promise<ContextViewSnapshot | undefined> {
+  try {
+    const modules = await load();
+    if (!modules) return undefined;
+    const session = localMainSession(agentId);
+    if (!session) return undefined;
+    let breakdown: ContextBreakdown | undefined;
+    const withSavings = modules.computeSessionContextBreakdownWithSavings;
+    if (typeof withSavings === "function") {
+      const budget = Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : CONTEXT_DETAIL_TIMEOUT_MS;
+      const { promise: timeout, resolve: resolveTimeout } = Promise.withResolvers<undefined>();
+      const timer = setTimeout(() => resolveTimeout(undefined), budget);
+      timer.unref?.();
+      try {
+        const pending = Promise.resolve()
+          .then(() => withSavings(session))
+          .catch(() => undefined);
+        const result = await Promise.race([pending, timeout]);
+        if (contextWindowValid(result)) breakdown = result;
+      } catch {
+        breakdown = undefined;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (!contextWindowValid(breakdown)) {
+      const plain = modules.computeSessionContextBreakdown(session);
+      if (!contextWindowValid(plain)) return undefined;
+      breakdown = plain;
+    }
+    return { breakdown, view: modules.buildSessionContextView(session, breakdown) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The per-agent meter fields the Input strip, Stream total, and Context detail read. */
+export interface HostPendingCompaction {
+  method: string;
+  reason?: string;
+  targetTokens?: number;
+}
+
+export interface HostMeterExtras {
+  compactionCount: number;
+  pendingCompaction?: HostPendingCompaction;
+  speculationState: "idle" | "running" | "armed";
+}
+
+type BranchSource = readonly unknown[] | (() => readonly unknown[] | undefined) | undefined;
+
+function compactionEntriesOf(branch: BranchSource): readonly unknown[] | undefined {
+  try {
+    const entries = typeof branch === "function" ? branch() : branch;
+    return Array.isArray(entries) ? entries : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function mapPendingColdCompaction(value: unknown): HostPendingCompaction | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const method = Reflect.get(value, "method");
+  if (typeof method !== "string" || method === "") return undefined;
+  const reason = Reflect.get(value, "reason");
+  const targetTokens = Reflect.get(value, "targetTokens");
+  return {
+    method,
+    ...(typeof reason === "string" && reason !== "" ? { reason } : {}),
+    ...(typeof targetTokens === "number" && Number.isFinite(targetTokens) ? { targetTokens } : {}),
+  };
+}
+
+/**
+ * Read a session handle's meter extras: branch compaction count (host count first, then the branch
+ * entries fallback), live speculation state, and any pending cold-resume/model-switch compaction.
+ * Every surface is feature-detected and guarded independently, so a missing or throwing one clears
+ * only its own field and an older host or a worker handle yields neutral values.
+ *
+ * shortcut: `compactionSpeculation`, `getPendingColdCompaction`, and `sessionManager.getCompactionCount`
+ * are registry-handle members, not extension contracts; upgrade when the host exposes them on ctx.
+ */
+export function readAgentMeter(handle: unknown, fallbackBranch?: BranchSource): HostMeterExtras {
+  let compactionCount = 0;
+  let speculationState: HostMeterExtras["speculationState"] = "idle";
+  let pendingCompaction: HostPendingCompaction | undefined;
+
+  let readCount: (() => unknown) | undefined;
+  try {
+    if (typeof handle === "object" && handle !== null) {
+      const direct = Reflect.get(handle, "getCompactionCount");
+      if (typeof direct === "function") {
+        readCount = () => Reflect.apply(direct, handle, []);
+      } else {
+        const manager = Reflect.get(handle, "sessionManager");
+        const fromManager =
+          typeof manager === "object" && manager !== null ? Reflect.get(manager, "getCompactionCount") : undefined;
+        if (typeof fromManager === "function") readCount = () => Reflect.apply(fromManager, manager, []);
+      }
+    }
+  } catch {
+    readCount = undefined;
+  }
+  if (readCount !== undefined) {
+    try {
+      const value = readCount();
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) compactionCount = Math.floor(value);
+    } catch {
+      compactionCount = 0;
+    }
+  } else {
+    const entries = compactionEntriesOf(fallbackBranch);
+    if (entries !== undefined) {
+      for (const entry of entries) {
+        if (typeof entry === "object" && entry !== null && Reflect.get(entry, "type") === "compaction") {
+          compactionCount += 1;
+        }
+      }
+    }
+  }
+
+  try {
+    if (typeof handle === "object" && handle !== null) {
+      const state = Reflect.get(handle, "compactionSpeculation");
+      if (state === "idle" || state === "running" || state === "armed") speculationState = state;
+    }
+  } catch {
+    speculationState = "idle";
+  }
+
+  try {
+    if (typeof handle === "object" && handle !== null) {
+      const read = Reflect.get(handle, "getPendingColdCompaction");
+      if (typeof read === "function") pendingCompaction = mapPendingColdCompaction(Reflect.apply(read, handle, []));
+    }
+  } catch {
+    pendingCompaction = undefined;
+  }
+
+  return {
+    compactionCount,
+    speculationState,
+    ...(pendingCompaction === undefined ? {} : { pendingCompaction }),
+  };
+}
+
+/**
+ * Cancel a handle's queued cold-resume/model-switch compaction; undefined when the handle exposes
+ * no cancel method. Method throws propagate to the caller's once-logged guard.
+ *
+ * shortcut: `cancelPendingColdCompaction` is a local AgentSession method, absent on worker mirrors.
+ */
+export function cancelPendingColdCompaction(handle: unknown): boolean | undefined {
+  if (typeof handle !== "object" || handle === null) return undefined;
+  let cancel: unknown;
+  try {
+    cancel = Reflect.get(handle, "cancelPendingColdCompaction");
+  } catch {
+    return undefined;
+  }
+  if (typeof cancel !== "function") return undefined;
+  return Reflect.apply(cancel, handle, []) === true;
+}
+
+/**
+ * The session branch as the host exposes it, or undefined when the getter throws or is absent.
+ *
+ * shortcut: `ExtensionContext.sessionManager.getBranch` is the host's own branch reader; guard it
+ * so replay, ledger, and meter scans degrade to "no branch" instead of breaking a hook.
+ */
+export function getBranchView(ctx: ExtensionContext): readonly unknown[] | undefined {
+  try {
+    const branch = ctx.sessionManager?.getBranch?.();
+    return Array.isArray(branch) ? branch : undefined;
+  } catch {
+    return undefined;
+  }
+}
+

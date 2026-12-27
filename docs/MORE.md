@@ -315,7 +315,8 @@ it back.
   idle and queue it for the end of the turn otherwise; `--local` writes a model-free continuation
   brief and paints its path, calling no model. `/shake [elide|images|thinking]` trims the context
   and paints the host's summary as a `Context` row. These shadow the host commands only while the
-  board is open.
+  board is open. Bare `/context` also stays in the board while it is open and opens Context detail;
+  `/context` with arguments still hands off to the host.
 - `Enter` on an empty composer sends the oldest non-deferred queued prompt now; its row lands and
   the band entry clears. `Ctrl+Up` recalls the newest into Input as plain text; the next `Enter`
   sends it as an ordinary reply, and a recall leaves no row behind. The placeholder reads
@@ -344,6 +345,21 @@ shimmers it, while the bottom row runs a repeating ` · Compacting...` marquee r
 committed row already in every thread carries the result, so no result line or finished card is
 painted. Clears ride slight per-item delays; the commit cuts any unplayed. Foreground only. The host's
 own auto-compaction paints the same overlay.
+
+The Input strip gauge also shows the viewed agent's compactions as `×N` after the window,
+scheduled cold-resume/model-switch compaction as an accent shrink mark with a dotted cut through the
+used share (click the mark to cancel it), and speculative compaction as an armed accent tick or a
+running shimmer. Clicking the gauge, or typing bare `/context` while the board is open, opens
+Context detail in Input: the host `/context` overview with usage, room before auto-compaction,
+compaction count, speculation and pending-compaction lines, stacked meter, category legend,
+snapcompact savings and notices; pick a category to preview entries and open one for its full
+sanitized body. `Up`/`Down` browse or scroll, `Enter`/`Right` opens, `Esc`/`Left` backs out, `Page`
+/`Home`/`End` and the wheel scroll, and `Esc` from the overview closes the panel without closing the
+board. Worker mirrors show their own meter-only context facts plus `Category breakdown unavailable
+for worker sessions on this host.`; a gone worker shows `Context unavailable for this worker
+session.` Director threads load the full snapshot on open. Everything on the strips, Stream
+`context_total` and the overlay follows the viewed thread, never borrowing the main session's
+numbers for a worker.
 
 The director's prose appears in `Oversight` as each assistant message finishes; advisor notes appear
 there or in the relevant `WORKER` card. Advisor and system notices do not count as a speaker or change
