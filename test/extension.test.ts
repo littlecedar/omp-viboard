@@ -242,6 +242,8 @@ interface FakePi {
   appendError?: Error;
   sendError?: Error;
   sendGate?: Promise<void>;
+  /** Called after a send lands, so a fake host queue can model delivery. */
+  onSent?: (text: string, options?: unknown) => void;
   /** Current session name and every name this extension wrote. */
   sessionName?: string;
   sessionRenames: string[];
@@ -314,6 +316,7 @@ function fakePi(): FakePi {
       if (fake.sendError) throw fake.sendError;
       if (fake.sendGate) await fake.sendGate;
       fake.sent.push({ text, options });
+      fake.onSent?.(text, options);
     },
     getSessionName: () => fake.sessionName,
     getCommands: () => fake.hostCommands.map(name => ({ name, source: "extension" })),
@@ -431,6 +434,8 @@ interface FakeCtxOptions {
   artifactSave?: "fail" | "undefined";
   /** Built-in alias host seam; defaults to a fake local session serving read/bash/write/edit. */
   builtinHost?: (agentId: string) => BuiltinHostSession | undefined;
+  /** Follow-up bridge seam; absent stands for no local session bridge. */
+  followUpBridge?: () => MainFollowUpBridge | undefined;
   /** Worker host seam for the worker tools. */
   workerHost?: (ctx: ExtensionContext) => WorkerHost | undefined;
 }
@@ -818,6 +823,88 @@ function fakeBuiltinHost(overrides: Record<string, unknown> = {}) {
   return { host, tools, flags, refreshes: () => refreshes };
 }
 
+interface FakeFollowUpBridge {
+  bridge: MainFollowUpBridge;
+  state: {
+    available: boolean;
+    canPromote: boolean;
+    unclaimed: boolean;
+    claimOverride?: (before: MainFollowUpSnapshot, after: MainFollowUpSnapshot) => object | undefined;
+    promoteOverride?: (handle: object) => "promoted" | "absent" | "unsafe";
+  };
+  followUp: object[];
+  delivering: object[];
+  steering: object[];
+  liveSteered: object[];
+  promotes: object[];
+  events: string[];
+}
+
+/** In-memory follow-up bridge: snapshots copy its queues and `claim` accepts prefix plus one. */
+function fakeFollowUpBridge(): FakeFollowUpBridge {
+  const followUp: object[] = [];
+  const delivering: object[] = [];
+  const steering: object[] = [];
+  const liveSteered: object[] = [];
+  const promotes: object[] = [];
+  const events: string[] = [];
+  const state: FakeFollowUpBridge["state"] = { available: true, canPromote: true, unclaimed: true };
+  const bridge: MainFollowUpBridge = {
+    available: () => state.available,
+    snapshot: () =>
+      state.available
+        ? {
+            followUp: [...followUp],
+            delivering: [...delivering],
+            steering: [...steering],
+            liveSteered: [...liveSteered],
+            messageCount: 0,
+            unclaimed: state.unclaimed,
+          }
+        : undefined,
+    claim: (before, after) => {
+      if (state.claimOverride !== undefined) return state.claimOverride(before, after);
+      if (before.unclaimed === false || after.unclaimed === false) return undefined;
+      if (before.delivering.length !== 0 || after.delivering.length !== 0) return undefined;
+      if (before.messageCount !== after.messageCount) return undefined;
+      if (before.steering.length !== after.steering.length) return undefined;
+      if (before.liveSteered.length !== after.liveSteered.length) return undefined;
+      if (after.followUp.length !== before.followUp.length + 1) return undefined;
+      for (let index = 0; index < before.followUp.length; index += 1) {
+        if (after.followUp[index] !== before.followUp[index]) return undefined;
+      }
+      const handle = after.followUp[before.followUp.length];
+      return typeof handle === "object" && handle !== null ? handle : undefined;
+    },
+    canPromote: () => state.available && state.canPromote && state.unclaimed && delivering.length === 0,
+    promote: handle => {
+      if (state.promoteOverride !== undefined) return state.promoteOverride(handle);
+      if (!state.available || !state.canPromote || !state.unclaimed || delivering.length !== 0) return "unsafe";
+      const index = followUp.indexOf(handle);
+      if (index === -1) return "absent";
+      if (followUp.indexOf(handle, index + 1) !== -1) return "unsafe";
+      promotes.push(handle);
+      events.push("promote");
+      followUp.splice(index, 1);
+      steering.push(handle);
+      return "promoted";
+    },
+  };
+  return { bridge, state, followUp, delivering, steering, liveSteered, promotes, events };
+}
+
+/** Model the host's follow-up queue growing after each explicit follow-up send. */
+function wireFollowUpSends(pi: FakePi, bridge: FakeFollowUpBridge): object[] {
+  const handles: object[] = [];
+  pi.onSent = (text, options) => {
+    if ((options as { deliverAs?: string } | undefined)?.deliverAs !== "followUp") return;
+    const handle = { text };
+    handles.push(handle);
+    bridge.followUp.push(handle);
+  };
+  return handles;
+}
+
 function setup(options: FakeCtxOptions = {}) {
   const pi = fakePi();
   const viewRef: { view?: BoardView } = {};
@@ -825,6 +912,7 @@ function setup(options: FakeCtxOptions = {}) {
   const defaultBuiltinHost = fakeBuiltinHost();
   viboardExtension(pi.api, {
     builtinHost: options.builtinHost ?? (() => defaultBuiltinHost.host),
+    followUpBridge: options.followUpBridge,
     settings: options.settings ?? (async () => ({})),
     composer: async () => DEFAULT_COMPOSER_SETTINGS,
     statusSettings: async () => DEFAULT_STATUS_SETTINGS,
@@ -3266,6 +3354,31 @@ describe("command", () => {
       await close();
     });
 
+    test("an immediate reply ships while idle behind a deferred prompt", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      expect(await deps.sendReply("t1", "later", true)).toEqual({ ok: true });
+      expect(await deps.sendReply("t1", "now")).toEqual({ ok: true });
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nnow"]);
+      expect(pi.sent[0]!.options).toBeUndefined();
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      // The deferred prompt still waits for a turn end and ships after the immediate reply.
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual([
+        "[ViBoard thread t1] Storage choice\n\nnow",
+        "[ViBoard thread t1] Storage choice\n\nlater",
+      ]);
+      expect(pi.sent[1]!.options).toBeUndefined();
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+        "Storage choice",
+        "now",
+        "later",
+      ]);
+      await close();
+    });
+
     test("a deferred prompt waits even while a wait is in flight", async () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await pi.handlers.get("agent_start")!({}, fake.ctx);
@@ -3503,6 +3616,208 @@ describe("command", () => {
       startWait(pi, fake);
       expect(await deps.sendReply("t1", "now")).toEqual({ ok: true });
       expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nnow"]);
+      await close();
+    });
+
+    test("queued input flushes at a wait while an earlier plain send's run is still settling", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      const runGate = Promise.withResolvers<void>();
+      // A plain send to an idle host starts a run and its promise settles only when that run ends.
+      pi.sendGate = runGate.promise;
+      expect(await deps.sendReply("t1", "first")).toEqual({ ok: true });
+      await drain();
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      // Sends admitted into the streaming run resolve at once.
+      pi.sendGate = undefined;
+      expect(await deps.sendReply("t1", "held")).toEqual({ ok: true });
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      startWait(pi, fake);
+      await drain();
+      // The wait's flush must not queue behind the first send's run lifetime.
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nheld"]);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+        "Storage choice",
+        "first",
+        "held",
+      ]);
+      runGate.resolve();
+      await drain();
+      await close();
+    });
+
+    test("recall then resend during a wait delivers instead of vanishing behind an unsettled send", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      const runGate = Promise.withResolvers<void>();
+      pi.sendGate = runGate.promise;
+      await deps.sendReply("t1", "first");
+      await drain();
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      pi.sendGate = undefined;
+      await deps.sendReply("t1", "recalled");
+      expect(deps.recallQueued!("t1")).toBe("recalled");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      startWait(pi, fake);
+      await drain();
+      // The wait makes the composer send immediately; it must not disappear into a pending flush.
+      expect(await deps.sendReply("t1", "recalled")).toEqual({ ok: true });
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nrecalled"]);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      expect(deps.pendingReplies!()).toHaveLength(0);
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+        "Storage choice",
+        "first",
+        "recalled",
+      ]);
+      runGate.resolve();
+      await drain();
+      await close();
+    });
+
+    test("a plain queued flush's run does not block a later wait flush", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t1", "one");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      const runGate = Promise.withResolvers<void>();
+      // The turn ends idle: the queued flush sends `one` to the idle host, starting the next run.
+      pi.sendGate = runGate.promise;
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+        "Storage choice",
+        "one",
+      ]);
+      pi.sendGate = undefined;
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t1", "two");
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\ntwo"]);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      runGate.resolve();
+      await drain();
+      await close();
+    });
+
+    test("recall then requeue on an idle host delivers the message and later queued input", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t1", "hello");
+      expect(deps.recallQueued!("t1")).toBe("hello");
+      // The turn ends while the recalled message sits in the composer.
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      fake.idle = true;
+      await drain();
+      // Requeueing on the idle host starts a run whose send promise settles only at its end.
+      const runGate = Promise.withResolvers<void>();
+      pi.sendGate = runGate.promise;
+      expect(await deps.sendReply("t1", "hello")).toEqual({ ok: true });
+      await drain();
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      expect(deps.pendingReplies!()).toHaveLength(0);
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+        "Storage choice",
+        "hello",
+      ]);
+      // The new run streams and reaches a wait; sends admitted into it resolve at once.
+      fake.idle = false;
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      pi.sendGate = undefined;
+      await deps.sendReply("t1", "next");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+      expect(deps.pendingReplies!().map(row => row.text)).toEqual(["next"]);
+      startWait(pi, fake);
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nnext"]);
+      expect(await deps.sendReply("t1", "during")).toEqual({ ok: true });
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual([
+        "[ViBoard thread t1] Storage choice\n\nnext",
+        "[ViBoard thread t1] Storage choice\n\nduring",
+      ]);
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+        "Storage choice",
+        "hello",
+        "next",
+        "during",
+      ]);
+      runGate.resolve();
+      await drain();
+      expect(pi.sent.some(entry => entry.text === "[ViBoard thread t1] Storage choice\n\nhello")).toBe(true);
+      await close();
+    });
+
+    test("dequeueing and requeueing while an earlier serialized send is pending keeps the message queued", async () => {
+      const bridge = fakeFollowUpBridge();
+      const { pi, fake, deps, close } = await openBoard({
+        seed: seedTopic,
+        followUpBridge: () => bridge.bridge,
+      });
+      const handles = wireFollowUpSends(pi, bridge);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await deps.sendReply("t1", "held");
+      const gate = Promise.withResolvers<void>();
+      pi.sendGate = gate.promise;
+      // The advisor handoff takes the queue lock and parks on its follow-up admission.
+      await pi.handlers.get("message_end")!(
+        {
+          message: {
+            role: "custom",
+            customType: "advisor",
+            display: true,
+            details: { notes: [{ note: "Guard the retry path" }] },
+            content: "<advisory>Guard the retry path</advisory>",
+            timestamp: Date.now(),
+          },
+        },
+        fake.ctx,
+      );
+      await drain();
+      expect(pi.sent).toHaveLength(0);
+      startWait(pi, fake);
+      // Submit, dequeue (recall) and requeue while the lock is still held by the handoff.
+      expect(await deps.sendReply("t1", "recalled")).toEqual({ ok: true });
+      expect(deps.pendingReplies!().map(row => row.text)).toEqual(["recalled"]);
+      expect(deps.recallQueued!("t1")).toBe("recalled");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      expect(await deps.sendReply("t1", "recalled")).toEqual({ ok: true });
+      expect(await deps.sendReply("t1", "after")).toEqual({ ok: true });
+      // Both live in the queue: visible in the pending band, recallable, rowless while withheld.
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 2 });
+      expect(deps.pendingReplies!().map(row => row.text)).toEqual(["recalled", "after"]);
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+        "Storage choice",
+        "held",
+      ]);
+      gate.resolve();
+      await drain();
+      expect(handles).toHaveLength(1);
+      expect(pi.sent).toHaveLength(1);
+      expect(pi.sent[0]!.options).toEqual({ deliverAs: "followUp" });
+      // The handoff's follow-up is still pending in the host: the newer items stay visible and queued.
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 2 });
+      expect(deps.pendingReplies!().map(row => row.text)).toEqual(["recalled", "after"]);
+      // Once the host drops the tracked follow-up, turn end flushes both exactly once, in order.
+      expect(bridge.followUp.shift()).toBe(handles[0]);
+      endWait(pi, fake);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      expect(pi.sent.map(entry => entry.text)).toEqual([
+        "[ViBoard thread t1] Storage choice\n\nheld",
+        "[ViBoard thread t1] Storage choice\n\nrecalled",
+        "[ViBoard thread t1] Storage choice\n\nafter",
+      ]);
+      expect(pi.sent.slice(1).map(entry => entry.options)).toEqual([undefined, undefined]);
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      expect(deps.pendingReplies!()).toHaveLength(0);
+      expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+        "Storage choice",
+        "held",
+        "recalled",
+        "after",
+      ]);
       await close();
     });
 
@@ -3816,6 +4131,1114 @@ describe("command", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    describe("advisor follow-up handoff", () => {
+      const advisorEvent = (notes: unknown[] = [{ note: "Guard the retry path" }]): unknown => ({
+        message: {
+          role: "custom",
+          customType: "advisor",
+          display: true,
+          details: { notes },
+          content: "<advisory>Guard the retry path</advisory>",
+          timestamp: Date.now(),
+        },
+      });
+      const emitAdvisor = async (pi: FakePi, fake: FakeCtx, notes?: unknown[]): Promise<void> => {
+        await pi.handlers.get("message_end")!(advisorEvent(notes), fake.ctx);
+        await drain();
+      };
+      const emitTurnEnd = async (pi: FakePi, fake: FakeCtx): Promise<void> => {
+        await pi.handlers.get("turn_end")!(
+          { turnIndex: 0, message: { role: "assistant", usage: { output: 1 } }, toolResults: [] },
+          fake.ctx,
+        );
+        await drain();
+      };
+
+      test("hands off held input as an explicit follow-up without prompt side effects", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "/exit");
+        const entryCount = pi.entries.length;
+        await emitAdvisor(pi, fake);
+        expect(pi.sent).toHaveLength(1);
+        expect(pi.sent[0]!.text).toBe("[ViBoard thread t1] Storage choice\n\n/exit");
+        expect(pi.sent[0]!.options).toEqual({ deliverAs: "followUp" });
+        expect(pi.execCalls.some(entry => entry.command !== "git")).toBe(false);
+        expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+          "Storage choice",
+          "/exit",
+        ]);
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        expect(deps.pendingReplies!()).toHaveLength(0);
+        expect(handles).toHaveLength(1);
+        expect(bridge.followUp).toEqual(handles);
+        // The reply row and the Oversight advisor row landed; no prompt notices or reminders.
+        const added = pi.entries.slice(entryCount).map(entry => entry.data as StoredEvent);
+        expect(added.map(event => event.kind).sort()).toEqual(["advisor", "reply"]);
+        expect(added.find(event => event.kind === "reply")).toMatchObject({ id: "t1", text: "/exit" });
+        expect(added.find(event => event.kind === "advisor")).toMatchObject({ id: "t2" });
+        await close();
+      });
+
+      test("existing input hands off at the advisor note and post-arm input at turn end", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "before");
+        expect(pi.sent).toHaveLength(0);
+        await emitAdvisor(pi, fake);
+        expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nbefore"]);
+        expect(pi.sent[0]!.options).toEqual({ deliverAs: "followUp" });
+        await deps.sendReply("t1", "after");
+        expect(pi.sent).toHaveLength(1);
+        await emitTurnEnd(pi, fake);
+        expect(pi.sent.map(entry => entry.text)).toEqual([
+          "[ViBoard thread t1] Storage choice\n\nbefore",
+          "[ViBoard thread t1] Storage choice\n\nafter",
+        ]);
+        expect(pi.sent[1]!.options).toEqual({ deliverAs: "followUp" });
+        await close();
+      });
+
+      test("form-held input stays queued while deferred input ships at the handoff", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        wireFollowUpSends(pi, bridge);
+        await openFormThread(pi, fake);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t3", "note");
+        await deps.sendReply("t1", "later", true);
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 2 });
+        await emitAdvisor(pi, fake);
+        expect(pi.sent).toHaveLength(1);
+        expect(pi.sent[0]!.text).toBe("[ViBoard thread t1] Storage choice\n\nlater");
+        expect(pi.sent[0]!.options).toEqual({ deliverAs: "followUp" });
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+        expect(deps.pendingReplies!().map(row => row.text)).toEqual(["note"]);
+        await close();
+      });
+
+      test("a held reply whose thread closed before the handoff is refused", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        wireFollowUpSends(pi, bridge);
+        await viboardTool(pi).execute("o", { action: "open", title: "Second", text: "second" }, undefined, undefined, fake.ctx);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await viboardTool(pi).execute("c", { action: "close", thread: "t3" }, undefined, undefined, fake.ctx);
+        await deps.sendReply("t3", "late");
+        expect(await deps.sendForm("t3", { close_request: "close" })).toEqual({ ok: true });
+        await emitAdvisor(pi, fake);
+        expect(pi.sent).toHaveLength(1);
+        expect(pi.sent[0]!.text).toContain('"close_request": "close"');
+        expect(pi.sent[0]!.options).toEqual({ deliverAs: "followUp" });
+        expect(pi.sent.some(entry => entry.text.includes("late"))).toBe(false);
+        expect(fake.notes).toContainEqual({
+          message: "ViBoard: thread t3 is closed; the reply was not sent.",
+          type: "error",
+        });
+        expect(deps.board().threads.get("t3")!.status).toBe("closed");
+        await close();
+      });
+
+      test("agent_start clears the advisor arm and a wait flushes plain", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await emitAdvisor(pi, fake);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "held");
+        await emitTurnEnd(pi, fake);
+        expect(pi.sent).toHaveLength(0);
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+        startWait(pi, fake);
+        await drain();
+        expect(pi.sent).toHaveLength(1);
+        expect(pi.sent[0]!.options).toBeUndefined();
+        await close();
+      });
+
+      test("a session switch clears tracked handles so a wait promotes nothing", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "before");
+        await emitAdvisor(pi, fake);
+        expect(handles).toHaveLength(1);
+        await pi.handlers.get("session_switch")!({}, fake.ctx);
+        await drain();
+        startWait(pi, fake);
+        await drain();
+        expect(bridge.promotes).toHaveLength(0);
+        expect(bridge.followUp).toEqual(handles);
+        await close();
+      });
+
+      test("side turns do not arm the advisor handoff", async () => {
+        const dir = await mkdtemp(join(tmpdir(), "viboard-followup-"));
+        try {
+          const bridge = fakeFollowUpBridge();
+          let sideRan = 0;
+          let piRef: FakePi | undefined;
+          let fakeRef: FakeCtx | undefined;
+          const { pi, fake, deps, close } = await openBoard({
+            artifactsDir: dir,
+            followUpBridge: () => bridge.bridge,
+            planJudge: async () => {
+              sideRan += 1;
+              await piRef!.handlers.get("message_end")!(advisorEvent(), fakeRef!.ctx);
+              return false;
+            },
+            seed: async (p, f) => {
+              piRef = p;
+              fakeRef = f;
+              p.entries.push({
+                customType: EVENT_TYPE,
+                data: { v: 1, kind: "create", id: "t1", title: "Topic", at: 1 },
+              });
+              p.entries.push({
+                customType: EVENT_TYPE,
+                data: { v: 1, kind: "create", id: "t2", title: "Auth", plan: { path: "local://Auth-plan.md" }, at: 2 },
+              });
+              await p.handlers.get("session_start")!({}, f.ctx);
+            },
+          });
+          pi.exec = async (_command, args) => {
+            const target = args[3]!;
+            await mkdir(join(target, ".."), { recursive: true });
+            await writeFile(target, args[4]!);
+            return { stdout: "", stderr: "", code: 0, killed: false };
+          };
+          wireFollowUpSends(pi, bridge);
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          await deps.sendReply("t1", "held");
+          await viboardTool(pi).execute(
+            "p",
+            { action: "propose", thread: "t2", text: "# Plan\n\n1. Do." },
+            undefined,
+            undefined,
+            fake.ctx,
+          );
+          expect(sideRan).toBe(1);
+          await drain();
+          expect(pi.sent).toHaveLength(0);
+          await emitTurnEnd(pi, fake);
+          expect(pi.sent).toHaveLength(0);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+          startWait(pi, fake);
+          await drain();
+          expect(pi.sent).toHaveLength(1);
+          expect(pi.sent[0]!.options).toBeUndefined();
+          await close();
+        } finally {
+          await rm(dir, { recursive: true, force: true });
+        }
+      });
+
+      test("promotion moves only ViBoard handles and preserves manual follow-ups and steering", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const manualText = "[ViBoard thread t1] Storage choice\n\nhello";
+        const manual = { text: manualText };
+        const manualSteer = { text: manualText };
+        bridge.followUp.push(manual);
+        bridge.steering.push(manualSteer);
+        const handles = wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "hello");
+        await deps.sendReply("t1", "hello");
+        await emitAdvisor(pi, fake);
+        expect(handles).toHaveLength(2);
+        expect(handles[0]).not.toBe(handles[1]);
+        expect(pi.sent.map(entry => entry.options)).toEqual([{ deliverAs: "followUp" }, { deliverAs: "followUp" }]);
+        expect(bridge.followUp).toEqual([manual, ...handles]);
+        startWait(pi, fake);
+        await drain();
+        expect(bridge.promotes).toEqual(handles);
+        expect(bridge.followUp).toEqual([manual]);
+        expect(bridge.steering).toEqual([manualSteer, ...handles]);
+        await close();
+      });
+
+      test("wait promotion runs in order before a plain flush and plain sends carry no options", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        const baseOnSent = pi.onSent!;
+        pi.onSent = (text, options) => {
+          baseOnSent(text, options);
+          bridge.events.push(
+            (options as { deliverAs?: string } | undefined)?.deliverAs === "followUp" ? "followUp" : "plain",
+          );
+        };
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "one");
+        await deps.sendReply("t1", "two");
+        await emitAdvisor(pi, fake);
+        expect(bridge.events).toEqual(["followUp", "followUp"]);
+        await deps.sendReply("t1", "three");
+        startWait(pi, fake);
+        await drain();
+        expect(bridge.promotes).toEqual(handles);
+        expect(bridge.events).toEqual(["followUp", "followUp", "promote", "promote", "plain"]);
+        expect(pi.sent.at(-1)!.text).toBe("[ViBoard thread t1] Storage choice\n\nthree");
+        expect(pi.sent.at(-1)!.options).toBeUndefined();
+        expect(bridge.followUp).toEqual([]);
+        expect(bridge.steering).toEqual(handles);
+        await close();
+      });
+
+      test("unavailable bridge leaves queued input to the existing plain flush", async () => {
+        const bridge = fakeFollowUpBridge();
+        bridge.state.available = false;
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "held");
+        await emitAdvisor(pi, fake);
+        expect(pi.sent).toHaveLength(0);
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+        startWait(pi, fake);
+        await drain();
+        expect(pi.sent).toHaveLength(1);
+        expect(pi.sent[0]!.options).toBeUndefined();
+        await close();
+      });
+
+      test("an unsafe promotion withholds newer input and keeps the handle tracked", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "held");
+        await emitAdvisor(pi, fake);
+        expect(handles).toHaveLength(1);
+        await deps.sendReply("t1", "newer");
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+        bridge.state.canPromote = false;
+        startWait(pi, fake);
+        await drain();
+        // The unsafe handle stays host-owned and tracked; newer ViBoard input must not steer past it.
+        expect(pi.sent).toHaveLength(1);
+        expect(pi.sent[0]!.options).toEqual({ deliverAs: "followUp" });
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+        expect(deps.pendingReplies!().map(row => row.text)).toEqual(["newer"]);
+        expect(bridge.promotes).toHaveLength(0);
+        expect(bridge.followUp).toEqual(handles);
+        // Once safe again, the retained handle promotes before the newer item flushes plain.
+        bridge.state.canPromote = true;
+        endWait(pi, fake);
+        startWait(pi, fake);
+        await drain();
+        expect(bridge.promotes).toEqual(handles);
+        expect(bridge.followUp).toEqual([]);
+        expect(bridge.steering).toEqual(handles);
+        expect(pi.sent).toHaveLength(2);
+        expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nnewer");
+        expect(pi.sent[1]!.options).toBeUndefined();
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        await close();
+      });
+
+      test("agent_end withholds newer queued input while a tracked follow-up remains", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "held");
+        await emitAdvisor(pi, fake);
+        expect(handles).toHaveLength(1);
+        await deps.sendReply("t1", "newer");
+        bridge.state.canPromote = false;
+        startWait(pi, fake);
+        await drain();
+        expect(bridge.followUp).toEqual(handles);
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+        await pi.handlers.get("agent_end")!({}, fake.ctx);
+        await drain();
+        expect(pi.sent).toHaveLength(1);
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+        expect(deps.pendingReplies!().map(row => row.text)).toEqual(["newer"]);
+        // Once the host drops the older follow-up, the next automatic flush prunes tracking and sends.
+        expect(bridge.followUp.shift()).toBe(handles[0]);
+        await pi.handlers.get("agent_end")!({}, fake.ctx);
+        await drain();
+        expect(pi.sent).toHaveLength(2);
+        expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nnewer");
+        expect(pi.sent[1]!.options).toBeUndefined();
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        await close();
+      });
+
+      test("agent_start withholds automatic flush until a tracked follow-up is absent", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "held");
+        await emitAdvisor(pi, fake);
+        expect(handles).toHaveLength(1);
+        await deps.sendReply("t1", "newer");
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await drain();
+        expect(pi.sent).toHaveLength(1);
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+        // The host delivers the tracked follow-up; a later agent_start prunes it and flushes plain.
+        bridge.followUp.length = 0;
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await drain();
+        expect(pi.sent).toHaveLength(2);
+        expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nnewer");
+        expect(pi.sent[1]!.options).toBeUndefined();
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        await close();
+      });
+
+      test("a delivering follow-up still withholds automatic flush until recorded", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "held");
+        await emitAdvisor(pi, fake);
+        expect(handles).toHaveLength(1);
+        await deps.sendReply("t1", "newer");
+        // The host dequeues the follow-up into delivery before recording it.
+        expect(bridge.followUp.shift()).toBe(handles[0]);
+        bridge.delivering.push(handles[0]!);
+        await pi.handlers.get("agent_end")!({}, fake.ctx);
+        await drain();
+        expect(pi.sent).toHaveLength(1);
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+        // Recording removes it from delivering; the next automatic flush prunes and ships plain.
+        bridge.delivering.length = 0;
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await drain();
+        expect(pi.sent).toHaveLength(2);
+        expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nnewer");
+        expect(pi.sent[1]!.options).toBeUndefined();
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        await close();
+      });
+
+      test("an unavailable bridge fails open and flushes queued input plain", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "held");
+        await emitAdvisor(pi, fake);
+        expect(handles).toHaveLength(1);
+        await deps.sendReply("t1", "newer");
+        bridge.state.available = false;
+        await pi.handlers.get("agent_end")!({}, fake.ctx);
+        await drain();
+        expect(pi.sent).toHaveLength(2);
+        expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nnewer");
+        expect(pi.sent[1]!.options).toBeUndefined();
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        // Tracking was cleared even though the stale handle still looks queued in the fake host.
+        bridge.state.available = true;
+        await deps.sendReply("t1", "after");
+        await drain();
+        expect(pi.sent).toHaveLength(3);
+        expect(pi.sent[2]!.options).toBeUndefined();
+        await close();
+      });
+
+      test("an unavailable snapshot fails open and flushes queued input plain", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "held");
+        await emitAdvisor(pi, fake);
+        expect(handles).toHaveLength(1);
+        await deps.sendReply("t1", "newer");
+        const originalSnapshot = bridge.bridge.snapshot;
+        bridge.bridge.snapshot = () => undefined;
+        await pi.handlers.get("agent_end")!({}, fake.ctx);
+        await drain();
+        expect(pi.sent).toHaveLength(2);
+        expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nnewer");
+        expect(pi.sent[1]!.options).toBeUndefined();
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        // Tracking was cleared even though the stale handle still looks queued once snapshot returns.
+        bridge.bridge.snapshot = originalSnapshot;
+        await deps.sendReply("t1", "after");
+        await drain();
+        expect(pi.sent).toHaveLength(3);
+        expect(pi.sent[2]!.options).toBeUndefined();
+        await close();
+      });
+
+      test("a reply during a wait queues behind a retained host follow-up", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "held");
+        await emitAdvisor(pi, fake);
+        expect(handles).toHaveLength(1);
+        bridge.state.canPromote = false;
+        startWait(pi, fake);
+        await drain();
+        expect(bridge.followUp).toEqual(handles);
+        // A reply arriving during the wait must not commit or send past the retained follow-up.
+        expect(await deps.sendReply("t1", "during")).toEqual({ ok: true });
+        await drain();
+        expect(pi.sent).toHaveLength(1);
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+        expect(deps.pendingReplies!().map(row => row.text)).toEqual(["during"]);
+        expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+          "Storage choice",
+          "held",
+        ]);
+        // Once the host drops the older follow-up, the next automatic flush sends the queued reply plain.
+        bridge.followUp.length = 0;
+        endWait(pi, fake);
+        await pi.handlers.get("agent_end")!({}, fake.ctx);
+        await drain();
+        expect(pi.sent).toHaveLength(2);
+        expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nduring");
+        expect(pi.sent[1]!.options).toBeUndefined();
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+          "Storage choice",
+          "held",
+          "during",
+        ]);
+        await close();
+      });
+
+      test("an immediate send waits for a pending handoff and queues behind its follow-up", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "held");
+        const gate = Promise.withResolvers<void>();
+        pi.sendGate = gate.promise;
+        await pi.handlers.get("message_end")!(advisorEvent(), fake.ctx);
+        await drain();
+        expect(pi.sent).toHaveLength(0);
+        expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+          "Storage choice",
+          "held",
+        ]);
+        // The host is idle while the handoff send is parked; the immediate path still serializes
+        // but the reply is queue-visible and rowless while the serialized task waits.
+        fake.idle = true;
+        expect(await deps.sendReply("t1", "immediate")).toEqual({ ok: true });
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+        expect(deps.pendingReplies!().map(row => row.text)).toEqual(["immediate"]);
+        expect(pi.sent).toHaveLength(0);
+        gate.resolve();
+        await drain();
+        expect(handles).toHaveLength(1);
+        expect(pi.sent).toHaveLength(1);
+        expect(pi.sent[0]!.options).toEqual({ deliverAs: "followUp" });
+        // The immediate check ran after the handoff claimed its handle, so the reply queued instead.
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+        expect(deps.pendingReplies!().map(row => row.text)).toEqual(["immediate"]);
+        expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+          "Storage choice",
+          "held",
+        ]);
+        // Once the host drops the tracked follow-up, the next automatic flush ships the reply plain.
+        expect(bridge.followUp.shift()).toBe(handles[0]);
+        fake.idle = false;
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await drain();
+        expect(pi.sent).toHaveLength(2);
+        expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nimmediate");
+        expect(pi.sent[1]!.options).toBeUndefined();
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+          "Storage choice",
+          "held",
+          "immediate",
+        ]);
+        await close();
+      });
+
+      test("idle advisor handoff withholds newer input behind a tracked follow-up", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "held");
+        await emitAdvisor(pi, fake);
+        expect(handles).toHaveLength(1);
+        await deps.sendReply("t1", "newer");
+        bridge.state.canPromote = false;
+        startWait(pi, fake);
+        await drain();
+        expect(bridge.followUp).toEqual(handles);
+        endWait(pi, fake);
+        fake.idle = true;
+        await emitTurnEnd(pi, fake);
+        expect(pi.sent).toHaveLength(1);
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+        expect(deps.pendingReplies!().map(row => row.text)).toEqual(["newer"]);
+        // Once the host drops the tracked follow-up, the next idle handoff flushes the queued item plain.
+        expect(bridge.followUp.shift()).toBe(handles[0]);
+        await emitTurnEnd(pi, fake);
+        expect(pi.sent).toHaveLength(2);
+        expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nnewer");
+        expect(pi.sent[1]!.options).toBeUndefined();
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        await close();
+      });
+
+      test("a tracked follow-up clearing without an event retries the plain flush", async () => {
+        vi.useFakeTimers();
+        try {
+          const bridge = fakeFollowUpBridge();
+          const { pi, fake, deps, close } = await openBoard({
+            seed: seedTopic,
+            followUpBridge: () => bridge.bridge,
+          });
+          const handles = wireFollowUpSends(pi, bridge);
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          await deps.sendReply("t1", "held");
+          await emitAdvisor(pi, fake);
+          expect(handles).toHaveLength(1);
+          // The host is idle while the tracked follow-up still waits in its queue.
+          fake.idle = true;
+          await deps.sendReply("t1", "newer");
+          await deps.sendReply("t1", "last");
+          await drain();
+          expect(pi.sent).toHaveLength(1);
+          expect(pi.sent[0]!.options).toEqual({ deliverAs: "followUp" });
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 2 });
+          expect(deps.pendingReplies!().map(row => row.text)).toEqual(["newer", "last"]);
+          // The host delivers the tracked follow-up with no matching lifecycle event.
+          expect(bridge.followUp.shift()).toBe(handles[0]);
+          vi.advanceTimersByTime(100);
+          await drain();
+          expect(pi.sent).toHaveLength(3);
+          expect(pi.sent.slice(1).map(entry => entry.text)).toEqual([
+            "[ViBoard thread t1] Storage choice\n\nnewer",
+            "[ViBoard thread t1] Storage choice\n\nlast",
+          ]);
+          expect(pi.sent[1]!.options).toBeUndefined();
+          expect(pi.sent[2]!.options).toBeUndefined();
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+          expect(deps.pendingReplies!()).toHaveLength(0);
+          expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+            "Storage choice",
+            "held",
+            "newer",
+            "last",
+          ]);
+          await close();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      test("agent_end withheld flush retries once a tracked follow-up clears without another event", async () => {
+        vi.useFakeTimers();
+        try {
+          const bridge = fakeFollowUpBridge();
+          const { pi, fake, deps, close } = await openBoard({
+            seed: seedTopic,
+            followUpBridge: () => bridge.bridge,
+          });
+          const handles = wireFollowUpSends(pi, bridge);
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          await deps.sendReply("t1", "held");
+          await emitAdvisor(pi, fake);
+          expect(handles).toHaveLength(1);
+          await deps.sendReply("t1", "newer");
+          expect(pi.sent).toHaveLength(1);
+          await pi.handlers.get("agent_end")!({}, fake.ctx);
+          await drain();
+          expect(pi.sent).toHaveLength(1);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+          expect(bridge.followUp.shift()).toBe(handles[0]);
+          vi.advanceTimersByTime(100);
+          await drain();
+          expect(pi.sent).toHaveLength(2);
+          expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nnewer");
+          expect(pi.sent[1]!.options).toBeUndefined();
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+          await close();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      test("a live non-wait run keeps retry-withheld input queued until agent_end", async () => {
+        vi.useFakeTimers();
+        try {
+          const bridge = fakeFollowUpBridge();
+          const { pi, fake, deps, close } = await openBoard({
+            seed: seedTopic,
+            followUpBridge: () => bridge.bridge,
+          });
+          const handles = wireFollowUpSends(pi, bridge);
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          await deps.sendReply("t1", "held");
+          await emitAdvisor(pi, fake);
+          expect(handles).toHaveLength(1);
+          bridge.state.canPromote = false;
+          startWait(pi, fake);
+          await drain();
+          expect(bridge.followUp).toEqual(handles);
+          // Queue during the wait: the withheld flush arms the retry timer.
+          expect(await deps.sendReply("t1", "during")).toEqual({ ok: true });
+          await drain();
+          expect(pi.sent).toHaveLength(1);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+          // The wait ends while the main run stays live; the host also drops the tracked handle.
+          endWait(pi, fake);
+          expect(bridge.followUp.shift()).toBe(handles[0]);
+          for (let step = 0; step < 4; step += 1) {
+            vi.advanceTimersByTime(100);
+            await drain();
+            expect(pi.sent).toHaveLength(1);
+            expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+            expect(deps.pendingReplies!().map(row => row.text)).toEqual(["during"]);
+          }
+          // The run's end is the yield point that flushes the queued reply plain.
+          await pi.handlers.get("agent_end")!({}, fake.ctx);
+          await drain();
+          expect(pi.sent).toHaveLength(2);
+          expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nduring");
+          expect(pi.sent[1]!.options).toBeUndefined();
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+          await close();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      test("an idle advisor handoff behind a tracked follow-up retries once the handle clears", async () => {
+        vi.useFakeTimers();
+        try {
+          const bridge = fakeFollowUpBridge();
+          const { pi, fake, deps, close } = await openBoard({
+            seed: seedTopic,
+            followUpBridge: () => bridge.bridge,
+          });
+          const handles = wireFollowUpSends(pi, bridge);
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          await deps.sendReply("t1", "held");
+          await emitAdvisor(pi, fake);
+          expect(handles).toHaveLength(1);
+          // Queued while the run is live, so only the idle handoff can arm the retry.
+          await deps.sendReply("t1", "newer");
+          await drain();
+          expect(pi.sent).toHaveLength(1);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+          fake.idle = true;
+          await emitTurnEnd(pi, fake);
+          expect(pi.sent).toHaveLength(1);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+          // The host drops the handle without another lifecycle event; the retry flushes plain once.
+          expect(bridge.followUp.shift()).toBe(handles[0]);
+          vi.advanceTimersByTime(100);
+          await drain();
+          expect(pi.sent).toHaveLength(2);
+          expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nnewer");
+          expect(pi.sent[1]!.options).toBeUndefined();
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+          vi.advanceTimersByTime(500);
+          await drain();
+          expect(pi.sent).toHaveLength(2);
+          await close();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      test("a tracked follow-up delivering out of the delivering list retries the plain flush", async () => {
+        vi.useFakeTimers();
+        try {
+          const bridge = fakeFollowUpBridge();
+          const { pi, fake, deps, close } = await openBoard({
+            seed: seedTopic,
+            followUpBridge: () => bridge.bridge,
+          });
+          const handles = wireFollowUpSends(pi, bridge);
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          await deps.sendReply("t1", "held");
+          await emitAdvisor(pi, fake);
+          expect(handles).toHaveLength(1);
+          // Move the handle into delivery so the retry must respect the delivering guard.
+          expect(bridge.followUp.shift()).toBe(handles[0]);
+          bridge.delivering.push(handles[0]!);
+          fake.idle = true;
+          await deps.sendReply("t1", "newer");
+          await drain();
+          vi.advanceTimersByTime(250);
+          await drain();
+          expect(pi.sent).toHaveLength(1);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+          // Recording the delivery clears the tracked handle; the next poll flushes plain.
+          bridge.delivering.length = 0;
+          vi.advanceTimersByTime(100);
+          await drain();
+          expect(pi.sent).toHaveLength(2);
+          expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nnewer");
+          expect(pi.sent[1]!.options).toBeUndefined();
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+          await close();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      test("the follow-up retry pulses without spinning or leaking and shutdown stops it", async () => {
+        vi.useFakeTimers();
+        try {
+          const bridge = fakeFollowUpBridge();
+          const { pi, fake, deps, close } = await openBoard({
+            seed: seedTopic,
+            followUpBridge: () => bridge.bridge,
+          });
+          const handles = wireFollowUpSends(pi, bridge);
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          await deps.sendReply("t1", "held");
+          await emitAdvisor(pi, fake);
+          expect(handles).toHaveLength(1);
+          fake.idle = true;
+          await deps.sendReply("t1", "newer");
+          await drain();
+          const baseline = fake.timers.size;
+          expect(baseline).toBeGreaterThan(0);
+          for (let step = 0; step < 5; step += 1) {
+            vi.advanceTimersByTime(100);
+            await drain();
+            expect(pi.sent).toHaveLength(1);
+            expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+            // One retry timer at most: polling never stacks duplicate timers.
+            expect(fake.timers.size).toBeLessThanOrEqual(baseline);
+          }
+          expect(fake.timers.size).toBeGreaterThan(0);
+          pi.handlers.get("session_shutdown")!({}, fake.ctx);
+          expect(fake.timers.size).toBe(0);
+          bridge.followUp.length = 0;
+          vi.advanceTimersByTime(1_000);
+          await drain();
+          expect(pi.sent).toHaveLength(1);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+          await close();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      test("the follow-up retry clears when session_switch reloads", async () => {
+        vi.useFakeTimers();
+        try {
+          const bridge = fakeFollowUpBridge();
+          const { pi, fake, deps, close } = await openBoard({
+            seed: seedTopic,
+            followUpBridge: () => bridge.bridge,
+          });
+          const handles = wireFollowUpSends(pi, bridge);
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          await deps.sendReply("t1", "held");
+          await emitAdvisor(pi, fake);
+          expect(handles).toHaveLength(1);
+          fake.idle = true;
+          await deps.sendReply("t1", "newer");
+          await drain();
+          expect(fake.timers.size).toBeGreaterThan(0);
+          await pi.handlers.get("session_switch")!({}, fake.ctx);
+          await drain();
+          // A control session without a withheld flush reloads to the same timer set.
+          const controlBridge = fakeFollowUpBridge();
+          const control = await openBoard({
+            seed: seedTopic,
+            followUpBridge: () => controlBridge.bridge,
+          });
+          const controlHandles = wireFollowUpSends(control.pi, controlBridge);
+          await control.pi.handlers.get("agent_start")!({}, control.fake.ctx);
+          await control.deps.sendReply("t1", "held");
+          await emitAdvisor(control.pi, control.fake);
+          expect(controlHandles).toHaveLength(1);
+          await control.pi.handlers.get("session_switch")!({}, control.fake.ctx);
+          await drain();
+          expect(fake.timers.size).toBe(control.fake.timers.size);
+          await control.close();
+          bridge.followUp.length = 0;
+          vi.advanceTimersByTime(1_000);
+          await drain();
+          expect(pi.sent).toHaveLength(1);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+          await close();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      test("an absent promotion still flushes newer queued input", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "earlier");
+        await emitAdvisor(pi, fake);
+        expect(handles).toHaveLength(1);
+        // The host already delivered the tracked follow-up before the wait starts.
+        bridge.followUp.length = 0;
+        await deps.sendReply("t1", "newer");
+        startWait(pi, fake);
+        await drain();
+        expect(bridge.promotes).toHaveLength(0);
+        expect(pi.sent).toHaveLength(2);
+        expect(pi.sent[1]!.text).toBe("[ViBoard thread t1] Storage choice\n\nnewer");
+        expect(pi.sent[1]!.options).toBeUndefined();
+        expect(bridge.steering).toEqual([]);
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        await close();
+      });
+
+      test("an idle job uses the plain flush path", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await emitAdvisor(pi, fake);
+        await deps.sendReply("t1", "held");
+        fake.idle = true;
+        await emitTurnEnd(pi, fake);
+        expect(pi.sent).toHaveLength(1);
+        expect(pi.sent[0]!.options).toBeUndefined();
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        await close();
+      });
+
+      test("a send that lands idle and moves to delivery stays unowned", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        let moved: object | undefined;
+        pi.onSent = (text, options) => {
+          if ((options as { deliverAs?: string } | undefined)?.deliverAs !== "followUp") return;
+          moved = { text };
+          bridge.delivering.push(moved);
+        };
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "raced");
+        await emitAdvisor(pi, fake);
+        expect(moved).toBeDefined();
+        expect(pi.sent).toHaveLength(1);
+        expect(pi.sent[0]!.options).toEqual({ deliverAs: "followUp" });
+        startWait(pi, fake);
+        await drain();
+        expect(bridge.promotes).toHaveLength(0);
+        expect(bridge.delivering).toEqual([moved!]);
+        await close();
+      });
+
+      test("an unowned ambiguous send is never promoted and leaves the host queue intact", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        const handles = wireFollowUpSends(pi, bridge);
+        bridge.state.claimOverride = () => undefined;
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "ambiguous");
+        await emitAdvisor(pi, fake);
+        expect(handles).toHaveLength(1);
+        expect(pi.sent).toHaveLength(1);
+        expect(pi.sent[0]!.options).toEqual({ deliverAs: "followUp" });
+        startWait(pi, fake);
+        await drain();
+        expect(bridge.promotes).toHaveLength(0);
+        expect(bridge.followUp).toEqual(handles);
+        await close();
+      });
+
+      test("a rejected follow-up send keeps the row and error behavior and is not tracked", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "keep");
+        pi.sendError = new Error("boom");
+        await emitAdvisor(pi, fake);
+        expect(pi.sent).toHaveLength(0);
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        expect(deps.pendingReplies!()).toHaveLength(0);
+        expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+          "Storage choice",
+          "keep",
+        ]);
+        expect(fake.notes).toContainEqual({
+          message: "ViBoard: reply saved locally but could not be delivered (boom).",
+          type: "error",
+        });
+        pi.sendError = undefined;
+        startWait(pi, fake);
+        await drain();
+        expect(bridge.promotes).toHaveLength(0);
+        await close();
+      });
+
+      test("no double delivery after agent_end while a handoff send is parked", async () => {
+        const bridge = fakeFollowUpBridge();
+        const { pi, fake, deps, close } = await openBoard({
+          seed: seedTopic,
+          followUpBridge: () => bridge.bridge,
+        });
+        wireFollowUpSends(pi, bridge);
+        await pi.handlers.get("agent_start")!({}, fake.ctx);
+        await deps.sendReply("t1", "once");
+        const gate = Promise.withResolvers<void>();
+        pi.sendGate = gate.promise;
+        await pi.handlers.get("message_end")!(advisorEvent(), fake.ctx);
+        await drain();
+        expect(pi.sent).toHaveLength(0);
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        await pi.handlers.get("agent_end")!({}, fake.ctx);
+        await drain();
+        expect(pi.sent).toHaveLength(0);
+        gate.resolve();
+        await drain();
+        expect(pi.sent).toHaveLength(1);
+        expect(pi.sent[0]!.options).toEqual({ deliverAs: "followUp" });
+        expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+        await close();
+      });
+    });
+
+    describe("worker delivery gating", () => {
+      test("a wait start does not flush while a worker result delivery is pending", async () => {
+        vi.useFakeTimers();
+        try {
+          const workers = new FakeWorkerHost();
+          const { pi, fake, deps, close } = await openBoard({
+            seed: seedTopic,
+            workerHost: () => workers,
+          });
+          await workerTool(pi, "viboard_spawn").execute("s1", { task: "first" }, undefined, undefined, fake.ctx);
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          expect(await deps.sendReply("t1", "held")).toEqual({ ok: true });
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+          workers.deliveryPending = true;
+          startWait(pi, fake);
+          await drain();
+          expect(pi.sent).toHaveLength(0);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+          workers.deliveryPending = false;
+          vi.advanceTimersByTime(100);
+          await drain();
+          expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nheld"]);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+          await close();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      test("a reply submitted at a wait stays queued while worker delivery is pending and flushes after it clears", async () => {
+        vi.useFakeTimers();
+        try {
+          const workers = new FakeWorkerHost();
+          const { pi, fake, deps, close } = await openBoard({
+            seed: seedTopic,
+            workerHost: () => workers,
+          });
+          await workerTool(pi, "viboard_spawn").execute("s1", { task: "first" }, undefined, undefined, fake.ctx);
+          workers.deliveryPending = true;
+          startWait(pi, fake);
+          expect(await deps.sendReply("t1", "during")).toEqual({ ok: true });
+          await drain();
+          expect(pi.sent).toHaveLength(0);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+          expect(deps.pendingReplies!().map(row => row.text)).toEqual(["during"]);
+          vi.advanceTimersByTime(100);
+          await drain();
+          expect(pi.sent).toHaveLength(0);
+          workers.deliveryPending = false;
+          vi.advanceTimersByTime(100);
+          await drain();
+          expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nduring"]);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+          await close();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
     });
   });
 
@@ -4957,7 +6380,7 @@ describe("command", () => {
     expect(fake.customCalls).toBe(1);
   });
 
-  test("two replies append and render while delivery is pending", async () => {
+  test("two immediate replies keep row and send order while the first send is pending", async () => {
     const gate = Promise.withResolvers<void>();
     let text = "";
     const { pi, fake, command } = setup({
@@ -4979,16 +6402,14 @@ describe("command", () => {
     await command.handler("Fresh topic", fake.ctx);
     expect(pi.sent).toEqual([]);
     expect(pi.entries.filter(entry => (entry.data as StoredEvent).kind === "reply").map(entry => (entry.data as StoredEvent).text)).toEqual(["first", "second"]);
-    expect(text).toContain("first");
-    expect(text).toContain("second");
-    expect(text).toContain("Reply to this thread");
+    expect(text.indexOf("first")).toBeGreaterThan(-1);
+    expect(text.indexOf("second")).toBeGreaterThan(text.indexOf("first"));
     gate.resolve();
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
     expect(pi.sent.map(message => message.text)).toEqual([
       "[ViBoard thread t1] Fresh topic\n\nfirst",
       "[ViBoard thread t1] Fresh topic\n\nsecond",
     ]);
-    expect(pi.entries.filter(entry => (entry.data as StoredEvent).kind === "reply")).toHaveLength(2);
   });
 
   test("a form answer is appended and rendered before delivery settles", async () => {

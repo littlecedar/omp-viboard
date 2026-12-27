@@ -930,6 +930,168 @@ export function localBuiltinHost(agentId: string): BuiltinHostSession | undefine
   return host;
 }
 
+/** One captured view of the main agent's message queues, for object-identity handoff ownership. */
+export interface MainFollowUpSnapshot {
+  readonly followUp: readonly unknown[];
+  readonly delivering: readonly unknown[];
+  readonly steering: readonly unknown[];
+  readonly liveSteered: readonly unknown[];
+  readonly messageCount: number;
+  /** False when two fresh `peekFollowUpQueue()` reads returned different arrays (a claim is active). */
+  readonly unclaimed?: boolean;
+}
+
+export type MainFollowUpPromoteResult = "promoted" | "absent" | "unsafe";
+
+/**
+ * Guarded overlay on the local main `AgentSession`'s follow-up queue. Ownership is by object
+ * identity, never text: snapshots copy the live queues, `claim` accepts only an exact
+ * prefix-plus-one follow-up addition, and `promote` moves one claimed object to steering only
+ * while no follow-up delivery or preparation claim is active.
+ */
+export interface MainFollowUpBridge {
+  available(): boolean;
+  snapshot(): MainFollowUpSnapshot | undefined;
+  claim(before: MainFollowUpSnapshot, after: MainFollowUpSnapshot): object | undefined;
+  canPromote(): boolean;
+  promote(handle: object): MainFollowUpPromoteResult;
+}
+
+interface MainFollowUpAgent {
+  peekFollowUpQueue(): readonly unknown[];
+  peekDeliveringMessages(queue: "followUp"): readonly unknown[];
+  peekSteeringQueue(): readonly unknown[];
+  peekLiveSteeredMessages(): readonly unknown[];
+  moveFollowUpsToSteering(followUp: readonly unknown[], promoted: readonly unknown[]): void;
+  state?: unknown;
+}
+
+function asHostRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
+}
+
+function sameHostObjects(left: readonly unknown[], right: readonly unknown[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) if (left[index] !== right[index]) return false;
+  return true;
+}
+
+/**
+ * Build the follow-up bridge over an injected session (tests pass a fake; production passes the
+ * local main `AgentSession`). Every seam is feature-detected and guarded: a missing or throwing
+ * host surface reads as unavailable, never as a throw.
+ *
+ * shortcut: public `AgentSession.agent` queue peeks and `moveFollowUpsToSteering` through the local
+ * handle; upgrade when the extension API exposes follow-up ownership directly.
+ */
+export function mainFollowUpBridge(session: unknown): MainFollowUpBridge {
+  const agentOf = (): MainFollowUpAgent | undefined => {
+    const record = asHostRecord(session);
+    if (record === undefined) return undefined;
+    const agent = asHostRecord(record.agent);
+    return agent as unknown as MainFollowUpAgent | undefined;
+  };
+  const available = (): boolean => {
+    try {
+      const record = asHostRecord(session);
+      if (record === undefined || typeof record.sendUserMessage !== "function") return false;
+      const agent = asHostRecord(record.agent);
+      if (agent === undefined) return false;
+      return (
+        typeof agent.peekFollowUpQueue === "function" &&
+        typeof agent.peekDeliveringMessages === "function" &&
+        typeof agent.peekSteeringQueue === "function" &&
+        typeof agent.peekLiveSteeredMessages === "function" &&
+        typeof agent.moveFollowUpsToSteering === "function"
+      );
+    } catch {
+      return false;
+    }
+  };
+  const snapshot = (): MainFollowUpSnapshot | undefined => {
+    try {
+      if (!available()) return undefined;
+      const agent = agentOf();
+      if (agent === undefined) return undefined;
+      const followUp = Array.from(agent.peekFollowUpQueue());
+      const delivering = Array.from(agent.peekDeliveringMessages("followUp"));
+      const steering = Array.from(agent.peekSteeringQueue());
+      const liveSteered = Array.from(agent.peekLiveSteeredMessages());
+      const state = asHostRecord(agent.state);
+      const messages = state === undefined ? undefined : state.messages;
+      if (!Array.isArray(messages)) return undefined;
+      // Separate from the copies: the host returns its live queue array while unclaimed and a
+      // fresh copy while a claim is active, so two fresh reads agree only when no claim is live.
+      const unclaimed = agent.peekFollowUpQueue() === agent.peekFollowUpQueue();
+      return { followUp, delivering, steering, liveSteered, messageCount: messages.length, unclaimed };
+    } catch {
+      return undefined;
+    }
+  };
+  const claim = (before: MainFollowUpSnapshot, after: MainFollowUpSnapshot): object | undefined => {
+    try {
+      if (before.unclaimed === false || after.unclaimed === false) return undefined;
+      if (before.delivering.length !== 0 || after.delivering.length !== 0) return undefined;
+      if (before.messageCount !== after.messageCount) return undefined;
+      if (!sameHostObjects(before.steering, after.steering)) return undefined;
+      if (!sameHostObjects(before.liveSteered, after.liveSteered)) return undefined;
+      if (after.followUp.length !== before.followUp.length + 1) return undefined;
+      for (let index = 0; index < before.followUp.length; index += 1) {
+        if (after.followUp[index] !== before.followUp[index]) return undefined;
+      }
+      const handle = after.followUp[before.followUp.length];
+      if (typeof handle !== "object" || handle === null) return undefined;
+      if (before.followUp.includes(handle)) return undefined;
+      return handle;
+    } catch {
+      return undefined;
+    }
+  };
+  const canPromote = (): boolean => {
+    try {
+      if (!available()) return false;
+      const agent = agentOf();
+      if (agent === undefined) return false;
+      const delivering = agent.peekDeliveringMessages("followUp");
+      if (!Array.isArray(delivering) || delivering.length !== 0) return false;
+      const first = agent.peekFollowUpQueue();
+      const second = agent.peekFollowUpQueue();
+      return Array.isArray(first) && first === second;
+    } catch {
+      return false;
+    }
+  };
+  const promote = (handle: object): MainFollowUpPromoteResult => {
+    try {
+      if (typeof handle !== "object" || handle === null) return "unsafe";
+      if (!canPromote()) return "unsafe";
+      const agent = agentOf();
+      if (agent === undefined) return "unsafe";
+      const queue = Array.from(agent.peekFollowUpQueue());
+      let matches = 0;
+      for (const item of queue) if (item === handle) matches += 1;
+      if (matches === 0) return "absent";
+      if (matches > 1) return "unsafe";
+      const remaining = queue.filter(item => item !== handle);
+      agent.moveFollowUpsToSteering(remaining, [handle]);
+      return "promoted";
+    } catch {
+      return "unsafe";
+    }
+  };
+  return { available, snapshot, claim, canPromote, promote };
+}
+
+/** The guarded follow-up bridge over the local main session, or undefined outside it. */
+export function localMainFollowUpBridge(agentId: string = MAIN_AGENT_ID): MainFollowUpBridge | undefined {
+  try {
+    const session = localMainSession(agentId);
+    return session === undefined ? undefined : mainFollowUpBridge(session);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The live `/context` snapshot for one agent: the same guarded modules and local-handle check as the
  * compaction map, plus the per-entry view the `viboard_context` tool names anchors from. Undefined on a

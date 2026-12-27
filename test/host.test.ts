@@ -454,6 +454,192 @@ function fakeFollowUpHost() {
   return { session, followUp, delivering, steering, liveSteered, messages, moves, state };
 }
 
+describe("main follow-up bridge", () => {
+  test("available feature-detects the local session and snapshot guards missing state", () => {
+    expect(mainFollowUpBridge(undefined).available()).toBe(false);
+    expect(mainFollowUpBridge({}).available()).toBe(false);
+    const fake = fakeFollowUpHost();
+    const bridge = mainFollowUpBridge(fake.session);
+    expect(bridge.available()).toBe(true);
+    expect(bridge.snapshot()).toEqual({
+      followUp: [],
+      delivering: [],
+      steering: [],
+      liveSteered: [],
+      messageCount: 0,
+      unclaimed: true,
+    });
+    expect(mainFollowUpBridge({ ...fake.session, sendUserMessage: undefined }).available()).toBe(false);
+    const partial = { ...fake.session.agent, peekLiveSteeredMessages: undefined };
+    expect(mainFollowUpBridge({ ...fake.session, agent: partial }).available()).toBe(false);
+    const throwing = {
+      ...fake.session,
+      agent: {
+        ...fake.session.agent,
+        get peekFollowUpQueue() {
+          throw new Error("host parked");
+        },
+      },
+    };
+    expect(mainFollowUpBridge(throwing).available()).toBe(false);
+    expect(mainFollowUpBridge(throwing).snapshot()).toBeUndefined();
+    const noState = { ...fake.session, agent: { ...fake.session.agent, state: {} } };
+    expect(mainFollowUpBridge(noState).snapshot()).toBeUndefined();
+  });
+
+  test("snapshot copies queues so later host mutations keep before-state", () => {
+    const fake = fakeFollowUpHost();
+    const initialFollow = { id: 1 };
+    const initialDeliver = { id: 2 };
+    const initialSteer = { id: 3 };
+    const initialLive = { id: 4 };
+    fake.followUp.push(initialFollow);
+    fake.delivering.push(initialDeliver);
+    fake.steering.push(initialSteer);
+    fake.liveSteered.push(initialLive);
+    fake.messages.push({ id: 5 });
+    const bridge = mainFollowUpBridge(fake.session);
+    const before = bridge.snapshot()!;
+    expect(before.unclaimed).toBe(true);
+    fake.followUp.push({ id: 6 });
+    fake.delivering.length = 0;
+    fake.steering.push({ id: 7 });
+    fake.liveSteered.push({ id: 8 });
+    fake.messages.push({ id: 9 });
+    expect(before.followUp).toEqual([initialFollow]);
+    expect(before.delivering).toEqual([initialDeliver]);
+    expect(before.steering).toEqual([initialSteer]);
+    expect(before.liveSteered).toEqual([initialLive]);
+    expect(before.messageCount).toBe(1);
+    expect(before.unclaimed).toBe(true);
+  });
+
+  test("claim owns only an exact prefix-plus-one follow-up addition", () => {
+    const fake = fakeFollowUpHost();
+    const manual = { id: "manual", text: "same" };
+    fake.followUp.push(manual);
+    const bridge = mainFollowUpBridge(fake.session);
+    const before = bridge.snapshot()!;
+    const added = { id: "vi", text: "same" };
+    fake.followUp.push(added);
+    const after = bridge.snapshot()!;
+    expect(before.followUp).toEqual([manual]);
+    expect(bridge.claim(before, after)).toBe(added);
+    // Two ViBoard sends each claim their own object, never the identical earlier one.
+    const before2 = bridge.snapshot()!;
+    const second = { id: "vi2", text: "same" };
+    fake.followUp.push(second);
+    const claimed = bridge.claim(before2, bridge.snapshot()!);
+    expect(claimed).toBe(second);
+    expect(claimed).not.toBe(manual);
+  });
+
+  test("claim refuses companions, prefix changes, queue changes and host delivery", () => {
+    const fresh = () => {
+      const fake = fakeFollowUpHost();
+      const base = { id: "base" };
+      fake.followUp.push(base);
+      return { fake, bridge: mainFollowUpBridge(fake.session), base };
+    };
+    {
+      const { fake, bridge } = fresh();
+      const before = bridge.snapshot()!;
+      fake.followUp.push({ id: "foreign" }, { id: "vi" });
+      expect(bridge.claim(before, bridge.snapshot()!)).toBeUndefined();
+    }
+    {
+      const { fake, bridge, base } = fresh();
+      const before = bridge.snapshot()!;
+      fake.followUp[0] = { id: "replacement" };
+      fake.followUp.push({ id: "vi" });
+      expect(bridge.claim(before, bridge.snapshot()!)).toBeUndefined();
+      fake.followUp[0] = base;
+    }
+    {
+      const { fake, bridge } = fresh();
+      const before = bridge.snapshot()!;
+      fake.followUp.push({ id: "vi" });
+      fake.steering.push({ id: "steer" });
+      expect(bridge.claim(before, bridge.snapshot()!)).toBeUndefined();
+    }
+    {
+      const { fake, bridge } = fresh();
+      const before = bridge.snapshot()!;
+      fake.followUp.push({ id: "vi" });
+      fake.liveSteered.push({ id: "live" });
+      expect(bridge.claim(before, bridge.snapshot()!)).toBeUndefined();
+    }
+    {
+      const { fake, bridge } = fresh();
+      const before = bridge.snapshot()!;
+      fake.followUp.push({ id: "vi" });
+      fake.messages.push({ id: "message" });
+      expect(bridge.claim(before, bridge.snapshot()!)).toBeUndefined();
+    }
+    {
+      const { fake, bridge } = fresh();
+      const before = bridge.snapshot()!;
+      fake.followUp.push({ id: "vi" });
+      fake.delivering.push({ id: "delivering" });
+      expect(bridge.claim(before, bridge.snapshot()!)).toBeUndefined();
+    }
+    {
+      const { fake, bridge } = fresh();
+      const before = bridge.snapshot()!;
+      fake.followUp.push({ id: "vi" });
+      fake.state.claimActive = true;
+      const after = bridge.snapshot()!;
+      expect(after.unclaimed).toBe(false);
+      expect(bridge.claim(before, after)).toBeUndefined();
+    }
+  });
+
+  test("promote moves one claimed object only and gates on delivery or an active claim", () => {
+    const fake = fakeFollowUpHost();
+    const manual = { id: "manual", text: "same" };
+    const handle = { id: "vi", text: "same" };
+    const other = { id: "other" };
+    const sameTextSteer = { id: "steer", text: "same" };
+    fake.followUp.push(manual, handle, other);
+    fake.steering.push(sameTextSteer);
+    const bridge = mainFollowUpBridge(fake.session);
+    expect(bridge.canPromote()).toBe(true);
+    expect(bridge.promote(handle)).toBe("promoted");
+    expect(fake.moves).toEqual([{ followUp: [manual, other], promoted: [handle] }]);
+    expect(fake.followUp).toEqual([manual, other]);
+    expect(fake.steering).toEqual([sameTextSteer, handle]);
+    expect(bridge.promote(handle)).toBe("absent");
+    expect(fake.moves).toHaveLength(1);
+    fake.followUp.push(handle);
+    fake.delivering.push({ id: "foreign" });
+    expect(bridge.canPromote()).toBe(false);
+    expect(bridge.promote(handle)).toBe("unsafe");
+    expect(fake.followUp).toEqual([manual, other, handle]);
+    expect(fake.moves).toHaveLength(1);
+    fake.delivering.length = 0;
+    fake.state.claimActive = true;
+    expect(bridge.canPromote()).toBe(false);
+    expect(bridge.promote(handle)).toBe("unsafe");
+    expect(fake.followUp).toEqual([manual, other, handle]);
+    expect(fake.moves).toHaveLength(1);
+  });
+
+  test("promote refuses duplicate handles and move throws", () => {
+    const fake = fakeFollowUpHost();
+    const handle = { id: "dup" };
+    fake.followUp.push(handle, handle);
+    const bridge = mainFollowUpBridge(fake.session);
+    expect(bridge.promote(handle)).toBe("unsafe");
+    expect(fake.moves).toHaveLength(0);
+    expect(fake.followUp).toEqual([handle, handle]);
+    fake.followUp.length = 0;
+    fake.followUp.push(handle);
+    fake.state.failMove = true;
+    expect(bridge.promote(handle)).toBe("unsafe");
+    expect(fake.followUp).toEqual([handle]);
+  });
+});
+
 describe("mouse capture", () => {
   test("turns tui.mouse on through the runtime override and restores it once", () => {
     const settings = Settings.isolated();

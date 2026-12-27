@@ -256,11 +256,10 @@ secondary-tone placeholder.
 
 - **Mouse input does nothing.** Mouse capture is temporary and restored on close. Check your
   terminal sends mouse reports; tmux forwards the requested modes even with `mouse` off, and
-  `set -g mouse on` only adds tmux bindings. Shift-drag selects. Keyboard works without reports.
-- **A reply seems ignored.** While the director works, replies wait for `vibe_wait` or turn end; an
-  idle director or running wait takes them now. A reply on a thread with an unanswered form stays
-  held until the form is answered or the thread closes. `waiting` means a form blocks the director.
-  See [queue rules](#queue-and-deferred-prompts).
+- **A reply seems ignored.** While the director works, replies wait for a host `wait`, turn end, or
+  an advisor handoff; an idle director or running wait takes them now. A reply on a thread with an
+  unanswered form stays held until the form is answered or the thread closes. `waiting` means a form
+  blocks the director. See [queue rules](#queue-and-deferred-prompts).
 - **The director keeps getting reminders.** Increase `initialReplyDeadlineSeconds` or
   `successiveReplyDeadlineSeconds`, or set the relevant value to `0`. `hardUpdateDeadlineSeconds`
   is a separate backstop, including for `turn` mode.
@@ -351,8 +350,21 @@ it back.
 
 ### Queue and Deferred Prompts
 
-- Replies sent while the director works wait for its next `vibe_wait` or turn end; a reply sent
-  while a wait runs goes through immediately.
+- Replies sent while the director works wait for its next turn end, a host `wait`, or session end;
+  a reply sent while a wait runs goes through immediately.
+- When advisor notes arrive during a live turn, held replies hand off at the next turn boundary
+  through the host's follow-up queue instead of waiting for the whole run to end. They still commit
+  their row first, keep form holds and queue order, and are sent as plain replies without running
+  commands or prompt resets. When a wait starts, handed-off replies move ahead of newer steering
+  when the host is safe to move them. When moving is unsafe, ViBoard keeps that handed-off reply
+  tracked while it is queued or on its way into the transcript, and withholds the wait's newer
+  replies; automatic flush points and replies arriving during the wait also wait. While that reply
+  stays tracked and withheld, a bounded 100 ms retry at idle/wait yield points flushes the queued
+  plain replies once the host follow-up clears, with no further turn or end event needed; during a
+  live non-wait run, replies still wait for the next wait/yield or turn end. If the host queue
+  cannot be inspected, normal flushing resumes. Newer replies stay queued for a later flush or stop
+  so they cannot steer ahead of the older handed-off reply. A tracked worker result still pending
+  host delivery withholds the same automatic flushes and wait sends until it clears.
 - An unsent reply is not in the conversation yet: it waits in a muted band below the messages, in
   queue order, with a live `queued for:` age. Its row lands at the send, and the band entry goes
   with it. The band is view-only: `read`, `list` and the card summary never show unsent text.

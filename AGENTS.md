@@ -60,6 +60,9 @@ flowchart LR
   through `ctx.invokeTool`.
 - `src/host.ts` exposes the guarded `localBuiltinHost(agentId)` shortcut seam over the local
   `AgentSession` (`getToolByName`, `setToolBuiltIn`, `proposeHeadRefresh`), feature-detected by
+  callers so a missing host degrades to ViBoard-only normalization, and the guarded
+  `MainFollowUpBridge` (`mainFollowUpBridge`/`localMainFollowUpBridge`) over the same session's
+  follow-up queue: copied-queue snapshots, identity claims, and gated `moveFollowUpsToSteering`
   promotion, and the JUDGE-role probes including `askTelegraphicJudge`. It also holds the guarded
   worker seams: `createWorkerToolSession` (minimal `ToolSession` adapter over the live main
   session, undefined on drift), `workerHostAvailable` (sessionManager `getCwd`/`getSessionFile`,
@@ -296,10 +299,49 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   (reply apply -> close); until then the stage stays `review` and the card and gate truthfully keep
   saying so. The agreeing reply row reaches the director as a normal user message even though the
   thread it names is now closed.
-- A held queue flushes in order through plain `sendUserMessage` at a `vibe_wait`/`wait`
-  `tool_execution_start`, and at `agent_start`/`agent_end` as turn-boundary backstops, skipping items
-  whose thread still shows an active form. Input sent while a wait is already running goes at once; a
-  deferred (`->`) prompt always queues.
+- One serialized `flushTail` orders all queue sends and promotions. A held queue flushes in order
+  through plain `sendUserMessage` at a `vibe_wait`/`wait` `tool_execution_start`, and at
+  `agent_start`/`agent_end` as turn-boundary backstops, skipping items whose thread still shows an
+  active form. Automatic plain flushes (turn boundaries and idle advisor handoff) prune tracked host
+  follow-ups by object identity and are withheld while an older one remains in the host follow-up
+  queue or delivering list, or while `workerDeliveryPending()` reports a tracked worker job with a
+  pending host result delivery. Every submitted item is a visible `queued` member from submit (pending
+  band, recall and clock included); an immediate send (idle or at a running wait) still runs its
+  check, row commit and send inside a serialized task, so earlier handoffs/flushes complete first
+  and a withheld reply keeps no row. Input sent while a wait is already running goes at once unless
+  a tracked follow-up or pending worker delivery still waits, in which case it stays queued in place
+  for a later flush.
+  Manual `Enter` shipping stays deliberate. A deferred (`->`) prompt always queues.
+- Advisor handoff: a live main-session advisor note (`message_end` with notes, not a side turn) arms
+  `advisorFollowUpArmed`. On arm and on each main `turn_end` while armed, the same held batch
+  commits its rows first and sends each item through `sendUserMessage(text, { deliverAs: "followUp" })`
+  only: no `prompt()`, command execution, magic-keyword notices, or `#noteUserTurn` plan/advisor
+  resets. Ownership is object identity through `MainFollowUpBridge`: copies of the host
+  follow-up/delivering/steering/live-steered queues plus `state.messages.length` are snapshotted
+  around each send, and only an exact prefix-plus-one trailing object with unchanged sibling queues
+  and no active follow-up claim or delivery is tracked. If the job sees an idle host it uses the
+  guarded plain flush path; if the bridge or safe follow-up state is unavailable, items stay in
+  ViBoard for the existing flush. Only claimed handles are tracked; unowned sends remain host-owned
+  follow-ups.
+- Wait promotion: at a `vibe_wait`/`wait` start, serialized ahead of the plain flush, each tracked
+  handle is promoted in order through gated `moveFollowUpsToSteering` (only while no follow-up
+  delivery or preparation claim is active). `promoted` and `absent` handles are dropped from
+  tracking and the plain flush runs. An `unsafe` or throwing promotion changes nothing and leaves
+  the host object for normal stop delivery, but keeps the handle tracked while it appears in either
+  the host follow-up queue or its follow-up delivering list; that wait tick withholds the plain
+  flush, and automatic `agent_start`/`agent_end`/idle advisor-handoff plain flushes, plus immediate
+  sends during a wait, are withheld while a tracked handle remains pending or `workerDeliveryPending()`
+  is true. A bounded 100 ms retry at idle/wait yield points rechecks tracking and worker delivery
+  and flushes the queued plain replies once both clear, with no further turn or end event needed; a
+  live non-wait run still waits for the next wait/yield or turn end. Newer ViBoard queued
+  input stays in `queued` for a later flush/stop and cannot steer ahead of the older host follow-up.
+  Once promotion is safe or tracking is pruned by confirmed absence from both lists, promotion runs
+  before newer steering sends reach the host, so promoted objects sit ahead in order. An unavailable
+  bridge at wait start, or an unavailable/throwing snapshot during the clear check, fails open:
+  tracking drops and normal plain flushing resumes. The arm clears on `agent_start`/`agent_end`/
+  reload/shutdown; tracked handles clear on reload/shutdown. A late advisor note may share the stop
+  boundary or steer the resulting operator turn; no advisor work is preempted, cancelled, or
+  suppressed.
 - Deferred prompts: a composer line whose first two characters are `->` is split off and queued after
   the ordinary reply; a bare marker refuses the whole buffer. `Enter` on an empty composer ships the
   selected thread's oldest non-deferred queued prompt as a nudge/steer through plain

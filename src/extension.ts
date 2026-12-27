@@ -48,6 +48,7 @@ import {
   createWorkerHost,
   getBranchView,
   localBuiltinHost,
+  localMainFollowUpBridge,
   localMainSession,
   readAgentMeter,
   readAgentNames,
@@ -60,6 +61,7 @@ import {
   type ContextViewSnapshot,
   type HostMeterExtras,
   type HostPendingCompaction,
+  type MainFollowUpBridge,
 } from "./host";
 import { TelegraphicGuard, detectTelegraphic, telegraphicExcerpt, telegraphicNote } from "./telegraphic";
 
@@ -904,6 +906,8 @@ export interface ViboardExtensionOptions {
   shimmer?: (ctx: ExtensionContext) => Promise<ShimmerMode | undefined>;
   /** Built-in alias host seam; default reads the local AgentSession through the registry. */
   builtinHost?: (agentId: string) => BuiltinHostSession | undefined;
+  /** Follow-up queue seam for advisor handoff and wait promotion; default reads local main. */
+  followUpBridge?: () => MainFollowUpBridge | undefined;
   compact?: (ctx: ExtensionContext, request?: ContextCompactRequest) => Promise<void>;
   /** One `/shake` run; default resolves the local main session and calls its `shake`. */
   shake?: (ctx: ExtensionContext, mode: ShakeMode) => Promise<ShakeResult>;
@@ -1029,6 +1033,25 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const queued: QueuedInput[] = [];
   /** True while a `vibe_wait` runs: the director is already at a yield point, so input goes at once. */
   let waitInFlight = false;
+  /** True after a live main advisor note until start/end/reload/shutdown. */
+  let advisorFollowUpArmed = false;
+  /** Host follow-up objects ViBoard sent during advisor handoff and claimed by identity. */
+  const pendingHostFollowUps: object[] = [];
+  /** Serializes queue sends and wait promotion so handoffs finish before promotion and flush. */
+  let flushTail: Promise<void> | undefined;
+  const serializeFlush = <T>(task: () => Promise<T>): Promise<T> => {
+    const tail = flushTail;
+    const run = tail === undefined ? task() : tail.then(task, task);
+    const tracked: Promise<void> = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    flushTail = tracked;
+    void tracked.then(() => {
+      if (flushTail === tracked) flushTail = undefined;
+    });
+    return run;
+  };
   let feed = new StreamFeed();
   const toolBlocks = new Map<string, number>();
   let openView: BoardView | undefined;
@@ -5335,24 +5358,51 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     syncPlanGate(ctx);
   };
 
+  /**
+   * Send a plain user message without awaiting its promise: to an idle host that promise settles
+   * only when the started run ends, so awaiting it inside `serializeFlush` would hold the queue
+   * lock for a whole turn and starve every wait flush, follow-up handoff and later send behind it.
+   */
+  const sendPlain = (ctx: ExtensionContext, message: string, failure: string): void => {
+    void pi.sendUserMessage(message).catch((error: unknown) => {
+      ctx.ui.notify(`${failure} (${messageOf(error)}).`, "error");
+    });
+  };
+
   /** Deliver now when idle or already at a yield point; otherwise hold until the next one. */
   const enqueueInput = (ctx: ExtensionContext, item: QueuedInput, failure: string): void => {
-    // A deferred prompt is the point of the queue: it never ships at once, even when idle.
-    if (!item.deferred && (!inFlight(ctx) || waitInFlight)) {
-      commitQueuedRow(ctx, item);
-      bump();
-      void reloadDeadlines(ctx);
-      refreshWidget(ctx);
-      void pi.sendUserMessage(item.message).catch((error: unknown) => {
-        ctx.ui.notify(`${failure} (${messageOf(error)}).`, "error");
-      });
-      return;
-    }
+    // Every item is a queue member from submit: a serialized task that is still waiting on an
+    // earlier send must never hide the item from the pending band or from recall. A deferred
+    // prompt is the point of the queue: it never ships at once, even when idle.
     enqueueQueued(queued, item);
     item.queuedAt = Date.now();
     bump();
     // One shared clock repaints the pending band's ages while the board shows one.
     armClock(ctx);
+    if (item.deferred || (inFlight(ctx) && !waitInFlight)) return;
+    void serializeFlush(async () => {
+      // A recall or an earlier flush may already have taken the item out of the queue.
+      const at = queued.indexOf(item);
+      if (at < 0) return;
+      // An older sendable item still queued owns the send order: leave this one queued so the
+      // earlier item's task or the next batch flush ships the queue in order. A deferred prompt
+      // never immediate-ships, so it cannot own this immediate send and must not strand it.
+      if (queued.slice(0, at).some(entry => !formHolds(entry) && entry.deferred !== true)) return;
+      // A tracked host follow-up still waits ahead of newer sends: leave the item queued in
+      // place (visible and recallable) and retry until the handle clears rather than hiding it.
+      if (!trackedHostFollowUpsClear()) {
+        armQueueRetry(ctx);
+        return;
+      }
+      if (!takeQueued(queued, item)) return;
+      commitQueuedRow(ctx, item);
+      bump();
+      armClock(ctx);
+      void reloadDeadlines(ctx);
+      refreshWidget(ctx);
+      sendPlain(ctx, item.message, failure);
+      dropQueueRetryIfEmpty();
+    });
   };
 
   /** An open form on the item's own thread holds it until the operator answers or the thread closes. */
@@ -5361,14 +5411,109 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     return thread !== undefined && thread.status === "open" && activeFormMessage(thread) !== undefined;
   };
 
-  /** Send held input in order; a form-held item stays queued in place for a later flush. */
-  const flushQueued = async (ctx: ExtensionContext): Promise<void> => {
-    if (queued.length === 0) return;
+  /** Bounded poll cadence while a tracked host follow-up withholds an automatic flush. */
+  const QUEUE_RETRY_MS = 100;
+  /** The one contained retry timer while tracked host follow-ups withhold a queued flush. */
+  let queueRetryTimer: { timer: Timer; ctx: ExtensionContext } | undefined;
+  /** Bumped on reload/shutdown so a retry that outlived its session stays inert. */
+  let queueRetryEpoch = 0;
+  const clearQueueRetry = (): void => {
+    if (queueRetryTimer !== undefined) queueRetryTimer.ctx.clearTimer(queueRetryTimer.timer);
+    queueRetryTimer = undefined;
+  };
+  const queueHasSendable = (): boolean => queued.some(item => !formHolds(item));
+  const dropQueueRetryIfEmpty = (): void => {
+    if (!queueHasSendable()) clearQueueRetry();
+  };
+  const resetQueueRetry = (): void => {
+    clearQueueRetry();
+    queueRetryEpoch += 1;
+  };
+  /**
+   * A retried flush stands in for the automatic lifecycle flush, so it may only send at a yield
+   * point: an idle main agent or an active wait. Sending while a plain run is live would deliver
+   * the item mid-run as a steer.
+   */
+  const queueRetryAtYieldPoint = (ctx: ExtensionContext): boolean => {
+    if (ctx.agent.kind !== "main" || sideTurnScope.getStore() === true) return false;
+    return waitInFlight || !inFlight(ctx);
+  };
+  /**
+   * Retry an automatic flush withheld only by tracked host follow-ups. One bounded timer checks
+   * for the handle's clear and never busy-spins; the cleared case hands off to the plain batch
+   * flush inside `serializeFlush` so rows commit and queue order stays intact.
+   */
+  const armQueueRetry = (ctx: ExtensionContext): void => {
+    if (queueRetryTimer !== undefined) return;
+    if (!queueHasSendable() || (pendingHostFollowUps.length === 0 && !workerDeliveryPending())) return;
+    const epoch = queueRetryEpoch;
+    const armCtx = ctx;
+    const tick = (): void => {
+      if (epoch !== queueRetryEpoch) return;
+      queueRetryTimer = undefined;
+      if (!queueHasSendable()) {
+        clearQueueRetry();
+        return;
+      }
+      void serializeFlush(async () => {
+        if (epoch !== queueRetryEpoch) return;
+        if (!queueHasSendable()) {
+          clearQueueRetry();
+          return;
+        }
+        // A cleared handle does not turn a live run into a yield point: keep the item queued
+        // and poll again until the run ends or yields, pruning nothing yet.
+        if (!queueRetryAtYieldPoint(armCtx)) {
+          armQueueRetry(armCtx);
+          return;
+        }
+        if (!trackedHostFollowUpsClear()) {
+          armQueueRetry(armCtx);
+          return;
+        }
+        await flushQueued(armCtx);
+        dropQueueRetryIfEmpty();
+      });
+    };
+    queueRetryTimer = { timer: armCtx.setTimeout(tick, QUEUE_RETRY_MS), ctx: armCtx };
+  };
+
+  const followUpBridgeFor = (): MainFollowUpBridge | undefined => {
+    try {
+      return options.followUpBridge !== undefined ? options.followUpBridge() : localMainFollowUpBridge();
+    } catch {
+      return undefined;
+    }
+  };
+
+  /**
+   * Send held input in order; a form-held item stays queued in place for a later flush. In
+   * `followUp` mode the same rows commit first and each send goes through the host's explicit
+   * follow-up queue; only an exact snapshot-diff object is tracked for later wait promotion.
+   */
+  const flushQueued = async (ctx: ExtensionContext, mode: "plain" | "followUp" = "plain"): Promise<void> => {
+    if (queued.length === 0) {
+      clearQueueRetry();
+      return;
+    }
     const held: QueuedInput[] = [];
     const items: QueuedInput[] = [];
     for (const item of queued) (formHolds(item) ? held : items).push(item);
-    if (items.length === 0) return;
+    if (items.length === 0) {
+      clearQueueRetry();
+      return;
+    }
+    let bridge: MainFollowUpBridge | undefined;
+    if (mode === "followUp") {
+      if (ctx.agent.kind !== "main" || sideTurnScope.getStore() === true) return;
+      bridge = followUpBridgeFor();
+      if (bridge === undefined || !bridge.available() || !bridge.canPromote()) return;
+      const probe = bridge.snapshot();
+      if (probe === undefined || probe.unclaimed === false || probe.delivering.length !== 0) return;
+    }
     queued.splice(0, queued.length, ...held);
+    // Only form-held items remain: no sendable work needs a follow-up retry.
+    clearQueueRetry();
     const sendable: QueuedInput[] = [];
     // Every row exists before its own send, in queue order, so one repaint clears the whole band.
     for (const item of items) {
@@ -5387,12 +5532,141 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     void reloadDeadlines(ctx);
     refreshWidget(ctx);
     for (const item of sendable) {
+      if (mode === "followUp") {
+        const before = bridge?.snapshot();
+        try {
+          await pi.sendUserMessage(item.message, { deliverAs: "followUp" });
+        } catch (error) {
+          ctx.ui.notify(`ViBoard: reply saved locally but could not be delivered (${messageOf(error)}).`, "error");
+          continue;
+        }
+        if (bridge !== undefined && before !== undefined) {
+          const after = bridge.snapshot();
+          if (after !== undefined) {
+            const handle = bridge.claim(before, after);
+            if (handle !== undefined) pendingHostFollowUps.push(handle);
+          }
+        }
+        continue;
+      }
+      sendPlain(ctx, item.message, "ViBoard: reply saved locally but could not be delivered");
+    }
+  };
+
+  const scheduleQueuedFlush = (ctx: ExtensionContext): void => {
+    if (!queueHasSendable()) {
+      clearQueueRetry();
+      return;
+    }
+    void serializeFlush(async () => {
+      if (!trackedHostFollowUpsClear()) {
+        armQueueRetry(ctx);
+        return;
+      }
+      await flushQueued(ctx);
+      dropQueueRetryIfEmpty();
+    });
+  };
+
+  const advisorHandoff = async (ctx: ExtensionContext): Promise<void> => {
+    if (!advisorFollowUpArmed) return;
+    if (ctx.agent.kind !== "main" || sideTurnScope.getStore() === true) return;
+    if (!inFlight(ctx)) {
+      if (!trackedHostFollowUpsClear()) {
+        armQueueRetry(ctx);
+        return;
+      }
+      await flushQueued(ctx);
+      return;
+    }
+    await flushQueued(ctx, "followUp");
+  };
+
+  const scheduleAdvisorHandoff = (ctx: ExtensionContext): void => {
+    if (!advisorFollowUpArmed) return;
+    if (ctx.agent.kind !== "main" || sideTurnScope.getStore() === true) return;
+    if (!queued.some(item => !formHolds(item))) return;
+    void serializeFlush(() => advisorHandoff(ctx));
+  };
+
+  /** Promote tracked host follow-ups in order before a wait's plain flush. Promoted and absent
+   *  handles drop; unsafe or throwing promotions stay tracked. An unavailable bridge fails open:
+   *  tracking drops and plain flush proceeds. Returns true only when an unsafe handle remains. */
+  const promoteTrackedFollowUps = (): boolean => {
+    if (pendingHostFollowUps.length === 0) return false;
+    const handles = pendingHostFollowUps.splice(0, pendingHostFollowUps.length);
+    const bridge = followUpBridgeFor();
+    if (bridge === undefined) return false;
+    try {
+      if (!bridge.available()) return false;
+    } catch {
+      return false;
+    }
+    const retained: object[] = [];
+    for (const handle of handles) {
       try {
-        await pi.sendUserMessage(item.message);
+        if (bridge.promote(handle) === "unsafe") retained.push(handle);
       } catch (error) {
-        ctx.ui.notify(`ViBoard: reply saved locally but could not be delivered (${messageOf(error)}).`, "error");
+        retained.push(handle);
+        pi.logger.warn(`ViBoard: could not promote queued follow-up (${messageOf(error)}).`);
       }
     }
+    pendingHostFollowUps.push(...retained);
+    return retained.length > 0;
+  };
+
+  /** True when no tracked host follow-up still waits ahead of newer ViBoard sends. A handle
+   *  remains pending while present in the host follow-up queue or its follow-up delivering list;
+   *  absent handles are pruned by object identity. Unavailable host state fails open. */
+  const workerDeliveryPending = (): boolean => workerRuntime !== undefined && workerRuntime.pendingDelivery();
+
+  const trackedHostFollowUpsClear = (): boolean => {
+    if (workerDeliveryPending()) return false;
+    if (pendingHostFollowUps.length === 0) return true;
+    const bridge = followUpBridgeFor();
+    if (bridge === undefined) {
+      pendingHostFollowUps.length = 0;
+      return true;
+    }
+    try {
+      if (!bridge.available()) {
+        pendingHostFollowUps.length = 0;
+        return true;
+      }
+      const snapshot = bridge.snapshot();
+      if (snapshot === undefined || !Array.isArray(snapshot.followUp) || !Array.isArray(snapshot.delivering)) {
+        pendingHostFollowUps.length = 0;
+        return true;
+      }
+      const remaining = pendingHostFollowUps.filter(
+        handle => snapshot.followUp.includes(handle) || snapshot.delivering.includes(handle),
+      );
+      pendingHostFollowUps.length = 0;
+      pendingHostFollowUps.push(...remaining);
+      return remaining.length === 0;
+    } catch {
+      pendingHostFollowUps.length = 0;
+      return true;
+    }
+  };
+
+  const scheduleWaitFlush = (ctx: ExtensionContext): void => {
+    if (workerDeliveryPending()) {
+      armQueueRetry(ctx);
+      return;
+    }
+    if (pendingHostFollowUps.length === 0 && !queueHasSendable()) {
+      clearQueueRetry();
+      return;
+    }
+    void serializeFlush(async () => {
+      if (promoteTrackedFollowUps()) {
+        armQueueRetry(ctx);
+        return;
+      }
+      await flushQueued(ctx);
+      dropQueueRetryIfEmpty();
+    });
   };
 
   /** Take the thread's newest queued prompt back into the composer. */
@@ -5400,6 +5674,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const item = queued.filter(item => item.threadId === threadId && item.text !== undefined).at(-1);
     if (item === undefined || item.text === undefined) return undefined;
     takeQueued(queued, item);
+    dropQueueRetryIfEmpty();
     bump();
     armClock(ctx);
     return item.text;
@@ -5410,27 +5685,40 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     ctx: ExtensionContext,
     threadId: string,
   ): Promise<{ ok: true } | { ok: false; error: string } | undefined> => {
-    const index = queued.findIndex(
-      item => item.threadId === threadId && item.text !== undefined && item.deferred !== true,
-    );
-    const item = queued[index];
-    if (item === undefined) return undefined;
-    // Take it out before the await: a second Enter must not pick the same item while it ships.
-    queued.splice(index, 1);
-    if (item.rowText !== undefined && board.threads.get(threadId)?.status !== "open") {
+    type Shipped = { ok: true; sent: Promise<void> } | { ok: false; error: string };
+    const started: Shipped | undefined = await serializeFlush(async (): Promise<Shipped | undefined> => {
+      const index = queued.findIndex(
+        item => item.threadId === threadId && item.text !== undefined && item.deferred !== true,
+      );
+      const item = queued[index];
+      if (item === undefined) return undefined;
+      // Take it out before the await: a second Enter must not pick the same item while it ships.
+      queued.splice(index, 1);
+      dropQueueRetryIfEmpty();
+      if (item.rowText !== undefined && board.threads.get(threadId)?.status !== "open") {
+        bump();
+        armClock(ctx);
+        refreshWidget(ctx);
+        return { ok: false, error: `ViBoard: thread ${threadId} is closed; the reply was not sent.` };
+      }
+      // The row is already recorded at this point, so a failed send drops the item, never re-queues it.
+      commitQueuedRow(ctx, item);
       bump();
       armClock(ctx);
+      void reloadDeadlines(ctx);
       refreshWidget(ctx);
-      return { ok: false, error: `ViBoard: thread ${threadId} is closed; the reply was not sent.` };
-    }
-    // The row is already recorded at this point, so a failed send drops the item, never re-queues it.
-    commitQueuedRow(ctx, item);
-    bump();
-    armClock(ctx);
-    void reloadDeadlines(ctx);
-    refreshWidget(ctx);
+      // Start the send inside the lock so it keeps queue order; await its settle outside it so a
+      // plain send's run lifetime never holds the queue lock.
+      try {
+        return { ok: true, sent: pi.sendUserMessage(item.message) };
+      } catch (error) {
+        return { ok: false, error: `ViBoard: queued prompt could not be delivered (${messageOf(error)}).` };
+      }
+    });
+    if (started === undefined) return undefined;
+    if (!started.ok) return started;
     try {
-      await pi.sendUserMessage(item.message);
+      await started.sent;
     } catch (error) {
       return { ok: false, error: `ViBoard: queued prompt could not be delivered (${messageOf(error)}).` };
     }
@@ -7826,7 +8114,10 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // Held input belongs to the old session: it is never replayed into a branch.
     resetWorkerRuntime();
     queued.length = 0;
+    resetQueueRetry();
     waitInFlight = false;
+    advisorFollowUpArmed = false;
+    pendingHostFollowUps.length = 0;
     turnTally.reset();
     turnStartedAt = undefined;
     turnOutputTokens = undefined;
@@ -8060,7 +8351,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // A wait is a yield point: the director is blocked, so held operator input goes in now.
     if (ctx.agent.kind === "main" && QUEUE_YIELD_TOOLS[event.toolName] === true) {
       waitInFlight = true;
-      void flushQueued(ctx);
+      scheduleWaitFlush(ctx);
     }
     // The brief is the only place a run says which board thread it serves, and it exists only
     // here and in the child's own first message; park the pairing until its result names the run.
@@ -8179,7 +8470,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       turnUsedBoard = false;
       turnPostedOversight = false;
       waitInFlight = false;
-      void flushQueued(ctx);
+      advisorFollowUpArmed = false;
+      scheduleQueuedFlush(ctx);
       evaluateBudgets(ctx);
       armBudgetTimer(ctx);
     }
@@ -8235,6 +8527,14 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       if (ctx.agent.kind === "main" && event.message.role === "custom" && event.message.customType === "advisor") {
         noteActivity();
         mirrorAdvisorNotes(ctx, event.message);
+        if (
+          advisorNotesOf(event.message).length > 0 &&
+          sideTurnScope.getStore() !== true &&
+          inFlight(ctx)
+        ) {
+          advisorFollowUpArmed = true;
+          scheduleAdvisorHandoff(ctx);
+        }
         return;
       }
       // Operator replies and form answers land on the board through the next rebuild.
@@ -8288,6 +8588,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       flushAllBudgets();
       evaluateBudgets(ctx);
       armBudgetTimer(ctx);
+      if (advisorFollowUpArmed && sideTurnScope.getStore() !== true) scheduleAdvisorHandoff(ctx);
       returnAfterHandoff(ctx);
     }
   });
@@ -8325,7 +8626,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       refreshTodoState(ctx, { reconcile: true, ledger: "merge" });
       openView?.flushDraft();
       waitInFlight = false;
-      void flushQueued(ctx);
+      advisorFollowUpArmed = false;
+      scheduleQueuedFlush(ctx);
       flushAllBudgets();
       evaluateBudgets(ctx);
       armBudgetTimer(ctx);
@@ -8669,9 +8971,12 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
 
   pi.on("session_shutdown", () => {
     resetWorkerRuntime();
+    advisorFollowUpArmed = false;
     telegraphicGuard.reset();
     pendingTelegraphicNote = undefined;
     telegraphicJudgeFailureLogged = false;
+    pendingHostFollowUps.length = 0;
+    resetQueueRetry();
     disarmHandoff();
     clearMeterTimer();
     clearShimmerTimer();
