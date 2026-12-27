@@ -954,9 +954,9 @@ the handler guard and `syncTool` follow this split.
 
 |Path|Purpose|
 |---|---|
-|`src/`|Extension source loaded directly by omp; 18 modules, no build step|
-|`src/tui/`|Board rendering primitives over the host's reactive TUI: `text`, `theme`, `keys`, `entities`, `format` (vendored), `accent` (vendored), `markdown`, `layout`, `viewport`, `editor`, `form`, `board-node`|
-|`test/`|`bun:test` suite: one file per top-level module, plus `markdown` (tui), `skill`, and `helpers/tui.ts`|
+|`src/`|Extension source loaded directly by omp; 23 modules, no build step|
+|`src/tui/`|Board rendering primitives over the host's reactive TUI: `text`, `theme`, `keys`, `entities`, `format` (vendored), `accent` (vendored), `markdown`, `layout`, `viewport`, `selection`, `editor`, `form`, `board-node`|
+|`test/`|`bun:test` suite (28 files): one file per top-level module (including `worker-runtime`, `host-worker`, `host-contract`, `todo`, `todo-editor`, and `telegraphic`), plus `context` (control and snapshot), `selection`/`markdown` (tui), `skill`, `marketplace`, and `helpers/tui.ts`|
 |`test/helpers/`|`fakeTheme`, `plainMarkdown`, `hostMarkdown` shared board-test fakes|
 |`skills/viboard/`, `skills/context-control/`|Agent-facing skills shipped with the plugin; discovered from the package's `skills/` children|
 |`assets/`|README captures: `board.png`, `form.png`, `compact.png`; also tracked but unreferenced `frame-focus.png`|
@@ -1097,9 +1097,12 @@ is a regression even when the suite is green.
 
 |File|Role|
 |---|---|
-|`src/extension.ts`|Entry point (`export default viboardExtension(pi, options)`), the eight `viboard_*` tools (`viboard_open`/`viboard_post`/`viboard_list`/`viboard_read`/`viboard_close`/`viboard_plan`/`viboard_propose`/`viboard_budget`), `viboard_context` tool (`status`/`elide`/`pin`/`restore`/`compact`), `/viboard` and `/budget` commands, lifecycle hooks, queue, deadlines, rename, spend, budgets and budget bar, Worker-mirror orchestration, plan protocol, prompt injections, context marks/discipline. Test seams: `ViboardExtensionOptions` (settings, composer, statusSettings, style, subagents, advisor, activity, agents, awaitJudge, planJudge, ircSession, boardDeps, boardView, shimmer, compact, compactMap, contextView)|
-|`src/state.ts`|Pure domain: event types/builders/validation, `applyEvent`, `rebuildBoard`, drafts, thread ordering, form detection, queue/composer helpers, await heuristics, limits. Imports nothing|
-|`src/board-view.ts`|Fullscreen board: frame, panes, strips, layout, focus/key/mouse model, cards, conversation, composer (`EditorModel`), `BoardForm`, scrollbars, compaction overlay, render caches. `BoardViewDeps` starts at `:130`; `BoardView` at `:898`|
+|`src/extension.ts`|Entry point (`export default viboardExtension(pi, options)`), the eight board `viboard_*` tools (`viboard_open`/`viboard_post`/`viboard_threads`/`viboard_read`/`viboard_close`/`viboard_plan`/`viboard_propose`/`viboard_budget`), the four worker tools (`viboard_spawn`/`viboard_send`/`viboard_kill`/`viboard_list`), `viboard_context` tool (`status`/`elide`/`pin`/`restore`/`compact`), `/viboard`, `/todo`, `/prune` and `/budget` commands, lifecycle hooks, queue, deadlines, retention runner and `/viboard prune`, rename, spend, budgets and budget bar, TODO thread/markers/advisory nags/task budgets/ledger, Oversight seeding (`ensureOversightThread`), Worker-mirror orchestration, worker runtime lifecycle (`workerRuntimeFor`/`resetWorkerRuntime`/`workerCapability`/`syncTool` masking and `wait`), plan protocol, prompt injections, context marks/discipline, and `considerTelegraphic`. Board pane copy passes `copyText` through the `copyClipboard` seam. Test seams: `ViboardExtensionOptions` (settings, composer, statusSettings, style, subagents, advisor, activity, agents, awaitJudge, planJudge, telegraphicJudge, ircSession, boardDeps, boardView, shimmer, compact, compactMap, contextView, copyClipboard, workerHost)|
+|`src/telegraphic.ts`|Host-free telegraphic detector and guard: `detectTelegraphic`, `TelegraphicGuard`, `bodyHash`, `telegraphicExcerpt`, `telegraphicNote`, `VIBOARD_TELEGRAPHIC_NOTE_MARKER`|
+|`src/state.ts`|Pure domain: event types/builders/validation (`todo*` events, `buildOversightThreadEvent`, task budgets, `prune`/`trim` retention planning), `applyEvent`, `rebuildBoard`, drafts, `KIND_RANK` ordering, `awaitingOperator`, form detection, queue/composer helpers, await heuristics, limits. Imports nothing|
+|`src/todo.ts`|Host-free TODO model: normalization, task tags, prose markers/strip, markdown round-trip, ledger diffs/rebuild, tag-keyed task budgets, `/todo` verbs, read/context notes. Imports only `state`|
+|`src/todo-editor.ts`|Host-free TODO editor machine: selection identity, editor/conversation + list/ledger modes, prompts/confirm, add/rename/delete/start/done/drop, reorder/drag, task-budget fields, undo/commit. Imports `{state, todo}`|
+|`src/board-view.ts`|Fullscreen board: frame, panes, strips, layout, focus/key/mouse model, cards, TODO checklist/ledger/editor pane, conversation, composer (`EditorModel`), `BoardForm`, scrollbars, compaction overlay, render caches, pane selection frames/highlight, mouse drag, `Alt+C` copy, `copyText` seam. `BoardViewDeps` starts at `:208`; `BoardView` at `:1096`|
 |`src/irc.ts`|`IrcThreads`: runtime-only mirror of subagent sessions; lifecycle, labels, caps, streams, unsubscribe, prune|
 |`src/plan.ts`|Plan copy: review form HTML, decision replies, plan prompt/gate/markers (prompts brief through `viboard_spawn`), split prompt/parser/result|
 |`src/stream.ts`|`StreamFeed` (text/thinking/tool blocks, budgets) + `TokenRateMeter` delegation + shared tool-row helpers (`toolDetail`, `resultText`, `toolSummary`)|
@@ -1113,6 +1116,7 @@ is a regression even when the suite is green.
 |`src/settings.ts`|`PLUGIN_NAME`, pane layout, `DEFAULT_KNOBS`, `readKnobs` (seconds -> ms, legacy keys, clamps)|
 |`src/composer.ts`|Composer settings + the host-provider wrapper: magic-keyword Tab completion over the captured autocomplete provider|
 |`src/worker-runtime.ts`|Host-free `WorkerRuntime`: worker records/states, agent alias resolution, spawn validation, send routing (steer/queue/follow-up), kill, list (roster + definitions), persisted hydration, job-event usage folding, `pendingDelivery`, shutdown. Imports nothing|
+|`src/host.ts`|Guarded host reads and seams: `createWorkerToolSession`/`workerHostAvailable`/`createWorkerHost` worker-tool seams over `AsyncJobManager`, structured subagent runs, steering/follow-up turns, lifecycle keep-alive/release and `discoverAgents`, `readAgentNames`, agent roster, JUDGE-role probes including `askTelegraphicJudge`, `tui.mouse` borrow, `/context` compaction map and `readContextView` snapshot, `readTodoPhases`/`commitTodoPhases` live tracker seams with branch fallbacks, guarded clipboard copy (host OSC 52 plus tmux passthrough options)|
 |`src/tool-results.ts`|Pure `tool_result` rewrites: append a successful edit's unified diff (3,000-character cap with cut marker), name the file on image reads (`Read image file`/`Read SVG file` -> `Image <path>`), collapse adjacent bash progress frames to a marker plus the last frame, and annotate byte-matched write results with `(<N> line[s])` |
 |`src/tui/text.ts`|Cell-model helpers over the host width engine (`truncateToWidth`, `replaceCells`, `Ellipsis`)|
 |`src/tui/theme.ts`|`BoardTheme`/`StyleFn` aliases, `themeHex`, `blendHex`/`parseHex`/`toHex` hex helpers, `shimmerTiers`|
@@ -1192,13 +1196,15 @@ is a regression even when the suite is green.
 - Measured on 2026-12-20 with Bun 1.4.5: **1418 pass / 0 fail / 13,681 expect() calls across 20
   files** (3.25 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
-- Layout: 20 test files cover the 18 top-level `src` modules. `test/<module>.test.ts` mirrors
-  `src/<module>.ts` for 16 of them, including `tool-args`, `builtin-proxy`, `host`, and
-  `tool-results`; `context.test.ts` covers `src/context-control.ts` and `src/context-snapshot.ts`;
-  `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
-  `marketplace.test.ts` covers the marketplace catalog and package pins; `helpers/tui.ts` holds
-  shared fakes. Most `src/tui/*` modules have no direct test and are covered indirectly through
-  `board-view.test.ts`.
+- Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
+  `src/<module>.ts` for 21 of them, including `worker-runtime`, `host-worker`, `host-contract`,
+  `tool-args`, `builtin-proxy`, `host`, `tool-results`, `telegraphic`, `todo`, `todo-editor`, and
+  `context-detail`; `host-worker.test.ts` and `host-contract.test.ts` cover `src/host.ts` worker
+  seams; `context.test.ts` covers `src/context-control.ts` and `src/context-snapshot.ts`;
+  `selection.test.ts` and `markdown.test.ts` cover `src/tui/selection.ts` and `src/tui/markdown.ts`;
+  `skill.test.ts` covers the shipped skill; `marketplace.test.ts` covers the marketplace catalog and
+  package pins; `helpers/tui.ts` holds shared fakes. Most `src/tui/*` modules have no direct test
+  and are covered indirectly through `board-view.test.ts`.
 - Board tests drive the real `BoardView` headlessly: fake `BoardViewDeps` with a mutable terminal
   (40x120 default), `fakeTheme()`/`hostMarkdown`, `view.render(width)`, and `view.handleInput()`.
   Frame scrapers assume row 0 is the border and read the divider from the `┬` on row 0, falling back
@@ -1220,7 +1226,21 @@ is a regression even when the suite is green.
   title template and drop ladder, strip segments and budget drop order, notice rows, form semantics
   (`Other` row, select wrap, paging, field blocks, no background, counters, placeholders, the
   overflow marker, Enter-advances and Tab wrap), deadline gates, Worker titles/steering, plan split,
-  frame chrome/junctions/footer hints, prompt markers, `questionFormError` naming the matched
+  frame chrome/junctions/footer hints, prompt markers and token pins (`VIBOARD_RULES` <= 540,
+  twelve board+worker tools <= 1171 strict and the 13-tool total 1643, `viboard_context` <= 530,
+  static prompt <= 780, compact static <= 235, worker note <= 170, compact worker note <= 115),
+  worker tool names/approvals/guards and unavailable-host fallback, masking and active sets (host
+  `vibe_*` and `task` masked only on a worker-capable host in vibe mode; non-vibe live-worker set
+  is send/kill/list/wait; no-worker restore), `createWorkerToolSession`/`workerHostAvailable`/
+  `createWorkerHost` host seams, `WorkerRuntime` spawn/send/kill/list/hydrate/pendingDelivery/
+  shutdown, queue delivery gating while a tracked worker result is pending (`workerDeliveryPending`
+  in wait flush and retry), spawn/send pairing (`spawnBriefList`/`spawnNameList`/`spawnRunIds`/
+  `resolveToolSlot`/`exhaustedPlanRefusal`/`tool_execution_*`), director prompt negative assertions
+  (no `vibe_*`, `viboard_wait`, or `vb_*`; `VIBE_TOOLSET_TOOLS` carries the 4 worker tools and
+  `wait`), `ircSteerPrompt` naming `viboard_send`, TODO card/pane/ledger strings and keys,
+  `todo`/`todo-actor`/`todo-task-budget`/`todo-task-time` event validation, task tags/migration,
+  and `/todo` verbs,
+  `questionFormError` naming the matched
   `ASK_PHRASES` entry, `error: "form required"`, `error: "undecided"`, the two-step close agreement
   (`error: "pending"` / `"form open"`, durable `closeRequest` marker, operator row before the close
   event), the `ctrl-r` review-row close predicate and direct close, manifest parity, and skill
