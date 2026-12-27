@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1418 pass / 0
-fail / 13,681 expect() calls across 20 files, Bun 1.4.5; measured 2026-12-20).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1761 pass / 0
+fail / 20,987 expect() calls across 28 files, Bun 1.4.5; measured 2026-12-27).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,11 +15,11 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.66.7`.
+  repository), AGPL-3.0-only, version `0.67.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
-- 30 source files (18 in `src/`, 12 in `src/tui/`), about 23.1k lines; 20 `bun:test` files plus one
-  helper, about 32.1k lines.
+- 36 source files (23 in `src/`, 13 in `src/tui/`), about 34.7k lines; 28 `bun:test` files plus one
+  helper, about 45.0k lines.
 - User-visible branding is always `ViBoard`; identifiers stay lowercase (`viboard_*` tools, `/viboard`
   command, `omp-viboard` package).
 - `README.md` is the operator manual (quickstart, board, tasks, keys, other install routes,
@@ -985,7 +985,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.66.7  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.67.0  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1135,6 +1135,7 @@ is a regression even when the suite is green.
 |`test/host-worker.test.ts`|`createWorkerHost` guarded branches: unavailable session/seams return undefined; spawn/steer/follow-up/kill/list/persisted/delivery/subscribe pure branches|
 |`test/host-contract.test.ts`|`createWorkerToolSession` and `workerHostAvailable` host-shape contract probes|
 |`test/telegraphic.test.ts`|Telegraphic detector fixtures, units, `TelegraphicGuard`, `bodyHash`/note helpers|
+|`package.json`|Manifest: `omp.extensions`, 22 settings knobs, scripts, exact dev pins, `files`|
 |`tsconfig.json`|Typecheck only: ES2022, `module: "Preserve"`, `moduleResolution: "bundler"`, `noEmit`, `strict`, `isolatedModules`, `types: ["bun"]`, `include: ["src","test"]`|
 |`skills/viboard/SKILL.md`|Shipped director skill: one thread per topic, operator-only decisions, forms, plan protocol, worker tools and host `wait`, Worker relay, resume, close discipline|
 |`skills/context-control/SKILL.md`|Shipped context skill: workflow, thrash failure modes, decision table, three stopping rules|
@@ -1193,8 +1194,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-20 with Bun 1.4.5: **1418 pass / 0 fail / 13,681 expect() calls across 20
-  files** (3.25 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-27 with Bun 1.4.5: **1761 pass / 0 fail / 20,987 expect() calls across 28
+  files** (6.94 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
   `src/<module>.ts` for 21 of them, including `worker-runtime`, `host-worker`, `host-contract`,
@@ -1273,7 +1274,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.66.7`; newest tag `v0.66.7` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.67.0`; newest tag `v0.67.0` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
