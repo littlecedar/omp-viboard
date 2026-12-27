@@ -30,6 +30,9 @@ describe("settings", () => {
     expect(defaults.promptNudgeGap).toBe(DEFAULT_KNOBS.promptNudgeGap);
     expect(defaults.sessionRenameSeconds).toBe(DEFAULT_KNOBS.sessionRenameSeconds);
     expect(defaults.ircMirrorIdleSeconds).toBe(DEFAULT_KNOBS.ircMirrorIdleSeconds);
+    expect(defaults.closedThreadRetentionSeconds).toBe(DEFAULT_KNOBS.closedThreadRetentionSeconds);
+    expect(defaults.closedThreadRetentionMax).toBe(DEFAULT_KNOBS.closedThreadRetentionMax);
+    expect(defaults.threadMessageRetention).toBe(DEFAULT_KNOBS.threadMessageRetention);
     expect(defaults.todoCompletedRetentionSeconds).toBe(DEFAULT_KNOBS.todoCompletedRetentionSeconds);
     expect(manifest.omp.settings.todoCompletedRetentionSeconds).toMatchObject({
       type: "number",
@@ -37,6 +40,27 @@ describe("settings", () => {
       min: 0,
       max: 31_536_000,
       step: 60,
+    });
+    expect(manifest.omp.settings.closedThreadRetentionSeconds).toMatchObject({
+      type: "number",
+      default: 900,
+      min: 0,
+      max: 31_536_000,
+      step: 60,
+    });
+    expect(manifest.omp.settings.closedThreadRetentionMax).toMatchObject({
+      type: "number",
+      default: 100,
+      min: 0,
+      max: 10_000,
+      step: 1,
+    });
+    expect(manifest.omp.settings.threadMessageRetention).toMatchObject({
+      type: "number",
+      default: 100,
+      min: 0,
+      max: 5_000,
+      step: 50,
     });
     expect(defaults.initialReplyDeadlineSeconds).toBe(DEFAULT_KNOBS.initialReplyDeadlineSeconds);
     expect(defaults.successiveReplyDeadlineSeconds).toBe(DEFAULT_KNOBS.successiveReplyDeadlineSeconds);
@@ -145,7 +169,7 @@ describe("settings", () => {
 test("the manifest no longer exposes single-deadline key", () => {
     expect(manifest.omp.settings.responseDeadlineMinutes).toBeUndefined();
     expect(manifest.omp.settings.successiveReplyDeadlineMinutes).toBeUndefined();
-    expect(Object.keys(manifest.omp.settings)).toHaveLength(17);
+    expect(Object.keys(manifest.omp.settings)).toHaveLength(22);
   });
 
   test("initialReplyDeadlineSeconds floors, accepts numeric strings, and clamps", () => {
@@ -257,12 +281,35 @@ test("the manifest no longer exposes single-deadline key", () => {
     }
   });
 
+  test("retention knobs default on and clamp to their manifest bounds", () => {
+    expect(DEFAULT_KNOBS.closedThreadRetentionSeconds).toBe(900);
+    expect(DEFAULT_KNOBS.closedThreadRetentionMax).toBe(100);
+    expect(DEFAULT_KNOBS.threadMessageRetention).toBe(100);
     expect(DEFAULT_KNOBS.todoCompletedRetentionSeconds).toBe(600);
+    expect(readKnobs({ closedThreadRetentionSeconds: 0 }).closedThreadRetentionSeconds).toBe(0);
+    expect(readKnobs({ closedThreadRetentionSeconds: "120.9" }).closedThreadRetentionSeconds).toBe(120);
+    expect(readKnobs({ closedThreadRetentionSeconds: -5 }).closedThreadRetentionSeconds).toBe(0);
+    expect(readKnobs({ closedThreadRetentionSeconds: 99_999_999 }).closedThreadRetentionSeconds).toBe(31_536_000);
+    expect(readKnobs({ closedThreadRetentionMax: 0 }).closedThreadRetentionMax).toBe(0);
+    expect(readKnobs({ closedThreadRetentionMax: "7" }).closedThreadRetentionMax).toBe(7);
+    expect(readKnobs({ closedThreadRetentionMax: -1 }).closedThreadRetentionMax).toBe(0);
+    expect(readKnobs({ closedThreadRetentionMax: 99_999 }).closedThreadRetentionMax).toBe(10_000);
+    expect(readKnobs({ threadMessageRetention: 0 }).threadMessageRetention).toBe(0);
+    expect(readKnobs({ threadMessageRetention: "250.9" }).threadMessageRetention).toBe(250);
+    expect(readKnobs({ threadMessageRetention: -1 }).threadMessageRetention).toBe(0);
+    expect(readKnobs({ threadMessageRetention: 99_999 }).threadMessageRetention).toBe(5_000);
     expect(readKnobs({ todoCompletedRetentionSeconds: 0 }).todoCompletedRetentionSeconds).toBe(0);
     expect(readKnobs({ todoCompletedRetentionSeconds: "120.9" }).todoCompletedRetentionSeconds).toBe(120);
     expect(readKnobs({ todoCompletedRetentionSeconds: -5 }).todoCompletedRetentionSeconds).toBe(0);
     expect(readKnobs({ todoCompletedRetentionSeconds: 99_999_999 }).todoCompletedRetentionSeconds).toBe(31_536_000);
+    for (const junk of [Number.NaN, "abc", null, undefined, true, {}]) {
+      expect(readKnobs({ closedThreadRetentionSeconds: junk }).closedThreadRetentionSeconds).toBe(900);
+      expect(readKnobs({ closedThreadRetentionMax: junk }).closedThreadRetentionMax).toBe(100);
+      expect(readKnobs({ threadMessageRetention: junk }).threadMessageRetention).toBe(100);
       expect(readKnobs({ todoCompletedRetentionSeconds: junk }).todoCompletedRetentionSeconds).toBe(600);
+    }
+  });
+
   test("unknown keys are ignored", () => {
     expect(readKnobs({ nope: 1, draftSaveDelay: 5 })).toEqual(DEFAULT_KNOBS);
   });

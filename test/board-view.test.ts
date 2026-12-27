@@ -220,6 +220,11 @@ interface HarnessOptions {
   ircThreads?: () => readonly Thread[];
   ircStream?: (id: string) => StreamSnapshot | undefined;
   updateCountdown?: (threadId: string) => number | undefined;
+  countdownMap?: BoardViewDeps["countdownMap"];
+  threadActivity?: BoardViewDeps["threadActivity"];
+  queuedRepliesByThread?: BoardViewDeps["queuedRepliesByThread"];
+  budgetEpoch?: BoardViewDeps["budgetEpoch"];
+  threadCost?: BoardViewDeps["threadCost"];
   requestUpdate?: (threadId: string) => void;
   toggleDeadlines?: (threadId: string) => boolean | undefined;
   compact?: () => Promise<void> | void;
@@ -316,6 +321,11 @@ function harness(options: HarnessOptions): Harness {
     ircThreads: options.ircThreads,
     ircStream: options.ircStream,
     updateCountdown: options.updateCountdown,
+    countdownMap: options.countdownMap,
+    threadActivity: options.threadActivity,
+    queuedRepliesByThread: options.queuedRepliesByThread,
+    budgetEpoch: options.budgetEpoch,
+    threadCost: options.threadCost,
     requestUpdate: options.requestUpdate,
     toggleDeadlines: options.toggleDeadlines,
     compact: options.compact,
@@ -3946,6 +3956,277 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(h.view.render(120).join("")).toContain("first-model");
     model = "second-model";
     expect(h.view.render(120).join("")).toContain("second-model");
+  });
+
+  test("a composer key reuses unchanged panes and reads only the frame's cheap seams", () => {
+    const board = createBoard();
+    for (let index = 1; index <= 20; index += 1) open(board, `T${index}`, `body ${index}`, 1_000 + index);
+    const selected = "t20";
+    for (let index = 0; index < 40; index += 1) post(board, selected, `row ${index}`, 2_000 + index);
+    const mirrors: Thread[] = Array.from({ length: 8 }, (_, index) => ({
+      id: `run-${index}`,
+      title: `Worker ${index}`,
+      status: "open",
+      createdAt: 3_000 + index,
+      messages: [{ author: "director", text: "work", at: 3_100 + index }],
+      kind: "irc",
+      agentId: `run-${index}`,
+      agentName: `run-${index}`,
+      agentType: "task",
+    }));
+    const feed = new StreamFeed();
+    feed.begin(1);
+    feed.startBlock("text");
+    feed.delta("text", "stream body ".repeat(700));
+    const spend = { tokens: 10, cost: 0.25 };
+    const budgetView = {
+      caps: { tokens: 100, cost: null, seconds: null },
+      spend,
+      wallclockMs: 0,
+      state: budgetState({ tokens: 100, cost: null, seconds: null, elapsedMs: 0 }, spend, 0),
+    };
+    let factsCalls = 0;
+    let countdownPasses = 0;
+    let markdownCalls = 0;
+    let budgetCalls = 0;
+    let costCalls = 0;
+    let composerChanges = 0;
+    const h = harness({
+      board,
+      initialThreadId: selected,
+      initialFocus: "input",
+      ircThreads: () => mirrors,
+      threadActivity: id => (id.startsWith("run-") ? "running read" : undefined),
+      factsForThread: id => {
+        factsCalls += 1;
+        return { cwd: "/tmp/viboard", working: "running read" };
+      },
+      countdownMap: () => {
+        countdownPasses += 1;
+        return new Map();
+      },
+      budget: () => {
+        budgetCalls += 1;
+        return budgetView;
+      },
+      threadCost: () => {
+        costCalls += 1;
+        return 0.25;
+      },
+      stream: () => feed.cachedSnapshot(),
+      markdown: (text, width, theme, style) => {
+        markdownCalls += 1;
+        return hostMarkdown(text, width, theme, style);
+      },
+      onComposerChange: () => {
+        composerChanges += 1;
+      },
+      shimmer: () => undefined,
+    });
+    h.view.render(120);
+    factsCalls = 0;
+    countdownPasses = 0;
+    markdownCalls = 0;
+    budgetCalls = 0;
+    costCalls = 0;
+    composerChanges = 0;
+    h.view.handleInput("a");
+    h.view.render(120);
+    expect(factsCalls).toBe(0);
+    expect(countdownPasses).toBe(1);
+    expect(markdownCalls).toBe(0);
+    // Only the Input pane's selected budget bar reads spend on a composer key.
+    expect(budgetCalls).toBe(1);
+    expect(costCalls).toBe(0);
+    expect(composerChanges).toBe(0);
+    // A change on an unselected card repaints only Threads: conversation and stream stay cached,
+    // and the shared budget/spend view is read once per card, never twice.
+    const budgetsBeforePost = budgetCalls;
+    post(board, "t1", "fresh row", 9_000);
+    h.view.render(120);
+    expect(markdownCalls).toBe(0);
+    expect(factsCalls).toBe(0);
+    expect(costCalls).toBe(0);
+    expect(budgetCalls - budgetsBeforePost).toBe(28);
+    expect(countdownPasses).toBe(2);
+  });
+
+  test("StreamFeed cached snapshots reuse block objects until the feed changes", () => {
+    const feed = new StreamFeed();
+    feed.begin(1);
+    feed.delta("text", "one");
+    feed.tool("read", "a.ts");
+    const first = feed.cachedSnapshot();
+    const second = feed.cachedSnapshot();
+    expect(second.blocks).toBe(first.blocks);
+    expect(second.blocks[0]).toBe(first.blocks[0]);
+    expect(second.version).toBe(first.version);
+    // The public snapshot still copies its blocks.
+    const copied = feed.snapshot();
+    expect(copied.blocks).not.toBe(first.blocks);
+    expect(copied.blocks[0]).not.toBe(first.blocks[0]);
+    copied.blocks[0]!.text = "mutated";
+    expect(feed.cachedSnapshot().blocks[0]!.text).toBe("one");
+    feed.tool("read", "b.ts");
+    const third = feed.cachedSnapshot();
+    expect(third.version).toBeGreaterThan(first.version!);
+    expect(third.blocks).not.toBe(first.blocks);
+    // Unchanged earlier blocks keep their cloned object across versions.
+    expect(third.blocks[0]).toBe(first.blocks[0]);
+  });
+
+  test("threads pane invalidates on selection, resize, theme, seen, queue, budget, sort, focus", () => {
+    const board = createBoard();
+    const one = open(board, "One", "first", 10);
+    const two = open(board, "Two", "second", 20);
+    post(board, two, "news from director", 30);
+    const seen = new Map<string, number>([
+      [one, board.threads.get(one)!.messages.length],
+      [two, 2],
+    ]);
+    let queued = 0;
+    let epoch = 0;
+    let spend = { tokens: 10, cost: 0 };
+    const caps = { tokens: 100, cost: null, seconds: null };
+    let delay = 90_000;
+    const h = harness({
+      board,
+      initialThreadId: one,
+      initialFocus: "threads",
+      theme: frameTheme,
+      seen,
+      queuedReplies: id => (id === one ? queued : 0),
+      budget: id =>
+        id === one
+          ? {
+              caps,
+              spend,
+              wallclockMs: 0,
+              state: budgetState({ ...caps, elapsedMs: 0 }, spend, 0),
+            }
+          : undefined,
+      budgetEpoch: () => epoch,
+      countdownMap: () => new Map([[one, delay]]),
+    });
+    let previous = h.view.render(120).join("\n");
+    const changed = (label: string): void => {
+      const next = h.view.render(120).join("\n");
+      expect(next, label).not.toBe(previous);
+      previous = next;
+    };
+    // Seen/unread: a director row beyond the last look flips the id paint.
+    seen.set(two, 1);
+    changed("seen");
+    queued = 1;
+    changed("queue");
+    spend = { tokens: 40, cost: 0 };
+    epoch += 1;
+    changed("budget");
+    delay = 89_000;
+    changed("countdown");
+    post(board, one, "another row", 40);
+    changed("board");
+    h.view.reveal(two, "threads");
+    changed("selection");
+    expect(h.view.render(100).join("\n")).not.toBe(previous);
+    previous = h.view.render(120).join("\n");
+    h.deps.theme = fakeTheme({ fg: (color, text) => `<${color}>${text}</${color}>` });
+    changed("theme");
+  });
+
+  test("threads pane invalidates on sort, focus, and a one-second countdown tick", () => {
+    vi.useFakeTimers();
+    try {
+      const board = createBoard();
+      const one = open(board, "One", "first", 10);
+      open(board, "Two", "second", 20);
+      post(board, "t2", "later activity", 30);
+      const start = Date.now();
+      const h = harness({
+        board,
+        initialThreadId: one,
+        initialFocus: "threads",
+        theme: frameTheme,
+        countdownMap: () => new Map([[one, 61_000 - (Date.now() - start)]]),
+      });
+      expect(plain(leftText(h.view.render(120)))).toContain("01:01");
+      vi.advanceTimersByTime(1_000);
+      expect(plain(leftText(h.view.render(120)))).toContain("01:00");
+      const beforeSort = h.view.render(120).join("\n");
+      h.view.handleInput("\x13"); // ctrl+s
+      const afterSort = h.view.render(120).join("\n");
+      expect(afterSort).not.toBe(beforeSort);
+      const beforeFocus = h.view.render(120).join("\n");
+      h.view.handleInput("\t");
+      expect(h.view.focus).toBe("conversation");
+      h.view.handleInput("\t");
+      h.view.handleInput("\t");
+      h.view.handleInput("\t");
+      expect(h.view.focus).toBe("threads");
+      h.view.handleInput("\t");
+      const afterFocus = h.view.render(120).join("\n");
+      expect(afterFocus).not.toBe(beforeFocus);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("plain composer keys do not re-arm the shimmer; a deferred marker transition does", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    let changes = 0;
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      onComposerChange: () => {
+        changes += 1;
+      },
+    });
+    h.view.render(120);
+    h.view.handleInput("a");
+    h.view.handleInput("b");
+    h.view.handleInput("c");
+    expect(changes).toBe(0);
+    h.view.handleInput("\x7f");
+    h.view.handleInput("\x7f");
+    h.view.handleInput("\x7f");
+    expect(changes).toBe(0);
+    h.view.handleInput("->");
+    expect(changes).toBe(1);
+    h.view.handleInput(" x");
+    expect(changes).toBe(1);
+  });
+
+  test("plain prose keys never reach the host autocomplete provider", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    let suggestions = 0;
+    let mentions = 0;
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      autocomplete: {
+        getSuggestions: async () => {
+          suggestions += 1;
+          return null;
+        },
+        trySyncMentionCompletion: () => {
+          mentions += 1;
+          return null;
+        },
+      },
+    });
+    h.view.render(120);
+    h.view.handleInput("hello");
+    await Promise.resolve();
+    expect(suggestions).toBe(0);
+    expect(mentions).toBe(0);
+    h.view.handleInput("@");
+    await Promise.resolve();
+    expect(mentions).toBeGreaterThan(0);
+    expect(suggestions).toBeGreaterThan(0);
   });
 
   test("a form posted after a frame flips the card status on the next one", () => {

@@ -14,6 +14,7 @@ import {
   ADVISOR_LABEL,
   COMPACTION_LABEL,
   activeFormMessage,
+  allocateThreadId,
   advisorNotesOf,
   applyEvent,
   askPhrase,
@@ -40,11 +41,13 @@ import {
   buildDraftEvent,
   buildOpenEvent,
   buildPostEvent,
+  buildPruneEvent,
   buildProposeEvent,
   buildPromoteEvent,
   buildRecallEvent,
   buildReplyEvent,
   buildSplitEvent,
+  buildTrimEvent,
   buildTodoActorEvent,
   buildTodoCompletionEvent,
   buildTodoTaskBudgetEvent,
@@ -94,6 +97,8 @@ import {
   parseDraftEvent,
   parseEvent,
   parseQueueMarker,
+  planClosedThreadPrune,
+  planThreadTrim,
   proseOnly,
   queueCounts,
   rebuildBoard,
@@ -2151,6 +2156,407 @@ describe("budgets", () => {
     expect(formatBudgetClock(480_000)).toBe("8m");
   });
 });
+
+describe("thread retention: prune and trim events", () => {
+  const planPath = "local://retention-plan.md";
+
+  function snapshot(state: BoardState) {
+    return {
+      seq: state.seq,
+      threads: [...state.threads.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+      spend: [...state.spend.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      runs: [...state.runs.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      taskBudgets: [...state.taskBudgets.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      taskTime: [...state.taskTime.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+    };
+  }
+
+  function closeThread(state: BoardState, id: string, at: number) {
+    expect(applyEvent(state, buildCloseEvent(id, at))).toBe(true);
+  }
+
+  function closedTopic(state: BoardState, title: string, closedAt: number) {
+    const opened = buildOpenEvent(state, title, "body", undefined, closedAt - 10);
+    applyEvent(state, opened);
+    closeThread(state, opened.id, closedAt);
+    return opened.id;
+  }
+
+  test("prune and trim parse strictly and round-trip", () => {
+    const prune = buildPruneEvent(["t1", "t2"], 4, 10);
+    expect(prune).toEqual({ v: 1, kind: "prune", threads: ["t1", "t2"], seq: 4, at: 10 });
+    expect(parseEvent(prune)).toEqual(prune);
+    expect(parseEvent({ ...prune, threads: ["t2", "t1", "t2"] })).toEqual({
+      v: 1,
+      kind: "prune",
+      threads: ["t2", "t1"],
+      seq: 4,
+      at: 10,
+    });
+    const trim = buildTrimEvent("t1", 3, 20);
+    expect(trim).toEqual({ v: 1, kind: "trim", id: "t1", drop: 3, at: 20 });
+    expect(parseEvent(trim)).toEqual(trim);
+    for (const bad of [
+      { ...prune, threads: [] },
+      { ...prune, threads: ["bad"] },
+      { ...prune, threads: ["t5"] },
+      { ...prune, threads: [1] },
+      { ...prune, seq: -1 },
+      { ...prune, seq: 1.5 },
+      { ...prune, seq: "4" },
+      { ...prune, at: "now" },
+      { ...prune, v: 2 },
+      { ...trim, id: "bad" },
+      { ...trim, drop: 0 },
+      { ...trim, drop: -2 },
+      { ...trim, drop: 1.5 },
+      { ...trim, drop: "1" },
+      { ...trim, v: 2 },
+    ]) {
+      expect(parseEvent(bad)).toBeUndefined();
+    }
+    expect(parseEvent({ ...trim, kind: "bogus" })).toBeUndefined();
+  });
+
+  test("prune removes only explicitly closed non-permanent threads, ignores bad ids, and keeps seq", () => {
+    const state = createBoard();
+    applyEvent(state, buildCreateEvent(state, "General", 5, undefined, true));
+    applyEvent(state, buildTodoThreadEvent(state, 6));
+    applyEvent(state, buildCreateEvent(state, "Open topic", 10));
+    const openId = "t3";
+    const closedId = closedTopic(state, "Done", 40);
+    const otherClosed = closedTopic(state, "Also done", 50);
+    // Manually closed permanent rows still cannot be pruned.
+    state.threads.get("t1")!.status = "closed";
+    state.threads.get("t2")!.status = "closed";
+    const event = buildPruneEvent([closedId, otherClosed, openId, "t1", "t2", "t6"], 10, 60);
+    expect(parseEvent(event)).toEqual(event);
+    expect(applyEvent(state, event)).toBe(true);
+    expect(state.threads.has(closedId)).toBe(false);
+    expect(state.threads.has(otherClosed)).toBe(false);
+    expect(state.threads.get(openId)!.status).toBe("open");
+    expect(state.threads.get("t1")!.kind).toBe("oversight");
+    expect(state.threads.get("t2")!.kind).toBe("todo");
+    expect(state.seq).toBe(10);
+    // Replaying the same prune changes nothing, but keeps the recorded sequence.
+    expect(applyEvent(state, event)).toBe(false);
+    expect(state.seq).toBe(10);
+    expect(allocateThreadId(state)).toBe("t11");
+  });
+
+  test("trim drops exactly the oldest rows and rejects protected rows", () => {
+    const state = createBoard();
+    const opened = buildOpenEvent(state, "Long", "first", undefined, 10);
+    applyEvent(state, opened);
+    for (let index = 0; index < 4; index += 1) {
+      applyEvent(state, buildPostEvent("t1", `post ${index}`, undefined, 20 + index));
+    }
+    applyEvent(state, buildReplyEvent("t1", "operator says", 30));
+    applyEvent(state, buildPostEvent("t1", "last", undefined, 40));
+    const thread = state.threads.get("t1")!;
+    expect(thread.messages.map(message => message.text)).toEqual([
+      "first",
+      "post 0",
+      "post 1",
+      "post 2",
+      "post 3",
+      "operator says",
+      "last",
+    ]);
+    // drop 6 would remove the newest operator row (index 5); only the newest row and operator row protect it.
+    expect(applyEvent(state, buildTrimEvent("t1", 6, 50))).toBe(false);
+    expect(applyEvent(state, buildTrimEvent("t1", 7, 50))).toBe(false);
+    expect(applyEvent(state, buildTrimEvent("t1", 5, 50))).toBe(true);
+    expect(thread.messages.map(message => message.text)).toEqual(["operator says", "last"]);
+    // The newest row alone always survives.
+    expect(applyEvent(state, buildTrimEvent("t1", 1, 60))).toBe(false);
+    // Unknown and closed threads refuse trim.
+    closeThread(state, "t1", 70);
+    expect(applyEvent(state, buildTrimEvent("t1", 1, 80))).toBe(false);
+    expect(applyEvent(state, buildTrimEvent("t9", 1, 80))).toBe(false);
+  });
+
+  test("trim rejects removing a live form or the latest proposal", () => {
+    const state = createBoard();
+    applyEvent(state, buildOpenEvent(state, "Plan", "draft", undefined, 10, { path: planPath }));
+    applyEvent(state, buildProposeEvent("t1", planPath, "Plan body", `<form><input name="a"></form>`, 20));
+    applyEvent(state, buildPostEvent("t1", "extra director row", undefined, 30));
+    const thread = state.threads.get("t1")!;
+    expect(thread.messages).toHaveLength(3);
+    // Dropping the opening row is allowed; dropping the proposal at index 1 is not.
+    expect(applyEvent(state, buildTrimEvent("t1", 2, 40))).toBe(false);
+    expect(applyEvent(state, buildTrimEvent("t1", 1, 40))).toBe(true);
+    expect(thread.messages.map(message => message.text)).toEqual(["Plan body", "extra director row"]);
+    expect(applyEvent(state, buildTrimEvent("t1", 1, 45))).toBe(false);
+  });
+
+  test("planning closed-thread prune honors the age trigger, count cap, and protections", () => {
+    const state = createBoard();
+    applyEvent(state, buildCreateEvent(state, "General", 1, undefined, true));
+    applyEvent(state, buildTodoThreadEvent(state, 2));
+    applyEvent(state, buildOpenEvent(state, "Open forever", "hi", undefined, 3));
+    const oldest = closedTopic(state, "Oldest", 100_000);
+    const older = closedTopic(state, "Older", 200_000);
+    const newer = closedTopic(state, "Newer", 300_000);
+    const newest = closedTopic(state, "Newest", 400_000);
+    // 15 minutes: cutoff at 1,000,000 - 900,000 = 100,000 prunes the boundary thread.
+    const aged = planClosedThreadPrune(state, { now: 1_000_000, retentionSeconds: 900, retentionMax: 0 });
+    expect(aged.ids).toEqual([oldest]);
+    expect(aged.event).toEqual(buildPruneEvent([oldest], state.seq, 1_000_000));
+    // Count cap keeps the newest two closed threads.
+    const capped = planClosedThreadPrune(state, { now: 1_000_000, retentionSeconds: 0, retentionMax: 2 });
+    expect(capped.ids).toEqual([oldest, older]);
+    // Age and cap combine without duplicates; protected ids are kept.
+    const combined = planClosedThreadPrune(state, {
+      now: 1_000_000,
+      retentionSeconds: 750,
+      retentionMax: 2,
+      protectedIds: new Set([oldest]),
+    });
+    expect(combined.ids).toEqual([older]);
+    // Disabled triggers plan nothing.
+    expect(planClosedThreadPrune(state, { now: 9_000_000, retentionSeconds: 0, retentionMax: 0 })).toEqual({
+      ids: [],
+    });
+    // Applying the plan removes only the planned ids and reports nothing left to do.
+    expect(applyEvent(state, capped.event!)).toBe(true);
+    expect(state.threads.has(newer)).toBe(true);
+    expect(state.threads.has(newest)).toBe(true);
+    expect(state.threads.get("t1")!.kind).toBe("oversight");
+    expect(state.threads.get("t2")!.kind).toBe("todo");
+    expect(planClosedThreadPrune(state, { now: 1_000_000, retentionSeconds: 0, retentionMax: 2 })).toEqual({
+      ids: [],
+    });
+  });
+
+  test("closedAt is recorded on close and split, and legacy closed rows still prune", () => {
+    const state = createBoard();
+    applyEvent(state, buildOpenEvent(state, "Plan", "draft", undefined, 10, { path: planPath }));
+    applyEvent(state, buildProposeEvent("t1", planPath, "Plan body", `<form><input name="a"></form>`, 20));
+    applyEvent(state, buildReplyEvent("t1", "go", 30, { decision: "execute" }));
+    closeThread(state, "t1", 40);
+    expect(state.threads.get("t1")!.closedAt).toBe(40);
+    const parent = buildOpenEvent(state, "Split me", "draft", undefined, 50, { path: "local://split-plan.md" });
+    applyEvent(state, parent);
+    applyEvent(
+      state,
+      buildSplitEvent(
+        parent.id,
+        [
+          { id: "t4", title: "One", path: planPath, scope: "one" },
+          { id: "t5", title: "Two", path: "local://two-plan.md", scope: "two" },
+        ],
+        60,
+      ),
+    );
+    expect(state.threads.get(parent.id)!.closedAt).toBe(60);
+    expect(state.threads.get("t4")!.closedAt).toBeUndefined();
+    // A legacy closed row without closedAt falls back to its newest row's stamp.
+    const legacy = createBoard();
+    applyEvent(legacy, buildOpenEvent(legacy, "Legacy", "body", undefined, 100));
+    applyEvent(legacy, buildCloseEvent("t1", 150));
+    delete legacy.threads.get("t1")!.closedAt;
+    const plan = planClosedThreadPrune(legacy, { now: 1_150_000, retentionSeconds: 1_000, retentionMax: 0 });
+    expect(plan.ids).toEqual(["t1"]);
+  });
+
+  test("trim planning uses 80% hysteresis and stops on forms, reviews, close requests, or queued input", () => {
+    const state = createBoard();
+    applyEvent(state, buildOpenEvent(state, "Long", "first", undefined, 10));
+    for (let index = 0; index < 100; index += 1) {
+      applyEvent(state, buildPostEvent("t1", `row ${index}`, undefined, 20 + index));
+    }
+    const thread = state.threads.get("t1")!;
+    expect(thread.messages).toHaveLength(101);
+    expect(planThreadTrim(thread, { now: 500, limit: 100 })).toEqual({
+      v: 1,
+      kind: "trim",
+      id: "t1",
+      drop: 21,
+      at: 500,
+    });
+    // After trimming to 80 rows, the next plan is idle until the thread passes the limit again.
+    applyEvent(state, planThreadTrim(thread, { now: 500, limit: 100 })!);
+    expect(thread.messages).toHaveLength(80);
+    expect(planThreadTrim(thread, { now: 600, limit: 100 })).toBeUndefined();
+    expect(planThreadTrim(thread, { now: 600, limit: 0 })).toBeUndefined();
+    expect(planThreadTrim(thread, { now: 600, limit: 100, protected: true })).toBeUndefined();
+    applyEvent(state, buildPostEvent("t1", "over", undefined, 700));
+    expect(thread.messages).toHaveLength(81);
+    expect(planThreadTrim(thread, { now: 800, limit: 80 })).toEqual({
+      v: 1,
+      kind: "trim",
+      id: "t1",
+      drop: 17,
+      at: 800,
+    });
+
+    // An active form blocks trimming.
+    const formed = createBoard();
+    applyEvent(formed, buildOpenEvent(formed, "Form", "first", undefined, 10));
+    for (let index = 0; index < 6; index += 1) {
+      applyEvent(formed, buildPostEvent("t1", `row ${index}`, undefined, 20 + index));
+    }
+    applyEvent(formed, buildPostEvent("t1", "Choose", `<form><input name="a"></form>`, 30));
+    expect(planThreadTrim(formed.threads.get("t1")!, { now: 40, limit: 5 })).toBeUndefined();
+
+    // A pending close request blocks trimming.
+    const closeAsked = createBoard();
+    applyEvent(closeAsked, buildOpenEvent(closeAsked, "Close?", "first", undefined, 10));
+    for (let index = 0; index < 6; index += 1) {
+      applyEvent(closeAsked, buildPostEvent("t1", `row ${index}`, undefined, 20 + index));
+    }
+    applyEvent(closeAsked, buildCloseRequestEvent("t1", 30));
+    expect(planThreadTrim(closeAsked.threads.get("t1")!, { now: 40, limit: 5 })).toBeUndefined();
+
+    // An undecided plan review blocks trimming.
+    const review = createBoard();
+    applyEvent(review, buildOpenEvent(review, "Plan", "draft", undefined, 10, { path: planPath }));
+    for (let index = 0; index < 6; index += 1) {
+      applyEvent(review, buildPostEvent("t1", `row ${index}`, undefined, 20 + index));
+    }
+    applyEvent(review, buildProposeEvent("t1", planPath, "Plan body", `<form><input name="a"></form>`, 30));
+    expect(planThreadTrim(review.threads.get("t1")!, { now: 40, limit: 5 })).toBeUndefined();
+  });
+
+  test("trim planning keeps the newest row, latest proposal, and newest operator row", () => {
+    // Newest operator row caps the drop.
+    const state = createBoard();
+    applyEvent(state, buildOpenEvent(state, "Thread", "first", undefined, 10));
+    for (let index = 0; index < 9; index += 1) {
+      applyEvent(state, buildPostEvent("t1", `row ${index}`, undefined, 20 + index));
+    }
+    applyEvent(state, buildReplyEvent("t1", "operator row", 50));
+    for (let index = 0; index < 25; index += 1) {
+      applyEvent(state, buildPostEvent("t1", `after ${index}`, undefined, 60 + index));
+    }
+    const thread = state.threads.get("t1")!;
+    expect(thread.messages).toHaveLength(36);
+    // 36 rows to 16 (80% of 20) would drop 20, but the operator row sits at index 10.
+    expect(planThreadTrim(thread, { now: 200, limit: 20 })?.drop).toBe(10);
+    applyEvent(state, buildReplyEvent("t1", "newer operator row", 210));
+    for (let index = 0; index < 10; index += 1) {
+      applyEvent(state, buildPostEvent("t1", `more ${index}`, undefined, 220 + index));
+    }
+    expect(thread.messages).toHaveLength(47);
+    // The newest operator row moved near the end, so the full 80% drop fits.
+    expect(planThreadTrim(thread, { now: 300, limit: 20 })?.drop).toBe(31);
+
+    // A plan proposal row caps the drop even after approval.
+    const plan = createBoard();
+    applyEvent(plan, buildOpenEvent(plan, "Plan", "draft", undefined, 10, { path: planPath }));
+    applyEvent(plan, buildProposeEvent("t1", planPath, "Plan body", `<form><input name="a"></form>`, 20));
+    applyEvent(plan, buildReplyEvent("t1", "go", 30, { decision: "execute" }));
+    for (let index = 0; index < 10; index += 1) {
+      applyEvent(plan, buildPostEvent("t1", `after ${index}`, undefined, 40 + index));
+    }
+    const planThread = plan.threads.get("t1")!;
+    expect(planThread.messages).toHaveLength(13);
+    // Proposal at index 1 blocks any drop past it.
+    expect(planThreadTrim(planThread, { now: 100, limit: 10 })?.drop).toBe(1);
+    expect(applyEvent(plan, buildTrimEvent("t1", 2, 100))).toBe(false);
+    expect(applyEvent(plan, buildTrimEvent("t1", 1, 100))).toBe(true);
+  });
+
+  test("Oversight and TODO threads trim history but are never deleted", () => {
+    const state = createBoard();
+    applyEvent(state, buildCreateEvent(state, "General", 10, undefined, true));
+    applyEvent(state, buildTodoThreadEvent(state, 20));
+    for (let index = 0; index < 6; index += 1) {
+      applyEvent(state, buildPostEvent("t1", `oversight ${index}`, undefined, 30 + index));
+      applyEvent(state, buildPostEvent("t2", `todo ${index}`, undefined, 30 + index));
+    }
+    const oversightPlan = planThreadTrim(state.threads.get("t1")!, { now: 100, limit: 5 });
+    expect(oversightPlan).toEqual({ v: 1, kind: "trim", id: "t1", drop: 3, at: 100 });
+    const todoPlan = planThreadTrim(state.threads.get("t2")!, { now: 100, limit: 5 });
+    expect(todoPlan).toEqual({ v: 1, kind: "trim", id: "t2", drop: 3, at: 100 });
+    applyEvent(state, oversightPlan!);
+    applyEvent(state, todoPlan!);
+    expect(state.threads.get("t1")!.messages).toHaveLength(4);
+    expect(state.threads.get("t2")!.messages).toHaveLength(4);
+    expect(state.threads.get("t1")!.kind).toBe("oversight");
+    expect(state.threads.get("t2")!.kind).toBe("todo");
+    // Neither permanent thread qualifies for closed-thread pruning even if marked closed.
+    state.threads.get("t1")!.status = "closed";
+    state.threads.get("t2")!.status = "closed";
+    const plan = planClosedThreadPrune(state, { now: 1_000_000, retentionSeconds: 1, retentionMax: 0 });
+    expect(plan.ids).toEqual([]);
+    expect(applyEvent(state, buildPruneEvent(["t1", "t2"], 2, 1_000_000))).toBe(false);
+    expect(state.threads.size).toBe(2);
+  });
+
+  test("rebuildBoard fast-skip matches sequential replay across split, close, prose, cost, trim, and todo", () => {
+    const fakeSeq = (seq: number): BoardState => ({ seq }) as BoardState;
+    const events = [
+      buildCreateEvent(fakeSeq(0), "General", 10, undefined, true),
+      buildTodoThreadEvent(fakeSeq(1), 20),
+      buildOpenEvent(fakeSeq(2), "Plan", "draft", undefined, 30, { path: planPath }),
+      buildProposeEvent("t3", planPath, "Plan body", `<form><input name="a"></form>`, 40),
+      buildReplyEvent("t3", "go", 50, { decision: "execute" }),
+      buildOpenEvent(fakeSeq(3), "Closed prose", "first", undefined, 60),
+      buildPostEvent("t4", "second", undefined, 70),
+      buildPostEvent("t4", "third", undefined, 75),
+      buildTrimEvent("t4", 1, 78),
+      buildCloseEvent("t4", 80),
+      buildCloseEvent("t3", 90),
+      buildOpenEvent(fakeSeq(4), "Split parent", "draft", undefined, 100, { path: "local://split-plan.md" }),
+      buildSplitEvent(
+        "t5",
+        [
+          { id: "t6", title: "Child one", path: planPath, scope: "one" },
+          { id: "t7", title: "Child two", path: "local://two-plan.md", scope: "two" },
+        ],
+        110,
+      ),
+      buildPostEvent("t7", "second child row", undefined, 120),
+      buildReplyEvent("t7", "operator child row", 130),
+      buildTrimEvent("t7", 1, 135),
+      buildPostEvent("t7", "after trim", undefined, 140),
+      buildProposeEvent("t6", planPath, "Child plan", `<form><input name="a"></form>`, 145),
+      buildReplyEvent("t6", "go", 148, { decision: "execute" }),
+      buildCloseEvent("t6", 150),
+      buildPostEvent("t3", "late on closed", undefined, 160),
+      buildCostEvent("t4", "run-1", 1.5, 170, 100, "spawn"),
+      buildCostEvent("t1", "run-2", 0.5, 172, 10, "director"),
+      buildPruneEvent(["t3", "t4", "t5", "t6", "t1", "t2"], 7, 180),
+      buildPostEvent("t4", "after prune", undefined, 190),
+      buildCostEvent("t4", "run-3", 0.25, 195, 5, "spawn"),
+      buildPostEvent("t7", "final", undefined, 200),
+      buildTrimEvent("t7", 1, 210),
+    ];
+    const rebuilt = rebuildBoard(events.map(entry));
+    const sequential = createBoard();
+    for (const event of events) applyEvent(sequential, event);
+    expect(snapshot(rebuilt)).toEqual(snapshot(sequential));
+    expect(rebuilt.threads.has("t4")).toBe(false);
+    expect(rebuilt.threads.has("t5")).toBe(false);
+    expect(rebuilt.threads.has("t6")).toBe(false);
+    expect(rebuilt.threads.has("t3")).toBe(false);
+    expect(rebuilt.threads.get("t1")!.kind).toBe("oversight");
+    expect(rebuilt.threads.get("t2")!.kind).toBe("todo");
+    const child = rebuilt.threads.get("t7")!;
+    expect(child.messages.map(message => message.text)).toEqual(["operator child row", "after trim", "final"]);
+    expect(child.messages).toHaveLength(3);
+  });
+
+  test("rebuildBoard fast-skip keeps a plan whose decision followed a later non-proposal form", () => {
+    const events = [
+      buildOpenEvent({ seq: 0 } as BoardState, "Plan", "draft", undefined, 10, { path: planPath }),
+      buildProposeEvent("t1", planPath, "Plan body", `<form><input name="a"></form>`, 20),
+      buildPostEvent("t1", "Another form", `<form><input name="b"></form>`, 30),
+      buildReplyEvent("t1", "go", 40, { decision: "execute" }),
+      buildCloseEvent("t1", 50),
+      buildPruneEvent(["t1"], 1, 60),
+    ];
+    const rebuilt = rebuildBoard(events.map(entry));
+    const sequential = createBoard();
+    for (const event of events) applyEvent(sequential, event);
+    expect(snapshot(rebuilt)).toEqual(snapshot(sequential));
+    expect(rebuilt.threads.get("t1")!.status).toBe("open");
+    expect(rebuilt.threads.get("t1")!.planStage).toBe("review");
+  });
+});
+
 describe("todo thread events, rank and task budgets", () => {
   test("builds, parses and applies the permanent todo singleton and refuses a duplicate/close", () => {
     const state = createBoard();

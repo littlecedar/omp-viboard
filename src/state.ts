@@ -97,6 +97,8 @@ export interface Thread {
   agentName?: string;
   /** IRC threads carry the worker's agent definition label (`task`, `sonic`), shown after the session name. */
   agentType?: string;
+  /** When an explicit close or split closed the thread; absent while open and on legacy rows. */
+  closedAt?: number;
   /** `ctrl+t` muted this thread's automatic update countdown and deadline reminders. */
   deadlineMuted?: true;
   /** Per-thread budget; absent means none. `anchorAt` is runtime-only accrual start. */
@@ -352,6 +354,25 @@ export interface TodoCompletionEvent {
   completedAt: number | null;
   at: number;
 }
+
+/** Removes the named explicitly closed threads and records the sequence so their ids stay retired. */
+export interface PruneEvent {
+  v: 1;
+  kind: "prune";
+  threads: string[];
+  seq: number;
+  at: number;
+}
+
+/** Drops the oldest `drop` rows of one open thread. */
+export interface TrimEvent {
+  v: 1;
+  kind: "trim";
+  id: string;
+  drop: number;
+  at: number;
+}
+
 export type BoardEvent =
   | CreateEvent
   | OpenEvent
@@ -372,6 +393,8 @@ export type BoardEvent =
   | TodoTaskBudgetEvent
   | TodoTaskTimeEvent
   | TodoCompletionEvent
+  | PruneEvent
+  | TrimEvent;
 
 export type Validation = { ok: true; text: string } | { ok: false; error: string };
 export type HtmlValidation = { ok: true; html: string | undefined } | { ok: false; error: string };
@@ -721,10 +744,26 @@ export function allocateThreadId(state: BoardState): string {
 export function parseEvent(value: unknown): BoardEvent | undefined {
   if (!isPlainObject(value)) return undefined;
   if (value.v !== EVENT_VERSION) return undefined;
-  if (!isThreadId(value.id)) return undefined;
   if (typeof value.at !== "number" || !Number.isFinite(value.at)) return undefined;
-  const id = value.id;
   const at = value.at;
+  // Prune names no single thread, so it bypasses the per-thread id check below.
+  if (value.kind === "prune") {
+    if (!Array.isArray(value.threads) || value.threads.length === 0) return undefined;
+    const threads: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of value.threads) {
+      if (!isThreadId(entry)) return undefined;
+      if (seen.has(entry)) continue;
+      seen.add(entry);
+      threads.push(entry);
+    }
+    if (typeof value.seq !== "number" || !Number.isInteger(value.seq) || value.seq < 0) return undefined;
+    const seq = value.seq;
+    if (threads.some(thread => Number(thread.slice(1)) > seq)) return undefined;
+    return { v: EVENT_VERSION, kind: "prune", threads, seq, at };
+  }
+  if (!isThreadId(value.id)) return undefined;
+  const id = value.id;
 
   switch (value.kind) {
     case "create": {
@@ -919,12 +958,29 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       }
       return { v: EVENT_VERSION, kind: "todo-completion", id, task, completedAt, at };
     }
+    case "trim": {
+      if (typeof value.drop !== "number" || !Number.isInteger(value.drop) || value.drop < 1) return undefined;
+      return { v: EVENT_VERSION, kind: "trim", id, drop: value.drop, at };
+    }
     default:
       return undefined;
   }
 }
 
 export function applyEvent(state: BoardState, event: BoardEvent): boolean {
+  if (event.kind === "prune") {
+    let removed = false;
+    for (const id of event.threads) {
+      const thread = state.threads.get(id);
+      // Only explicitly closed board threads qualify; baselines and open threads stay.
+      if (!thread || thread.status !== "closed") continue;
+      if (thread.kind === "oversight" || thread.kind === "todo") continue;
+      state.threads.delete(id);
+      removed = true;
+    }
+    state.seq = Math.max(state.seq, event.seq);
+    return removed;
+  }
   if (event.kind === "todo") {
     state.seq = Math.max(state.seq, Number(event.id.slice(1)));
     if (state.threads.has(event.id)) return false;
@@ -1048,6 +1104,11 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
 
   const thread = state.threads.get(event.id);
   if (!thread || thread.status !== "open") return false;
+  if (event.kind === "trim") {
+    if (event.drop < 1 || event.drop > maxTrimDrop(thread)) return false;
+    thread.messages.splice(0, event.drop);
+    return true;
+  }
   if (event.kind === "budget") {
     if (event.tokens === null && event.cost === null && event.seconds === null) {
       delete thread.budget;
@@ -1085,6 +1146,7 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
     // Children must be new: a replayed or forged split cannot overwrite an existing thread.
     for (const part of event.parts) if (state.threads.has(part.id)) return false;
     thread.status = "closed";
+    thread.closedAt = event.at;
     for (const part of event.parts) {
       state.threads.set(part.id, {
         id: part.id,
@@ -1166,17 +1228,152 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
     return true;
   }
   thread.status = "closed";
+  thread.closedAt = event.at;
   return true;
+}
+
+interface Lifecycle {
+  kind: ThreadKind;
+  status: "open" | "closed";
+  planStage?: PlanStage;
+  /** The latest unanswered director form; only a proposal form makes a plan decision count. */
+  formKind?: "propose" | "other";
+}
+
+
+/**
+ * Pre-scan the parsed branch for prune markers so replay can skip events of threads that will be
+ * removed anyway; the lifecycle mirror keeps skip eligibility, `seq` and split children exact.
+ */
+function scanPrunedThreads(events: readonly BoardEvent[]): { skip: Set<string>; maxSeq: number } {
+  const live = new Map<string, Lifecycle>();
+  const pruned = new Set<string>();
+  const splitParents = new Set<string>();
+  let maxSeq = 0;
+  let hasTodo = false;
+  for (const event of events) {
+    if (event.kind === "prune") {
+      maxSeq = Math.max(maxSeq, event.seq);
+      for (const id of event.threads) {
+        const thread = live.get(id);
+        if (!thread || thread.status !== "closed") continue;
+        if (thread.kind === "oversight" || thread.kind === "todo") continue;
+        live.delete(id);
+        pruned.add(id);
+      }
+      continue;
+    }
+    if (event.kind === "cost" || event.kind === "trim") continue;
+    if (event.kind === "todo") {
+      maxSeq = Math.max(maxSeq, Number(event.id.slice(1)));
+      if (live.has(event.id) || hasTodo) continue;
+      hasTodo = true;
+      live.set(event.id, { kind: "todo", status: "open" });
+      pruned.delete(event.id);
+      continue;
+    }
+    const id = event.id;
+    if (event.kind === "create" || event.kind === "open") {
+      maxSeq = Math.max(maxSeq, Number(id.slice(1)));
+      if (live.has(id)) continue;
+      const oversight = event.kind === "create" && !event.plan && event.oversight === true;
+      if (oversight && [...live.values()].some(thread => thread.kind === "oversight")) continue;
+      live.set(id, {
+        kind: event.plan ? "plan" : oversight ? "oversight" : "topic",
+        status: "open",
+        ...(event.plan ? { planStage: "drafting" as PlanStage } : {}),
+        ...(event.kind === "open" && acceptedDirectorForm(event.html, event.text) ? { formKind: "other" as const } : {}),
+      });
+      pruned.delete(id);
+      continue;
+    }
+    if (event.kind === "split") {
+      const parent = live.get(id);
+      if (!parent || parent.status !== "open" || parent.kind !== "plan") continue;
+      if (event.parts.some(part => live.has(part.id))) continue;
+      parent.status = "closed";
+      splitParents.add(id);
+      for (const part of event.parts) {
+        live.set(part.id, {
+          kind: "plan",
+          status: "open",
+          planStage: "drafting",
+          ...(acceptedDirectorForm(undefined, part.scope) ? { formKind: "other" as const } : {}),
+        });
+        pruned.delete(part.id);
+      }
+      maxSeq = Math.max(maxSeq, ...event.parts.map(part => Number(part.id.slice(1))));
+      continue;
+    }
+    if (
+      event.kind === "todo-actor" ||
+      event.kind === "todo-task-budget" ||
+      event.kind === "todo-task-time" ||
+      event.kind === "todo-completion"
+    ) {
+      continue;
+    }
+    const thread = live.get(id);
+    if (!thread || thread.status !== "open") continue;
+    if (event.kind === "close") {
+      if (thread.kind === "oversight" || thread.kind === "todo") continue;
+      if (thread.kind === "plan" && thread.planStage !== "approved") continue;
+      thread.status = "closed";
+      continue;
+    }
+    if (event.kind === "promote") {
+      if (thread.kind !== "topic") continue;
+      thread.kind = "plan";
+      thread.planStage = "drafting";
+      thread.formKind = undefined;
+      continue;
+    }
+    if (event.kind === "propose") {
+      if (thread.kind !== "plan") continue;
+      thread.planStage = "review";
+      if (acceptedDirectorForm(event.html, event.text)) thread.formKind = "propose";
+      continue;
+    }
+    if (event.kind === "post") {
+      if (acceptedDirectorForm(event.html, event.text)) thread.formKind = "other";
+      continue;
+    }
+    if (event.kind === "reply") {
+      const choiceOpen = thread.kind === "plan" && thread.planStage === "review" && thread.formKind === "propose";
+      const data = event.data;
+      if (data && Object.keys(data).length > 0) thread.formKind = undefined;
+      const decision = data?.decision;
+      if (choiceOpen && (isPlanDecision(decision) || decision === LEGACY_PLAN_DECISION)) {
+        thread.planStage = decision === "refine" ? "drafting" : "approved";
+      }
+    }
+  }
+  const skip = new Set<string>();
+  for (const id of pruned) if (!splitParents.has(id)) skip.add(id);
+  return { skip, maxSeq };
 }
 
 export function rebuildBoard(entries: Iterable<unknown>): BoardState {
   const state = createBoard();
+  const events: BoardEvent[] = [];
   for (const entry of entries) {
     if (!isPlainObject(entry)) continue;
     if (entry.type !== "custom" || entry.customType !== EVENT_TYPE) continue;
     const event = parseEvent(entry.data);
-    if (event) applyEvent(state, event);
+    if (event) events.push(event);
   }
+  const scan = scanPrunedThreads(events);
+  for (const event of events) {
+    // Cost folds into the board ledger even for a pruned thread; prune and trim keep their order.
+    if (event.kind !== "cost" && event.kind !== "prune" && event.kind !== "trim" && scan.skip.has(event.id)) {
+      continue;
+    }
+    applyEvent(state, event);
+  }
+  // A split can create a child whose own events were skipped and whose prune then found it unclosed;
+  // the pre-scan already proved the child is gone at the end of the branch.
+  for (const id of scan.skip) state.threads.delete(id);
+  state.seq = Math.max(state.seq, scan.maxSeq);
   promoteOversight(state);
   retitleLegacyOversight(state);
   return state;
@@ -1340,6 +1537,14 @@ export function buildCloseEvent(id: string, now: number): CloseEvent {
   return { v: EVENT_VERSION, kind: "close", id, at: now };
 }
 
+export function buildPruneEvent(threads: readonly string[], seq: number, now: number): PruneEvent {
+  return { v: EVENT_VERSION, kind: "prune", threads: [...threads], seq, at: now };
+}
+
+export function buildTrimEvent(id: string, drop: number, now: number): TrimEvent {
+  return { v: EVENT_VERSION, kind: "trim", id, drop, at: now };
+}
+
 export function buildCostEvent(
   id: string,
   runId: string,
@@ -1486,12 +1691,145 @@ export function awaitingOperator(thread: Thread): boolean {
   return thread.messages.length === 1 && only.author === "operator" && only.text === thread.title;
 }
 
-export type ThreadSort = "created" | "activity";
+export interface ClosedThreadPruneOptions {
+  /** Clock for the age trigger and the event stamp. */
+  now: number;
+  /** Seconds a closed thread may age before pruning; `0` disables the age trigger. */
+  retentionSeconds: number;
+  /** Newest closed threads to keep; `0` disables the count cap. */
+  retentionMax: number;
+  /** Closed ids the caller must keep, such as one with queued operator input. */
+  protectedIds?: ReadonlySet<string>;
+}
 
-/** Fixed group order; topic is the catch-all rank. */
-const KIND_RANK: Record<Thread["kind"], number> = { oversight: 0, plan: 1, topic: 2, irc: 3 };
+export interface ClosedThreadPrunePlan {
+  /** Closed thread ids to prune, oldest close first. */
+  ids: string[];
+  /** The event to append; absent when `ids` is empty. */
+  event?: PruneEvent;
+}
+
+/** When a closed thread closed, falling back to its newest row or creation for legacy rows. */
+function closedThreadAt(thread: Thread): number {
+  return thread.closedAt ?? thread.messages.at(-1)?.at ?? thread.createdAt;
+}
+
+/** Closed board threads eligible for pruning: never Oversight, TODO, or IRC mirrors. */
+function isPrunableClosedThread(thread: Thread): boolean {
+  if (thread.status !== "closed") return false;
+  return thread.kind !== "oversight" && thread.kind !== "todo" && thread.kind !== "irc";
+}
+
+/** Plan the closed-thread prune: aged threads first, then the newest-count cap as a backstop. */
+export function planClosedThreadPrune(
+  state: BoardState,
+  options: ClosedThreadPruneOptions,
+): ClosedThreadPrunePlan {
+  const protectedIds = options.protectedIds;
+  const closed = [...state.threads.values()].filter(
+    thread => isPrunableClosedThread(thread) && !protectedIds?.has(thread.id),
+  );
+  const selected = new Set<string>();
+  if (options.retentionSeconds > 0) {
+    const cutoff = options.now - options.retentionSeconds * 1_000;
+    for (const thread of closed) if (closedThreadAt(thread) <= cutoff) selected.add(thread.id);
+  }
+  if (options.retentionMax > 0) {
+    const newestFirst = [...closed].sort(
+      (a, b) => closedThreadAt(b) - closedThreadAt(a) || Number(b.id.slice(1)) - Number(a.id.slice(1)),
+    );
+    for (let index = options.retentionMax; index < newestFirst.length; index += 1) {
+      selected.add(newestFirst[index]!.id);
+    }
+  }
+  const ids = [...selected].sort(
+    (a, b) =>
+      closedThreadAt(state.threads.get(a)!) - closedThreadAt(state.threads.get(b)!) ||
+      Number(a.slice(1)) - Number(b.slice(1)),
+  );
+  if (ids.length === 0) return { ids };
+  const seq = Math.max(state.seq, ...ids.map(id => Number(id.slice(1))));
+  return { ids, event: buildPruneEvent(ids, seq, options.now) };
+}
+
+export interface ThreadTrimOptions {
+  /** Clock for the event stamp. */
+  now: number;
+  /** Messages kept per open thread; `0` disables trimming. */
+  limit: number;
+  /** Caller-known protection, such as queued operator input on this thread. */
+  protected?: boolean;
+}
+
+/** The synthetic opening row a `create`/`todo` event seeds from the title, never a real operator reply. */
+function isOpeningTitleEcho(thread: Thread, index: number, message: Message): boolean {
+  if (index !== 0 || message.author !== "operator" || message.at !== thread.createdAt) return false;
+  if (message.text === thread.title) return true;
+  return thread.kind === "oversight" && thread.title === "General" && message.text.trim() === "Oversight";
+}
+
+/** Whether a close-request form row still awaits an operator answer with data. */
+function hasPendingCloseRequest(thread: Thread): boolean {
+  for (let index = thread.messages.length - 1; index >= 0; index -= 1) {
+    if (thread.messages[index]!.closeRequest !== true) continue;
+    for (let later = index + 1; later < thread.messages.length; later += 1) {
+      const reply = thread.messages[later]!;
+      if (reply.author === "operator" && reply.data && Object.keys(reply.data).length > 0) return false;
+    }
+    return true;
+  }
+  return false;
+}
 
 /**
+ * Largest prefix trim that keeps the newest row, the latest director proposal/form, the newest
+ * operator row, and any live form; `0` when nothing can be dropped.
+ */
+function maxTrimDrop(thread: Thread): number {
+  const length = thread.messages.length;
+  if (length <= 1) return 0;
+  let limit = length - 1;
+  const active = activeFormMessage(thread);
+  if (active !== undefined) {
+    const index = thread.messages.indexOf(active);
+    if (index >= 0) limit = Math.min(limit, index);
+  }
+  for (let index = length - 1; index >= 0; index -= 1) {
+    const message = thread.messages[index]!;
+    if (message.author === "director" && (message.choice === "plan" || formHtml(message) !== undefined)) {
+      limit = Math.min(limit, index);
+      break;
+    }
+  }
+  for (let index = length - 1; index >= 0; index -= 1) {
+    const message = thread.messages[index]!;
+    if (message.author !== "operator" || isOpeningTitleEcho(thread, index, message)) continue;
+    limit = Math.min(limit, index);
+    break;
+  }
+  return Math.max(0, limit);
+}
+
+/**
+ * Plan one open thread's trim: over the limit, drop oldest rows to 80%; never while a live form,
+ * plan review, pending close request, queued input, or a protected row would be removed.
+ */
+export function planThreadTrim(thread: Thread, options: ThreadTrimOptions): TrimEvent | undefined {
+  if (options.limit <= 0 || options.protected === true) return undefined;
+  if (thread.status !== "open" || thread.kind === "irc") return undefined;
+  if (activeFormMessage(thread) !== undefined) return undefined;
+  if (thread.kind === "plan" && thread.planStage === "review") return undefined;
+  if (hasPendingCloseRequest(thread)) return undefined;
+  const length = thread.messages.length;
+  if (length <= options.limit) return undefined;
+  const target = Math.max(1, Math.floor(options.limit * 0.8));
+  const desired = length - target;
+  if (desired < 1) return undefined;
+  const drop = Math.min(desired, maxTrimDrop(thread));
+  if (drop < 1) return undefined;
+  return buildTrimEvent(thread.id, drop, options.now);
+}
+
 export type ThreadSort = "created" | "activity";
 
 /** Fixed group order: OVERSIGHT, TODO, topic, plan, IRC. */

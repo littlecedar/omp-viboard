@@ -66,7 +66,29 @@ suppresses nudges, turn-mode blocks, and the hard backstop for that thread only;
 rules from its last reply. The choice is stored as a thread event, so a reload keeps it. Worker cards
 ignore the key; plan and Oversight threads accept it.
 
+### Retention
+
+| Setting | Default | Description |
+| --- | ---: | --- |
+| `closedThreadRetentionSeconds` | 900 | Seconds after a thread is explicitly closed before ViBoard prunes it. `0` disables the age trigger. |
+| `closedThreadRetentionMax` | 100 | Keep at most this many closed threads, newest first. `0` disables the count cap. |
+| `threadMessageRetention` | 100 | Messages kept per open thread; once over the limit, the oldest rows trim down to 80%. `0` disables. |
 | `todoCompletedRetentionSeconds` | 600 | Seconds a completed TODO task stays before ViBoard removes it. `0` disables automatic removal. |
+
+Only explicitly closed threads are pruned; an inactive open thread is never closed or archived
+automatically. `Oversight` and `TODO` are never deleted, though their message history may trim.
+Trimming waits while a thread has an active form, an undecided plan review, a pending close request,
+or queued operator input, and always keeps the newest row, the latest director proposal or form,
+and the newest operator row. Retention runs when a board opens, on reload or branch switch, at the
+end of a main turn when the session is idle and no compaction or handoff is in flight, and from
+`/viboard prune [closed|messages|all]`; it never runs in side turns or subagent sessions, and no
+background timer drives thread or message retention (completed TODO task retention uses its own host
+timer; see [TODO Checklist](#todo-checklist)). The command runs both passes with no argument or with `all`, only closed
+pruning with `closed`, and only message trimming with `messages`, reporting its counts in-board (or
+as a notification when the board is closed). Pruned threads and trimmed rows disappear from the
+board and `viboard_read`, and pruning drops the thread's draft, seen, plan-reveal, deadline, budget,
+and plan-gate runtime state; the host's raw session file keeps its append-only entries.
+
 ### Small-context compact mode
 
 | Setting | Default | Description |
@@ -217,7 +239,7 @@ stops future writes but does not restore omp's automatic naming in this session;
 `/new` to hand it back.
 
 Layout applies next open; drag dividers for this session. Most settings wait for the next open.
-Reminders, await, rename, mirror expiry, and deadlines apply from the next turn.
+Reminders, await, rename, mirror expiry, deadlines, and retention apply from the next turn or open.
 
 ### Appearance
 
@@ -288,7 +310,12 @@ secondary-tone placeholder.
 - **A form disappeared.** Only the newest active form is shown; answered or replaced forms are not
   restored. Ask the director to post it again.
 - **Threads are missing after resuming.** Topic, plan, and Oversight threads persist; `WORKER` mirrors
-  are runtime-only and start empty.
+  are runtime-only and start empty. Closed threads prune after `closedThreadRetentionSeconds` (or
+  beyond `closedThreadRetentionMax`); set either to `0` to keep closed threads.
+- **A long thread lost its oldest messages.** Open threads trim to 80% of `threadMessageRetention`
+  when they pass the limit. Set it to `0` to keep every row. Active forms, undecided plan reviews,
+  pending close requests, and queued input pause trimming, and the newest rows, latest proposal or
+  form, and newest operator row survive.
 - **An idle worker card disappeared.** Yielded `WORKER` cards expire after `ircMirrorIdleSeconds`; set
   it to `0` to keep every mirror. Stream redraws use the host's shimmer timer.
 - **A tool call was rejected for an argument name.** ViBoard and omp's `read`/`bash`/`write`/`edit`

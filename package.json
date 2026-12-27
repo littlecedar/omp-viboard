@@ -58,6 +58,30 @@
         "step": 30,
         "description": "Worker mirror idle — seconds a yielded worker's card stays before ViBoard drops it (0 keeps every mirror)."
       },
+      "closedThreadRetentionSeconds": {
+        "type": "number",
+        "default": 900,
+        "min": 0,
+        "max": 31536000,
+        "step": 60,
+        "description": "Closed thread retention — seconds after a thread is explicitly closed before ViBoard prunes it (0 disables the age trigger; inactive open threads are never pruned)."
+      },
+      "closedThreadRetentionMax": {
+        "type": "number",
+        "default": 100,
+        "min": 0,
+        "max": 10000,
+        "step": 1,
+        "description": "Closed thread count cap — keep at most this many closed threads, newest first (0 disables the count cap)."
+      },
+      "threadMessageRetention": {
+        "type": "number",
+        "default": 100,
+        "min": 0,
+        "max": 5000,
+        "step": 50,
+        "description": "Thread message retention — messages kept per open thread; once over it, ViBoard trims the oldest rows down to 80% (0 disables)."
+      },
       "todoCompletedRetentionSeconds": {
         "type": "number",
         "default": 600,

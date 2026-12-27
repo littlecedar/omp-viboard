@@ -226,6 +226,9 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   thread, title `TODO`), `todo-actor` (`source: operator-editor|prose|operator-command`), `todo-task-budget`
   (tag-keyed nullable token/cost/seconds caps plus `elapsedMs`; null caps clear the budget), and
   `todo-task-time` (monotonic tag-keyed active wallclock checkpoint clamped by the seconds cap),
+  `prune` (batch of explicitly closed non-permanent thread ids plus the recorded `seq`), and `trim`
+  (one open thread's `drop` oldest rows). Older builds skip the unknown kinds, drop unknown notice
+  kinds, and replay a promoted thread as a topic;
   a session from an older build lacks the `todo` event and reseeds it on load without consuming the
   next operator thread id (`ensureTodoThread` reserves `t0`). The permanent Oversight thread is seeded
   control adds two more: `omp-viboard-context` (the full marks list, last entry wins) and
@@ -236,6 +239,19 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 - Rebuild runs in `reload()` from `sessionManager.getBranch()`, called by `session_start`,
   `session_switch`, `session_branch`, and `session_tree` only. Tool and message events mutate the
   in-memory board in place; the board is not re-replayed on every event.
+- Bounded retention (`runRetention`): `planClosedThreadPrune` prunes explicitly closed non-`oversight`/
+  non-`todo`/non-IRC threads past `closedThreadRetentionSeconds` (default 900), then caps the newest
+  closed threads at `closedThreadRetentionMax` (default 100); protected queued-input thread ids stay.
+  `planThreadTrim` trims an over-limit open thread (default `threadMessageRetention` 100) to 80% of the
+  limit, never while an active form, undecided plan review, pending close request, or queued input
+  holds it, and preserves the newest row, latest director proposal/form, and newest operator row.
+  Append-then-apply failures leave live state untouched and log once per streak. A successful prune
+  cleans every thread-keyed runtime map (drafts, seen, plan-reveal, deadlines, budget notices,
+  ack/prompt, turn sets, run bindings, plan-gate bindings) and clears pruned threads from reloaded
+  drafts. Triggers: `reload()` after rebuild, `showBoard`, main `agent_end` when terminal, host-idle,
+  and not compacting or handing off, and `/viboard prune [closed|messages|all]`; never side turns or
+  subagents, no timer. `rebuildBoard` applies both kinds in order and pre-scans prune ids to skip
+  their replay while keeping `seq`, splits, cost, and trim cutoffs exact. Old builds skip unknown kinds.
 - Thread ordering (`KIND_RANK`) groups oversight -> todo -> topic -> plan -> irc (topic is the
   catch-all rank), then sorts within a group oldest-created or newest-activity first, with an id
   tiebreak. The board's list merges board threads with live Worker mirrors through
@@ -354,6 +370,9 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   runs in ViBoard's own handler: `viboard`, the session-mode `goal`, `vibe`, `loop`, `rename` and
   `btw`, plus the board-native `plan`, `todo`, `prune`, `budget`, `compact`, `shake`, `handoff` and
   `plan-review`, which shadow the host names only while the board is open. The command
+  `/viboard prune [closed|messages|all]` (and the `/prune` alias) runs retention immediately and
+  reports pruned thread and trimmed row/thread counts in-board; the host `/viboard prune ...`
+  handler runs the same command and notifies through `ctx.ui.notify` when the board is closed.
   `/plan <brief>` opens a plan thread and selects it
   (the host's plan-mode toggle refuses in vibe mode): the title is the brief's first sentence and the
   full text is its opening message, exactly as `viboard_plan` opens one. Its plan file name is
@@ -884,6 +903,8 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 |`initialReplyDeadlineMode`|`nudge`|`conversationPercent`|70|
 |`successiveReplyDeadlineSeconds`|300|`successiveReplyDeadlineMode`|`turn`|
 |`hardUpdateDeadlineSeconds`|600|`contextTool`|true|
+|`compactPrompt`|`auto`|`closedThreadRetentionSeconds`|900|
+|`closedThreadRetentionMax`|100|`threadMessageRetention`|100|
 |`telegraphicNudge`|true| | |
 
 - Defaults live in three places: `package.json` `omp.settings`, `DEFAULT_KNOBS`/
@@ -898,10 +919,10 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   `~/.omp/agent/omp-viboard/style.yaml`. Two-level YAML subset; `brand.capBoost` 0-1, `glow.cells`
   0-12, `frame.focus` `off|always|live`; junk falls back to `DEFAULT_STYLE_SETTINGS`.
 - Settings timing: layout and most knobs apply on the next board open; nudge/await/rename/Worker/deadline
-  knobs apply from the next turn. `compactPrompt` is latched on the session's first vibe turn and
-  clears when the session reloads or shuts down, so changing it or the model takes effect in a new
-  session or after a restart. The board snapshots status settings at open because the host emits no
-  settings-change event.
+  and retention knobs apply from the next turn or board open. `compactPrompt` is latched on the
+  session's first vibe turn and clears when the session reloads or shuts down, so changing it or
+  the model takes effect in a new session or after a restart. The board snapshots status settings
+  at open because the host emits no settings-change event.
 
 ### Guards
 

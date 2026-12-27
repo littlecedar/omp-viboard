@@ -244,6 +244,14 @@ export interface BoardViewDeps {
   onActivity?: () => void;
   /** Milliseconds until a thread's next nudge, or a parked IRC mirror's expiry; the card draws `mm:ss`. */
   updateCountdown?: (threadId: string) => number | undefined;
+  /** One countdown map per frame (thread id → ms until its next nudge or mirror expiry). */
+  countdownMap?: () => ReadonlyMap<string, number | undefined>;
+  /** A mirror's live activity sentence, without reading its full status facts. */
+  threadActivity?: (threadId: string) => string | undefined;
+  /** Held-reply counts by thread, built once per frame instead of filtering the queue per card. */
+  queuedRepliesByThread?: () => ReadonlyMap<string, number>;
+  /** Bumped when budget caps, settled spend, or live mirror usage change. */
+  budgetEpoch?: () => number;
   /** Ask the selected thread for a status update; the extension owns the aside and ignores unknown ids. */
   requestUpdate?: (threadId: string) => void;
   /** Toggle a thread's automatic update countdown; returns its new muted state, undefined for no-op. */
@@ -316,6 +324,69 @@ export interface BoardViewDeps {
   initialThreadId?: string;
   initialFocus?: PaneFocus;
   onConversationSizeChange?: (size: ConversationSize) => void;
+  /** The TODO thread's authoritative list snapshot (branch / live host). */
+  todoPhases?: () => readonly TodoPhase[];
+  /** Ledger rows newest first; absent keeps an empty ledger until the host posts one. */
+  todoLedger?: () => readonly TodoLedgerEntry[];
+  /** Commit a checklist edit through the extension's host seam (undo snapshot, provenance, migrations). */
+  commitTodo?: (
+    phases: TodoPhase[],
+    actor: TodoActorSource,
+    options?: { undo?: boolean; action?: string; removed?: boolean },
+  ) => { ok: true } | { ok: false; error: string };
+  /** A task's tag-keyed budget view; absent disables task meters and prompts. */
+  todoTaskBudget?: (tag: string) => TaskBudgetView | undefined;
+  /** Write or clear a task budget via the extension; `null` removes the budget. */
+  setTodoTaskBudget?: (tag: string, caps: BudgetCaps | null) => { ok: true } | { ok: false; error: string };
+}
+
+/** Lexical completion triggers: plain prose typing makes no host provider call. */
+function couldComplete(lines: readonly string[], cursorLine: number, cursorCol: number): boolean {
+  const before = (lines[cursorLine] ?? "").slice(0, cursorCol);
+  for (const token of ["/", "@", "#", "^", ":", '"', "\\", "."]) {
+    if (before.includes(token)) return true;
+  }
+  return false;
+}
+
+/**
+ * Wrap the host provider so a plain prose keystroke never enters its async suggestion path.
+ * Mention sync, inline replacement, and forced Tab completions keep their own trigger paths.
+ */
+function gateAutocomplete(provider: ComposerAutocomplete | undefined): ComposerAutocomplete | undefined {
+  if (provider === undefined) return undefined;
+  const gated: ComposerAutocomplete = {
+    getSuggestions: (lines, cursorLine, cursorCol, signal, onPartial) =>
+      couldComplete(lines, cursorLine, cursorCol)
+        ? provider.getSuggestions(lines, cursorLine, cursorCol, signal, onPartial)
+        : Promise.resolve(null),
+  };
+  if (provider.applyCompletion !== undefined) gated.applyCompletion = provider.applyCompletion.bind(provider);
+  if (provider.getForceFileSuggestions !== undefined) {
+    gated.getForceFileSuggestions = provider.getForceFileSuggestions.bind(provider);
+  }
+  if (provider.shouldTriggerFileCompletion !== undefined) {
+    gated.shouldTriggerFileCompletion = provider.shouldTriggerFileCompletion.bind(provider);
+  }
+  if (provider.trySyncMentionCompletion !== undefined) {
+    gated.trySyncMentionCompletion = (lines, cursorLine, cursorCol, lock) =>
+      couldComplete(lines, cursorLine, cursorCol)
+        ? provider.trySyncMentionCompletion!(lines, cursorLine, cursorCol, lock)
+        : null;
+  }
+  if (provider.getMentionSuggestions !== undefined) {
+    gated.getMentionSuggestions = (lines, cursorLine, cursorCol, signal, onPartial, lock) =>
+      couldComplete(lines, cursorLine, cursorCol)
+        ? provider.getMentionSuggestions!(lines, cursorLine, cursorCol, signal, onPartial, lock)
+        : Promise.resolve(null);
+  }
+  if (provider.applyMentionCompletion !== undefined) {
+    gated.applyMentionCompletion = provider.applyMentionCompletion.bind(provider);
+  }
+  if (provider.trySyncInlineReplace !== undefined) {
+    gated.trySyncInlineReplace = provider.trySyncInlineReplace.bind(provider);
+  }
+  return gated;
 }
 
 function pad2(value: number): string {
@@ -817,59 +888,27 @@ function speakerPaint(label: string, style: StyleFn, theme?: Theme): string {
   return accentLabel(label, style);
 }
 
-export function conversationLines(
-  thread: Thread,
+/** Per-message block cache for conversation rendering; a miss builds and stores the block. */
+interface ConversationBlockCache {
+  message(message: Message, key: string, build: () => string[]): string[];
+  stripped(message: Message, text: string): string;
+}
+
+/** The pending band: held rows that have no `Message` yet, in queue order below the conversation. */
+function conversationPendingLines(
+  pending: readonly PendingReply[],
   width: number,
   style: StyleFn,
   render: (text: string, textStyle?: string) => readonly string[],
   now: number,
   theme?: Theme,
-  pending: readonly PendingReply[] = [],
 ): string[] {
   const lines: string[] = [];
-  const start = turnStart(thread);
-  const messages = thread.messages.slice(start);
+  if (pending.length === 0) return lines;
   const glyph = theme?.symbols.symbol("status.info") || "·";
   const rule = theme?.symbols.box.horizontal || "─";
   // A held row reads dark and italic; outside the board a partial theme keeps the dim fallback.
   const quiet = (text: string): string => (theme ? theme.style("muted em", text) : style("dim", text));
-  messages.forEach((message, offset) => {
-    const index = start + offset;
-    if (isNotice(message)) {
-      const body = messageBody(message);
-      const note = hasFormNote(message);
-      const tone = message.notice === "error" ? "error" : "muted";
-      if (body) lines.push(noticeRow(body, width, style, glyph, rule, tone));
-      if (note) lines.push(noticeRow(FORM_OPEN_ROW, width, style, glyph, rule, tone));
-      if ((body || note) && index < thread.messages.length - 1) lines.push("");
-      return;
-    }
-    const answered = message.author === "operator" && message.data && Object.keys(message.data).length > 0;
-    const body = messageBody(message);
-    const form = message.author === "director" && formHtml(message) !== undefined;
-    const note = hasFormNote(message);
-    // A message left with nothing drawable (bare markup, a stripped form) draws no header at all.
-    if (!answered && !body && !form && !note) return;
-    const name = speakerLabel(message);
-    const label = truncateToWidth(name, 32);
-    lines.push(`${speakerPaint(label, style, theme)}${style("muted", ` · ${stamp(message.at, now)}`)}`);
-    if (answered) {
-      lines.push(style("muted", "  answers:"));
-      for (const [key, value] of Object.entries(message.data!)) {
-        const text = replaceTabs(`${collapse(sanitizeText(key))}: ${formatValue(value)}`);
-        // One cell short of the indent plus the bar's blank gap, like the markdown body above.
-        for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 5))) {
-          lines.push(`    ${wrapped}`);
-        }
-      }
-    } else if (body) {
-      for (const line of render(sanitizeText(body))) lines.push(`  ${line}`);
-    }
-    if (form) lines.push(style("muted", "  [form]"));
-    if (note) lines.push(noticeRow(FORM_OPEN_ROW, width, style, glyph, rule));
-    if (index < thread.messages.length - 1) lines.push("");
-  });
-  // The pending band: held rows that have no `Message` yet, in queue order below the conversation.
   for (const row of pending) {
     lines.push("");
     if (row.notice !== undefined) {
@@ -890,11 +929,89 @@ export function conversationLines(
   return lines;
 }
 
+/** The selected thread's delivered rows, each cached as a block keyed by width, stamp, and separator. */
+function conversationMessageLines(
+  thread: Thread,
+  width: number,
+  style: StyleFn,
+  render: (text: string, textStyle?: string) => readonly string[],
+  now: number,
+  theme: Theme | undefined,
+  cache: ConversationBlockCache | undefined,
+): string[] {
+  const lines: string[] = [];
+  const start = turnStart(thread);
+  const messages = thread.messages;
+  const glyph = theme?.symbols.symbol("status.info") || "·";
+  const rule = theme?.symbols.box.horizontal || "─";
+  for (let index = start; index < messages.length; index += 1) {
+    const message = messages[index]!;
+    const separator = index < messages.length - 1 ? 1 : 0;
+    const key = `${width}\u0000${stamp(message.at, now)}\u0000${separator}`;
+    const build = (): string[] => {
+      const block: string[] = [];
+      if (isNotice(message)) {
+        const body = messageBody(message);
+        const note = hasFormNote(message);
+        const tone = message.notice === "error" ? "error" : "muted";
+        if (body) block.push(...noticeRow(body, width, style, glyph, rule, tone));
+        if (note) block.push(...noticeRow(FORM_OPEN_ROW, width, style, glyph, rule, tone));
+        if ((body || note) && separator === 1) block.push("");
+        return block;
+      }
+      const answered = message.author === "operator" && message.data && Object.keys(message.data).length > 0;
+      const body = messageBody(message);
+      const form = message.author === "director" && formHtml(message) !== undefined;
+      const note = hasFormNote(message);
+      // A message left with nothing drawable (bare markup, a stripped form) draws no header at all.
+      if (!answered && !body && !form && !note) return block;
+      const name = speakerLabel(message);
+      const label = truncateToWidth(name, 32);
+      block.push(`${speakerPaint(label, style, theme)}${style("muted", ` · ${stamp(message.at, now)}`)}`);
+      if (answered) {
+        block.push(style("muted", "  answers:"));
+        for (const [key, value] of Object.entries(message.data!)) {
+          const text = replaceTabs(`${collapse(sanitizeText(key))}: ${formatValue(value)}`);
+          // One cell short of the indent plus the bar's blank gap, like the markdown body above.
+          for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 5))) {
+            block.push(`    ${wrapped}`);
+          }
+        }
+      } else if (body) {
+        const stripped = cache === undefined ? sanitizeText(stripTodoMarkers(body)) : cache.stripped(message, body);
+        for (const line of render(stripped)) block.push(`  ${line}`);
+      }
+      if (form) block.push(style("muted", "  [form]"));
+      if (note) block.push(...noticeRow(FORM_OPEN_ROW, width, style, glyph, rule));
+      if (separator === 1) block.push("");
+      return block;
+    };
+    const rows = cache === undefined ? build() : cache.message(message, key, build);
+    for (const row of rows) lines.push(row);
+  }
+  return lines;
+}
+
+export function conversationLines(
+  thread: Thread,
+  width: number,
+  style: StyleFn,
+  render: (text: string, textStyle?: string) => readonly string[],
+  now: number,
+  theme?: Theme,
+  pending: readonly PendingReply[] = [],
+  cache?: ConversationBlockCache,
+): string[] {
+  const lines = conversationMessageLines(thread, width, style, render, now, theme, cache);
+  for (const row of conversationPendingLines(pending, width, style, render, now, theme)) lines.push(row);
+  return lines;
+}
+
 function streamLines(
   snapshot: StreamSnapshot,
   width: number,
   style: StyleFn,
-  render: (text: string, textStyle?: string) => readonly string[],
+  render: (text: string, textStyle?: string, block?: { id: number; kind: string; text: string }) => readonly string[],
   theme: Theme,
 ): string[] {
   const lines: string[] = [];
@@ -910,7 +1027,9 @@ function streamLines(
       continue;
     }
     if (block.kind === "thinking") lines.push(style("thinkingText", " · thinking"));
-    for (const line of render(block.text, block.kind === "thinking" ? "thinkingText em" : proseStyle)) lines.push(line);
+    for (const line of render(block.text, block.kind === "thinking" ? "thinkingText em" : proseStyle, block)) {
+      lines.push(line);
+    }
     lines.push("");
   }
   if (snapshot.turn) lines.push("", style("muted", snapshot.turn));
@@ -934,6 +1053,13 @@ interface PaneOptions {
 class Pane {
   #height = 1;
   #width = 1;
+  #bodyBox = { bodyTop: 0, inset: 0, bodyWidth: 1, bodyHeight: 1 };
+  /** The body array identity and geometry the last render wrapped; a reused body skips the wrap pass. */
+  #cachedBody: readonly string[] | undefined;
+  #cachedWidth = -1;
+  #cachedHeight = -1;
+  #cachedBlank = -1;
+  #cachedRows: readonly string[] | undefined;
 
   constructor(private readonly options: PaneOptions) {}
 
@@ -941,19 +1067,37 @@ class Pane {
     this.#height = Math.max(0, Math.floor(height));
   }
 
+  /** Body box from the last render, including the geometry skipped by the row cache. */
+  bodyBox(): { bodyTop: number; inset: number; bodyWidth: number; bodyHeight: number } {
+    return this.#bodyBox;
+  }
+
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, width);
     this.#width = safeWidth;
     const height = this.#height;
-    if (height <= 0) return [];
-    const lines: string[] = [];
+    if (height <= 0) {
+      this.#bodyBox = { bodyTop: 0, inset: Math.max(0, this.options.pad ?? 0), bodyWidth: this.#width, bodyHeight: 0 };
+      return [];
+    }
     // shortcut: panes under 2 content rows drop the bottom padding, their content row wins.
     const blank = height >= 2 && this.options.fill?.() !== true ? 1 : 0;
     const inset = Math.max(0, this.options.pad ?? 0);
     const right = Math.max(0, this.options.padRight ?? inset);
     const bodyWidth = Math.max(1, safeWidth - inset - right);
     const bodyHeight = Math.max(0, height - blank);
+    this.#bodyBox = { bodyTop: 0, inset, bodyWidth, bodyHeight };
     const body = bodyHeight > 0 ? this.options.body(bodyWidth, bodyHeight) : [];
+    if (
+      this.#cachedRows !== undefined &&
+      body === this.#cachedBody &&
+      safeWidth === this.#cachedWidth &&
+      height === this.#cachedHeight &&
+      blank === this.#cachedBlank
+    ) {
+      return this.#cachedRows;
+    }
+    const lines: string[] = [];
     // Soft-wrap body rows at the inset width, then clip to the fixed pane height so wrapping never resizes the board.
     const wrapped: string[] = [];
     for (const line of body) wrapped.push(...wrapTextWithAnsi(replaceTabs(line), bodyWidth));
@@ -965,6 +1109,11 @@ class Pane {
       lines.push(row.includes("\x1b[") ? `${row}\x1b[0m` : row);
     }
     if (blank > 0) lines.push("");
+    this.#cachedBody = body;
+    this.#cachedWidth = safeWidth;
+    this.#cachedHeight = height;
+    this.#cachedBlank = blank;
+    this.#cachedRows = lines;
     return lines;
   }
 
@@ -1250,10 +1399,77 @@ export class BoardView {
   /** Rendered Markdown bodies by `width | epoch | textStyle | text`; content-keyed, so it never goes stale. */
   #markdownCache = new Map<string, readonly string[]>();
   /** The thread list, its counts and status facts for the frame being rendered: all die with it. */
-  #threadsCache: { list: Thread[]; board: number; awaiting: number } | undefined;
+  #threadsCache:
+    | { list: Thread[]; board: number; awaiting: number; selectedId?: string; selected?: Thread }
+    | undefined;
   #statusCache: BoardStatusFacts | undefined;
+  /** The board state read once for this frame; the signature and cards share it. */
+  #frameBoardState: BoardState | undefined;
   /** The Stream snapshot for this frame; the pane and the live focus gate read the same copy. */
   #streamCache: StreamSnapshot | undefined;
+  /** One countdown map, queued-count map, seen map, activity map and facts memo per frame. */
+  #countdownsFrame: ReadonlyMap<string, number | undefined> | undefined;
+  #queuedCountsFrame: ReadonlyMap<string, number> | undefined;
+  #activityFrame = new Map<string, string | undefined>();
+  /** Fallback mirror activity keyed by the mirror's content fields, so a stable frame re-reads nothing. */
+  #activityCache = new Map<string, { version: string; activity: string | undefined }>();
+  #factsFrame = new Map<string, BoardStatusFacts | undefined>();
+  #seenFrame: ReadonlyMap<string, number> | undefined;
+  #todoPhasesFrame: readonly TodoPhase[] | undefined;
+  #todoPhasesFingerprintFrame: string | undefined;
+  #budgetViewFrame = new Map<string, ThreadBudgetView | undefined>();
+  /** Pane rows keyed by explicit signatures; a hit skips the pane body entirely. */
+  #threadsPaneCache: { key: string; rows: readonly string[] } | undefined;
+  #streamPaneCache: { key: string; rows: readonly string[]; legendRows: number } | undefined;
+  /** The content key whose lines the stream viewport currently holds. */
+  #streamViewKey: string | undefined;
+  #conversationPaneCache: { key: string; rows: readonly string[] } | undefined;
+  #todoPaneCache:
+    | {
+        key: string;
+        rows: readonly string[];
+        rowHits: Array<{
+          line: number;
+          kind: "phase" | "task";
+          phase: string;
+          index: number;
+          content?: string;
+          glyphStart?: number;
+          glyphEnd?: number;
+          meterStart?: number;
+          meterEnd?: number;
+        }>;
+        headerHit: { line: number; start: number; end: number } | undefined;
+        hintHit: { line: number; start: number; end: number } | undefined;
+        paneHeight: number;
+      }
+    | undefined;
+  /** Per-card rendered rows keyed by their inputs; survives pane misses so unchanged cards skip work. */
+  #cardRowsCache = new Map<string, { key: string; rows: string[] }>();
+  /** Per-message conversation blocks and stripped bodies. */
+  #conversationMessageCache = new WeakMap<Message, { key: string; rows: string[] }>();
+  #conversationStrippedCache = new WeakMap<Message, { text: string; stripped: string }>();
+  #conversationMessageEpoch = -1;
+  /** The combined base + pending conversation rows for the last body key. */
+  #conversationBodyCache: { key: string; lines: string[] } | undefined;
+  #conversationPendingCache: { key: string; lines: string[] } | undefined;
+  /** Held replies read once per frame and filtered once per thread. */
+  #pendingRepliesFrame: readonly PendingReply[] | undefined;
+  #pendingByThreadFrame = new Map<string, readonly PendingReply[]>();
+  /** Stream block markdown rows keyed by the stable snapshot block object and its content. */
+  #streamBlockRows = new WeakMap<object, { text: string; textStyle: string | undefined; width: number; epoch: number; rows: readonly string[] }>();
+  /** The conversation viewport's current lines identity and the keys that produced them. */
+  #conversationViewKey: string | undefined;
+  /** TODO ledger lines keyed by the stable ledger array and width/theme. */
+  #todoLedgerLines: { entries: readonly TodoLedgerEntry[]; width: number; epoch: number; lines: string[] } | undefined;
+  /** Context detail wrapped rows keyed by width/paint/text. */
+  #contextWrapCache = new Map<string, readonly string[]>();
+  /** The first shown plan-review anchor is computed only when the conversation content changes. */
+  #planAnchorKey: string | undefined;
+  /** Whether the composer currently shows a deferred `->` marker. */
+  #composerMarker = false;
+  /** The TODO phases fingerprint the editor was last synced from. */
+  #todoPhasesSynced: string | undefined;
   /** Stream body rows the last frame gave a running compaction's category key; the mouse skips them. */
   #streamLegendRows = 0;
   /** The accent mask for the geometry it was built from: a key mismatch rebuilds it. */
@@ -1297,12 +1513,17 @@ export class BoardView {
     this.#paint = staticEnvironment(deps.theme);
     this.#editor = new EditorModel({
       placeholder: "Reply to this thread",
-      autocomplete: deps.autocomplete,
+      autocomplete: gateAutocomplete(deps.autocomplete),
       maxSuggestions: deps.composer?.autocompleteMaxVisible ?? 5,
       onChange: () => {
         if (this.#loadingDraft) return;
-        this.#dirtyText = this.#editor.text();
-        this.#deps.onComposerChange?.();
+        const text = this.#editor.text();
+        this.#dirtyText = text;
+        const marker = text.split("\n").some(line => hasQueueMarker(line));
+        if (marker !== this.#composerMarker) {
+          this.#composerMarker = marker;
+          this.#deps.onComposerChange?.();
+        }
       },
       onSubmit: text => {
         this.#editor.clearDraft();
@@ -1961,10 +2182,21 @@ export class BoardView {
   render(width: number): readonly string[] {
     // A host repaint request is a reactive read: the mounted node repaints when it changes.
     this.#deps.revision?.();
-    // Both memos belong to one frame: a selection or board change inside a render refills them.
+    // Every per-frame read belongs to one render: a selection or board change refills them.
     this.#threadsCache = undefined;
     this.#statusCache = undefined;
     this.#streamCache = undefined;
+    this.#frameBoardState = undefined;
+    this.#countdownsFrame = undefined;
+    this.#queuedCountsFrame = undefined;
+    this.#activityFrame.clear();
+    this.#factsFrame.clear();
+    this.#seenFrame = undefined;
+    this.#todoPhasesFrame = undefined;
+    this.#todoPhasesFingerprintFrame = undefined;
+    this.#budgetViewFrame.clear();
+    this.#pendingRepliesFrame = undefined;
+    this.#pendingByThreadFrame.clear();
     this.#resolveSelection();
     this.#syncTodoEditor();
     this.#syncRead(this.#threads());
@@ -2871,7 +3103,8 @@ export class BoardView {
   #frameThreads(): { list: Thread[]; board: number; awaiting: number } {
     const cached = this.#threadsCache;
     if (cached !== undefined) return cached;
-    const board = openThreads(this.#deps.board());
+    const state = this.#boardFrame();
+    const board = openThreads(state);
     const mirrors = this.#deps.ircThreads?.() ?? [];
     this.#threadsCache = {
       list: orderedThreads([...board, ...mirrors], this.#sort),
@@ -2879,6 +3112,11 @@ export class BoardView {
       awaiting: board.filter(awaitsOperator).length,
     };
     return this.#threadsCache;
+  }
+
+  /** The board state once per frame; the signature and the thread list share the read. */
+  #boardFrame(): BoardState {
+    return (this.#frameBoardState ??= this.#deps.board());
   }
 
   #threads(): Thread[] {
@@ -2892,7 +3130,86 @@ export class BoardView {
 
   #thread(): Thread | undefined {
     if (this.#selected === undefined) return undefined;
-    return this.#threads().find(thread => thread.id === this.#selected);
+    const cache = this.#threadsCache;
+    if (cache === undefined) return this.#threads().find(thread => thread.id === this.#selected);
+    if (cache.selectedId === this.#selected) return cache.selected;
+    cache.selectedId = this.#selected;
+    cache.selected = cache.list.find(thread => thread.id === this.#selected);
+    return cache.selected;
+  }
+
+  /** One countdown map per frame: a single deadline pass serves every card. */
+  #countdowns(): ReadonlyMap<string, number | undefined> {
+    if (this.#countdownsFrame !== undefined) return this.#countdownsFrame;
+    const map = new Map<string, number | undefined>();
+    if (this.#deps.countdownMap !== undefined) {
+      for (const [id, delay] of this.#deps.countdownMap()) map.set(id, delay);
+    } else if (this.#deps.updateCountdown !== undefined) {
+      for (const thread of this.#threads()) map.set(thread.id, this.#deps.updateCountdown(thread.id));
+    }
+    this.#countdownsFrame = map;
+    return map;
+  }
+
+  /** Held-reply counts once per frame: the queue is filtered once, not once per card. */
+  #queuedCounts(): ReadonlyMap<string, number> {
+    if (this.#queuedCountsFrame !== undefined) return this.#queuedCountsFrame;
+    const map = new Map<string, number>();
+    if (this.#deps.queuedRepliesByThread !== undefined) {
+      for (const [id, count] of this.#deps.queuedRepliesByThread()) map.set(id, count);
+    } else if (this.#deps.queuedReplies !== undefined) {
+      for (const thread of this.#threads()) map.set(thread.id, this.#deps.queuedReplies(thread.id));
+    }
+    this.#queuedCountsFrame = map;
+    return map;
+  }
+
+  #seenMap(): ReadonlyMap<string, number> | undefined {
+    return (this.#seenFrame ??= this.#deps.seenCounts?.());
+  }
+
+  #todoPhasesForFrame(): readonly TodoPhase[] {
+    return (this.#todoPhasesFrame ??= this.#todoPhases());
+  }
+
+  #todoPhasesFingerprint(): string {
+    return (this.#todoPhasesFingerprintFrame ??= todoPhasesFingerprint(this.#todoPhasesForFrame()));
+  }
+
+  /** Selected-mirror facts only, memoized per frame: unselected cards never read them. */
+  #factsForFrame(threadId: string): BoardStatusFacts | undefined {
+    if (this.#factsFrame.has(threadId)) return this.#factsFrame.get(threadId);
+    const facts = this.#deps.factsForThread?.(threadId);
+    this.#factsFrame.set(threadId, facts);
+    return facts;
+  }
+
+  /** A card's owner activity: Oversight the session's, a mirror its own cheap seam or cached facts. */
+  #threadActivityFor(thread: Thread, mirrorVersion?: string): string | undefined {
+    if (thread.kind === "oversight") return this.#status().working;
+    if (thread.kind !== "irc") return undefined;
+    if (this.#activityFrame.has(thread.id)) return this.#activityFrame.get(thread.id);
+    let activity: string | undefined;
+    if (this.#deps.threadActivity !== undefined) {
+      activity = this.#deps.threadActivity(thread.id);
+    } else if (mirrorVersion !== undefined) {
+      const cached = this.#activityCache.get(thread.id);
+      if (cached?.version === mirrorVersion) activity = cached.activity;
+      else {
+        activity = this.#factsForFrame(thread.id)?.working;
+        this.#activityCache.set(thread.id, { version: mirrorVersion, activity });
+      }
+    } else {
+      activity = this.#factsForFrame(thread.id)?.working;
+    }
+    this.#activityFrame.set(thread.id, activity);
+    return activity;
+  }
+
+  /** Mirror card fields that decide its activity row and card content. */
+  #mirrorVersion(thread: Thread): string {
+    const last = thread.messages.at(-1);
+    return `${thread.id}|${thread.title}|${thread.agentName ?? ""}|${thread.agentType ?? ""}|${thread.messages.length}|${last?.at ?? 0}|${last?.author ?? ""}|${last?.text.length ?? 0}`;
   }
 
   /**
@@ -3079,7 +3396,7 @@ export class BoardView {
   #syncRead(threads: readonly Thread[]): void {
     const mark = this.#deps.markSeen;
     if (mark === undefined) return;
-    const seen = this.#deps.seenCounts?.();
+    const seen = this.#seenMap();
     for (const thread of threads) {
       if (thread.kind === "irc") continue;
       const count = seen?.get(thread.id);
@@ -3091,8 +3408,7 @@ export class BoardView {
         mark(thread.id, thread.messages.length);
       }
     }
-    const selected = threads.find(thread => thread.id === this.#selected);
-    if (selected !== undefined) mark(selected.id, selected.messages.length);
+    // The selected card with no record was just marked above; no second find over the list.
   }
 
   /** News from a side that speaks: a director or advisor row past the last look; operator rows wait. */
@@ -3123,6 +3439,7 @@ export class BoardView {
     this.#loadingDraft = true;
     this.#editor.clearDraft();
     this.#editor.setText(text);
+    this.#composerMarker = text.split("\n").some(line => hasQueueMarker(line));
     this.#loadingDraft = false;
     this.#dirtyText = undefined;
   }
@@ -4120,10 +4437,9 @@ export class BoardView {
     return true;
   }
 
-  /** A card's tightest-measure meter when the thread carries a budget; the cost slot keeps it. */
-  #cardBudgetMeter(thread: Thread): string | undefined {
-    const view = this.#deps.budget?.(thread.id);
-    if (view === undefined || view.state.tightest === null) return undefined;
+  /** A card's tightest-measure meter from a shared budget/spend view; the cost slot keeps it. */
+  #cardBudgetMeterFromView(view: ThreadBudgetView): string | undefined {
+    if (view.state.tightest === null) return undefined;
     const measure = view.state.tightest;
     if (measure === "tokens") {
       const limit = view.caps.tokens === null ? 0 : view.caps.tokens;
@@ -4137,48 +4453,206 @@ export class BoardView {
     return `${formatBudgetClock(view.wallclockMs)}/${formatBudgetClock(limit)}`;
   }
 
+  /** Explicit threads-pane signature: every input the cards paint from, plus the 1s countdown bucket. */
+  #threadsSignature(width: number, height: number, threads: readonly Thread[]): string {
+    const now = Date.now();
+    const seen = this.#seenMap();
+    const countdowns = this.#countdowns();
+    const queued = this.#queuedCounts();
+    const board = this.#boardFrame();
+    const shimmerMode = this.#deps.shimmer?.();
+    let liveCard = false;
+    const parts: string[] = [
+      `${width}x${height}`,
+      this.focused ? "f" : "u",
+      this.#focus,
+      this.#selected ?? "",
+      this.#sort,
+      String(this.#deps.themeEpoch?.() ?? 0),
+      String(Math.floor(now / 1_000)),
+      String(this.#threadsView.getScrollOffset()),
+      String(this.#deps.budgetEpoch?.() ?? 0),
+      this.#todoPhasesFingerprint(),
+      `${this.#todoEditor.mode}|${this.#todoEditor.view}`,
+      this.#formVisible && this.#form !== undefined ? "form" : "",
+    ];
+    for (const thread of threads) {
+      const last = thread.messages.at(-1);
+      const budget = thread.budget;
+      const spend = board.spend.get(thread.id);
+      const mirrorVersion = thread.kind === "irc" ? this.#mirrorVersion(thread) : undefined;
+      const activity = this.#threadActivityFor(thread, mirrorVersion);
+      const delay = countdowns.get(thread.id);
+      const wait = typeof delay === "number" && Number.isFinite(delay) ? nextUpdateLabel(delay) : "";
+      if (
+        !liveCard &&
+        ((thread.kind === "oversight" || thread.kind === "irc") && (activity ?? "").trim() !== "" ||
+          (thread.kind === "plan" && (thread.planStage ?? "drafting") === "drafting"))
+      ) {
+        liveCard = true;
+      }
+      parts.push(
+        [
+          thread.id,
+          thread.kind,
+          thread.status,
+          thread.title,
+          thread.createdAt,
+          thread.planStage ?? "",
+          thread.deadlineMuted === true ? "m" : "",
+          thread.agentName ?? "",
+          thread.agentType ?? "",
+          thread.messages.length,
+          last?.at ?? 0,
+          last?.author ?? "",
+          last?.text.length ?? 0,
+          last !== undefined && last.text.length > 0 ? last.text.charCodeAt(0) : 0,
+          last !== undefined && last.text.length > 0 ? last.text.charCodeAt(last.text.length - 1) : 0,
+          last?.html?.length ?? 0,
+          last?.choice ?? "",
+          last?.label ?? "",
+          last?.notice ?? "",
+          last?.closeRequest === true ? "c" : "",
+          last?.answered === true ? "a" : "",
+          activeFormMessage(thread) === undefined ? "" : "form",
+          budget === undefined ? "" : `${budget.tokens},${budget.cost},${budget.seconds}`,
+          spend === undefined ? "" : `${spend.tokens},${spend.cost}`,
+          queued.get(thread.id) ?? 0,
+          this.#unread(thread, seen) ? "u" : "",
+          activity ?? "",
+          wait,
+        ].join(","),
+      );
+    }
+    // A live card animates on the 66 ms shimmer cadence; quantize the key so typing inside one
+    // tick still reuses the pane while each shimmer frame repaints.
+    if (liveCard && shimmerMode !== undefined) parts.push(String(Math.floor(now / 66)));
+    return parts.join("|");
+  }
+
   #renderThreads(width: number, height: number): readonly string[] {
     // Reserve auto-scrollbar column so content never hits the viewport's truncation.
     const contentWidth = Math.max(1, width - 1);
+    const threads = this.#threads();
+    const key = this.#threadsSignature(width, height, threads);
+    const cachedPane = this.#threadsPaneCache;
+    if (cachedPane?.key === key) return cachedPane.rows;
     this.#threadsWidth = contentWidth;
+    this.#todoCardLedgerHits = [];
     const lines: string[] = [];
     const now = Date.now();
     const threadsFocus = this.focused && this.#focus === "threads";
-    const seen = this.#deps.seenCounts?.();
-    for (const thread of this.#threads()) {
-      const delay = this.#deps.updateCountdown?.(thread.id);
+    const seen = this.#seenMap();
+    const countdowns = this.#countdowns();
+    const queued = this.#queuedCounts();
+    const phases = this.#todoPhasesForFrame();
+    const phasesKey = this.#todoPhasesFingerprint();
+    const hasTodo = threads.some(thread => thread.kind === "todo");
+    const todoSubjectText = hasTodo ? todoSubject(phases) : "";
+    const todoSummary = hasTodo ? this.#todoCardSummary(phases) : [];
+    const todoCard: TodoCardView | undefined = hasTodo
+      ? { subject: todoSubjectText, summary: todoSummary, ledgerLink: true }
+      : undefined;
+    const todoStatus = hasTodo ? todoStatusText(phases) : undefined;
+    const epoch = this.#deps.themeEpoch?.() ?? 0;
+    const shimmerMode = this.#deps.shimmer?.();
+    const shimmerBucket = shimmerMode === undefined ? "" : String(Math.floor(now / 66));
+    const nextCardCache = new Map<string, { key: string; rows: string[] }>();
+    threads.forEach((thread, card) => {
+      const delay = countdowns.get(thread.id);
       const countdown = typeof delay === "number" && Number.isFinite(delay) ? nextUpdateLabel(delay) : "";
-      // Only the owner's own card carries activity: the Oversight card the session's, a mirror its worker's.
-      const activity =
-        thread.kind === "oversight"
-          ? this.#status().working
-          : thread.kind === "irc"
-            ? this.#deps.factsForThread?.(thread.id)?.working
-            : undefined;
-      const budgetMeter = this.#cardBudgetMeter(thread);
-      lines.push(
-        ...cardLines(
-          thread,
-          thread.id === this.#selected,
-          contentWidth,
-          this.#style,
-          now,
-          budgetMeter === undefined
-            ? threadCostText(this.#deps.threadCost?.(thread.id), this.#deps.theme)
-            : `${budgetMeter} `,
-          countdown,
-          threadStatus(thread, activity, this.#deps.queuedReplies?.(thread.id) ?? 0),
-          text => this.#workingText(text),
-          this.#deps.theme,
-          threadsFocus,
-          this.#unread(thread, seen),
-        ),
+      const mirrorVersion = thread.kind === "irc" ? this.#mirrorVersion(thread) : undefined;
+      const activity = this.#threadActivityFor(thread, mirrorVersion);
+      // One budget/spend read per card: the meter and the cost slot share the same view.
+      const budgetView = this.#budgetViewForId(thread.id);
+      const budgetMeter = budgetView === undefined ? undefined : this.#cardBudgetMeterFromView(budgetView);
+      const costText =
+        budgetMeter !== undefined
+          ? `${budgetMeter} `
+          : threadCostText(
+              budgetView === undefined
+                ? this.#deps.threadCost?.(thread.id)
+                : budgetView.spend.cost > 0
+                  ? budgetView.spend.cost
+                  : undefined,
+              this.#deps.theme,
+            );
+      const threadTodo = thread.kind === "todo" ? todoCard : undefined;
+      const status = threadStatus(
+        thread,
+        activity,
+        queued.get(thread.id) ?? 0,
+        thread.kind === "todo" ? todoStatus : undefined,
       );
+      const unread = this.#unread(thread, seen);
+      const last = thread.messages.at(-1);
+      const cardKey = [
+        contentWidth,
+        thread.id === this.#selected ? "s" : "",
+        threadsFocus ? "f" : "",
+        epoch,
+        stamp(last?.at ?? thread.createdAt, now),
+        last === undefined
+          ? ""
+          : `${last.at}|${last.author}|${last.text.length}|${last.text.length > 0 ? last.text.charCodeAt(0) : 0}|${last.text.length > 0 ? last.text.charCodeAt(last.text.length - 1) : 0}|${last.html?.length ?? 0}|${last.choice ?? ""}|${last.label ?? ""}|${last.notice ?? ""}|${last.closeRequest === true ? 1 : 0}|${last.answered === true ? 1 : 0}`,
+        thread.title,
+        thread.status,
+        thread.createdAt,
+        thread.planStage ?? "",
+        thread.agentName ?? "",
+        thread.agentType ?? "",
+        thread.messages.length,
+        activeFormMessage(thread) === undefined ? "" : "af",
+        costText,
+        countdown,
+        `${status.text}|${status.live ? 1 : 0}|${status.highlight === true ? 1 : 0}`,
+        status.live ? shimmerBucket : "",
+        unread ? "u" : "",
+        activity ?? "",
+        thread.kind === "todo" ? `${phasesKey}|${todoSubjectText}` : "",
+      ].join("\0");
+      const cachedCard = this.#cardRowsCache.get(thread.id);
+      const cardRows =
+        cachedCard?.key === cardKey
+          ? cachedCard.rows
+          : cardLines(
+              thread,
+              thread.id === this.#selected,
+              contentWidth,
+              this.#style,
+              now,
+              costText,
+              countdown,
+              status,
+              text => this.#workingText(text),
+              this.#deps.theme,
+              threadsFocus,
+              unread,
+              threadTodo,
+            );
+      nextCardCache.set(thread.id, { key: cardKey, rows: cardRows });
+      lines.push(...cardRows);
+      if (threadTodo !== undefined) {
+        const lastPlain = plainText(cardRows.at(-1) ?? "");
+        const suffixAt = lastPlain.lastIndexOf(" · ledger");
+        if (suffixAt >= 0) {
+          const start = visibleWidth(lastPlain.slice(0, suffixAt));
+          this.#todoCardLedgerHits.push({
+            threadId: thread.id,
+            card,
+            start,
+            end: start + visibleWidth(" · ledger"),
+          });
+        }
+      }
       lines.push("");
-    }
+    });
+    this.#cardRowsCache = nextCardCache;
     this.#threadsView.setHeight(height);
     this.#threadsView.setLines(lines);
-    return this.#threadsView.render(width);
+    const rows = this.#threadsView.render(width);
+    this.#threadsPaneCache = { key, rows };
+    return rows;
   }
 
   /** The stream the pane shows: a selected IRC mirror's own worker feed, else the director's; one copy per frame. */
@@ -4201,18 +4675,74 @@ export class BoardView {
       this.#streamLegendRows = rows;
       return Array.from({ length: rows }, (_, row) => legend[row] ?? "");
     }
+    const thread = this.#thread();
+    const snapshot = this.#streamSnapshot();
+    const blocks = snapshot.blocks;
+    const streamVersion =
+      snapshot.version ??
+      `${blocks.length}|${blocks.map(block => `${block.id}:${block.text.length}`).join(",")}|${snapshot.turn ?? ""}`;
+    const run = this.#compactionRun();
+    const contentKey = [
+      width,
+      height,
+      thread?.kind === "irc" ? thread.id : "",
+      String(this.#deps.themeEpoch?.() ?? 0),
+      String(this.#deps.shimmer?.() ?? ""),
+      String(streamVersion),
+      snapshot.active ? "a" : "i",
+      run === undefined ? "" : `${run.phase}|${run.startedAt}`,
+    ].join("|");
+    if (this.#streamViewKey !== contentKey) {
+      this.#streamViewKey = contentKey;
+      this.#streamView.setHeight(height);
+      this.#streamView.setLines(
+        streamLines(
+          snapshot,
+          textWidth,
+          this.#style,
+          (text, textStyle, block) =>
+            block === undefined
+              ? this.#markdownRows(text, textStyle, textWidth)
+              : this.#streamBlockMarkdownRows(block, text, textStyle, textWidth),
+          this.#deps.theme,
+        ),
+      );
+    } else {
+      this.#streamView.setHeight(height);
+    }
     this.#streamLegendRows = 0;
-    this.#streamView.setHeight(height);
-    this.#streamView.setLines(
-      streamLines(
-        this.#streamSnapshot(),
-        textWidth,
-        this.#style,
-        (text, textStyle) => this.#markdownRows(text, textStyle, textWidth),
-        this.#deps.theme,
-      ),
-    );
-    return this.#streamView.render(width);
+    const key = `${contentKey}|${this.#streamView.getScrollOffset()}`;
+    const cachedPane = this.#streamPaneCache;
+    if (cachedPane?.key === key) {
+      this.#streamLegendRows = cachedPane.legendRows;
+      return cachedPane.rows;
+    }
+    const rows = this.#streamView.render(width);
+    this.#streamPaneCache = { key, rows, legendRows: 0 };
+    return rows;
+  }
+
+  /** Markdown rows for one stream block, keyed by the stable block object and its text. */
+  #streamBlockMarkdownRows(
+    block: { id: number; kind: string; text: string },
+    text: string,
+    textStyle: string | undefined,
+    width: number,
+  ): readonly string[] {
+    const epoch = this.#deps.themeEpoch?.() ?? 0;
+    const cached = this.#streamBlockRows.get(block);
+    if (
+      cached !== undefined &&
+      cached.text === text &&
+      cached.textStyle === textStyle &&
+      cached.width === width &&
+      cached.epoch === epoch
+    ) {
+      return cached.rows;
+    }
+    const rows = this.#markdown(text, Math.max(1, width), this.#deps.theme, textStyle);
+    this.#streamBlockRows.set(block, { text, textStyle, width, epoch, rows });
+    return rows;
   }
 
   /**
@@ -4247,28 +4777,93 @@ export class BoardView {
     return rows;
   }
 
-  #conversationContent(width: number, thread: Thread): string[] {
-    const bodyWidth = Math.max(1, width - 3);
-    // A band age is the only thing in the body that moves without a message: bucket it to the
-    // second, so the cache survives the frames in between and the age still lands on time.
-    const mine = (this.#deps.pendingReplies?.() ?? []).filter(row => row.threadId === thread.id);
-    const live = mine.length > 0;
-    const now = Date.now();
-    const key = `${thread.id}|${turnStart(thread)}|${thread.messages.length}|${thread.messages.at(-1)?.at ?? thread.createdAt}|${width}|${live ? Math.floor(now / 1_000) : ""}|${mine.map(row => `${row.queuedAt}:${row.text.length}:${row.data ? 1 : 0}:${row.notice ?? ""}`).join("|")}`;
+  /** Held replies for one thread, filtered from the frame's queue snapshot once. */
+  #pendingFor(threadId: string): readonly PendingReply[] {
+    const cached = this.#pendingByThreadFrame.get(threadId);
+    if (cached !== undefined) return cached;
+    const all = (this.#pendingRepliesFrame ??= this.#deps.pendingReplies?.() ?? []);
+    const mine = all.filter(row => row.threadId === threadId);
+    this.#pendingByThreadFrame.set(threadId, mine);
+    return mine;
+  }
+
+  #conversationBlocks(): ConversationBlockCache {
     const epoch = this.#deps.themeEpoch?.() ?? 0;
+    if (epoch !== this.#conversationMessageEpoch) {
+      this.#conversationMessageEpoch = epoch;
+      this.#conversationMessageCache = new WeakMap();
+    }
+    return {
+      message: (message, key, build) => {
+        const cached = this.#conversationMessageCache.get(message);
+        if (cached?.key === key) return cached.rows;
+        const rows = build();
+        this.#conversationMessageCache.set(message, { key, rows });
+        return rows;
+      },
+      stripped: (message, text) => {
+        const cached = this.#conversationStrippedCache.get(message);
+        if (cached?.text === text) return cached.stripped;
+        const stripped = sanitizeText(stripTodoMarkers(text));
+        this.#conversationStrippedCache.set(message, { text, stripped });
+        return stripped;
+      },
+    };
+  }
+
+  /** The selected thread's delivered rows, cached without the pending band on message/width/theme changes. */
+  #conversationBase(width: number, thread: Thread): { key: string; lines: string[] } {
+    const bodyWidth = Math.max(1, width - 3);
+    const epoch = this.#deps.themeEpoch?.() ?? 0;
+    const key = `${thread.id}|${turnStart(thread)}|${thread.messages.length}|${thread.messages.at(-1)?.at ?? thread.createdAt}|${width}|${epoch}`;
     const cache = this.#conversationCache;
-    if (cache?.key === key && cache.epoch === epoch) return cache.lines;
-    const lines = conversationLines(
+    if (cache?.key === key && cache.epoch === epoch) return cache;
+    const lines = conversationMessageLines(
       thread,
+      width,
+      this.#style,
+      (text, textStyle) => this.#markdownRows(text, textStyle, bodyWidth),
+      Date.now(),
+      this.#deps.theme,
+      this.#conversationBlocks(),
+    );
+    this.#conversationCache = { key, epoch, lines };
+    return this.#conversationCache;
+  }
+
+  /** The pending band rows, rebuilt only when its rows or one-second age bucket change. */
+  #conversationPending(width: number, mine: readonly PendingReply[]): { key: string; lines: string[] } {
+    if (mine.length === 0) return { key: "", lines: [] };
+    const now = Date.now();
+    const key = `${width}|${Math.floor(now / 1_000)}|${mine.map(row => `${row.queuedAt}:${row.text.length}:${row.data ? 1 : 0}:${row.notice ?? ""}:${row.text}`).join("|")}`;
+    const cache = this.#conversationPendingCache;
+    if (cache?.key === key) return cache;
+    const bodyWidth = Math.max(1, width - 3);
+    const lines = conversationPendingLines(
+      mine,
       width,
       this.#style,
       (text, textStyle) => this.#markdownRows(text, textStyle, bodyWidth),
       now,
       this.#deps.theme,
-      mine,
     );
-    this.#conversationCache = { key, epoch, lines };
-    return lines;
+    this.#conversationPendingCache = { key, lines };
+    return this.#conversationPendingCache;
+  }
+
+  /** Combined conversation rows, reusing the cached array when neither the base nor the pending band moved. */
+  #conversationBody(
+    width: number,
+    thread: Thread,
+  ): { key: string; lines: string[] } {
+    const base = this.#conversationBase(width, thread);
+    const pending = this.#conversationPending(width, this.#pendingFor(thread.id));
+    const key = `${base.key}||${pending.key}`;
+    const cache = this.#conversationBodyCache;
+    if (cache?.key === key) return cache;
+    const lines = pending.lines.length === 0 ? base.lines : [...base.lines, ...pending.lines];
+    this.#conversationBodyCache = { key, lines };
+    return this.#conversationBodyCache;
   }
 
   /** Show a runtime notice at its thread's conversation tail; it is never persisted. */
@@ -4332,7 +4927,7 @@ export class BoardView {
       (text, textStyle) => this.#markdownRows(text, textStyle, Math.max(1, width - 3)),
       Date.now(),
       this.#deps.theme,
-      (this.#deps.pendingReplies?.() ?? []).filter(row => row.threadId === thread.id),
+      this.#pendingFor(thread.id),
     );
     return Math.max(0, bodyRows - rows.length);
   }
@@ -4686,20 +5281,46 @@ export class BoardView {
     }
     this.#todoHintHit = undefined;
     this.#conversationView.setHeight(height);
+    const epoch = this.#deps.themeEpoch?.() ?? 0;
+    const notice = this.#notice;
+    const noticeActive = notice !== undefined && notice.threadId === this.#selected;
+    const noticeKey = noticeActive ? notice.text : "";
     let anchor: number | undefined;
-    if (!thread) {
-      const empty = this.#style("muted", " no open threads");
-      this.#conversationView.setLines([empty, ...this.#noticeLines(contentWidth)]);
+    let viewKey: string;
+    let bodyLines: readonly string[] | undefined;
+    if (thread === undefined) {
+      viewKey = `none|${noticeKey}`;
     } else {
-      const body = this.#conversationContent(contentWidth, thread);
-      anchor = this.#planAnchor(thread, contentWidth, body.length);
-      this.#conversationView.setLines([...body, ...this.#noticeLines(contentWidth)]);
+      const base = this.#conversationBase(contentWidth, thread);
+      const body = this.#conversationBody(contentWidth, thread);
+      bodyLines = body.lines;
+      viewKey = `${body.key}|${noticeKey}`;
+      if (thread.kind === "plan" && this.#planAnchorKey !== base.key) {
+        this.#planAnchorKey = base.key;
+        anchor = this.#planAnchor(thread, contentWidth, body.lines.length);
+      }
+    }
+    if (this.#conversationViewKey !== viewKey) {
+      this.#conversationViewKey = viewKey;
+      const noticeLines = this.#noticeLines(contentWidth);
+      if (thread === undefined) {
+        const empty = this.#style("muted", " no open threads");
+        this.#conversationView.setLines([empty, ...noticeLines]);
+      } else {
+        const lines = bodyLines!;
+        this.#conversationView.setLines(noticeLines.length === 0 ? [...lines] : [...lines, ...noticeLines]);
+      }
     }
     const pending = anchor ?? this.#pendingScroll;
     this.#pendingScroll = undefined;
     if (pending === "bottom") this.#conversationView.scrollToBottom();
     else if (pending !== undefined) this.#conversationView.setScrollOffset(pending);
-    return this.#conversationView.render(width);
+    const paneKey = `${viewKey}|${width}|${height}|${epoch}|${this.#conversationView.getScrollOffset()}`;
+    const cachedPane = this.#conversationPaneCache;
+    if (cachedPane?.key === paneKey) return cachedPane.rows;
+    const rows = this.#conversationView.render(width);
+    this.#conversationPaneCache = { key: paneKey, rows };
+    return rows;
   }
 
   #setConversationSize(width: number, height: number): void {

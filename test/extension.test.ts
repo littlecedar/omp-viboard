@@ -416,6 +416,7 @@ interface FakeCtxOptions {
   telegraphicJudge?: (ctx: ExtensionContext, excerpt: string) => Promise<boolean | undefined>;
   ircSession?: (id: string) => IrcSession | null;
   boardDeps?: (deps: BoardViewDeps) => void;
+  onTurnAllocation?: () => void;
   compact?: () => Promise<void>;
   compactMap?: () => CompactMap | undefined | Promise<CompactMap | undefined>;
   contextView?: () => Promise<ContextViewSnapshot | undefined>;
@@ -929,6 +930,7 @@ function setup(options: FakeCtxOptions = {}) {
     planCandidateJudge: options.planCandidateJudge,
     ircSession: options.ircSession,
     boardDeps: options.boardDeps,
+    onTurnAllocation: options.onTurnAllocation,
     boardView: view => {
       viewRef.view = view;
     },
@@ -6098,6 +6100,35 @@ describe("command", () => {
     expect(timerCounts!.after).toBe(timerCounts!.base);
   });
 
+  test("composer keys and deferred markers keep the pending shimmer timer instead of churning it", async () => {
+    vi.useFakeTimers();
+    try {
+      const { pi, fake, command } = setup({
+        model: { name: "mock-model" },
+        actions: [
+          async ({ view }) => {
+            await pi.handlers.get("agent_start")!({}, fake.ctx);
+            view.render(120);
+            expect(view.focus).toBe("input");
+            const before = [...fake.timers];
+            for (const char of "hello") view.handleInput(char);
+            expect([...fake.timers]).toEqual(before);
+            for (let index = 0; index < 5; index += 1) view.handleInput("\x7f");
+            expect([...fake.timers]).toEqual(before);
+            view.handleInput("->");
+            // The marker transition re-arms the clock idempotently: the live timer is kept.
+            expect([...fake.timers]).toEqual(before);
+            expect(view.composerShimmer()).toBe(true);
+            return { kind: "close" };
+          },
+        ],
+      });
+      await command.handler("", fake.ctx);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("a drafting plan keeps the shimmer clock ticking until it leaves drafting", async () => {
     vi.useFakeTimers();
     try {
@@ -10872,6 +10903,45 @@ expect(selected).toBe("t2");
       expect(deps.factsForThread!("t2")).toBeUndefined();
       await close();
     });
+  });
+});
+
+describe("turn allocation", () => {
+  test("one allocation pass serves every card in a frame", async () => {
+    let allocations = 0;
+    const { pi, fake, tool, command } = setup({ onTurnAllocation: () => (allocations += 1) });
+    for (let index = 1; index <= 8; index += 1) {
+      await tool.execute(`open-${index}`, { action: "open", title: `T${index}`, text: "body" }, undefined, undefined, fake.ctx);
+    }
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      {
+        message: {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "call-1", name: "read", arguments: { path: "src/a.ts" } },
+            { type: "toolCall", id: "call-2", name: "read", arguments: { path: "src/b.ts" } },
+          ],
+          usage: { input: 10, output: 10, cacheWrite: 0, cacheRead: 0, cost: { total: 0.01 } },
+          stopReason: "stop",
+        },
+      },
+      fake.ctx,
+    );
+    let rendered = "";
+    fake.actions.push(async ({ view }) => {
+      // A tool boundary bumps the turn ledger; the next frame runs exactly one allocation pass
+      // for every card, and a repeat render reuses the cache.
+      pi.handlers.get("tool_execution_start")!({ toolCallId: "call-3", toolName: "read", args: {} }, fake.ctx);
+      allocations = 0;
+      rendered = view.render(120).join("\n");
+      expect(allocations).toBe(1);
+      view.render(120);
+      expect(allocations).toBe(1);
+      return undefined;
+    });
+    await command.handler("", fake.ctx);
+    expect(rendered).toContain("10 open");
   });
 });
 
@@ -17250,6 +17320,578 @@ describe("context meter extras (extension)", () => {
     } finally {
       await close();
     }
+  });
+});
+
+describe("thread retention", () => {
+  const DISABLED = {
+    closedThreadRetentionSeconds: 0,
+    closedThreadRetentionMax: 0,
+    threadMessageRetention: 0,
+  };
+  const PLAN_PATH = "local://retention-plan.md";
+  const FORM_HTML = `<form><input name="a"></form>`;
+
+  interface RetentionStored {
+    kind?: string;
+    id?: string;
+    threads?: string[];
+    drop?: number;
+    seq?: number;
+  }
+
+  const retentionEvents = (pi: FakePi, kind?: "prune" | "trim"): RetentionStored[] =>
+    pi.entries
+      .map(entry => entry.data as RetentionStored)
+      .filter(data => (data.kind === "prune" || data.kind === "trim") && (kind === undefined || data.kind === kind));
+
+  const openEvent = (id: string, title: string, at: number, plan?: string) => ({
+    v: 1,
+    kind: "open",
+    id,
+    title,
+    text: "first",
+    at,
+    ...(plan === undefined ? {} : { plan: { path: plan } }),
+  });
+
+  const postEvent = (id: string, text: string, at: number, extra: Record<string, unknown> = {}) => ({
+    v: 1,
+    kind: "post",
+    id,
+    text,
+    at,
+    ...extra,
+  });
+
+  const closeEvent = (id: string, at: number) => ({ v: 1, kind: "close", id, at });
+
+  const closedTopicEvents = (id: string, title: string, closedAt: number) => [
+    openEvent(id, title, closedAt - 1_000),
+    closeEvent(id, closedAt),
+  ];
+
+  /** One open topic with `count` messages; post N carries `row NNN` so trims are easy to spot. */
+  const longThreadEvents = (id: string, count: number, at: number) => {
+    const events: Array<Record<string, unknown>> = [openEvent(id, `Long ${id}`, at)];
+    for (let index = 1; index < count; index += 1) {
+      events.push(postEvent(id, `row ${String(index).padStart(3, "0")}`, at + index));
+    }
+    return events;
+  };
+
+  const seedEvents = async (pi: FakePi, fake: FakeCtx, events: Array<Record<string, unknown>>): Promise<void> => {
+    for (const data of events) pi.entries.push({ customType: EVENT_TYPE, data });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+  };
+
+  /** Render the board and collapse wrapped notice lines back into one searchable string. */
+  const frameText = (view: BoardView): string => plain(view.render(120).join(" ")).replace(/\s+/g, " ");
+
+  test("defaults prune closed threads past 15 minutes and trim open threads past 100 messages", async () => {
+    const now = Date.now();
+    const { pi, fake } = setup();
+    await seedEvents(pi, fake, [
+      ...longThreadEvents("t1", 101, now - 5_000),
+      ...longThreadEvents("t2", 100, now - 5_000),
+      ...closedTopicEvents("t3", "Old", now - 901_000),
+      ...closedTopicEvents("t4", "Recent", now - 800_000),
+    ]);
+    expect(retentionEvents(pi, "prune")).toEqual([
+      expect.objectContaining({ threads: ["t3"], seq: 5 }),
+    ]);
+    expect(retentionEvents(pi, "trim")).toEqual([expect.objectContaining({ id: "t1", drop: 21 })]);
+    const rebuilt = rebuildBoard(fake.ctx.sessionManager.getBranch());
+    expect(rebuilt.threads.get("t1")!.messages).toHaveLength(80);
+    expect(rebuilt.threads.get("t2")!.messages).toHaveLength(100);
+    expect(rebuilt.threads.has("t3")).toBe(false);
+    expect(rebuilt.threads.get("t4")!.status).toBe("closed");
+  });
+
+  test("an old branch without retention settings appends nothing until a threshold is crossed", async () => {
+    const now = Date.now();
+    const { pi, fake } = setup();
+    await seedEvents(pi, fake, [
+      ...longThreadEvents("t1", 100, now - 5_000),
+      ...closedTopicEvents("t2", "Recent", now - 800_000),
+    ]);
+    expect(retentionEvents(pi)).toHaveLength(0);
+    pi.entries.push(
+      { customType: EVENT_TYPE, data: postEvent("t1", "row 100", now) },
+      ...closedTopicEvents("t4", "Old", now - 901_000).map(data => ({ customType: EVENT_TYPE, data })),
+    );
+    await pi.handlers.get("session_switch")!({}, fake.ctx);
+    expect(retentionEvents(pi, "prune")).toEqual([expect.objectContaining({ threads: ["t4"] })]);
+    expect(retentionEvents(pi, "trim")).toEqual([expect.objectContaining({ id: "t1", drop: 21 })]);
+    const rebuilt = rebuildBoard(fake.ctx.sessionManager.getBranch());
+    expect(rebuilt.threads.has("t2")).toBe(true);
+    expect(rebuilt.threads.get("t1")!.messages).toHaveLength(80);
+  });
+
+  test("closedThreadRetentionMax keeps only the newest closed threads when the age trigger is off", async () => {
+    const now = Date.now();
+    const { pi, fake } = setup({
+      settings: async () => ({ closedThreadRetentionSeconds: 0, closedThreadRetentionMax: 2 }),
+    });
+    const events = [1, 2, 3, 4].flatMap(index =>
+      closedTopicEvents(`t${index}`, `Closed ${index}`, now - 10_000 + index * 1_000),
+    );
+    await seedEvents(pi, fake, events);
+    expect(retentionEvents(pi, "prune")).toEqual([
+      expect.objectContaining({ threads: ["t1", "t2"], seq: 5 }),
+    ]);
+    const rebuilt = rebuildBoard(fake.ctx.sessionManager.getBranch());
+    expect(rebuilt.threads.has("t1")).toBe(false);
+    expect(rebuilt.threads.has("t2")).toBe(false);
+    expect(rebuilt.threads.get("t3")!.status).toBe("closed");
+    expect(rebuilt.threads.get("t4")!.status).toBe("closed");
+  });
+
+  test("trim hysteresis drops to 80% and waits until the limit is crossed again", async () => {
+    let settings: Record<string, unknown> = { ...DISABLED };
+    const now = Date.now();
+    const board = await openBoard({
+      settings: async () => settings,
+      seed: (pi, fake) => seedEvents(pi, fake, longThreadEvents("t1", 101, now - 5_000)),
+    });
+    try {
+      const { pi, fake, deps } = board;
+      expect(deps.board().threads.get("t1")!.messages).toHaveLength(101);
+      settings = { ...DISABLED, threadMessageRetention: 50 };
+      expect(await deps.viBoardCommand!("/viboard prune messages", "t1")).toBe(true);
+      expect(deps.board().threads.get("t1")!.messages).toHaveLength(40);
+      expect(retentionEvents(pi, "trim")).toEqual([expect.objectContaining({ id: "t1", drop: 61 })]);
+      for (let index = 0; index < 10; index += 1) {
+        pi.entries.push({ customType: EVENT_TYPE, data: postEvent("t1", `added ${index}`, now + index) });
+      }
+      await pi.handlers.get("session_switch")!({}, fake.ctx);
+      expect(deps.board().threads.get("t1")!.messages).toHaveLength(50);
+      expect(retentionEvents(pi, "trim")).toHaveLength(1);
+      pi.entries.push({ customType: EVENT_TYPE, data: postEvent("t1", "crossed", now + 20) });
+      await pi.handlers.get("session_switch")!({}, fake.ctx);
+      expect(retentionEvents(pi, "trim")).toHaveLength(2);
+      expect(retentionEvents(pi, "trim")[1]).toMatchObject({ id: "t1", drop: 11 });
+      expect(deps.board().threads.get("t1")!.messages).toHaveLength(40);
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("trims wait on active forms, reviews, close requests, and queued input", async () => {
+    let settings: Record<string, unknown> = { ...DISABLED };
+    const now = Date.now();
+    const base = now - 10_000;
+    const events: Array<Record<string, unknown>> = [
+      ...longThreadEvents("t1", 100, base),
+      postEvent("t1", "Pick one", base + 500, { html: FORM_HTML }),
+      openEvent("t2", "Review", base, PLAN_PATH),
+      ...Array.from({ length: 100 }, (_, index) => postEvent("t2", `plan row ${index}`, base + 1 + index)),
+      { v: 1, kind: "propose", id: "t2", path: PLAN_PATH, text: "Plan body", html: FORM_HTML, at: base + 600 },
+      ...longThreadEvents("t3", 100, base),
+      {
+        v: 1,
+        kind: "post",
+        id: "t3",
+        text: CLOSE_REQUEST_TEXT,
+        html: closeRequestHtml(),
+        closeRequest: true,
+        at: base + 700,
+      },
+      ...longThreadEvents("t4", 101, base),
+    ];
+    const board = await openBoard({
+      settings: async () => settings,
+      seed: (pi, fake) => seedEvents(pi, fake, events),
+    });
+    try {
+      const { pi, fake, deps } = board;
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(await deps.sendReply!("t4", "queued while working")).toEqual({ ok: true });
+      settings = { ...DISABLED, threadMessageRetention: 50 };
+      await deps.viBoardCommand!("/viboard prune messages", "t4");
+      expect(retentionEvents(pi, "trim")).toHaveLength(0);
+      expect(deps.board().threads.get("t1")!.messages).toHaveLength(101);
+      expect(deps.board().threads.get("t2")!.messages).toHaveLength(102);
+      expect(deps.board().threads.get("t3")!.messages).toHaveLength(101);
+      expect(deps.board().threads.get("t4")!.messages).toHaveLength(101);
+      settings = { ...DISABLED };
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("trims keep the newest row, newest operator row, and latest proposal or form", async () => {
+    let settings: Record<string, unknown> = { ...DISABLED };
+    const now = Date.now();
+    const base = now - 10_000;
+    const topic = longThreadEvents("t1", 10, base);
+    topic.push({ v: 1, kind: "reply", id: "t1", text: "operator says", at: base + 50 });
+    for (let index = 0; index < 100; index += 1) {
+      topic.push(postEvent("t1", `after ${index}`, base + 60 + index));
+    }
+    const plan: Array<Record<string, unknown>> = [
+      openEvent("t2", "Plan", base, PLAN_PATH),
+      { v: 1, kind: "propose", id: "t2", path: PLAN_PATH, text: "Plan body", html: FORM_HTML, at: base + 1 },
+      { v: 1, kind: "reply", id: "t2", text: "go", at: base + 2, data: { decision: "execute" } },
+    ];
+    for (let index = 0; index < 100; index += 1) {
+      plan.push(postEvent("t2", `plan after ${index}`, base + 10 + index));
+    }
+    const board = await openBoard({
+      settings: async () => settings,
+      seed: (pi, fake) => seedEvents(pi, fake, [...topic, ...plan]),
+    });
+    try {
+      const { pi, deps } = board;
+      settings = { ...DISABLED, threadMessageRetention: 50 };
+      await deps.viBoardCommand!("/viboard prune messages", "t1");
+      const trims = retentionEvents(pi, "trim");
+      expect(trims).toEqual([
+        expect.objectContaining({ id: "t1", drop: 10 }),
+        expect.objectContaining({ id: "t2", drop: 1 }),
+      ]);
+      const t1 = deps.board().threads.get("t1")!;
+      expect(t1.messages).toHaveLength(101);
+      expect(t1.messages[0]!.text).toBe("operator says");
+      expect(t1.messages.at(-1)!.text).toBe("after 99");
+      const t2 = deps.board().threads.get("t2")!;
+      expect(t2.messages).toHaveLength(102);
+      expect(t2.messages[0]!.text).toBe("Plan body");
+      expect(t2.messages[1]!.text).toBe("go");
+      expect(t2.messages.at(-1)!.text).toBe("plan after 99");
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("prune cleanup removes drafts, seen, plan-reveal, and keeps the surviving selection", async () => {
+    let settings: Record<string, unknown> = { ...DISABLED };
+    const now = Date.now();
+    const board = await openBoard({
+      settings: async () => settings,
+      seed: (pi, fake) =>
+        seedEvents(pi, fake, [
+          ...closedTopicEvents("t1", "Old", now - 901_000),
+          openEvent("t2", "Live", now - 5_000),
+        ]),
+    });
+    try {
+      const { pi, deps, view } = board;
+      view.reveal("t2", "conversation");
+      deps.saveDraft("t1", "old draft");
+      deps.saveDraft("t2", "live draft");
+      deps.markSeen?.("t1", 2);
+      deps.markSeen?.("t2", 1);
+      deps.markPlanRevealed?.("t1", 0);
+      deps.markPlanRevealed?.("t2", 0);
+      settings = { ...DISABLED, closedThreadRetentionSeconds: 1, closedThreadRetentionMax: 1 };
+      await deps.viBoardCommand!("/viboard prune closed", "t2");
+      expect(deps.board().threads.has("t1")).toBe(false);
+      expect(deps.drafts!().has("t1")).toBe(false);
+      expect(deps.drafts!().get("t2")).toBe("live draft");
+      expect(deps.seenCounts!().has("t1")).toBe(false);
+      expect(deps.seenCounts!().has("t2")).toBe(true);
+      expect(deps.planRevealed!().has("t1")).toBe(false);
+      expect(deps.planRevealed!().has("t2")).toBe(true);
+      expect(view.selectedThreadId).toBe("t2");
+      expect(retentionEvents(pi, "prune")).toHaveLength(1);
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("reload drops drafts for missing and pruned thread ids", async () => {
+    const now = Date.now();
+    const board = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push(
+          ...closedTopicEvents("t1", "Old", now - 901_000).map(data => ({ customType: EVENT_TYPE, data })),
+          { customType: EVENT_TYPE, data: openEvent("t2", "Live", now - 5_000) },
+          { customType: DRAFT_TYPE, data: { v: 1, id: "t1", text: "old draft", at: now } },
+          { customType: DRAFT_TYPE, data: { v: 1, id: "t2", text: "live draft", at: now } },
+          { customType: DRAFT_TYPE, data: { v: 1, id: "t99", text: "gone draft", at: now } },
+        );
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      const { pi, deps } = board;
+      expect(deps.drafts!().get("t2")).toBe("live draft");
+      expect(deps.drafts!().has("t1")).toBe(false);
+      expect(deps.drafts!().has("t99")).toBe(false);
+      expect(retentionEvents(pi, "prune")).toHaveLength(1);
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("append failure leaves the live board untouched and logs once until recovery", async () => {
+    let settings: Record<string, unknown> = { ...DISABLED };
+    const now = Date.now();
+    const board = await openBoard({
+      settings: async () => settings,
+      seed: (pi, fake) =>
+        seedEvents(pi, fake, [
+          ...closedTopicEvents("t1", "Old", now - 901_000),
+          ...longThreadEvents("t2", 101, now - 5_000),
+        ]),
+    });
+    try {
+      const { pi, deps } = board;
+      settings = { ...DISABLED, closedThreadRetentionSeconds: 1, threadMessageRetention: 100 };
+      pi.appendError = new Error("disk full");
+      await deps.viBoardCommand!("/viboard prune all", "t2");
+      expect(retentionEvents(pi)).toHaveLength(0);
+      expect(deps.board().threads.has("t1")).toBe(true);
+      expect(deps.board().threads.get("t2")!.messages).toHaveLength(101);
+      expect(pi.logger.warn.filter(line => line.includes("retention"))).toHaveLength(1);
+      await deps.viBoardCommand!("/viboard prune all", "t2");
+      expect(pi.logger.warn.filter(line => line.includes("retention"))).toHaveLength(1);
+      pi.appendError = undefined;
+      settings = { ...DISABLED, closedThreadRetentionSeconds: 1, threadMessageRetention: 100 };
+      await deps.viBoardCommand!("/viboard prune all", "t2");
+      expect(retentionEvents(pi, "prune")).toHaveLength(1);
+      expect(retentionEvents(pi, "trim")).toHaveLength(1);
+      expect(deps.board().threads.has("t1")).toBe(false);
+      expect(deps.board().threads.get("t2")!.messages).toHaveLength(80);
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("showBoard runs retention when the board opens", async () => {
+    let settings: Record<string, unknown> = { ...DISABLED };
+    const now = Date.now();
+    const { pi, fake, command } = setup({
+      settings: async () => settings,
+      actions: [{ kind: "close" }],
+    });
+    pi.entries.push(
+      ...closedTopicEvents("t1", "Old", now - 901_000).map(data => ({ customType: EVENT_TYPE, data })),
+      ...longThreadEvents("t2", 101, now - 5_000).map(data => ({ customType: EVENT_TYPE, data })),
+    );
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    expect(retentionEvents(pi)).toHaveLength(0);
+    settings = { ...DISABLED, closedThreadRetentionSeconds: 1, threadMessageRetention: 100 };
+    await command.handler("", fake.ctx);
+    expect(retentionEvents(pi, "prune")).toHaveLength(1);
+    expect(retentionEvents(pi, "trim")).toEqual([expect.objectContaining({ id: "t2", drop: 21 })]);
+  });
+
+  test("agent_end runs retention only for the main session when idle", async () => {
+    let settings: Record<string, unknown> = { ...DISABLED };
+    const now = Date.now();
+    const { pi, fake } = setup({ settings: async () => settings });
+    pi.entries.push(
+      ...closedTopicEvents("t1", "Old", now - 901_000).map(data => ({ customType: EVENT_TYPE, data })),
+      ...longThreadEvents("t2", 101, now - 5_000).map(data => ({ customType: EVENT_TYPE, data })),
+    );
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    settings = { ...DISABLED, closedThreadRetentionSeconds: 1, threadMessageRetention: 100 };
+    const sub = fakeCtx(pi, { kind: "sub", idle: true });
+    await pi.handlers.get("agent_end")!({}, sub.ctx);
+    expect(retentionEvents(pi)).toHaveLength(0);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    expect(retentionEvents(pi)).toHaveLength(0);
+    fake.idle = true;
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    expect(retentionEvents(pi, "prune")).toHaveLength(1);
+    expect(retentionEvents(pi, "trim")).toEqual([expect.objectContaining({ id: "t2", drop: 21 })]);
+  });
+
+  test("agent_end skips retention while a compaction is pending", async () => {
+    let settings: Record<string, unknown> = { ...DISABLED };
+    const now = Date.now();
+    const { pi, fake } = setup({
+      settings: async () => settings,
+      idle: true,
+      compactMap: () => undefined,
+    });
+    pi.entries.push(
+      ...closedTopicEvents("t1", "Old", now - 901_000).map(data => ({ customType: EVENT_TYPE, data })),
+    );
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    settings = { ...DISABLED, closedThreadRetentionSeconds: 1 };
+    const context = pi.tools.find(candidate => candidate.name === "viboard_context")!;
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await context.execute("c1", { action: "compact" }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    for (let step = 0; step < 20; step += 1) await Promise.resolve();
+    expect(retentionEvents(pi)).toHaveLength(0);
+  });
+
+  test("retention never runs inside a side turn", async () => {
+    let settings: Record<string, unknown> = { ...DISABLED };
+    const now = Date.now();
+    const sideDone = Promise.withResolvers<void>();
+    const { pi, fake } = setup({
+      settings: async () => settings,
+      awaitJudge: async () => {
+        settings = { ...DISABLED, closedThreadRetentionSeconds: 1 };
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+        sideDone.resolve();
+        return undefined;
+      },
+    });
+    pi.entries.push(
+      ...closedTopicEvents("t1", "Old", now - 901_000).map(data => ({ customType: EVENT_TYPE, data })),
+    );
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      {
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Should I?" }],
+          usage: { input: 10, output: 20, cacheWrite: 0, cacheRead: 0, cost: { total: 0 }, reasoningTokens: 0 },
+          stopReason: "stop",
+        },
+      },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await sideDone.promise;
+    for (let step = 0; step < 20; step += 1) await Promise.resolve();
+    expect(retentionEvents(pi)).toHaveLength(0);
+  });
+
+  test("/viboard prune reports usage and modes, trimming refreshes the conversation", async () => {
+    let settings: Record<string, unknown> = { ...DISABLED };
+    const now = Date.now();
+    const board = await openBoard({
+      settings: async () => settings,
+      seed: (pi, fake) =>
+        seedEvents(pi, fake, [
+          ...closedTopicEvents("t1", "Old", now - 901_000),
+          ...longThreadEvents("t2", 101, now - 5_000),
+        ]),
+    });
+    try {
+      const { pi, deps, view } = board;
+      view.reveal("t2", "conversation");
+      settings = { ...DISABLED, closedThreadRetentionSeconds: 1, threadMessageRetention: 100 };
+      await deps.viBoardCommand!("/viboard prune bogus", "t2");
+      let frame = frameText(view);
+      expect(frame).toContain("usage: /viboard prune [closed|messages|all].");
+      expect(retentionEvents(pi)).toHaveLength(0);
+
+      await deps.viBoardCommand!("/viboard prune closed", "t2");
+      expect(retentionEvents(pi, "prune")).toHaveLength(1);
+      expect(retentionEvents(pi, "trim")).toHaveLength(0);
+      expect(deps.board().threads.has("t1")).toBe(false);
+      expect(deps.board().threads.get("t2")!.messages).toHaveLength(101);
+      frame = frameText(view);
+      expect(frame).toContain("pruned 1 closed thread; trimmed 0 rows (0 threads)");
+
+      expect(await deps.viBoardCommand!("/prune messages", "t2")).toBe(true);
+      expect(deps.board().threads.get("t2")!.messages).toHaveLength(80);
+      frame = frameText(view);
+      expect(frame).toContain("pruned 0 closed threads; trimmed 21 rows (1 thread)");
+      expect(frame).toContain("row 100");
+      expect(frame).not.toContain("row 001");
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("/viboard prune with no argument runs both prunes and trims", async () => {
+    let settings: Record<string, unknown> = { ...DISABLED };
+    const now = Date.now();
+    const board = await openBoard({
+      settings: async () => settings,
+      seed: (pi, fake) =>
+        seedEvents(pi, fake, [
+          ...closedTopicEvents("t1", "Old", now - 901_000),
+          ...longThreadEvents("t2", 101, now - 5_000),
+        ]),
+    });
+    try {
+      const { pi, deps, view } = board;
+      view.reveal("t2", "conversation");
+      settings = { ...DISABLED, closedThreadRetentionSeconds: 1, threadMessageRetention: 100 };
+      await deps.viBoardCommand!("/viboard prune", "t2");
+      expect(retentionEvents(pi, "prune")).toHaveLength(1);
+      expect(retentionEvents(pi, "trim")).toHaveLength(1);
+      const frame = frameText(view);
+      expect(frame).toContain("pruned 1 closed thread; trimmed 21 rows (1 thread)");
+      // Explicit `all` and a repeated pass are idempotent: nothing new qualifies.
+      const before = retentionEvents(pi).length;
+      await deps.viBoardCommand!("/viboard prune all", "t2");
+      expect(retentionEvents(pi)).toHaveLength(before);
+      expect(frameText(view)).toContain("pruned 0 closed threads; trimmed 0 rows (0 threads)");
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("host /viboard prune prunes with the board closed and notifies usage", async () => {
+    let settings: Record<string, unknown> = { ...DISABLED };
+    const now = Date.now();
+    const { pi, fake, command } = setup({ settings: async () => settings });
+    pi.entries.push(
+      ...closedTopicEvents("t1", "Old", now - 901_000).map(data => ({ customType: EVENT_TYPE, data })),
+      ...longThreadEvents("t2", 101, now - 5_000).map(data => ({ customType: EVENT_TYPE, data })),
+    );
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    settings = { ...DISABLED, closedThreadRetentionSeconds: 1, threadMessageRetention: 100 };
+    await command.handler("prune closed", fake.ctx);
+    expect(fake.notes.some(note => note.message.includes("pruned 1 closed thread"))).toBe(true);
+    expect(retentionEvents(pi, "prune")).toHaveLength(1);
+    expect(retentionEvents(pi, "trim")).toHaveLength(0);
+    const before = retentionEvents(pi).length;
+    await command.handler("prune weird", fake.ctx);
+    expect(fake.notes.some(note => note.message.includes("usage: /viboard prune"))).toBe(true);
+    expect(retentionEvents(pi)).toHaveLength(before);
+  });
+
+  test("host /viboard prune runs without TUI or vibe mode", async () => {
+    const cases = [
+      { args: "prune", hasUI: false, mode: "rpc" as const, pruned: 1, trimmed: 1 },
+      { args: "prune closed", hasUI: false, mode: "rpc" as const, pruned: 1, trimmed: 0 },
+      { args: "prune messages", hasUI: false, mode: "rpc" as const, pruned: 0, trimmed: 1 },
+      { args: "prune closed", hasUI: true, mode: "tui" as const, pruned: 1, trimmed: 0 },
+    ];
+    for (const { args, hasUI, mode, pruned, trimmed } of cases) {
+      let settings: Record<string, unknown> = { ...DISABLED };
+      const now = Date.now();
+      const { pi, fake, command } = setup({
+        settings: async () => settings,
+        hasUI,
+        mode,
+        vibe: false,
+      });
+      await seedEvents(pi, fake, [
+        ...closedTopicEvents("t1", "Old", now - 901_000),
+        ...longThreadEvents("t2", 101, now - 5_000),
+      ]);
+      settings = { ...DISABLED, closedThreadRetentionSeconds: 1, threadMessageRetention: 100 };
+      await command.handler(args, fake.ctx);
+      expect(retentionEvents(pi, "prune")).toHaveLength(pruned);
+      expect(retentionEvents(pi, "trim")).toHaveLength(trimmed);
+      expect(
+        fake.modeSetCalls.filter(call => call.mode === "vibe" && call.action === "enter"),
+      ).toHaveLength(0);
+      expect(fake.notes.some(note => note.message.includes("interactive TUI"))).toBe(false);
+      const rebuilt = rebuildBoard(fake.ctx.sessionManager.getBranch());
+      expect(rebuilt.threads.has("t1")).toBe(pruned === 0);
+      expect(rebuilt.threads.get("t2")!.messages).toHaveLength(trimmed === 1 ? 80 : 101);
+    }
+  });
+
+  test("host /viboard prune keeps the main-session refusal for subagents", async () => {
+    let settings: Record<string, unknown> = { ...DISABLED };
+    const now = Date.now();
+    const { pi, fake } = setup({ settings: async () => settings });
+    await seedEvents(pi, fake, closedTopicEvents("t1", "Old", now - 901_000));
+    settings = { ...DISABLED, closedThreadRetentionSeconds: 1 };
+    const sub = fakeCtx(pi, { kind: "sub", hasUI: false, mode: "rpc", vibe: false });
+    await pi.commands.get("viboard")!.handler("prune", sub.ctx);
+    expect(sub.notes).toEqual([
+      { message: "ViBoard: the board belongs to the top-level session.", type: "warning" },
+    ]);
+    expect(retentionEvents(pi)).toHaveLength(0);
+    expect(sub.modeSetCalls).toHaveLength(0);
   });
 });
 

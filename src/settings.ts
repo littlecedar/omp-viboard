@@ -25,6 +25,12 @@ export interface ViboardKnobs extends PaneLayout {
   promptNudgeGap: number;
   sessionRenameSeconds: number;
   ircMirrorIdleSeconds: number;
+  /** Seconds after an explicit close before its thread prunes; `0` disables the age trigger. */
+  closedThreadRetentionSeconds: number;
+  /** Newest closed threads to keep; `0` disables the count cap. */
+  closedThreadRetentionMax: number;
+  /** Messages kept per open thread; over it, the oldest rows trim to 80%; `0` disables. */
+  threadMessageRetention: number;
   /** Seconds a completed TODO task stays before ViBoard removes it; `0` disables. */
   todoCompletedRetentionSeconds: number;
   initialReplyDeadlineSeconds: number;
@@ -51,6 +57,9 @@ export const DEFAULT_KNOBS: ViboardKnobs = {
   promptNudgeGap: 0,
   sessionRenameSeconds: 300,
   ircMirrorIdleSeconds: 300,
+  closedThreadRetentionSeconds: 900,
+  closedThreadRetentionMax: 100,
+  threadMessageRetention: 100,
   todoCompletedRetentionSeconds: 600,
   initialReplyDeadlineSeconds: 30,
   successiveReplyDeadlineSeconds: 300,
@@ -78,7 +87,7 @@ function numeric(value: unknown): number | undefined {
 
 export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   const knobs = { ...DEFAULT_KNOBS };
-  /** A whole-seconds knob: floored, clamped to `0..max`, absent when the stored value is not a number. */
+  /** A bounded whole-number knob (seconds or a count): floored, clamped to `0..max`, absent when not a number. */
   const secondsOf = (value: unknown, max: number): number | undefined => {
     const parsed = numeric(value);
     return parsed === undefined ? undefined : Math.max(0, Math.min(max, Math.floor(parsed)));
@@ -98,6 +107,12 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   if (renameSeconds !== undefined) knobs.sessionRenameSeconds = renameSeconds;
   const mirrorIdle = secondsOf(raw.ircMirrorIdleSeconds, 86_400);
   if (mirrorIdle !== undefined) knobs.ircMirrorIdleSeconds = mirrorIdle;
+  const closedRetention = secondsOf(raw.closedThreadRetentionSeconds, 31_536_000);
+  if (closedRetention !== undefined) knobs.closedThreadRetentionSeconds = closedRetention;
+  const closedMax = secondsOf(raw.closedThreadRetentionMax, 10_000);
+  if (closedMax !== undefined) knobs.closedThreadRetentionMax = closedMax;
+  const messageRetention = secondsOf(raw.threadMessageRetention, 5_000);
+  if (messageRetention !== undefined) knobs.threadMessageRetention = messageRetention;
   const todoRetention = secondsOf(raw.todoCompletedRetentionSeconds, 31_536_000);
   if (todoRetention !== undefined) knobs.todoCompletedRetentionSeconds = todoRetention;
   const initialSeconds = secondsOf(raw.initialReplyDeadlineSeconds, 3_600);

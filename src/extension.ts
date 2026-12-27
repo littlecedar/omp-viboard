@@ -222,7 +222,8 @@ import {
   markFormAnswered,
   nearDuplicate,
   parseBudgetArgs,
-  parseBudgetField,
+  planClosedThreadPrune,
+  planThreadTrim,
   REVIEW_REQUEST,
   REVIEW_ROW,
   sanitizeText,
@@ -239,6 +240,7 @@ import {
   sanitizeFormData,
   splitThreadSpend,
   takeQueued,
+  type BoardEvent,
   type BoardState,
   type BudgetCaps,
   type BudgetLevel,
@@ -904,6 +906,8 @@ export interface ViboardExtensionOptions {
   boardDeps?: (deps: BoardViewDeps) => void;
   /** Observes the built board view (a test seam, like `boardDeps`). */
   boardView?: (view: BoardView) => void;
+  /** Observes one full turn-allocation pass (test seam). */
+  onTurnAllocation?: () => void;
   /** The host's shimmer style for this board open; default reads `display.shimmer` and `tui.motion`. */
   shimmer?: (ctx: ExtensionContext) => Promise<ShimmerMode | undefined>;
   /** Built-in alias host seam; default reads the local AgentSession through the registry. */
@@ -1121,6 +1125,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
   let statusSettings: StatusSettings = DEFAULT_STATUS_SETTINGS;
   let styleSettings: StyleSettings = DEFAULT_STYLE_SETTINGS;
+  /** Bumped when spend, budgets, or live run usage change; cards key their cached rows on it. */
+  let cardEpoch = 0;
+  const bumpCardEpoch = (): void => {
+    cardEpoch += 1;
+  };
   /** Per-agent meter extras: `main` and each live worker run id, refreshed on hooks and a 1s board timer. */
   const MAIN_METER_KEY = "main";
   const meterByAgent = new Map<string, HostMeterExtras>();
@@ -1608,21 +1617,42 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     nextId: () => allocateThreadId(board),
     name: nameIrcThread,
     changed: () => {
+      runUsageReads.clear();
+      bumpCardEpoch();
       bump();
       // A yield (or the event that unparks it) changes the sweep's cadence; nothing else does.
       if (countdownVisible() !== clockTicking) armClock();
     },
   });
-  /** Milliseconds until this thread's next reminder, normal or hard whichever is sooner; absent without one. */
-  const updateCountdown = (threadId: string): number | undefined => {
-    // A parked mirror counts down to its own expiry; a running one has no countdown at all.
-    const parkedAt = irc.parkedAt(threadId);
-    if (parkedAt !== undefined && ircIdleMs > 0) return Math.max(0, parkedAt + ircIdleMs - Date.now());
-    const wait = deadlineWaits(deadlineConfig).find(entry => entry.thread.id === threadId);
-    if (wait === undefined) return undefined;
-    const next = Math.min(wait.state.nextAt, wait.state.hardAt);
-    return Number.isFinite(next) ? Math.max(0, next - Date.now()) : undefined;
+  /**
+   * Countdowns for every rendered thread in one deadline pass: board waits plus parked mirror
+   * expiry. The board asks once per frame instead of running `deadlineWaits` per card.
+   */
+  const countdownMapFor = (): ReadonlyMap<string, number | undefined> => {
+    const now = Date.now();
+    const delays = new Map<string, number | undefined>();
+    const waits = new Map<string, DeadlineWait>();
+    for (const wait of deadlineWaits(deadlineConfig)) waits.set(wait.thread.id, wait);
+    for (const thread of openThreads(board)) {
+      const wait = waits.get(thread.id);
+      if (wait === undefined) continue;
+      const next = Math.min(wait.state.nextAt, wait.state.hardAt);
+      delays.set(thread.id, Number.isFinite(next) ? Math.max(0, next - now) : undefined);
+    }
+    try {
+      for (const thread of irc.threads()) {
+        const parkedAt = irc.parkedAt(thread.id);
+        if (parkedAt !== undefined && ircIdleMs > 0) {
+          delays.set(thread.id, Math.max(0, parkedAt + ircIdleMs - now));
+        }
+      }
+    } catch {
+      // A missing registry read leaves mirror countdowns absent.
+    }
+    return delays;
   };
+  /** Milliseconds until this thread's next reminder, normal or hard whichever is sooner; absent without one. */
+  const updateCountdown = (threadId: string): number | undefined => countdownMapFor().get(threadId);
   /**
    * `ctrl+t`: mute or re-arm a board thread's automatic update countdown. The flag is an event, so
    * a reload keeps it; muting also drops its anchor and any latched turn deadline block naming it.
@@ -1904,6 +1934,26 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    */
   /** Run id → the board thread its brief named; `null` when the brief named none, or the branch switched since. */
   const runThread = new Map<string, string | null>();
+  /** Inverse of `runThread`: board thread id → the live run ids bound to it (O(1) per-thread spend scans). */
+  const runsByThread = new Map<string, Set<string>>();
+  const setRunThread = (runId: string, threadId: string | null): void => {
+    const prior = runThread.get(runId);
+    if (prior !== undefined && prior !== null) {
+      const bound = runsByThread.get(prior);
+      if (bound !== undefined) {
+        bound.delete(runId);
+        if (bound.size === 0) runsByThread.delete(prior);
+      }
+    }
+    runThread.set(runId, threadId);
+    if (threadId === null) return;
+    const bound = runsByThread.get(threadId);
+    if (bound !== undefined) bound.add(runId);
+    else runsByThread.set(threadId, new Set([runId]));
+  };
+  /** Synchronous-frame run usage reads, so one card frame reads each run's registry handle once. */
+  const runUsageReads = new Map<string, ThreadSpend | undefined>();
+  let runUsageReadsScheduled = false;
   /** Run id → which spawn tool produced it, so Oversight counts only detached `spawn` runs. */
   const runSource = new Map<string, "task" | "spawn">();
   /** Run id → spend already folded into `board.spend`, so a later turn of that run adds only its delta. */
@@ -1973,17 +2023,29 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
 
   const readRunUsage = (id: string): ThreadSpend | undefined => {
+    if (runUsageReads.has(id)) return runUsageReads.get(id);
+    let spend: ThreadSpend | undefined;
     try {
       const usage = AgentRegistry.global().get(id)?.session?.sessionManager.getUsageStatistics();
-      if (usage === undefined || usage === null) return runUsage.get(id);
-      const cost = usage.cost;
-      if (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0) return runUsage.get(id);
-      const spend = { tokens: billableTokens(usage), cost };
-      runUsage.set(id, spend);
-      return spend;
+      if (usage !== undefined && usage !== null) {
+        const cost = usage.cost;
+        if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
+          spend = { tokens: billableTokens(usage), cost };
+          runUsage.set(id, spend);
+        } else spend = runUsage.get(id);
+      } else spend = runUsage.get(id);
     } catch {
-      return runUsage.get(id);
+      spend = runUsage.get(id);
     }
+    runUsageReads.set(id, spend);
+    if (!runUsageReadsScheduled) {
+      runUsageReadsScheduled = true;
+      queueMicrotask(() => {
+        runUsageReadsScheduled = false;
+        runUsageReads.clear();
+      });
+    }
+    return spend;
   };
 
   /** The thread a brief serves: its own marker, else the plan marker the plan hook already parses. */
@@ -2491,6 +2553,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   // shortcut: in-flight tail memory-only, upgrade if crash-loss needs recovery
   let turnCalls: TurnAssistantCall[] = [];
   let turnTouched = new Set<string>();
+  /** Bumped on every turn-ledger mutation so `allocateTurnCalls()` runs once per version, not per card. */
+  let turnLedgerVersion = 0;
+  let turnLedgerCache:
+    | { version: number; allocations: Map<string, ThreadSpend> }
+    | undefined;
+  const touchTurnLedger = (): void => {
+    turnLedgerVersion += 1;
+  };
   /** Replies delivered right before a turn starts seed that turn once it opens. */
   const turnSeed = new Set<string>();
   const orphanToolSlots: TurnToolSlot[] = [];
@@ -2617,9 +2687,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
     }
     turnCalls.push(call);
+    touchTurnLedger();
   };
 
   const noteToolStart = (toolCallId: string, toolName: string, args: unknown): void => {
+    touchTurnLedger();
     let slot = toolSlotById.get(toolCallId);
     if (slot === undefined) {
       slot = { toolCallId, toolName, args };
@@ -2639,6 +2711,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
 
   const noteToolEnd = (toolCallId: string, toolName: string, result: unknown): void => {
+    touchTurnLedger();
     let slot = toolSlotById.get(toolCallId);
     if (slot === undefined) {
       slot = { toolCallId, toolName };
@@ -2653,6 +2726,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
 
   const noteResolvedToolCall = (toolCallId: string, threadId: string): void => {
+    touchTurnLedger();
     toolResolvedThreads.set(toolCallId, threadId);
     const slot = toolSlotById.get(toolCallId);
     if (slot !== undefined) {
@@ -2674,8 +2748,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
 
   const seedTurnThread = (threadId: string | undefined): void => {
     if (threadId === undefined) return;
-    if (turnStartedAt !== undefined) turnTouched.add(threadId);
-    else turnSeed.add(threadId);
+    if (turnStartedAt !== undefined) {
+      turnTouched.add(threadId);
+      touchTurnLedger();
+    } else turnSeed.add(threadId);
   };
 
   const addSpend = (totals: Map<string, ThreadSpend>, id: string, share: ThreadSpend): void => {
@@ -2685,6 +2761,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
 
   /** Per-call subdivision: explicit thread per slot, unresolved slots fall back to turnTouched. */
   const allocateTurnCalls = (): Map<string, ThreadSpend> => {
+    if (turnLedgerCache?.version === turnLedgerVersion) return turnLedgerCache.allocations;
+    options.onTurnAllocation?.();
     const totals = new Map<string, ThreadSpend>();
     const fallback = [...turnTouched].filter(id => board.threads.has(id));
     for (const call of turnCalls) {
@@ -2705,6 +2783,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         for (const [id, part] of splitThreadSpend(share, fallback)) addSpend(totals, id, part);
       });
     }
+    turnLedgerCache = { version: turnLedgerVersion, allocations: totals };
     return totals;
   };
 
@@ -2730,6 +2809,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         pi.logger.warn(`ViBoard: could not save director spend for ${threadId}: ${messageOf(error)}`);
       }
     }
+    bumpCardEpoch();
   };
 
   const resetTurnLedger = (): void => {
@@ -2738,6 +2818,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     orphanToolSlots.length = 0;
     toolSlotById.clear();
     toolResolvedThreads.clear();
+    touchTurnLedger();
   };
 
   /** Oversight's session-wide cap: S already holds director/task spend; add spawn and capped legacy. */
@@ -2798,8 +2879,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const settled = board.spend.get(id) ?? { tokens: 0, cost: 0 };
     let tokens = settled.tokens;
     let cost = settled.cost;
-    for (const [runId, threadId] of runThread) {
-      if (threadId !== id) continue;
+    for (const runId of runsByThread.get(id) ?? []) {
       const live = readRunUsage(runId);
       if (live === undefined) continue;
       const folded = foldedSpend.get(runId) ?? { tokens: 0, cost: 0 };
@@ -2819,6 +2899,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    * already inside S, so only a detached `spawn` run persists an Oversight-only event.
    */
   const foldRun = (id: string): void => {
+    runUsageReads.delete(id);
+    bumpCardEpoch();
     const live = readRunUsage(id);
     if (live === undefined) return;
     const folded = foldedSpend.get(id) ?? { tokens: 0, cost: 0 };
@@ -2841,6 +2923,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       pi.appendEntry(EVENT_TYPE, event);
       foldedSpend.set(id, live);
       applyEvent(board, event);
+      bumpCardEpoch();
     } catch (error) {
       pi.logger.warn(`ViBoard: could not save the spend of run ${id}: ${messageOf(error)}`);
     }
@@ -3021,6 +3104,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     // At the cap the frozen elapsed is the whole truth: drop the anchor so nothing accrues past it.
     if (budgetAtCap(budget, now)) delete budget.anchorAt;
     else budget.anchorAt = now;
+    bumpCardEpoch();
   };
 
   const flushAllBudgets = (now = Date.now()): void => {
@@ -3211,6 +3295,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     armBudgetTimer(ctx);
     void reloadDeadlines(ctx);
     refreshWidget(ctx);
+    bumpCardEpoch();
     bump();
     return { ok: true };
   };
@@ -3528,6 +3613,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const afterBoardChange = (ctx: ExtensionContext): void => {
     void reloadDeadlines(ctx);
     refreshWidget(ctx);
+    bumpCardEpoch();
+    touchTurnLedger();
     bump();
   };
 
@@ -7159,7 +7246,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   };
 
   /** A ViBoard-owned command run from the composer; the set is the extension point for new ones. */
-  const openFromBoard = (ctx: ExtensionContext, args: string): boolean => {
+  const openFromBoard = async (ctx: ExtensionContext, args: string): Promise<boolean> => {
     const raw = args.trim();
     if (raw === "") {
       ctx.ui.notify("ViBoard: the board is already open.", "info");
@@ -7169,6 +7256,11 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       const id = ensureTodoThread(ctx) ?? todoThreadId();
       if (id === undefined) boardNotice(ctx, "ViBoard: the TODO thread is unavailable.");
       else openView?.revealTodo(id, "editor");
+      return true;
+    }
+    const pruneRequest = /^prune(?:\s+([\s\S]*))?$/i.exec(raw);
+    if (pruneRequest) {
+      await pruneCommand(ctx, pruneRequest[1] ?? "", openView?.selectedThreadId);
       return true;
     }
     if (/^plan$/i.test(raw)) {
@@ -7196,6 +7288,161 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   const boardNotice = (ctx: ExtensionContext, text: string, threadId?: string): void => {
     if (openView !== undefined) openView.showNotice(text, threadId);
     else ctx.ui.notify(text, "warning");
+  };
+
+  type RetentionMode = "all" | "closed" | "messages";
+  interface RetentionOutcome {
+    pruned: number;
+    trimmedThreads: number;
+    trimmedRows: number;
+    failed: boolean;
+  }
+  /** One warn per failing streak, so a broken branch does not log on every open or turn end. */
+  let retentionFailureLogged = false;
+  const warnRetentionFailure = (detail: string): void => {
+    if (retentionFailureLogged) return;
+    retentionFailureLogged = true;
+    pi.logger.warn(`ViBoard: retention could not be saved (${detail}); board unchanged.`);
+  };
+  /** Append then apply one retention event; a failure leaves the live board untouched. */
+  const appendRetentionEvent = (event: BoardEvent): boolean => {
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      warnRetentionFailure(messageOf(error));
+      return false;
+    }
+    let applied = false;
+    try {
+      applied = applyEvent(board, event);
+    } catch (error) {
+      warnRetentionFailure(messageOf(error));
+      return false;
+    }
+    if (!applied) {
+      warnRetentionFailure("the event was refused");
+      return false;
+    }
+    retentionFailureLogged = false;
+    return true;
+  };
+  /** Drop every thread-keyed runtime binding for a pruned id; the board entry itself is gone. */
+  const forgetPrunedThread = (id: string): void => {
+    forgetClosedThread(id);
+    drafts.delete(id);
+    seen.delete(id);
+    planRevealed.delete(id);
+    turnTouched.delete(id);
+    turnSeed.delete(id);
+    localPlanBindings.delete(id);
+    const prefix = `${id}:`;
+    for (const key of [...contextNotices.keys()]) if (key.startsWith(prefix)) contextNotices.delete(key);
+    for (const [callId, threadId] of [...toolResolvedThreads]) {
+      if (threadId === id) toolResolvedThreads.delete(callId);
+    }
+    for (const slot of toolSlotById.values()) if (slot.threadId === id) slot.threadId = null;
+    for (const slot of orphanToolSlots) if (slot.threadId === id) slot.threadId = null;
+    for (const call of turnCalls) {
+      for (const slot of call.slots) if (slot.threadId === id) slot.threadId = null;
+    }
+    const boundRuns = runsByThread.get(id);
+    if (boundRuns !== undefined) for (const runId of [...boundRuns]) setRunThread(runId, null);
+    runsByThread.delete(id);
+    for (const [runId, threadId] of [...gateRuns]) {
+      if (threadId === id) dropGateRun(runId);
+    }
+  };
+  /**
+   * Apply bounded retention to the live board: prune aged/capped explicitly closed threads, then
+   * trim over-limit open threads. Main session only, never a side turn; idempotent, no timer.
+   */
+  const runRetention = async (
+    ctx: ExtensionContext,
+    knobs: ViboardKnobs,
+    mode: RetentionMode = "all",
+  ): Promise<RetentionOutcome> => {
+    const outcome: RetentionOutcome = { pruned: 0, trimmedThreads: 0, trimmedRows: 0, failed: false };
+    if (ctx.agent.kind !== "main" || sideTurnScope.getStore() === true) return outcome;
+    const now = Date.now();
+    const queuedThreads = new Set<string>();
+    for (const item of queued) if (item.threadId !== undefined) queuedThreads.add(item.threadId);
+    if (mode !== "messages") {
+      const plan = planClosedThreadPrune(board, {
+        now,
+        retentionSeconds: knobs.closedThreadRetentionSeconds,
+        retentionMax: knobs.closedThreadRetentionMax,
+        protectedIds: queuedThreads,
+      });
+      if (plan.event !== undefined) {
+        if (appendRetentionEvent(plan.event)) {
+          const removed = plan.ids.filter(id => !board.threads.has(id));
+          if (removed.length > 0) {
+            // Clear the outgoing composer's dirty buffer before its pruned draft is deleted.
+            const selected = openView?.selectedThreadId;
+            if (selected !== undefined && removed.includes(selected)) openView?.flushDraft();
+            for (const id of removed) forgetPrunedThread(id);
+            if (lastSelectedId !== undefined && removed.includes(lastSelectedId)) lastSelectedId = undefined;
+            syncPlanGate(ctx);
+            outcome.pruned = removed.length;
+          }
+        } else {
+          outcome.failed = true;
+        }
+      }
+    }
+    if (mode !== "closed") {
+      for (const thread of openThreads(board)) {
+        if (thread.kind === "irc") continue;
+        const event = planThreadTrim(thread, {
+          now,
+          limit: knobs.threadMessageRetention,
+          protected: queuedThreads.has(thread.id),
+        });
+        if (event === undefined) continue;
+        if (!appendRetentionEvent(event)) {
+          outcome.failed = true;
+          continue;
+        }
+        const total = thread.messages.length;
+        const seenCount = seen.get(thread.id);
+        if (seenCount !== undefined) seen.set(thread.id, Math.max(0, Math.min(total, seenCount - event.drop)));
+        const revealed = planRevealed.get(thread.id);
+        if (revealed !== undefined && revealed >= 0) {
+          planRevealed.set(thread.id, Math.max(0, revealed - event.drop));
+        }
+        outcome.trimmedThreads += 1;
+        outcome.trimmedRows += event.drop;
+      }
+    }
+    if (outcome.pruned > 0 || outcome.trimmedThreads > 0) afterBoardChange(ctx);
+    return outcome;
+  };
+
+  /** `/viboard prune [closed|messages|all]`: run retention now and report counts in-board. */
+  const pruneCommand = async (ctx: ExtensionContext, args: string, threadId?: string): Promise<boolean> => {
+    const raw = args.trim().toLowerCase();
+    let mode: RetentionMode;
+    if (raw === "" || raw === "all") mode = "all";
+    else if (raw === "closed") mode = "closed";
+    else if (raw === "messages") mode = "messages";
+    else {
+      boardNotice(ctx, "ViBoard: usage: /viboard prune [closed|messages|all].", threadId);
+      return true;
+    }
+    const outcome = await runRetention(ctx, await knobsFor(ctx), mode);
+    if (outcome.failed) {
+      boardNotice(ctx, "ViBoard: retention could not save every change; the board shows what applied.", threadId);
+      return true;
+    }
+    const prunedWord = outcome.pruned === 1 ? "thread" : "threads";
+    const rowWord = outcome.trimmedRows === 1 ? "row" : "rows";
+    const trimmedWord = outcome.trimmedThreads === 1 ? "thread" : "threads";
+    boardNotice(
+      ctx,
+      `ViBoard: pruned ${outcome.pruned} closed ${prunedWord}; trimmed ${outcome.trimmedRows} ${rowWord} (${outcome.trimmedThreads} ${trimmedWord}).`,
+      threadId,
+    );
+    return true;
   };
 
   /** `/plan <brief>`: the board's plan surface; the host's plan-mode toggle refuses in vibe mode. */
@@ -7593,6 +7840,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     btw: runBtwCommand,
     plan: (ctx, args, threadId) => planCommand(ctx, args, threadId),
     todo: (ctx, args) => todoBoardCommand(ctx, args),
+    prune: (ctx, args, threadId) => pruneCommand(ctx, args, threadId),
     budget: (ctx, args, threadId) => budgetCommand(ctx, args, threadId),
     compact: (ctx, args, threadId) => compactCommand(ctx, args, threadId),
     shake: (ctx, args, threadId) => shakeCommand(ctx, args, threadId),
@@ -7639,6 +7887,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       armTodoRetention(ctx);
       refreshWidget(ctx);
     }
+    await runRetention(ctx, knobs);
       const composer = await composerFor(ctx);
       // Capture the host's own provider once per session; the board gets the live instance.
       let autocomplete: BoardViewDeps["autocomplete"];
@@ -7706,6 +7955,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
                 planRevealed.set(id, index);
               },
               threadCost: id => cardCost(id, ctx),
+              budgetEpoch: () => cardEpoch,
               budget: id => {
                 if (irc.has(id)) {
                   const spend = threadSpend(id, ctx);
@@ -7740,6 +7990,12 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               },
               compactRun: () => compactRunNow(),
               updateCountdown,
+              countdownMap: countdownMapFor,
+              threadActivity: id => {
+                if (!irc.has(id)) return undefined;
+                const runId = irc.runId(id);
+                return runId === undefined ? undefined : runActivity(runId);
+              },
               factsForThread: id => mirrorFacts(id, ctx),
               ircThreads: () => irc.threads(),
               ircStream: id => irc.stream(id),
@@ -7761,7 +8017,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               },
               threadSort: knobs.threadSort,
               drafts: () => drafts,
-              stream: () => feed.snapshot(),
+              stream: () => feed.cachedSnapshot(),
               saveDraft: persistDraft,
               copyText: async (text: string) => {
                 try {
@@ -7784,6 +8040,14 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               sendForm: (id, data) => sendFormToThread(ctx, id, data),
               queueCounts: () => queueCounts(queued),
               queuedReplies: id => queued.filter(item => item.threadId === id).length,
+              queuedRepliesByThread: () => {
+                const counts = new Map<string, number>();
+                for (const item of queued) {
+                  if (item.threadId === undefined) continue;
+                  counts.set(item.threadId, (counts.get(item.threadId) ?? 0) + 1);
+                }
+                return counts;
+              },
               pendingReplies,
               recallQueued: id => recallQueued(ctx, id),
               shipQueued: id => shipQueued(ctx, id),
@@ -7860,6 +8124,12 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     handler: async (args, ctx) => {
       if (ctx.agent.kind !== "main") {
         ctx.ui.notify("ViBoard: the board belongs to the top-level session.", "warning");
+        return;
+      }
+      const raw = args.trim();
+      const pruneRequest = /^prune(?:\s+([\s\S]*))?$/i.exec(raw);
+      if (pruneRequest) {
+        await pruneCommand(ctx, pruneRequest[1] ?? "");
         return;
       }
       if (!ctx.hasUI || ctx.mode !== "tui") {
@@ -8073,6 +8343,9 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       else delete budget.anchorAt;
     }
     drafts = rebuildDrafts(branch);
+    // A pruned thread is gone from the board; its draft must not outlive it on this branch.
+    for (const id of [...drafts.keys()]) if (!board.threads.has(id)) drafts.delete(id);
+    if (lastSelectedId !== undefined && !board.threads.has(lastSelectedId)) lastSelectedId = undefined;
     // Marks and the warning record live with the session transcript: a reload or resume keeps them.
     contextMarks = rebuildMarks(branch);
     discipline = rebuildDiscipline(branch);
@@ -8099,7 +8372,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     irc.clear();
     // A branch switch renumbers threads and voids the old branch's sums, so a run still live on the
     // host keeps no thread here: it counts only toward Oversight, never into an unrelated card.
-    for (const runId of runThread.keys()) runThread.set(runId, null);
+    for (const runId of runThread.keys()) setRunThread(runId, null);
+    runsByThread.clear();
     foldedSpend.clear();
     spawnBriefs.clear();
     spawnNames.clear();
@@ -8188,6 +8462,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     publishBudgetSnapshot(ctx, true);
     // The queue emptied above; no queued age needs frames on the new branch.
     armClock(ctx);
+    await runRetention(ctx, reloadKnobs);
   };
 
   const builtinHostFor = (agentId: string): BuiltinHostSession | undefined => {
@@ -8426,7 +8701,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
             generatedRuns.add(runId);
             if (irc.setSessionName(runId, undefined)) bump();
           }
-          runThread.set(runId, briefThread(brief));
+          setRunThread(runId, briefThread(brief));
           runSource.set(runId, source);
           const taskTag = briefTaskTag(brief);
           if (taskTag !== undefined) {
@@ -8474,6 +8749,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     if (ctx.agent.kind === "main") {
       resetTurnLedger();
       for (const id of turnSeed) turnTouched.add(id);
+      if (turnTouched.size > 0) touchTurnLedger();
       turnSeed.clear();
       noteActivity(now);
       openView?.flushDraft();
@@ -8588,6 +8864,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       duration !== undefined && timestamp !== undefined ? timestamp + duration : Date.now(),
       event.message.usage.output,
     );
+    runUsageReads.clear();
+    bumpCardEpoch();
     bump();
   });
 
@@ -8623,6 +8901,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // Capture this turn's prose before the turn clock clears; the mirror appends after it, so
     // the new rows never read as the turn's own tool posts and arm no deadline.
     const main = ctx.agent.kind === "main";
+    const compactionPending = main && pendingContextCompact !== undefined;
     const turnStart = main ? turnStartedAt : undefined;
     const prose = main ? turnProse : [];
     if (main) turnProse = [];
@@ -8679,7 +8958,18 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     if (main && event.willContinue !== true && pendingContextCompact !== undefined) {
       void drainContextCompact(ctx);
     }
-    if (main) returnAfterHandoff(ctx);
+    if (main) {
+      const idleForRetention =
+        event.willContinue !== true &&
+        sideTurnScope.getStore() !== true &&
+        idleHost(ctx) &&
+        !compactionPending &&
+        pendingHandoff === undefined &&
+        !compactStarting &&
+        compactRun?.phase !== "running";
+      if (idleForRetention) await runRetention(ctx, await knobsFor(ctx));
+      returnAfterHandoff(ctx);
+    }
   });
 
   pi.on("session_start", async (_event, ctx) => {
