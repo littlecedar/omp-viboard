@@ -799,6 +799,12 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   history, autocomplete). Pointer reports arrive through the `viboard` canvas node; the board borrows
   `tui.mouse` (any-motion tracking) for its lifetime and clears it on close. A bare hover report —
   motion with no button, wheel or open drag — repaints nothing; drags, wheels and clicks still do.
+  A left drag inside Threads, Stream or Conversation selects that pane's text only and paints
+  inverse SGR on the selected cells; release copies through `copyText` and keeps the selection.
+  `Alt+C` (plus `Super+C` / `Ctrl+Shift+C`) copies the selection or the focused pane's visible rows;
+  the first `Esc` clears a selection before the second closes the board. A plain click copies
+  nothing. The selection clears on thread switch, TODO/conversation mode change, context detail
+  open, compaction cover, and a press outside the selected pane.
 - `StreamFeed` is an in-memory tail (24 blocks, 8,000 chars per block, 24,000 total) of text,
   thinking, and tool blocks. A tool call is one dim row (`▸ name detail`) with a ` · 3 lines` or
   ` · ✗ exit 1` result tail. The pane keeps earlier turns; only the live rate and turn summary
@@ -1084,7 +1090,8 @@ is a regression even when the suite is green.
 |`src/tui/accent.ts`|Vendored host session accent (OKLCH arc, contrast clamp), session-accent stops for the frame ramp, caches|
 |`src/tui/markdown.ts`|`renderMarkdown` rows through the host renderer|
 |`src/tui/layout.ts`|`RowStack` (fixed/grow row budgets) and `ColumnSplit` (divider, measure)|
-|`src/tui/viewport.ts`|`Viewport`: clip, scrollbar geometry, reveal ranges|
+|`src/tui/viewport.ts`|`Viewport`: clip, scrollbar geometry, reveal ranges, `getLines`/`contentWidth` read-only accessors|
+|`src/tui/selection.ts`|Host-free pane selection model (`begin`/`extend`/`resolve`/`ranges`/`text`/`visibleText`/`inverseRow`); the one named seam over `@oh-my-pi/pi-tui/term/transcript-cells`|
 |`src/tui/editor.ts`|`EditorModel`: host `<editor>` node + field widget, undo, history, chip, autocomplete (mention palette, scope walk, inline emoji)|
 |`src/tui/form.ts`|`BoardForm`: host `parseHtmlForm` AST drawn as rows, cursor, per-field editors, submit|
 |`src/tui/board-node.ts`|`viboard`-role canvas node: painter, one whole-board hit, pointer sink|

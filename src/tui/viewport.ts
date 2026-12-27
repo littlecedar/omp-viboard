@@ -147,6 +147,16 @@ export class Viewport {
     this.#reconcileBounds(oldTotal, oldHeight);
   }
 
+  /** The absolute content rows backing this viewport. */
+  getLines(): readonly string[] {
+    return this.#lines;
+  }
+
+  /** Selectable content width, excluding the scrollbar column when one is drawn. */
+  contentWidth(width: number): number {
+    return Math.max(0, bounded(width) - (this.#showsScrollbar() ? 1 : 0));
+  }
+
   setHeight(height: number): void {
     const next = bounded(height);
     if (next === this.#height) return;
@@ -265,7 +275,7 @@ export class Viewport {
     const total = this.#lines.length;
     const showScrollbar = this.#showsScrollbar();
     this.#offset = clampScrollOffset(this.#offset, total, this.#height);
-    const contentWidth = Math.max(0, safeWidth - (showScrollbar ? 1 : 0));
+    const contentWidth = this.contentWidth(width);
     const thumb = showScrollbar ? scrollbarThumbRange(this.#height, total, this.#offset) : undefined;
     const track = this.#theme.track(DEFAULT_TRACK);
     const bar = this.#theme.thumb(DEFAULT_THUMB);

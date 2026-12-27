@@ -245,6 +245,8 @@ interface HarnessOptions {
   /** The extension-owned read record; absent gives this view its own map, baselined on first render. */
   seen?: Map<string, number>;
   markdown?: (text: string, width: number, theme: Theme, textStyle?: string) => readonly string[];
+  /** Records clipboard text and returns a settle result; defaults to ok. */
+  copy?: BoardViewDeps["copyText"];
   themeEpoch?: () => number;
 }
 
@@ -301,6 +303,7 @@ function harness(options: HarnessOptions): Harness {
   };
   const deps: BoardViewDeps = {
     host,
+    copyText: options.copy ?? (async () => ({ ok: true })),
     theme: options.theme ?? identityTheme,
     board: () => {
       boardCalls += 1;
@@ -12473,3 +12476,561 @@ describe("context meter extras", () => {
   });
 });
 
+describe("pane text selection — drag and copy", () => {
+  const threadWithPost = () => {
+    const board = createBoard();
+    const id = open(board, "One", "first line", 1_000);
+    post(board, id, "alpha line one\nalpha line two\nalpha line three", 1_001);
+    return { board, id };
+  };
+
+  /** 0-based board cell of `needle`'s first character in the Conversation pane, derived from rendered rows. */
+  const conversationCell = (lines: readonly string[], needle: string): { row: number; col: number } => {
+    const divider = dividerColumn(lines);
+    const row = lines.findIndex(line => plain(line).slice(divider + 1, -1).includes(needle));
+    expect(row).toBeGreaterThan(0);
+    const right = plain(lines[row]!).slice(divider + 1, -1);
+    return { row, col: divider + 1 + right.indexOf(needle) };
+  };
+
+  /** SGR mouse report at a 0-based board cell; the protocol counts both axes from 1. */
+  const mouse = (view: BoardView, action: "press" | "drag" | "release", col: number, row: number): void => {
+    const button = action === "drag" ? 32 : 0;
+    const suffix = action === "release" ? "m" : "M";
+    view.handleInput(`\x1b[<${button};${col + 1};${row + 1}${suffix}`);
+  };
+
+  const drain = async (): Promise<void> => {
+    for (let index = 0; index < 8; index += 1) await Promise.resolve();
+  };
+
+  test("pane text selection — drag and copy: multi-line drag copies only Conversation text", async () => {
+    const { board, id } = threadWithPost();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const one = conversationCell(lines, "alpha line one");
+    const two = conversationCell(lines, "alpha line two");
+    const three = conversationCell(lines, "alpha line three");
+    const end = three.col + "alpha line three".length;
+    const messagesBefore = board.threads.get(id)!.messages.map(message => message.text);
+
+    mouse(h.view, "press", one.col, one.row);
+    mouse(h.view, "drag", one.col, two.row);
+    mouse(h.view, "drag", end, three.row);
+    mouse(h.view, "release", end, three.row);
+    await drain();
+
+    expect(copies).toEqual(["alpha line one\n  alpha line two\n  alpha line three"]);
+    const copied = copies[0]!;
+    expect(copied).not.toMatch(/[│─╭╮╰╯]/);
+    expect(copied).not.toContain("Reply to this thread");
+    expect(copied).not.toContain("TOPIC");
+    expect(copied).not.toContain("waiting for agent");
+    expect(copied).not.toContain("Director ·");
+    expect(board.threads.get(id)!.messages.map(message => message.text)).toEqual(messagesBefore);
+    expect(rightText(h.view.render(120))).toContain("ViBoard: copied 3 lines.");
+  });
+
+  test("pane text selection — drag and copy: a drag past the pane clamps to Conversation content", async () => {
+    const { board, id } = threadWithPost();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const start = conversationCell(lines, "alpha line one");
+
+    mouse(h.view, "press", start.col, start.row);
+    // Board cell (119, 39) is the bottom-right frame corner, far outside the Conversation body.
+    mouse(h.view, "drag", 119, 39);
+    mouse(h.view, "release", 119, 39);
+    await drain();
+
+    expect(copies).toEqual(["alpha line one\n  alpha line two\n  alpha line three"]);
+    const copied = copies[0]!;
+    expect(copied).not.toMatch(/[│─╭╮╰╯]/);
+    expect(copied).not.toContain("Reply to this thread");
+    expect(copied).not.toContain("TOPIC");
+    expect(copied).not.toContain("waiting for agent");
+    expect(copied).not.toContain("Director ·");
+    expect(copied).not.toContain("[t1]");
+  });
+
+  test("pane text selection — drag and copy: plain clicks select and focus without copying", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    open(board, "Two", "second", 11);
+    const copies: string[] = [];
+    const selected: Array<string | undefined> = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: t1,
+      initialFocus: "input",
+      onThreadSelect: id => selected.push(id),
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const cardRow = lines.findIndex(line => plain(line).slice(0, divider).includes("[t2]"));
+    expect(cardRow).toBeGreaterThan(0);
+    const cardCol = plain(lines[cardRow]!).indexOf("[t2]");
+
+    mouse(h.view, "press", cardCol, cardRow);
+    mouse(h.view, "release", cardCol, cardRow);
+    await drain();
+    expect(h.view.selectedThreadId).toBe("t2");
+    expect(h.view.focus).toBe("threads");
+    expect(selected).toEqual(["t2"]);
+    expect(copies).toEqual([]);
+
+    const next = h.view.render(120);
+    const body = conversationCell(next, "second");
+    mouse(h.view, "press", body.col, body.row);
+    mouse(h.view, "release", body.col, body.row);
+    await drain();
+    expect(h.view.focus).toBe("conversation");
+    expect(copies).toEqual([]);
+    expect(rightText(h.view.render(120))).not.toContain("ViBoard: copied");
+  });
+
+  test("pane text selection — drag and copy: a failed clipboard write surfaces a notice", async () => {
+    const { board, id } = threadWithPost();
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async () => ({ ok: false, error: "clipboard unavailable" }),
+    });
+    const lines = h.view.render(120);
+    const one = conversationCell(lines, "alpha line one");
+    const two = conversationCell(lines, "alpha line two");
+    const end = two.col + "alpha line two".length;
+
+    mouse(h.view, "press", one.col, one.row);
+    mouse(h.view, "drag", end, two.row);
+    mouse(h.view, "release", end, two.row);
+    await drain();
+
+    const rendered = rightText(h.view.render(120));
+    expect(rendered).toContain("ViBoard: copy failed: clipboard unavailable");
+    expect(rendered).not.toContain("ViBoard: copied");
+  });
+
+  test("pane text selection — drag and copy: a partial clipboard write surfaces tmux paste-buffer guidance", async () => {
+    const { board, id } = threadWithPost();
+    const guidance =
+      "tmux blocks clipboard forwarding; text is in the tmux paste buffer; press C-a ] to paste; run tmux set -s set-clipboard on";
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async () => ({ ok: false, partial: true, tmuxBuffer: true, error: guidance }),
+    });
+    const lines = h.view.render(120);
+    const one = conversationCell(lines, "alpha line one");
+    const two = conversationCell(lines, "alpha line two");
+    const end = two.col + "alpha line two".length;
+
+    mouse(h.view, "press", one.col, one.row);
+    mouse(h.view, "drag", end, two.row);
+    mouse(h.view, "release", end, two.row);
+    await drain();
+
+    const rendered = rightText(h.view.render(240));
+    expect(rendered).toContain(`ViBoard: ${guidance}`);
+    expect(rendered).not.toContain("ViBoard: copy failed");
+    expect(rendered).not.toContain("ViBoard: copied");
+  });
+
+  test("pane text selection — drag and copy: a plain click after a drag does not copy again", async () => {
+    const { board, id } = threadWithPost();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const one = conversationCell(lines, "alpha line one");
+    const three = conversationCell(lines, "alpha line three");
+    const end = three.col + "alpha line three".length;
+
+    mouse(h.view, "press", one.col, one.row);
+    mouse(h.view, "drag", end, three.row);
+    mouse(h.view, "release", end, three.row);
+    await drain();
+    expect(copies).toHaveLength(1);
+
+    const again = h.view.render(120);
+    const two = conversationCell(again, "alpha line two");
+    mouse(h.view, "press", two.col, two.row);
+    mouse(h.view, "release", two.col, two.row);
+    await drain();
+    expect(copies).toHaveLength(1);
+  });
+});
+
+describe("pane text selection — glyphs and clipping", () => {
+  /** Whether an SGR sequence sets inverse (7) rather than clearing it (27). */
+  const hasInverse = (sgr: string): boolean => {
+    const match = /^\x1b\[([0-9;]*)m$/.exec(sgr);
+    if (match === null) return false;
+    return match[1]!.split(";").filter(Boolean).map(Number).includes(7);
+  };
+  const settle = async (): Promise<void> => {
+    for (let turn = 0; turn < 8; turn += 1) await Promise.resolve();
+  };
+  /** Board columns are 0-based; SGR mouse sequences count from 1. */
+  const dragSelect = (view: BoardView, from: { col: number; row: number }, to: { col: number; row: number }): void => {
+    view.handleInput(`\x1b[<0;${from.col + 1};${from.row + 1}M`);
+    view.handleInput(`\x1b[<32;${to.col + 1};${to.row + 1}M`);
+    view.handleInput(`\x1b[<0;${to.col + 1};${to.row + 1}m`);
+  };
+  const conversationRow = (lines: readonly string[], needle: string): number => {
+    const divider = dividerColumn(lines);
+    return lines.findIndex(line => plain(line).slice(divider + 1, -1).includes(needle));
+  };
+
+  test("pane text selection — glyphs and clipping: a drag ending inside a wide glyph copies the whole glyph", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "wide 中 and 😀 tail", 10);
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const contentLeft = divider + 2;
+    const row = conversationRow(lines, "😀");
+    expect(row).toBeGreaterThanOrEqual(0);
+    const line = lines[row]!;
+    let glyphCol = -1;
+    for (let col = contentLeft; col < 118; col += 1) {
+      if (cellAt(line, col) === "😀") {
+        glyphCol = col;
+        break;
+      }
+    }
+    expect(glyphCol).toBeGreaterThanOrEqual(contentLeft);
+    // Press at the first content cell, drag into the glyph's second cell, release.
+    dragSelect(h.view, { col: contentLeft, row }, { col: glyphCol + 1, row });
+    await settle();
+    expect(copies).toHaveLength(1);
+    const copied = copies[0]!;
+    expect(copied).toBe("  wide 中 and 😀");
+    expect(copied).not.toContain("\uFFFD");
+    // No lone surrogate half survived the cell cut.
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(copied)).toBe(false);
+  });
+
+  test("pane text selection — glyphs and clipping: a clipped Stream row copies its visible prefix and not the hidden suffix", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const toolText = `read ${"x".repeat(200)}HIDDEN_SUFFIX`;
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "stream",
+      stream: () => ({
+        blocks: [{ id: 1, kind: "tool" as const, text: toolText }],
+        active: false,
+        updatedAt: undefined,
+      }),
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const row = lines.findIndex(line => plain(line).slice(1, divider).includes("▸ read"));
+    expect(row).toBeGreaterThan(0);
+    const visible = plain(lines[row]!).slice(2, divider).trimEnd();
+    expect(visible.startsWith("▸ read ")).toBe(true);
+    expect(visible.endsWith("…")).toBe(true);
+    expect(plain(lines[row]!)).not.toContain("HIDDEN_SUFFIX");
+    // Drag from the first content cell across the pane's full inner width to its last cell.
+    dragSelect(h.view, { col: 2, row }, { col: divider - 1, row });
+    await settle();
+    expect(copies).toHaveLength(1);
+    expect(copies[0]).toBe(visible);
+    expect(copies[0]).toContain("…");
+    expect(copies[0]).not.toContain("HIDDEN_SUFFIX");
+  });
+
+  test("pane text selection — glyphs and clipping: inverse highlight stays inside the selected Conversation cells", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "hello selection world", 10);
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const linesBefore = h.view.render(120);
+    const divider = dividerColumn(linesBefore);
+    const contentLeft = divider + 2;
+    const row = conversationRow(linesBefore, "hello selection world");
+    expect(row).toBeGreaterThanOrEqual(0);
+    const selectedCol = contentLeft + 3;
+    expect(hasInverse(sgrAt(linesBefore[row]!, selectedCol))).toBe(false);
+    dragSelect(h.view, { col: contentLeft, row }, { col: contentLeft + 6, row });
+    await settle();
+    expect(copies).toHaveLength(1);
+    const linesAfter = h.view.render(120);
+    // A selected cell between the pane's text columns carries inverse styling.
+    expect(selectedCol).toBeGreaterThan(divider + 1);
+    expect(selectedCol).toBeLessThan(118);
+    expect(hasInverse(sgrAt(linesAfter[row]!, selectedCol))).toBe(true);
+    expect(sgrAt(linesAfter[row]!, selectedCol)).toContain("7");
+    expect(linesAfter[row]).toContain("\x1b[7m");
+    // The top border row keeps its pre-drag SGR and never gains inverse.
+    for (let col = 0; col < 120; col += 1) {
+      expect(sgrAt(linesAfter[0]!, col)).toBe(sgrAt(linesBefore[0]!, col));
+      expect(hasInverse(sgrAt(linesAfter[0]!, col))).toBe(false);
+    }
+    // The divider column, and every cell left of the pane, stay untouched on every row.
+    for (let index = 0; index < linesAfter.length; index += 1) {
+      for (let col = 0; col <= divider; col += 1) {
+        expect(sgrAt(linesAfter[index]!, col)).toBe(sgrAt(linesBefore[index]!, col));
+        expect(hasInverse(sgrAt(linesAfter[index]!, col))).toBe(false);
+      }
+    }
+    // The selected row's scrollbar cell sits outside the selected range too.
+    expect(hasInverse(sgrAt(linesAfter[row]!, 118))).toBe(false);
+    expect(hasInverse(sgrAt(linesAfter[row]!, contentLeft + 20))).toBe(false);
+  });
+});
+
+describe("pane text selection — keys and notices", () => {
+  const drain = async (): Promise<void> => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  };
+
+  const buildConversation = (): { board: BoardState; threadId: string } => {
+    const board = createBoard();
+    const threadId = open(board, "Alpha thread", "first message", 10);
+    for (let index = 1; index <= 12; index += 1) {
+      post(board, threadId, `message number ${index} with enough words to wrap around maybe`, 20 + index);
+    }
+    return { board, threadId };
+  };
+
+  const drag = (h: Harness, fromCol: number, fromRow: number, toCol: number, toRow: number): void => {
+    h.view.handleInput(`\x1b[<0;${fromCol + 1};${fromRow + 1}M`);
+    h.view.handleInput(`\x1b[<32;${toCol + 1};${toRow + 1}M`);
+    h.view.handleInput(`\x1b[<0;${toCol + 1};${toRow + 1}m`);
+  };
+
+  const wheelUp = (h: Harness, col: number, row: number): void => {
+    h.view.handleInput(`\x1b[<64;${col + 1};${row + 1}M`);
+  };
+
+  test("pane text selection — keys and notices: scrolling after a drag keeps the selected text for Alt+C", async () => {
+    const { board, threadId } = buildConversation();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: threadId,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const before = h.view.render(120);
+    const divider = dividerColumn(before);
+    const msgRow = rightRow(before, "message number 12");
+    expect(msgRow).toBeGreaterThan(0);
+    drag(h, divider + 2, msgRow - 1, divider + 2 + 60, msgRow);
+    await drain();
+    const selected = "Director · 1970-01-01\n  message number 12 with enough words to wrap around maybe";
+    expect(copies).toEqual([selected]);
+    const afterDrag = h.view.render(120);
+    // The copy notice lands at the tail and scrolls the viewport; the selected rows stay visible.
+    expect(rightRow(afterDrag, "message number 12")).toBeGreaterThan(0);
+    expect(afterDrag.some(line => line.includes("\x1b[7m"))).toBe(true);
+    const topBefore = rightText(afterDrag).split("\n")[0];
+    for (let step = 0; step < 6; step += 1) wheelUp(h, divider + 10, 3);
+    const afterScroll = h.view.render(120);
+    expect(rightText(afterScroll).split("\n")[0]).not.toBe(topBefore);
+    expect(rightText(afterScroll)).toContain("message number 1 with");
+    expect(rightRow(afterScroll, "message number 12")).toBe(-1);
+    expect(afterScroll.some(line => line.includes("\x1b[7m"))).toBe(false);
+    h.view.handleInput("\x1bc");
+    await drain();
+    expect(copies).toEqual([selected, selected]);
+  });
+
+  test("pane text selection — keys and notices: Alt+C with no selection copies the focused pane's visible rows", async () => {
+    const { board, threadId } = buildConversation();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: threadId,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const width = 120;
+    const lines = h.view.render(width);
+    const divider = dividerColumn(lines);
+    const boundary = inner(lines).findIndex(line => /^[─ ]+$/.test(plain(line).slice(divider + 1, -1)));
+    expect(boundary).toBeGreaterThan(0);
+    const visibleRows = inner(lines)
+      .slice(0, boundary + 1)
+      .map(line => plain(line).slice(divider + 2, width - 2).trimEnd());
+    const expected = visibleRows.join("\n").replace(/^(?:[ \t]*\n)+/, "").replace(/\s+$/, "");
+    expect(expected).toContain("message number 5 with enough words to wrap around maybe");
+    expect(expected).toContain("message number 12 with enough words to wrap around maybe");
+    expect(expected).not.toContain("message number 4 with enough words to wrap around maybe");
+    expect(expected).not.toContain("Alpha thread");
+    expect(expected).not.toContain("Reply to this thread");
+    expect(expected).not.toContain("no output yet");
+    h.view.handleInput("\x1bc");
+    await drain();
+    expect(copies).toEqual([expected]);
+  });
+
+  test("pane text selection — keys and notices: first escape clears the selection, second closes the board", async () => {
+    const { board, threadId } = buildConversation();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: threadId,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const msgRow = rightRow(lines, "message number 12");
+    expect(msgRow).toBeGreaterThan(0);
+    drag(h, divider + 2, msgRow - 1, divider + 2 + 6, msgRow);
+    await drain();
+    expect(copies).toHaveLength(1);
+    const selected = h.view.render(120);
+    expect(selected.some(line => line.includes("\x1b[7m"))).toBe(true);
+    h.view.handleInput("\x1b");
+    const cleared = h.view.render(120);
+    expect(cleared.some(line => line.includes("\x1b[7m"))).toBe(false);
+    expect(plain(cleared[0]!)).toContain("ViBoard");
+    expect(h.results).toEqual([]);
+    h.view.handleInput("\x1b");
+    expect(h.results).toEqual([{ kind: "close" }]);
+  });
+
+  test("pane text selection — keys and notices: copy failure shows a notice and keeps the board open", async () => {
+    const { board, threadId } = buildConversation();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: threadId,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: false, error: "nope" };
+      },
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const row = rightRow(lines, "Director");
+    expect(row).toBeGreaterThan(0);
+    drag(h, divider + 2, row, divider + 10, row);
+    await drain();
+    expect(copies).toEqual(["Director"]);
+    const after = h.view.render(120);
+    expect(after.map(plain).join("\n")).toContain("ViBoard: copy failed: nope");
+    expect(plain(after[0]!)).toContain("ViBoard");
+    expect(h.results).toEqual([]);
+  });
+
+  test("pane text selection — keys and notices: successful copy shows the copied line count notice", async () => {
+    const { board, threadId } = buildConversation();
+    const h = harness({ board, rows: 40, initialThreadId: threadId, initialFocus: "conversation" });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const row = rightRow(lines, "Director");
+    expect(row).toBeGreaterThan(0);
+    drag(h, divider + 2, row, divider + 10, row);
+    await drain();
+    const after = h.view.render(120);
+    expect(after.map(plain).join("\n")).toContain("ViBoard: copied 1 line.");
+    expect(h.results).toEqual([]);
+  });
+
+  test("pane text selection — keys and notices: divider drag still resizes and copies nothing", () => {
+    const { board, threadId } = buildConversation();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: threadId,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    h.view.handleInput(`\x1b[<0;${divider + 1};2M`);
+    h.view.handleInput(`\x1b[<32;${divider + 11};8M`);
+    h.view.handleInput(`\x1b[<0;${divider + 11};8m`);
+    const resized = h.view.render(120);
+    expect(dividerColumn(resized)).toBeGreaterThan(divider);
+    expect(copies).toEqual([]);
+    expect(resized.map(plain).join("\n")).not.toContain("ViBoard: copy");
+    expect(h.results).toEqual([]);
+  });
+});

@@ -436,6 +436,8 @@ interface FakeCtxOptions {
   builtinHost?: (agentId: string) => BuiltinHostSession | undefined;
   /** Follow-up bridge seam; absent stands for no local session bridge. */
   followUpBridge?: () => MainFollowUpBridge | undefined;
+  /** Clipboard seam for `/todo copy`. */
+  copyClipboard?: (text: string) => Promise<{ ok: true } | { ok: false; error: string }>;
   /** Worker host seam for the worker tools. */
   workerHost?: (ctx: ExtensionContext) => WorkerHost | undefined;
 }
@@ -936,6 +938,7 @@ function setup(options: FakeCtxOptions = {}) {
     compactMap: options.compactMap,
     contextView: options.contextView,
     contextDetail: options.contextDetail,
+    copyClipboard: options.copyClipboard,
     workerHost: options.workerHost,
   });
   const tool = viboardTool(pi);

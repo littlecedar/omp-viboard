@@ -1,3 +1,7 @@
+import { Buffer } from "node:buffer";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import * as fs from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { resolveJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import type {
@@ -23,7 +27,10 @@ import { runSubagentFollowUpTurn } from "@oh-my-pi/pi-coding-agent/task/executor
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AsyncJobManager, type AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { WorkerDefinition, WorkerEvent, WorkerHost } from "./worker-runtime";
+import { copyToClipboard, isClipboardTerminalLocal } from "@oh-my-pi/pi-coding-agent/utils/clipboard";
+import { activeTerminalDriver } from "@oh-my-pi/pi-tui/driver/session";
 import { logger } from "@oh-my-pi/pi-utils";
+import { terminalOutputFd } from "@oh-my-pi/pi-utils/terminal-output-guard";
 import { billableTokens, hungerScore } from "./state";
 import { compactMapFromView, type CompactMap } from "./compaction";
 import { cloneTodoPhases, normalizeTodoPhases, scanTodoPhases, type TodoPhase } from "./todo";
@@ -1411,3 +1418,554 @@ export function commitTodoPhases(
   return { ok: false, error: "ViBoard: this host cannot save the todo list." };
 }
 
+const CLIPBOARD_COMMAND_TIMEOUT_MS = 2_000;
+const CLIPBOARD_TMUX_PROBE_TIMEOUT_MS = 500;
+const CLIPBOARD_TMUX_READ_TIMEOUT_MS = 500;
+const CLIPBOARD_TMUX_POLL_TRIES = 3;
+const CLIPBOARD_TMUX_POLL_INTERVAL_MS = 75;
+
+export type ClipboardCommandResult = { ok: true } | { ok: false; error: string };
+
+export type ClipboardCopyVia = "gui" | "tmux-clipboard" | "tmux-passthrough" | "terminal" | "host";
+
+/** Truthful clipboard copy outcome: parity success, tmux-buffer-only partial, or failure. */
+export type ClipboardCopyResult =
+  | { ok: true; via: ClipboardCopyVia; tmuxBuffer?: boolean }
+  | { ok: false; partial: true; tmuxBuffer: boolean; error: string }
+  | { ok: false; partial?: undefined; error: string };
+
+export type TmuxSetClipboard = "on" | "external" | "off";
+export type TmuxAllowPassthrough = "on" | "off" | "all";
+
+/** Capability snapshot from one `tmux display-message` probe. */
+export interface TmuxClipboardState {
+  paneTty: string;
+  clientAttached: boolean;
+  clientSupportsClipboard: boolean;
+  setClipboard: TmuxSetClipboard;
+  allowPassthrough: TmuxAllowPassthrough;
+  paneVisible: boolean;
+  prefix: string;
+}
+
+export type TmuxClipboardProbeResult = { ok: true; output: string } | { ok: false; error: string };
+export type TmuxClipboardReadResult = { ok: true; text: string } | { ok: false; error: string };
+
+/** tmux clipboard operations, backed by tmux subprocesses in production and faked in tests. */
+export interface TmuxClipboardPort {
+  probe: () => Promise<TmuxClipboardProbeResult>;
+  loadBuffer: (payload: string) => Promise<ClipboardCommandResult>;
+  readBuffer: () => Promise<TmuxClipboardReadResult>;
+}
+
+/** Injectable seams for {@link copyTextToClipboard}; defaults use the host util, subprocesses and the live terminal. */
+export interface ClipboardCopyDeps {
+  env?: Readonly<Record<string, string | undefined>>;
+  platform?: NodeJS.Platform;
+  copyHost?: (text: string) => Promise<void>;
+  runCommand?: (command: readonly string[], input: string, timeoutMs: number) => Promise<ClipboardCommandResult>;
+  writeTerminal?: (sequence: string, targetPath?: string) => boolean;
+  tmuxClipboard?: TmuxClipboardPort;
+}
+
+/** Plain OSC 52 clipboard write for `text`. */
+export function osc52Sequence(text: string): string {
+  return `\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`;
+}
+
+/** Wrap a sequence in tmux's DCS passthrough envelope (`allow-passthrough on`/`all`). */
+export function wrapTmuxPassthrough(sequence: string): string {
+  return `\x1bPtmux;${sequence.replaceAll("\x1b", "\x1b\x1b")}\x1b\\`;
+}
+
+function clipboardSpawnEnv(env: Readonly<Record<string, string | undefined>>): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = { ...process.env };
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) delete merged[key];
+    else merged[key] = value;
+  }
+  return merged;
+}
+
+/** Run a helper, feed `input` on stdin, and resolve its exit status; never rejects. */
+function runClipboardInput(
+  command: readonly string[],
+  input: string,
+  timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
+): Promise<ClipboardCommandResult> {
+  const { promise, resolve } = Promise.withResolvers<ClipboardCommandResult>();
+  let settled = false;
+  const finish = (result: ClipboardCommandResult): void => {
+    if (settled) return;
+    settled = true;
+    resolve(result);
+  };
+  try {
+    const child = spawn(command[0]!, command.slice(1), {
+      stdio: ["pipe", "ignore", "ignore"],
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
+      ...(env === undefined ? {} : { env }),
+    });
+    child.once("error", error => finish({ ok: false, error: `${command[0]}: ${error.message}` }));
+    child.once("close", (code, signal) => {
+      if (code === 0) {
+        finish({ ok: true });
+        return;
+      }
+      finish({
+        ok: false,
+        error: `${command[0]} exited with ${code !== null ? `code ${code}` : `signal ${signal ?? "unknown"}`}`,
+      });
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(input);
+  } catch (error) {
+    finish({ ok: false, error: `${command[0]}: ${error instanceof Error ? error.message : String(error)}` });
+  }
+  return promise;
+}
+
+/** Run a clipboard helper, feed `input` on stdin, and resolve its exit status; never rejects. */
+export function runClipboardCommand(
+  command: readonly string[],
+  input: string,
+  timeoutMs = CLIPBOARD_COMMAND_TIMEOUT_MS,
+): Promise<ClipboardCommandResult> {
+  return runClipboardInput(command, input, timeoutMs);
+}
+
+type ClipboardCaptureResult = { ok: true; stdout: string } | { ok: false; error: string };
+
+/** Run a helper and capture its stdout, with the same timeout/kill discipline as stdin helpers; never rejects. */
+function runClipboardCapture(
+  command: readonly string[],
+  timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
+): Promise<ClipboardCaptureResult> {
+  const { promise, resolve } = Promise.withResolvers<ClipboardCaptureResult>();
+  let settled = false;
+  const finish = (result: ClipboardCaptureResult): void => {
+    if (settled) return;
+    settled = true;
+    resolve(result);
+  };
+  try {
+    const child = spawn(command[0]!, command.slice(1), {
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
+      ...(env === undefined ? {} : { env }),
+    });
+    const chunks: Buffer[] = [];
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    });
+    child.stdout?.on("error", () => {});
+    child.once("error", error => finish({ ok: false, error: `${command[0]}: ${error.message}` }));
+    child.once("close", (code, signal) => {
+      if (code === 0) {
+        finish({ ok: true, stdout: Buffer.concat(chunks).toString("utf8") });
+        return;
+      }
+      finish({
+        ok: false,
+        error: `${command[0]} exited with ${code !== null ? `code ${code}` : `signal ${signal ?? "unknown"}`}`,
+      });
+    });
+  } catch (error) {
+    finish({ ok: false, error: `${command[0]}: ${error instanceof Error ? error.message : String(error)}` });
+  }
+  return promise;
+}
+
+const TMUX_CLIPBOARD_PROBE_FORMAT =
+  "#{pane_tty}\t#{client_tty}\t#{client_termfeatures}\t#{set-clipboard}\t#{allow-passthrough}\t#{prefix}\t#{pane_active}\t#{window_active}";
+
+/** Parse the tab-separated probe answer; missing or unknown fields degrade conservatively. */
+export function parseTmuxClipboardState(output: string): TmuxClipboardState {
+  const line = output.split(/\r?\n/, 1)[0] ?? "";
+  const fields = line.split("\t");
+  const paneTty = (fields[0] ?? "").trim();
+  const clientTty = (fields[1] ?? "").trim();
+  const termFeatures = (fields[2] ?? "").trim();
+  const setClipboardRaw = (fields[3] ?? "").trim();
+  const allowRaw = (fields[4] ?? "").trim();
+  const prefix = (fields[5] ?? "").trim();
+  const paneActive = (fields[6] ?? "").trim();
+  const windowActive = (fields[7] ?? "").trim();
+  const features = termFeatures
+    .split(",")
+    .map(feature => feature.trim())
+    .filter(feature => feature.length > 0);
+  const setClipboard: TmuxSetClipboard =
+    setClipboardRaw === "on" || setClipboardRaw === "external" || setClipboardRaw === "off"
+      ? setClipboardRaw
+      : "off";
+  // tmux < 3.3 has no allow-passthrough option (empty answer) and always forwards DCS.
+  const allowPassthrough: TmuxAllowPassthrough =
+    allowRaw === "on" || allowRaw === "off" || allowRaw === "all"
+      ? allowRaw
+      : allowRaw.length === 0
+        ? "on"
+        : "off";
+  return {
+    paneTty,
+    clientAttached: clientTty.length > 0,
+    clientSupportsClipboard: features.includes("clipboard") || features.includes("Ms"),
+    setClipboard,
+    allowPassthrough,
+    paneVisible: paneActive === "1" && windowActive === "1",
+    prefix,
+  };
+}
+
+/** Production tmux clipboard port: one probe, `load-buffer -`, and `show-buffer` via spawn. */
+export function tmuxClipboardPort(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): TmuxClipboardPort {
+  const spawnEnv = clipboardSpawnEnv(env);
+  const paneTarget = env.TMUX_PANE !== undefined && env.TMUX_PANE.length > 0 ? env.TMUX_PANE : "current";
+  return {
+    probe: async () => {
+      const result = await runClipboardCapture(
+        ["tmux", "display-message", "-p", "-t", paneTarget, TMUX_CLIPBOARD_PROBE_FORMAT],
+        CLIPBOARD_TMUX_PROBE_TIMEOUT_MS,
+        spawnEnv,
+      );
+      return result.ok ? { ok: true, output: result.stdout } : result;
+    },
+    loadBuffer: payload =>
+      runClipboardInput(["tmux", "load-buffer", "-"], payload, CLIPBOARD_COMMAND_TIMEOUT_MS, spawnEnv),
+    readBuffer: async () => {
+      const result = await runClipboardCapture(["tmux", "show-buffer"], CLIPBOARD_TMUX_READ_TIMEOUT_MS, spawnEnv);
+      return result.ok ? { ok: true, text: result.stdout } : result;
+    },
+  };
+}
+
+function writeClipboardToDevice(sequence: string, targetPath: string): boolean {
+  if (targetPath.length === 0 || process.platform === "win32") return false;
+  try {
+    if (!fs.statSync(targetPath).isCharacterDevice()) return false;
+    const fd = fs.openSync(targetPath, fs.constants.O_WRONLY | fs.constants.O_NOCTTY);
+    try {
+      const bytes = Buffer.from(sequence, "utf8");
+      let offset = 0;
+      while (offset < bytes.length) {
+        const written = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+        if (written <= 0) return false;
+        offset += written;
+      }
+      return true;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Write an out-of-band sequence to the terminal. With `targetPath` (a tmux pane tty) write only to
+ * that validated device and never fall back to `/dev/tty`, which could leak to another terminal.
+ * Without `targetPath`, bypass redirected stdout: the running driver's raw writer, else the output
+ * guard's private terminal descriptor, else `/dev/tty`.
+ *
+ * shortcut: deep host subpaths; inside omp those module instances are separate and may see no
+ * driver/output fd, so non-tmux falls back to `/dev/tty`; tmux uses its resolved pane tty instead.
+ */
+export function writeClipboardSequence(sequence: string, targetPath?: string): boolean {
+  if (targetPath !== undefined) return writeClipboardToDevice(sequence, targetPath);
+  try {
+    const driver = activeTerminalDriver();
+    if (driver !== null) {
+      // A driver is painting: go through its ordered frame writer only. Falling back to a
+      // raw fd / /dev/tty on a writeRaw throw would bypass that writer and tear a frame.
+      driver.writeRaw(sequence);
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  try {
+    const fd = terminalOutputFd();
+    if (fd !== null) {
+      fs.writeSync(fd, sequence);
+      return true;
+    }
+  } catch {
+    // Fall through to /dev/tty.
+  }
+  if (process.platform === "win32") return false;
+  try {
+    const fd = fs.openSync("/dev/tty", fs.constants.O_WRONLY);
+    try {
+      fs.writeSync(fd, sequence);
+      return true;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function safeWriteTerminal(
+  writeTerminal: (sequence: string, targetPath?: string) => boolean,
+  sequence: string,
+  targetPath: string | undefined,
+): ClipboardCommandResult {
+  try {
+    if (writeTerminal(sequence, targetPath)) return { ok: true };
+    return {
+      ok: false,
+      error: targetPath === undefined ? "no writable terminal for OSC 52" : `could not write OSC 52 to ${targetPath}`,
+    };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function tmuxPartialError(
+  reasons: readonly string[],
+  state: TmuxClipboardState | undefined,
+  tmuxBuffer: boolean,
+): string {
+  const prefix = state?.prefix.trim() ?? "";
+  const pasteKey = prefix.length > 0 ? `${prefix} ]` : "prefix + ]";
+  const bufferNote = tmuxBuffer
+    ? `text is in the tmux paste buffer; press ${pasteKey} to paste (or run tmux paste-buffer -p)`
+    : "text could not be loaded into the tmux paste buffer";
+  return [
+    ...reasons,
+    bufferNote,
+    "for the system clipboard run one-time: tmux set -s set-clipboard on (or enable allow-passthrough in a visible pane)",
+  ].join("; ");
+}
+
+function tmuxVerificationSentinel(text: string): string {
+  let sentinel: string;
+  do {
+    sentinel = `viboard-clip-sentinel-${process.pid}-${Date.now()}-${randomBytes(6).toString("hex")}`;
+  } while (sentinel === text);
+  return sentinel;
+}
+
+/**
+ * tmux delivery: send only the sequence tmux honours, prove `set-clipboard on` parsed plain OSC 52
+ * (sentinel-guarded against a stale paste buffer), else fall back to DCS passthrough when allowed,
+ * else keep the paste buffer usable and return explicit partial guidance.
+ */
+async function copyTextViaTmux(
+  text: string,
+  port: TmuxClipboardPort,
+  writeTerminal: (sequence: string, targetPath?: string) => boolean,
+): Promise<ClipboardCopyResult> {
+  let probe: TmuxClipboardProbeResult;
+  try {
+    probe = await port.probe();
+  } catch (error) {
+    probe = { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  const loadTextIntoBuffer = async (reasons: string[]): Promise<boolean> => {
+    try {
+      const loaded = await port.loadBuffer(text);
+      if (!loaded.ok) reasons.push(`tmux paste buffer load failed: ${loaded.error}`);
+      return loaded.ok;
+    } catch (error) {
+      reasons.push(`tmux paste buffer load failed: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  };
+  if (!probe.ok) {
+    const reasons = [`tmux probe failed: ${probe.error}`];
+    const buffered = await loadTextIntoBuffer(reasons);
+    const error = tmuxPartialError(reasons, undefined, buffered);
+    logger.warn(`ViBoard: clipboard copy partial (${error}).`);
+    return { ok: false, partial: true, tmuxBuffer: buffered, error };
+  }
+
+  const state = parseTmuxClipboardState(probe.output);
+  const reasons: string[] = [];
+  const addReason = (reason: string): void => {
+    if (!reasons.includes(reason)) reasons.push(reason);
+  };
+  const canUseClientClipboard = state.clientAttached && state.clientSupportsClipboard;
+  if (state.setClipboard !== "on") {
+    addReason(
+      `tmux blocks clipboard forwarding (set-clipboard is ${state.setClipboard}; app OSC 52 is ignored)`,
+    );
+  }
+  if (!state.clientAttached) addReason("no tmux client attached");
+  else if (!state.clientSupportsClipboard) {
+    addReason(
+      "tmux client lacks clipboard support (enable with: tmux set -as terminal-features ',xterm-256color:clipboard' or terminal-overrides Ms=...)",
+    );
+  }
+
+  // set-clipboard on + capable client: never load the copied text before verifying tmux parsed
+  // plain OSC 52. A stale buffer equal to the text is defeated by loading a unique sentinel first.
+  if (state.setClipboard === "on" && canUseClientClipboard) {
+    let verificationReady = true;
+    let baseline: TmuxClipboardReadResult;
+    try {
+      baseline = await port.readBuffer();
+    } catch (error) {
+      baseline = { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    if (!baseline.ok || baseline.text === text) {
+      let sentinelLoaded = false;
+      try {
+        const loaded = await port.loadBuffer(tmuxVerificationSentinel(text));
+        sentinelLoaded = loaded.ok;
+        if (!loaded.ok) addReason(`tmux verification sentinel load failed: ${loaded.error}`);
+      } catch (error) {
+        addReason(
+          `tmux verification sentinel load failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      verificationReady = sentinelLoaded;
+    }
+    if (verificationReady && state.paneTty.length === 0) {
+      addReason("tmux pane tty is unavailable");
+      verificationReady = false;
+    }
+    if (verificationReady) {
+      const write = safeWriteTerminal(writeTerminal, osc52Sequence(text), state.paneTty);
+      if (!write.ok) {
+        addReason(`tmux OSC 52 write failed: ${write.error}`);
+      } else {
+        let verified = false;
+        for (let attempt = 0; attempt < CLIPBOARD_TMUX_POLL_TRIES; attempt++) {
+          if (attempt > 0) {
+            const { promise, resolve } = Promise.withResolvers<void>();
+            setTimeout(resolve, CLIPBOARD_TMUX_POLL_INTERVAL_MS);
+            await promise;
+          }
+          try {
+            const current = await port.readBuffer();
+            if (current.ok && current.text === text) {
+              verified = true;
+              break;
+            }
+          } catch {
+            // An unreadable buffer is a mismatch; keep polling until the tries run out.
+          }
+        }
+        if (verified) return { ok: true, via: "tmux-clipboard" };
+        addReason("tmux OSC 52 verification failed (paste buffer did not receive the text)");
+      }
+    }
+  }
+
+  // DCS passthrough forwards the OSC 52 to the attached client without touching the paste buffer.
+  const passthroughEnabled = state.allowPassthrough === "on" || state.allowPassthrough === "all";
+  const passthroughPaneAllowed = state.allowPassthrough === "all" || state.paneVisible;
+  if (passthroughEnabled && canUseClientClipboard && passthroughPaneAllowed) {
+    if (state.paneTty.length === 0) {
+      addReason("tmux pane tty is unavailable");
+    } else {
+      const write = safeWriteTerminal(
+        writeTerminal,
+        wrapTmuxPassthrough(osc52Sequence(text)),
+        state.paneTty,
+      );
+      if (write.ok) {
+        let buffered = true;
+        try {
+          const loaded = await port.loadBuffer(text);
+          buffered = loaded.ok;
+          if (!loaded.ok) logger.warn(`ViBoard: tmux paste buffer load failed (${loaded.error}).`);
+        } catch (error) {
+          buffered = false;
+          logger.warn(
+            `ViBoard: tmux paste buffer load failed (${error instanceof Error ? error.message : String(error)}).`,
+          );
+        }
+        return { ok: true, via: "tmux-passthrough", ...(buffered ? {} : { tmuxBuffer: false }) };
+      }
+      addReason(`tmux DCS passthrough write failed: ${write.error}`);
+    }
+  } else if (state.allowPassthrough === "off") {
+    addReason("allow-passthrough is off");
+  } else if (passthroughEnabled && !passthroughPaneAllowed) {
+    addReason("pane is not visible under allow-passthrough on (use allow-passthrough all or focus the pane)");
+  }
+
+  const buffered = await loadTextIntoBuffer(reasons);
+  const error = tmuxPartialError(reasons, state, buffered);
+  logger.warn(`ViBoard: clipboard copy partial (${error}).`);
+  return { ok: false, partial: true, tmuxBuffer: buffered, error };
+}
+
+/**
+ * Guarded clipboard write for pane copy and `/todo copy`, never throws. Success means the text
+ * reached the client clipboard through an authorised channel: local GUI tool (not over SSH),
+ * non-Linux host util, tmux plain OSC 52 proven parsed via the paste buffer, tmux DCS passthrough
+ * in an eligible pane, or non-tmux terminal OSC 52. Inside tmux when forwarding is blocked or the
+ * client lacks clipboard support the paste buffer is loaded and an explicit partial result names
+ * the fix and paste key; a tty write or buffer load alone is never success.
+ *
+ * shortcut: deep host subpaths; upgrade when ExtensionContext exposes clipboard copy.
+ */
+export async function copyTextToClipboard(
+  text: string,
+  deps: ClipboardCopyDeps = {},
+): Promise<ClipboardCopyResult> {
+  const env = deps.env ?? process.env;
+  const platform = deps.platform ?? process.platform;
+  const run = deps.runCommand ?? runClipboardCommand;
+  const writeTerminal = deps.writeTerminal ?? writeClipboardSequence;
+  const errors: string[] = [];
+
+  // Local GUI clipboard tools, only when not SSH: a forwarded DISPLAY is not the user's clipboard.
+  if (isClipboardTerminalLocal(env)) {
+    const guiCommands: readonly (readonly string[])[] = env.WAYLAND_DISPLAY
+      ? [["wl-copy"]]
+      : env.DISPLAY
+        ? [
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "-b"],
+          ]
+        : [];
+    for (const command of guiCommands) {
+      try {
+        const result = await run(command, text, CLIPBOARD_COMMAND_TIMEOUT_MS);
+        if (result.ok) return { ok: true, via: "gui" };
+        errors.push(result.error.includes(command[0]!) ? result.error : `${command[0]}: ${result.error}`);
+      } catch (error) {
+        errors.push(`${command[0]}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  // Non-Linux hosts keep the native host util; on Linux it is a no-op under redirected stdout and
+  // swallows failures, so only the verified channels can prove a copy there.
+  if (platform !== "linux") {
+    try {
+      const hostCopy =
+        deps.copyHost ??
+        ((value: string) =>
+          copyToClipboard(value, { terminalOnly: !isClipboardTerminalLocal(env), passthrough: true }));
+      await hostCopy(text);
+      return { ok: true, via: "host" };
+    } catch (error) {
+      errors.push(`host clipboard: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  if (env.TMUX) {
+    return copyTextViaTmux(text, deps.tmuxClipboard ?? tmuxClipboardPort(env), writeTerminal);
+  }
+
+  // Non-tmux terminal: plain OSC 52 through the live terminal chain (driver/output fd//dev/tty).
+  const write = safeWriteTerminal(writeTerminal, osc52Sequence(text), undefined);
+  if (write.ok) return { ok: true, via: "terminal" };
+  errors.push(`terminal: ${write.error}`);
+
+  const error = errors.length > 0 ? errors.join("; ") : "clipboard unavailable";
+  logger.warn(`ViBoard: clipboard copy failed (${error}).`);
+  return { ok: false, error };
+}

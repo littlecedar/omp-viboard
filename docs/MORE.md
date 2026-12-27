@@ -256,6 +256,9 @@ secondary-tone placeholder.
 
 - **Mouse input does nothing.** Mouse capture is temporary and restored on close. Check your
   terminal sends mouse reports; tmux forwards the requested modes even with `mouse` off, and
+  `set -g mouse on` only adds tmux bindings. Left-drag selects text inside Threads, Stream, or
+  Conversation, and `Alt+C` copies it; terminal Shift-drag selects physical screen rows across
+  panes. Keyboard works without reports.
 - **A reply seems ignored.** While the director works, replies wait for a host `wait`, turn end, or
   an advisor handoff; an idle director or running wait takes them now. A reply on a thread with an
   unanswered form stays held until the form is answered or the thread closes. `waiting` means a form
@@ -270,6 +273,18 @@ secondary-tone placeholder.
   tmux version that forwards them.
 - **A key conflicts with tmux.** Board shortcuts avoid tmux's `C-b` and byobu's `C-a`; `Tab`,
   arrows, `PgUp`/`PgDn`, and `Esc` arrive directly.
+- **Clipboard copy does not paste in tmux.** tmux's defaults ignore app OSC 52: `set-clipboard
+  external` forwards only tmux's own selections, and `allow-passthrough off` swallows DCS
+  passthrough on tmux 3.3+, so copied text lands only in the tmux paste buffer. Paste it with
+  `prefix + ]` (`paste-buffer -p`) or `tmux paste-buffer -p -t <pane>`; terminal chords such as
+  `Ctrl+Shift+V` and `Shift+Insert` paste only the system clipboard. For system-clipboard copy,
+  run `tmux set -s set-clipboard on` once (preferred, optionally add it to `~/.tmux.conf`), or
+  enable `allow-passthrough on` in a visible pane; `allow-passthrough` exists in tmux 3.3+, and
+  earlier tmux forwards DCS by default. The attached client must also advertise clipboard support
+  (for example a `clipboard` entry from `Ms` or `terminal-features`). Without forwarding, ViBoard
+  shows the partial guidance (`ViBoard: tmux blocks clipboard forwarding ... text is in the tmux
+  paste buffer ... press C-a ] ... tmux set -s set-clipboard on`) instead of a `copy failed: ...`
+  error; `/todo copy` follows the same path.
 - **A form disappeared.** Only the newest active form is shown; answered or replaced forms are not
   restored. Ask the director to post it again.
 - **Threads are missing after resuming.** Topic, plan, and Oversight threads persist; `WORKER` mirrors
@@ -283,6 +298,25 @@ secondary-tone placeholder.
   if an argument-mapping bug appears).
 
 ## How It Works
+
+### Copying text
+
+Drag inside Threads, Stream or Conversation to select that pane's text; releasing copies it.
+`Alt+C` copies the selection, or the focused pane's visible rows when nothing is selected.
+`/todo copy` uses the same clipboard path. Terminal Shift-drag still selects physical screen rows
+across panes.
+
+A copy reaches the system clipboard through a local GUI tool (`wl-copy`, or `xclip`/`xsel`) on a
+local session, the native clipboard on non-Linux hosts, or OSC 52 through the terminal. Inside
+tmux, ViBoard probes tmux's forwarding options and sends only a sequence tmux honours: plain
+OSC 52 when `set-clipboard on` proves tmux parsed it, or DCS passthrough when `allow-passthrough`
+allows it in the visible pane. When tmux blocks forwarding or the client lacks clipboard support,
+ViBoard still loads the tmux paste buffer and reports a partial notice instead of claiming the
+system clipboard was updated, naming the probed prefix key and the one-time enabling command.
+
+Paste the system clipboard with the terminal's chord (Konsole `Ctrl+Shift+V` or `Shift+Insert`, or
+a mapped middle-click). Paste the tmux paste buffer with `prefix + ]` (`paste-buffer -p`) or
+`tmux paste-buffer -p -t <pane>`; that tmux paste path works under default tmux settings.
 
 ### Thread Roles
 

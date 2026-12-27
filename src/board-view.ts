@@ -21,6 +21,17 @@ import { type BoardMouseEvent, decodeInput, type MouseEvent, toBoardMouse } from
 import { ColumnSplit, type LayoutChild, RowStack } from "./tui/layout";
 import { markdownRows } from "./tui/markdown";
 import {
+  begin,
+  extend,
+  inverseRow,
+  ranges,
+  text as selectionText,
+  visibleText,
+  type Selection,
+  type SelectionPane,
+  type SelectionSource,
+} from "./tui/selection";
+import {
   Ellipsis,
   replaceCell,
   replaceCells,
@@ -215,6 +226,11 @@ export interface BoardViewDeps {
   revision?: () => number;
   /** Markdown renderer; the default is the host's own. */
   markdown?: MarkdownFn;
+  /** Clipboard write for pane copy; partial results carry tmux-buffer guidance. */
+  copyText?: (text: string) => Promise<
+    | { ok: true; partial?: boolean; tmuxBuffer?: boolean; via?: string }
+    | { ok: false; partial?: boolean; tmuxBuffer?: boolean; via?: string; error: string }
+  >;
   /** The host's shimmer style; undefined paints activity rows statically. */
   shimmer?: () => ShimmerMode | undefined;
   board(): BoardState;
@@ -1009,6 +1025,21 @@ interface PaneRect {
   right: number;
 }
 
+/** Per-render selection geometry for one text pane, in board coordinates. */
+interface SelectionFrame {
+  /** Pane rect inside the frame border (top row, left column, and its size). */
+  rect: { top: number; left: number; width: number; height: number };
+  /** First body row offset, left inset, and the body box computed by `Pane.render`. */
+  bodyTop: number;
+  inset: number;
+  bodyWidth: number;
+  bodyHeight: number;
+  /** Rows a pointer selection may address (TODO footer rows are excluded). */
+  selectableHeight: number;
+  /** The pane's viewport (lines, scroll, width). */
+  viewport: Viewport;
+}
+
 /** One-cell border around the fullscreen board; the top border carries status, the bottom row the footer. */
 class BoardFrame {
   #height = 1;
@@ -1177,6 +1208,14 @@ export class BoardView {
   #scrollDrag: { view: Viewport; width: number; grab: number; origin: number } | undefined;
   #lastWidth = 0;
   #lastHeight = 0;
+  /** Active pane text selection (absolute content lines) or undefined. */
+  #selection: Selection | undefined;
+  /** Whether the current left press-drag created or extended the selection. */
+  #selectionDragged = false;
+  /** A left press inside a text pane body waiting for the first drag motion. */
+  #selectionCandidate: { pane: SelectionPane; line: number; col: number } | undefined;
+  /** Per-render geometry of the three text panes (threads, stream, conversation). */
+  #paneFrames: Partial<Record<SelectionPane, SelectionFrame>> = {};
   /** Budget bar hit rectangles and body row from the last render. */
   #budgetHits: Array<{ field: "tokens" | "cost" | "seconds"; start: number; end: number }> = [];
   #budgetBarRow = -1;
@@ -1983,11 +2022,136 @@ export class BoardView {
     this.#lastHeight = Math.max(2, Math.floor(this.#deps.host.terminal.rows));
     this.#accent = this.#accentStops();
     const lines = [...this.#root.render(safeWidth)];
+    this.#captureSelectionFrames(safeWidth);
     const mask = this.#frameMask(safeWidth, lines.length);
     this.#paintFrame(lines, safeWidth, this.#accent, mask);
-    return this.#patchJunctions(lines, safeWidth, mask);
+    const painted = this.#patchJunctions(lines, safeWidth, mask);
+    return this.#paintSelection(painted);
   }
 
+  #captureSelectionFrames(width: number): void {
+    const frame = (pane: SelectionPane, stack: RowStack, index: number, left: boolean, paneView: Pane, viewport: Viewport): void => {
+      const rect = this.#paneRect(stack, index, left, width);
+      if (rect === undefined) return;
+      const box = paneView.bodyBox();
+      this.#paneFrames[pane] = {
+        rect: { top: rect.top, left: rect.left, width: rect.right - rect.left + 1, height: rect.bottom - rect.top + 1 },
+        ...box,
+        selectableHeight:
+          pane === "conversation" && this.#todoEditorActive() ? Math.max(1, this.#todoPaneHeight) : box.bodyHeight,
+        viewport,
+      };
+    };
+    this.#paneFrames = {};
+    frame("threads", this.#left, 0, true, this.#threadsPane, this.#threadsView);
+    frame("stream", this.#left, 2, true, this.#streamPane, this.#streamView);
+    frame("conversation", this.#right, 0, false, this.#conversationPane, this.#conversationView);
+  }
+
+  /** The selectable pane whose body content cell holds a board position, with its content coordinates. */
+  #selectionCellAt(col: number, row: number): { pane: SelectionPane; line: number; col: number } | undefined {
+    for (const pane of ["threads", "stream", "conversation"] as const) {
+      const frame = this.#paneFrames[pane];
+      const source = this.#selectionSource(pane);
+      if (frame === undefined || source === undefined || source.height <= 0) continue;
+      const top = frame.rect.top + frame.bodyTop;
+      const left = frame.rect.left + frame.inset;
+      if (row < top || row >= top + source.height) continue;
+      if (col < left || col >= left + source.width) continue;
+      return { pane, line: source.offset + row - top, col: col - left };
+    }
+    return undefined;
+  }
+
+  /** Clamp a board position into a pane's visible body cells (drag past an edge). */
+  #selectionPoint(pane: SelectionPane, col: number, row: number): { line: number; col: number } | undefined {
+    const frame = this.#paneFrames[pane];
+    const source = this.#selectionSource(pane);
+    if (frame === undefined || source === undefined || source.height <= 0) return undefined;
+    const top = frame.rect.top + frame.bodyTop;
+    const left = frame.rect.left + frame.inset;
+    const width = frame.viewport.contentWidth(frame.bodyWidth);
+    const localRow = Math.max(0, Math.min(source.height - 1, row - top));
+    const cellCol = Math.max(0, Math.min(width, col - left));
+    return { line: source.offset + localRow, col: cellCol };
+  }
+
+  /** Copy the active selection, else the focused text pane's visible rows, through the copyText seam. */
+  #copyPaneText(): void {
+    let text = "";
+    const selection = this.#selection;
+    if (selection !== undefined) {
+      const source = this.#selectionSource(selection.pane);
+      if (source !== undefined) text = selectionText(selection, source);
+    } else if (this.#focus === "threads" || this.#focus === "stream" || this.#focus === "conversation") {
+      const source = this.#selectionSource(this.#focus);
+      if (source !== undefined) text = visibleText(source);
+    }
+    const notice = (message: string): void => {
+      this.#showNotice(message, this.#selected);
+      this.#deps.host.requestRender();
+    };
+    if (text === "") {
+      notice("ViBoard: nothing to copy.");
+      return;
+    }
+    const copy = this.#deps.copyText;
+    if (copy === undefined) {
+      notice("ViBoard: copy failed: clipboard unavailable.");
+      return;
+    }
+    const count = text.split("\n").length;
+    void copy(text)
+      .then(result => {
+        if (this.#disposed) return;
+        if (result.ok) {
+          notice(`ViBoard: copied ${count} line${count === 1 ? "" : "s"}.`);
+          return;
+        }
+        if (result.partial) {
+          const text = result.error.startsWith("ViBoard:") ? result.error : `ViBoard: ${result.error}`;
+          notice(text);
+          return;
+        }
+        notice(`ViBoard: copy failed: ${result.error}`);
+      })
+      .catch((error: unknown) => {
+        if (this.#disposed) return;
+        notice(`ViBoard: copy failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+  }
+  #selectionSource(pane: SelectionPane): SelectionSource | undefined {
+    const frame = this.#paneFrames[pane];
+    if (frame === undefined) return undefined;
+    const width = frame.viewport.contentWidth(frame.bodyWidth);
+    return {
+      lines: frame.viewport.getLines().map(line => truncateToWidth(replaceTabs(line), width, Ellipsis.Omit)),
+      offset: frame.viewport.getScrollOffset(),
+      height: frame.selectableHeight,
+      width,
+    };
+  }
+
+  /** Invert the selected cells on the freshly painted rows; nothing outside the selected pane changes. */
+  #paintSelection(rows: readonly string[]): readonly string[] {
+    const selection = this.#selection;
+    if (selection === undefined) return rows;
+    const frame = this.#paneFrames[selection.pane];
+    const source = this.#selectionSource(selection.pane);
+    if (frame === undefined || source === undefined) return rows;
+    const found = ranges(selection, source);
+    if (found.length === 0) return rows;
+    const out = [...rows];
+    for (const range of found) {
+      const row = frame.rect.top + frame.bodyTop + range.row;
+      const line = out[row];
+      if (line === undefined) continue;
+      const start = frame.rect.left + frame.inset + range.start;
+      const end = frame.rect.left + frame.inset + range.end;
+      out[row] = inverseRow(line, start, end);
+    }
+    return out;
+  }
   /** Raw terminal input, as the rows contract and the tests feed it: every event decoded and dispatched. */
   handleInput(data: string): void {
     this.#deps.onActivity?.();
@@ -2035,8 +2199,24 @@ export class BoardView {
       this.#openTitlePrompt("topic");
       return true;
     }
+    if (
+      (key.id === "alt+c" || key.id === "super+c" || key.id === "ctrl+shift+c") &&
+      (this.#focus === "threads" || this.#focus === "stream" || this.#focus === "conversation")
+    ) {
+      this.#copyPaneText();
+      return true;
+    }
     if (key.id === "ctrl+s" && this.#focus === "threads") {
       this.#toggleSort();
+      return true;
+    }
+    if (
+      key.id === "escape" &&
+      (this.#selection !== undefined || this.#selectionCandidate !== undefined)
+    ) {
+      this.#selection = undefined;
+      this.#selectionCandidate = undefined;
+      this.#deps.host.requestRender();
       return true;
     }
     if (key.id === "escape") {
@@ -2460,17 +2640,22 @@ export class BoardView {
   /** A pointer report in board cells: a divider or thumb drag wins, then the frame's click targets. */
   #mouse(event: MouseEvent): void {
     const board = toBoardMouse(event);
-    // A bare hover report moves nothing the board draws: capture is borrowed for clicks and drags,
-    // so any-motion tracking would otherwise repaint the whole frame on every pointer move.
+    const selecting = this.#selection !== undefined || this.#selectionCandidate !== undefined;
+    const selectingMotion = selecting && event.button === "left" && board.motion;
+    // Bare hover and unowned button-held reports paint nothing. Selection starts from a press;
+    // owned divider, thumb and TODO drags keep their existing paths.
     if (
       board.motion &&
+      !selectingMotion &&
       !board.leftClick &&
       !board.release &&
       board.wheel === null &&
       this.#drag === undefined &&
-      this.#scrollDrag === undefined
-    )
+      this.#scrollDrag === undefined &&
+      this.#todoDrag === undefined
+    ) {
       return;
+    }
     this.#deps.onActivity?.();
     const stripHit = this.#inputStripHit(board);
     if (stripHit !== undefined) {
@@ -2501,6 +2686,45 @@ export class BoardView {
       return;
     }
     if (board.leftClick && this.#budgetEdit !== undefined) this.#blurBudget();
+    if (board.leftClick) {
+      const cell = this.#selectionCellAt(board.col, board.row);
+      this.#selectionCandidate = cell;
+      this.#selectionDragged = false;
+      if (this.#selection !== undefined && (cell === undefined || cell.pane !== this.#selection.pane)) {
+        this.#selection = undefined;
+      }
+    }
+    if (selectingMotion) {
+      const selection = this.#selection;
+      const candidate = this.#selectionCandidate;
+      const pane = selection?.pane ?? candidate?.pane;
+      if (pane !== undefined) {
+        const point = this.#selectionPoint(pane, board.col, board.row);
+        const source = this.#selectionSource(pane);
+        if (point !== undefined && source !== undefined) {
+          if (selection === undefined && candidate !== undefined) {
+            if (candidate.line !== point.line || candidate.col !== point.col) {
+              this.#selection = extend(begin(pane, source, candidate.line, candidate.col), source, point.line, point.col);
+              this.#selectionDragged = true;
+              this.#selectionCandidate = undefined;
+              this.#deps.host.requestRender();
+            }
+          } else if (selection !== undefined && (selection.focus.line !== point.line || selection.focus.col !== point.col)) {
+            this.#selection = extend(selection, source, point.line, point.col);
+            this.#selectionDragged = true;
+            this.#deps.host.requestRender();
+          }
+        }
+      }
+    }
+    if (event.action === "release" && event.button === "left") {
+      const changed = this.#selectionCandidate !== undefined || this.#selection !== undefined;
+      const copied = this.#selectionDragged && this.#selection !== undefined;
+      this.#selectionCandidate = undefined;
+      this.#selectionDragged = false;
+      if (copied) this.#copyPaneText();
+      if (changed || copied) this.#deps.host.requestRender();
+    }
     this.#root.routeMouse(board, board.row, board.col);
     this.#deps.host.requestRender();
   }
@@ -2816,6 +3040,8 @@ export class BoardView {
       if (requestRender) this.#deps.host.requestRender();
       return;
     }
+    this.#selection = undefined;
+    this.#selectionCandidate = undefined;
     if (this.#budgetEdit !== undefined && this.#budgetEdit.threadId !== id) this.#blurBudget();
     // A selection is a look: the card is read from here on; only rows arriving later can mark it.
     // The TODO checklist hides messages, so its director prose stays unread until conversation opens.
@@ -3260,6 +3486,8 @@ export class BoardView {
     // The same predicate as the input gates: a host auto-compaction covers Input too, and a settled
     // run paints nothing past its landing.
     if (run === undefined || !compactRunPainted(run, now)) return undefined;
+    this.#selection = undefined;
+    this.#selectionCandidate = undefined;
     const safeWidth = Math.max(1, width);
     const rows = Math.max(0, Math.floor(height));
     if (rows === 0) return [];
@@ -5516,6 +5744,7 @@ export class BoardView {
             ? ["↑/↓ move", "tab fields", update, "enter submit", ...actions, "esc back", "space pick"]
             : ["tab pane", update, ...actions, "esc exit"];
     const kept = parts.filter(part => part !== "");
+    if (this.#selection !== undefined) kept.unshift("alt+c copy", "esc clear");
     if (this.#focus !== "form" && this.#threads().some(thread => activeFormMessage(thread) !== undefined)) {
       const planChoice = this.#threads().some(thread => activeFormMessage(thread)?.choice === "plan");
       kept.push(planChoice ? "ctrl-f plan review" : "ctrl-f ask form");

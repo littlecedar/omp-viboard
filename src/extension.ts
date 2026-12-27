@@ -47,6 +47,7 @@ import {
   commitTodoPhases as commitTodoSeam,
   createWorkerHost,
   getBranchView,
+  copyTextToClipboard,
   localBuiltinHost,
   localMainFollowUpBridge,
   localMainSession,
@@ -58,6 +59,7 @@ import {
   readTodoPhases as readTodoSeam,
   workerHostAvailable,
   type BuiltinHostSession,
+  type ClipboardCopyResult,
   type ContextViewSnapshot,
   type HostMeterExtras,
   type HostPendingCompaction,
@@ -917,6 +919,10 @@ export interface ViboardExtensionOptions {
   contextView?: () => Promise<ContextViewSnapshot | undefined>;
   /** The `/context` snapshot the Context detail overlay reads; default reads main with savings. */
   contextDetail?: () => Promise<ContextViewSnapshot | undefined>;
+  /** Clipboard test seam for `/todo copy`; carries optional partial/tmuxBuffer/via extras. */
+  copyClipboard?: (
+    text: string,
+  ) => Promise<ClipboardCopyResult | { ok: true } | { ok: false; error: string }>;
   /** Worker host seam for the worker tools; absent means worker tools are unavailable. */
   workerHost?: (ctx: ExtensionContext) => WorkerHost | undefined;
 }
@@ -7757,6 +7763,13 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               drafts: () => drafts,
               stream: () => feed.snapshot(),
               saveDraft: persistDraft,
+              copyText: async (text: string) => {
+                try {
+                  return await (options.copyClipboard ?? copyTextToClipboard)(text);
+                } catch (error) {
+                  return { ok: false as const, error: messageOf(error) };
+                }
+              },
               autocomplete,
               viBoardCommand: (text, threadId) => runViBoardCommand(ctx, text, threadId),
               inlineCommand: text => runHostInline(text),
