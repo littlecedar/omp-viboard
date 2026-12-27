@@ -114,6 +114,11 @@
         "default": true,
         "description": "Await nudge — when a turn ends by asking the operator something in prose without a viboard call, the next turn's prompt says to ask in the thread that owns it."
       },
+      "telegraphicNudge": {
+        "type": "boolean",
+        "default": true,
+        "description": "Telegraphic nudge — with the judge role configured, after a long message or plan near the length cap reads as compressed notes, prompt once to explain it in plain prose on a topic. False disables."
+      },
       "awaitJudgeThreshold": {
         "type": "number",
         "default": 70,

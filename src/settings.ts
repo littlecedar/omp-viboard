@@ -33,6 +33,8 @@ export interface ViboardKnobs extends PaneLayout {
   threadSort: ThreadSort;
   /** One-shot reminder when the last turn asked the operator in prose without a board call. */
   awaitNudge: boolean;
+  /** Telegraphic nudge: after a long message or plan near the length cap reads as compressed notes, prompt once to explain it in plain prose. */
+  telegraphicNudge: boolean;
   /** JUDGE-role hunger score (0-100) at or above which the await note fires. */
   awaitJudgeThreshold: number;
   /** The `viboard_context` tool, its skill and its marks; off registers the tool but refuses every action. */
@@ -54,6 +56,7 @@ export const DEFAULT_KNOBS: ViboardKnobs = {
   successiveReplyDeadlineMode: "turn",
   threadSort: "activity",
   awaitNudge: true,
+  telegraphicNudge: true,
   awaitJudgeThreshold: 70,
   contextTool: true,
   compactPrompt: "auto",
@@ -111,6 +114,8 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
     raw.threadSort === "created" || raw.threadSort === "activity" ? raw.threadSort : knobs.threadSort;
   if (typeof raw.awaitNudge === "boolean") knobs.awaitNudge = raw.awaitNudge;
   else if (raw.awaitNudge === "true" || raw.awaitNudge === "false") knobs.awaitNudge = raw.awaitNudge === "true";
+  if (typeof raw.telegraphicNudge === "boolean") knobs.telegraphicNudge = raw.telegraphicNudge;
+  else if (raw.telegraphicNudge === "true" || raw.telegraphicNudge === "false") knobs.telegraphicNudge = raw.telegraphicNudge === "true";
   if (typeof raw.contextTool === "boolean") knobs.contextTool = raw.contextTool;
   else if (raw.contextTool === "true" || raw.contextTool === "false") knobs.contextTool = raw.contextTool === "true";
   if (raw.compactPrompt === "auto" || raw.compactPrompt === "on" || raw.compactPrompt === "off") {

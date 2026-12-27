@@ -109,6 +109,39 @@ export async function askPlanSplit(ctx: ExtensionContext, plan: string, title: s
   }
 }
 
+const TELEGRAPHIC_JUDGE_TIMEOUT_MS = 4_000;
+
+const TELEGRAPHIC_CRITERIA = {
+  telegraphic:
+    "Written as compressed notes near a character cap: dense file:line pointers, label: shorthand, arrow chains, packed lines and clipped fragments with almost no connecting prose. Known positive: a plan opening stringing file:line pointers, label: shorthand and arrow chains together.",
+  clear:
+    "Clear prose a non-expert can read: full sentences with normal function words. Known negatives: error triage reports, code-review bullets, crisp enumerations, tool-output summaries.",
+} as const;
+
+/** Whether a posted message reads as compressed notes; undefined without a judge or on failure. */
+export async function askTelegraphicJudge(ctx: ExtensionContext, excerpt: string): Promise<boolean | undefined> {
+  try {
+    const settings = findScopedSettings(ctx.cwd) ?? (await Settings.loadReadOnly({ cwd: ctx.cwd }));
+    if (!judgeConfigured(settings)) return undefined;
+    const judge = judgeFor(ctx, settings, "viboard-telegraphic");
+    const questions = {
+      verdict: {
+        type: "choice",
+        instructions:
+          "Decide whether this message is written as compressed notes packed near a character cap, or as clear prose a non-expert operator can read; judge the writing style, not the technical content.",
+        criteria: TELEGRAPHIC_CRITERIA,
+      },
+    } as const;
+    const { answers } = await judge.judge(
+      { state: { message: excerpt }, questions },
+      { signal: AbortSignal.timeout(TELEGRAPHIC_JUDGE_TIMEOUT_MS) },
+    );
+    return answers.verdict.choice === "telegraphic" && answers.verdict.confidence >= 0.6;
+  } catch {
+    return undefined;
+  }
+}
+
 const PLAN_CANDIDATE_TIMEOUT_MS = 6_000;
 
 /** The bar for moving a conversation: workstreams worth a plan the operator approves first. */

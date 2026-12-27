@@ -111,6 +111,8 @@ import {
   type PlanGateSnapshot,
 } from "../src/plan";
 
+import { VIBOARD_TELEGRAPHIC_NOTE_MARKER } from "../src/telegraphic";
+
 /** Widget lines carry the brand gradient SGR on the heading; assertions read the text. */
 function plain(text: string): string {
   return text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
@@ -399,6 +401,7 @@ interface FakeCtxOptions {
   awaitJudge?: (ctx: ExtensionContext, prose: string) => Promise<number | undefined>;
   planJudge?: (plan: string, title: string) => Promise<boolean | undefined>;
   planCandidateJudge?: (title: string, transcript: string) => Promise<boolean | undefined>;
+  telegraphicJudge?: (ctx: ExtensionContext, excerpt: string) => Promise<boolean | undefined>;
   ircSession?: (id: string) => IrcSession | null;
   boardDeps?: (deps: BoardViewDeps) => void;
   compact?: () => Promise<void>;
@@ -822,6 +825,7 @@ function setup(options: FakeCtxOptions = {}) {
     agents: async () => options.agents ?? [],
     awaitJudge: options.awaitJudge,
     planJudge: options.planJudge,
+    telegraphicJudge: options.telegraphicJudge,
     planCandidateJudge: options.planCandidateJudge,
     ircSession: options.ircSession,
     boardDeps: options.boardDeps,
@@ -6109,6 +6113,213 @@ describe("judge gate", () => {
     await drain();
     expect(await prompt(pi, fake.ctx)).toEqual(STATIC);
     expect(await noteInTail(pi, fake.ctx)).toBe(false);
+  });
+});
+
+describe("telegraphic nudge", () => {
+  const telegraphicBody = (count = 380, prefix = "Step"): string =>
+    Array.from(
+      { length: count },
+      (_, index) => `${prefix} ${index}: src/p${index}.ts:${index + 1} -> src/q${index}.ts:${index + 2} -> done`,
+    ).join("\n");
+
+  async function drain(): Promise<void> {
+    for (let step = 0; step < 20; step += 1) await Promise.resolve();
+  }
+
+  async function tail(pi: FakePi, ctx: ExtensionContext): Promise<string> {
+    const result = (await pi.handlers.get("context")!({ type: "context", messages: [] }, ctx)) as
+      | { messages: Array<{ content?: unknown }> }
+      | undefined;
+    return (result?.messages.at(-1)?.content as string | undefined) ?? "";
+  }
+
+  async function startTurn(pi: FakePi, ctx: ExtensionContext): Promise<void> {
+    await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, ctx);
+    await drain();
+  }
+
+  test("a near-cap post keeps its text and result and delivers one tail note", async () => {
+    let calls = 0;
+    const { pi, fake, tool } = setup({ telegraphicJudge: async () => {
+      calls += 1;
+      return true;
+    } });
+    const body = telegraphicBody();
+    expect(body.length).toBeGreaterThanOrEqual(17_000);
+    const result = await tool.execute(
+      "1",
+      { action: "open", title: "Compressed notes", text: body },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    await drain();
+    expect(result.details).toMatchObject({ action: "open", id: "t1" });
+    expect(result.details.error).toBeUndefined();
+    expect(stored(pi, 0).text).toBe(body);
+    expect(calls).toBe(1);
+    const first = await tail(pi, fake.ctx);
+    expect(first).toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
+    expect(first).toContain("thread t1");
+    expect(await tail(pi, fake.ctx)).not.toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
+  });
+
+  test("a false or undefined judge vote produces no note", async () => {
+    for (const verdict of [false, undefined] as const) {
+      const { pi, fake, tool } = setup({ telegraphicJudge: async () => verdict });
+      const body = telegraphicBody();
+      await tool.execute("1", { action: "open", title: "Compressed notes", text: body }, undefined, undefined, fake.ctx);
+      await drain();
+      expect(await tail(pi, fake.ctx)).not.toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
+    }
+  });
+
+  test("judge failures warn once per streak and recover after a success", async () => {
+    let calls = 0;
+    const { pi, fake, tool } = setup({
+      telegraphicJudge: async () => {
+        calls += 1;
+        if (calls === 3) return true;
+        throw new Error("telegraphic judge down");
+      },
+    });
+    const warnings = () => pi.logger.warn.filter(line => line.includes("telegraphic judge failed"));
+    await tool.execute("1", { action: "open", title: "One", text: telegraphicBody(380, "Step") }, undefined, undefined, fake.ctx);
+    await drain();
+    await tool.execute("2", { action: "open", title: "Two", text: telegraphicBody(380, "Move") }, undefined, undefined, fake.ctx);
+    await drain();
+    expect(warnings()).toHaveLength(1);
+    await tool.execute("3", { action: "open", title: "Three", text: telegraphicBody(380, "Jump") }, undefined, undefined, fake.ctx);
+    await drain();
+    expect(warnings()).toHaveLength(1);
+    expect(await tail(pi, fake.ctx)).toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
+    await startTurn(pi, fake.ctx);
+    await tool.execute("4", { action: "open", title: "Four", text: telegraphicBody(380, "Hop") }, undefined, undefined, fake.ctx);
+    await drain();
+    expect(warnings()).toHaveLength(2);
+  });
+
+  test("telegraphicNudge false never calls the judge", async () => {
+    let calls = 0;
+    const { pi, fake, tool } = setup({
+      settings: async () => ({ telegraphicNudge: false }),
+      telegraphicJudge: async () => {
+        calls += 1;
+        return true;
+      },
+    });
+    await tool.execute("1", { action: "open", title: "Compressed notes", text: telegraphicBody() }, undefined, undefined, fake.ctx);
+    await drain();
+    expect(calls).toBe(0);
+    expect(await tail(pi, fake.ctx)).not.toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
+  });
+
+  test("a telegraphic plan is judged without changing the proposed body", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "viboard-telegraphic-plan-"));
+    try {
+      await mkdir(join(dir, "local"), { recursive: true });
+      const body = telegraphicBody(280);
+      expect(body.length).toBeGreaterThanOrEqual(13_600);
+      await writeFile(join(dir, "local", "Auth-refresh-plan.md"), body);
+      let calls = 0;
+      const { pi, fake, tool } = setup({
+        artifactsDir: dir,
+        planJudge: async () => false,
+        telegraphicJudge: async () => {
+          calls += 1;
+          return true;
+        },
+      });
+      await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
+      const result = await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
+      await drain();
+      expect(result.details).toMatchObject({ action: "propose", id: "t1" });
+      expect(result.details.error).toBeUndefined();
+      expect(result.content[0]!.text).toContain("is in review");
+      expect(calls).toBe(1);
+      expect(stored(pi, 1).text?.endsWith(body)).toBe(true);
+      expect(await tail(pi, fake.ctx)).toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the same body posted twice is judged only once", async () => {
+    let calls = 0;
+    const { pi, fake, tool } = setup({ telegraphicJudge: async () => {
+      calls += 1;
+      return true;
+    } });
+    const body = telegraphicBody();
+    await tool.execute("1", { action: "open", title: "Compressed notes", text: "opening" }, undefined, undefined, fake.ctx);
+    await tool.execute("2", { action: "post", thread: "t1", text: body }, undefined, undefined, fake.ctx);
+    await drain();
+    await tool.execute("3", { action: "post", thread: "t1", text: body }, undefined, undefined, fake.ctx);
+    await drain();
+    expect(calls).toBe(1);
+    expect(await tail(pi, fake.ctx)).toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
+  });
+
+  test("two telegraphic bodies in one turn produce only one note", async () => {
+    let calls = 0;
+    const { pi, fake, tool } = setup({ telegraphicJudge: async () => {
+      calls += 1;
+      return true;
+    } });
+    await startTurn(pi, fake.ctx);
+    await tool.execute("1", { action: "open", title: "One", text: telegraphicBody(380, "Step") }, undefined, undefined, fake.ctx);
+    await tool.execute("2", { action: "open", title: "Two", text: telegraphicBody(380, "Move") }, undefined, undefined, fake.ctx);
+    await drain();
+    expect(calls).toBe(1);
+    const content = await tail(pi, fake.ctx);
+    expect(content.split(VIBOARD_TELEGRAPHIC_NOTE_MARKER)).toHaveLength(2);
+  });
+
+  test("the session cap admits three threads and withholds the fourth", async () => {
+    let calls = 0;
+    const { pi, fake, tool } = setup({ telegraphicJudge: async () => {
+      calls += 1;
+      return true;
+    } });
+    const prefixes = ["Step", "Move", "Jump", "Hop"];
+    for (let index = 0; index < prefixes.length; index += 1) {
+      await startTurn(pi, fake.ctx);
+      await tool.execute(
+        String(index + 1),
+        { action: "open", title: `Thread ${index + 1}`, text: telegraphicBody(380, prefixes[index]!) },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      await drain();
+      const content = await tail(pi, fake.ctx);
+      if (index < 3) expect(content).toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
+      else expect(content).not.toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
+    }
+    expect(calls).toBe(3);
+  });
+
+  test("reload and shutdown clear the guard for the same body", async () => {
+    let calls = 0;
+    const { pi, fake, tool } = setup({ telegraphicJudge: async () => {
+      calls += 1;
+      return true;
+    } });
+    const body = telegraphicBody();
+    const post = async (id: string) => {
+      await tool.execute(id, { action: "open", title: "Compressed notes", text: body }, undefined, undefined, fake.ctx);
+      await drain();
+    };
+    await post("1");
+    expect(await tail(pi, fake.ctx)).toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
+    await pi.handlers.get("session_switch")!({}, fake.ctx);
+    await post("2");
+    expect(await tail(pi, fake.ctx)).toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
+    await pi.handlers.get("session_shutdown")!({}, fake.ctx);
+    await post("3");
+    expect(await tail(pi, fake.ctx)).toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
+    expect(calls).toBe(3);
   });
 });
 

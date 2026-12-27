@@ -41,6 +41,7 @@ import {
   askAwaitJudge,
   askPlanCandidate,
   askPlanSplit,
+  askTelegraphicJudge,
   borrowMouseCaptureFor,
   createWorkerHost,
   localBuiltinHost,
@@ -52,6 +53,8 @@ import {
   type BuiltinHostSession,
   type ContextViewSnapshot,
 } from "./host";
+import { TelegraphicGuard, detectTelegraphic, telegraphicExcerpt, telegraphicNote } from "./telegraphic";
+
 import { rewriteToolResult } from "./tool-results";
 import { BUILTIN_PROXY_TOOL_NAMES, installBuiltinProxies } from "./builtin-proxy";
 import {
@@ -74,6 +77,7 @@ import {
   PLAN_GATE_QUERY,
   PLAN_OFFER_TEXT,
   formatDecisionReply,
+  SPLIT_INPUT_MAX,
   formatPlanPrompt,
   formatPromoteReply,
   formatQueryRefineReply,
@@ -823,6 +827,8 @@ export interface ViboardExtensionOptions {
   planJudge?: (plan: string, title: string) => Promise<boolean | undefined>;
   /** JUDGE-role vote on whether a topic has outgrown a topic thread; default calls `askPlanCandidate`. */
   planCandidateJudge?: (title: string, transcript: string) => Promise<boolean | undefined>;
+  /** JUDGE-role vote on whether a posted message reads as compressed notes; default calls `askTelegraphicJudge`. */
+  telegraphicJudge?: (ctx: ExtensionContext, excerpt: string) => Promise<boolean | undefined>;
   /** Live subagent session for an IRC thread; default resolves the registry handle. */
   ircSession?: (id: string) => IrcSession | null;
   /** Observes the dependency object handed to the board view (a test seam, like `settings`). */
@@ -915,6 +921,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let turnPostedOversight = false;
   /** One warn per judge failure streak; reset by the next call that resolves. */
   let judgeFailureLogged = false;
+  /** Telegraphic-nudge rate limiter: hashes, thread cooldowns, session cap and turn latch. */
+  const telegraphicGuard = new TelegraphicGuard();
+  /** One-shot telegraphic note waiting for the next main `context` tail. */
+  let pendingTelegraphicNote: { threadId: string; note: string } | undefined;
+  /** One warn per telegraphic judge failure streak; reset by the next call that resolves. */
+  let telegraphicJudgeFailureLogged = false;
   /** One plan-offer judgement at a time; at most one offer per `agent_end`. */
   let planOfferInFlight = false;
   // The agents option seam stays (a future host may expose `task` again); no prompt names them.
@@ -988,6 +1000,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
   };
   const awaitJudgeFor = options.awaitJudge ?? askAwaitJudge;
+  const telegraphicJudgeFor = options.telegraphicJudge ?? askTelegraphicJudge;
   /**
    * Fire-and-forget hunger vote for the turn that just ended; a judge failure falls back to the
    * heuristic with one warn per streak, and a late answer is dropped with its turn.
@@ -1006,6 +1019,45 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
     }
   };
+  /**
+   * Fire-and-forget telegraphic-nudge check for a committed body: detector gate, judge vote,
+   * guard rate limit, and one pending tail note. Never blocks or alters the tool result.
+   */
+  const considerTelegraphic = (
+    ctx: ExtensionContext,
+    request: { threadId: string; text: string; cap?: number },
+  ): void => {
+    void (async () => {
+      try {
+        if (ctx.agent.kind !== "main" || sideTurnScope.getStore() === true) return;
+        const assessment = detectTelegraphic(request.text, { cap: request.cap });
+        if (!assessment.suspected) return;
+        const { telegraphicNudge } = await knobsFor(ctx);
+        if (!telegraphicNudge) return;
+        if (!telegraphicGuard.allows(request.threadId, assessment.hash, Date.now())) return;
+        let verdict: boolean | undefined;
+        try {
+          verdict = await runSideTurn(() => telegraphicJudgeFor(ctx, telegraphicExcerpt(request.text)));
+          telegraphicJudgeFailureLogged = false;
+        } catch (error) {
+          if (!telegraphicJudgeFailureLogged) {
+            telegraphicJudgeFailureLogged = true;
+            pi.logger.warn(`ViBoard: telegraphic judge failed: ${messageOf(error)}`);
+          }
+          return;
+        }
+        if (verdict !== true) return;
+        if (ctx.agent.kind !== "main" || !vibeActive(ctx)) return;
+        const now = Date.now();
+        if (!telegraphicGuard.allows(request.threadId, assessment.hash, now)) return;
+        telegraphicGuard.commit(request.threadId, assessment.hash, now);
+        pendingTelegraphicNote = { threadId: request.threadId, note: telegraphicNote(request.threadId) };
+      } catch (error) {
+        pi.logger.warn(`ViBoard: telegraphic check failed: ${messageOf(error)}`);
+      }
+    })();
+  };
+
   const composerFor = async (ctx: ExtensionContext): Promise<ComposerSettings> => {
     try {
       return await (options.composer ?? readComposerSettings)(ctx.cwd);
@@ -1334,6 +1386,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     ]);
     deadlineState.delete(threadId);
     budgetNoticed.delete(threadId);
+    telegraphicGuard.forgetThread(threadId);
+    if (pendingTelegraphicNote?.threadId === threadId) pendingTelegraphicNote = undefined;
   };
 
   /** Read the knobs, then recompute; every board or turn change goes through here. */
@@ -4639,6 +4693,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         applyEvent(board, event);
         if (board.threads.get(event.id)?.kind === "oversight") turnPostedOversight = true;
         afterBoardChange(ctx);
+        if (text.ok && text.text !== "") {
+          considerTelegraphic(ctx, { threadId: event.id, text: text.text, cap: MAX_MESSAGE });
+        }
         return textResult(
           withPlanStage(board.threads.get(event.id), formatOpenResult(event.id, openThreads(board).length, sizeHint())),
           {
@@ -4713,6 +4770,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         // Free prose belongs to the final assistant message; this turn's mirror must not repeat this row.
         if (thread.kind === "oversight") turnPostedOversight = true;
         afterBoardChange(ctx);
+        if (text.ok && text.text !== "") {
+          considerTelegraphic(ctx, { threadId, text: text.text, cap: MAX_MESSAGE });
+        }
         return textResult(withPlanStage(thread, formatPostResult(threadId, sizeHint())), {
           action: "post",
           id: threadId,
@@ -4950,6 +5010,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           planAckPrompt(thread.id, "refine"),
         ]);
         afterBoardChange(ctx);
+        considerTelegraphic(ctx, { threadId: thread.id, text: body, cap: SPLIT_INPUT_MAX });
         if (openView === undefined) {
           ctx.ui.notify(`ViBoard: plan review waiting on thread ${thread.id}; run /viboard to decide.`, "info");
         }
@@ -6444,6 +6505,9 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
 
   const reload = async (ctx: ExtensionContext): Promise<void> => {
     if (ctx.agent.kind !== "main") return;
+    telegraphicGuard.reset();
+    pendingTelegraphicNote = undefined;
+    telegraphicJudgeFailureLogged = false;
     planGateIsMain = true;
     planGateRootId = ctx.agent.id;
     planGateCwd = ctx.cwd;
@@ -7154,6 +7218,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       turnCount = 0;
       pendingAckThreadId = undefined;
       pendingPlanAck = undefined;
+      pendingTelegraphicNote = undefined;
       endedTurn = undefined;
       turnUsedBoard = false;
       turnReminders = [];
@@ -7190,6 +7255,12 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       const budgetBlock = formatBudgetPrompt(budgetViews(ctx));
       if (budgetBlock !== "") blocks.push(budgetBlock);
       blocks.push(...turnReminders);
+      if (pendingTelegraphicNote) {
+        const held = pendingTelegraphicNote;
+        pendingTelegraphicNote = undefined;
+        const heldThread = board.threads.get(held.threadId);
+        if (heldThread?.status === "open") blocks.push(held.note);
+      }
       if (blocks.length > 0) {
         const reminder = {
           role: "custom" as const,
@@ -7242,6 +7313,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     syncPlanGate(ctx);
     await syncTool(ctx);
     if (!vibeActive(ctx)) return;
+    telegraphicGuard.beginTurn();
     const turn = endedTurn;
     endedTurn = undefined;
     const knobs = await knobsFor(ctx);
@@ -7319,6 +7391,9 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
 
   pi.on("session_shutdown", () => {
     resetWorkerRuntime();
+    telegraphicGuard.reset();
+    pendingTelegraphicNote = undefined;
+    telegraphicJudgeFailureLogged = false;
     disarmHandoff();
     subagentVibeWorker = undefined;
     subagentCompact = undefined;

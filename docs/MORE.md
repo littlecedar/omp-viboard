@@ -26,6 +26,7 @@ omp plugin config get omp-viboard <knob>
 | --- | ---: | --- |
 | `promptNudgeGap` | 0 | Quiet turns between reminders. `0` every turn; `2` on turns 1, 4, 7… |
 | `awaitNudge` | `true` | Remind when the director asked in prose without the board. |
+| `telegraphicNudge` | `true` | Telegraphic compression: explain a long message or plan in plain prose. |
 | `awaitJudgeThreshold` | 70 | With `judge`, the 0–100 score that fires the await reminder. |
 | `initialReplyDeadlineSeconds` | 30 | Seconds for the first response after your first reply. `0` disables. |
 | `initialReplyDeadlineMode` | `nudge` | `nudge`: during the turn. `turn`: next boundary. |
@@ -37,6 +38,10 @@ The await reminder tells the director to ask in the owning thread. Without `judg
 checks the last prose line for `?` or an ask phrase. With `judge`, its score measures whether the
 turn stopped and waited. The four hunger levels score 0, 33, 67, and 100, so the default 70 admits
 only a stop. A timeout falls back to the heuristic. `awaitNudge: false` disables it.
+
+`telegraphicNudge` covers long messages: with the `judge` role configured, when a long message or
+plan near the length cap reads as compressed notes, the next prompt once asks the director to
+explain it in plain prose on a topic. `telegraphicNudge: false` disables it.
 
 When the director asks to close a thread, the board posts a close form with two choices: **Close
 the thread** and **Keep it open**. The thread stays open until you pick Close; Keep it open records

@@ -37,6 +37,7 @@ describe("settings", () => {
     expect(defaults.threadSort).toBe("activity");
     expect(defaults.successiveReplyDeadlineMode).toBe(DEFAULT_KNOBS.successiveReplyDeadlineMode);
     expect(defaults.awaitNudge).toBe(DEFAULT_KNOBS.awaitNudge);
+    expect(defaults.telegraphicNudge).toBe(DEFAULT_KNOBS.telegraphicNudge);
     expect(defaults.awaitJudgeThreshold).toBe(DEFAULT_KNOBS.awaitJudgeThreshold);
     expect(defaults.contextTool).toBe(DEFAULT_KNOBS.contextTool);
     expect(manifest.omp.settings.contextTool).toMatchObject({ type: "boolean", default: true });
@@ -217,6 +218,14 @@ test("the manifest no longer exposes single-deadline key", () => {
     expect(readKnobs({ awaitNudge: "true" }).awaitNudge).toBe(true);
     expect(readKnobs({ awaitNudge: 0 }).awaitNudge).toBe(true);
     expect(readKnobs({ awaitNudge: "no" }).awaitNudge).toBe(true);
+  });
+
+  test("telegraphicNudge accepts booleans and boolean strings only", () => {
+    expect(readKnobs({ telegraphicNudge: false }).telegraphicNudge).toBe(false);
+    expect(readKnobs({ telegraphicNudge: "false" }).telegraphicNudge).toBe(false);
+    expect(readKnobs({ telegraphicNudge: "true" }).telegraphicNudge).toBe(true);
+    expect(readKnobs({ telegraphicNudge: 0 }).telegraphicNudge).toBe(true);
+    expect(readKnobs({ telegraphicNudge: "no" }).telegraphicNudge).toBe(true);
   });
 
   test("awaitJudgeThreshold floors, accepts numeric strings, and clamps to 0-100", () => {

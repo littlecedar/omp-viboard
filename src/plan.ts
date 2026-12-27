@@ -226,7 +226,7 @@ export interface PlanPart {
 export const PLAN_SOFT_TARGET = 15_000;
 
 /** The prompt reads at most this much plan; the judge's own input is bounded the same way. */
-const SPLIT_INPUT_MAX = 16_000;
+export const SPLIT_INPUT_MAX = 16_000;
 
 /** One side turn asks for the decomposition; the reply is parsed, never trusted as prose. */
 export function planSplitPrompt(title: string, plan: string): string {

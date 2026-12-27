@@ -559,6 +559,13 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   `context` hook (type `viboard-reminder`, `display:false`; the runner marks it per-call): the plan
   protocol while drafting/reviewing, the per-stage plan gate, the budget warning/exhaustion prompt,
   full-path nudge, `VIBE_PEER_NOTE` only while a worker runs (peer id from the spawn result or
+  `viboard_list`), the one-shot acknowledgment/plan ack,
+  the one-shot telegraphic note set by `viboard_open`/`viboard_post`/`viboard_propose` when the
+  detector and `askTelegraphicJudge` agree, subject to one per turn, the thread cooldown and the
+  session cap, the one-shot `VIBOARD_AWAIT_NOTE` (JUDGE hunger score at `awaitJudgeThreshold`,
+  phrase heuristic when no judge role is configured), the one-shot context warning, and turn-mode
+  deadline blocks. One-shots latch for the whole turn (every tool-loop request) and clear at
+  `agent_end`; closing a thread drops its
   ack and rebuilds the deadline block without it, so the rest of the turn never names a closed
   thread. The tail is skipped for subagents and for the plugin's own side turns (an
   `AsyncLocalStorage` scope around `runEphemeralTurn`), so a judge in flight never blanks the main
@@ -727,7 +734,7 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 |`initialReplyDeadlineMode`|`nudge`|`conversationPercent`|70|
 |`successiveReplyDeadlineSeconds`|300|`successiveReplyDeadlineMode`|`turn`|
 |`hardUpdateDeadlineSeconds`|600|`contextTool`|true|
-|`compactPrompt`|`auto`| | |
+|`telegraphicNudge`|true| | |
 
 - Defaults live in three places: `package.json` `omp.settings`, `DEFAULT_KNOBS`/
   `DEFAULT_PANE_LAYOUT` in `src/settings.ts`, and the `docs/MORE.md` table.
@@ -939,6 +946,7 @@ is a regression even when the suite is green.
 |`test/worker-runtime.test.ts`|Host-free `WorkerRuntime` contract: alias resolution, spawn validation, send routing/drain, job events, kill, list, hydration, spend, `pendingDelivery`, shutdown|
 |`test/host-worker.test.ts`|`createWorkerHost` guarded branches: unavailable session/seams return undefined; spawn/steer/follow-up/kill/list/persisted/delivery/subscribe pure branches|
 |`test/host-contract.test.ts`|`createWorkerToolSession` and `workerHostAvailable` host-shape contract probes|
+|`test/telegraphic.test.ts`|Telegraphic detector fixtures, units, `TelegraphicGuard`, `bodyHash`/note helpers|
 |`tsconfig.json`|Typecheck only: ES2022, `module: "Preserve"`, `moduleResolution: "bundler"`, `noEmit`, `strict`, `isolatedModules`, `types: ["bun"]`, `include: ["src","test"]`|
 |`skills/viboard/SKILL.md`|Shipped director skill: one thread per topic, operator-only decisions, forms, plan protocol, worker tools and host `wait`, Worker relay, resume, close discipline|
 |`skills/context-control/SKILL.md`|Shipped context skill: workflow, thrash failure modes, decision table, three stopping rules|
