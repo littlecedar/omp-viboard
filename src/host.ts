@@ -1,4 +1,4 @@
-import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { resolveJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import type { computeSessionContextBreakdown as computeContextBreakdownType } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
 import type { ContextBreakdown } from "@oh-my-pi/pi-coding-agent/session/context-usage";
@@ -7,11 +7,21 @@ import type { ContextViewData } from "@oh-my-pi/pi-coding-agent/session/context-
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isAgentViewSession, isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/registry";
 import { findScopedSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgTuiMouse } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { discoverAgents } from "@oh-my-pi/pi-coding-agent/task/discovery";
+import { discoverAgents, getAgent } from "@oh-my-pi/pi-coding-agent/task/discovery";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import {
+  reserveStructuredSubagentId,
+  runStructuredSubagent,
+} from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import { runSubagentFollowUpTurn } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AsyncJobManager, type AsyncJobManagerApi } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { WorkerDefinition, WorkerEvent, WorkerHost } from "./worker-runtime";
 import { logger } from "@oh-my-pi/pi-utils";
-import { hungerScore } from "./state";
+import { billableTokens, hungerScore } from "./state";
 import { compactMapFromView, type CompactMap } from "./compaction";
 
 /** Every agent a `task` spawn can name: session-tagged plus discovered bundled/user/project/plugin. */
@@ -219,6 +229,628 @@ function loadContextView(): Promise<ContextViewModules | undefined> {
 export interface ContextViewSnapshot {
   breakdown: ContextBreakdown;
   view: ContextViewData;
+}
+
+let workerHostWarned = false;
+
+function warnWorkerHostOnce(message: string): void {
+  if (workerHostWarned) return;
+  workerHostWarned = true;
+  logger.warn(`ViBoard: worker tool session unavailable (${message}).`);
+}
+
+/**
+ * Minimal guarded adapter from a live host session to the tool registry's `ToolSession` contract.
+ * Only the required fields plus `taskDepth` and the shared event bus are populated; a missing or
+ * drifting host seam returns undefined so worker setup can decline instead of throwing.
+ */
+export function createWorkerToolSession(
+  session: unknown,
+  ctx: { hasUI?: boolean } | undefined,
+  events?: unknown,
+): ToolSession | undefined {
+  try {
+    if (typeof session !== "object" || session === null) {
+      warnWorkerHostOnce("session missing");
+      return undefined;
+    }
+    const manager = Reflect.get(session, "sessionManager");
+    if (typeof manager !== "object" || manager === null) {
+      warnWorkerHostOnce("sessionManager missing");
+      return undefined;
+    }
+    const getCwd = Reflect.get(manager, "getCwd");
+    const getSessionFile = Reflect.get(manager, "getSessionFile");
+    if (typeof getCwd !== "function" || typeof getSessionFile !== "function") {
+      warnWorkerHostOnce("sessionManager methods missing");
+      return undefined;
+    }
+    const settings = Reflect.get(session, "settings");
+    if (settings === undefined || settings === null) {
+      warnWorkerHostOnce("settings missing");
+      return undefined;
+    }
+    const cwd = Reflect.apply(getCwd, manager, []);
+    if (typeof cwd !== "string") {
+      warnWorkerHostOnce("cwd missing");
+      return undefined;
+    }
+    const extras: Partial<ToolSession> = {};
+    const readField = (target: unknown, key: string): unknown => {
+      try {
+        return Reflect.get(target as object, key);
+      } catch {
+        return undefined;
+      }
+    };
+    const callMethod = (target: unknown, key: string, ...args: unknown[]): unknown => {
+      const fn = readField(target, key);
+      if (typeof fn !== "function") return undefined;
+      try {
+        return Reflect.apply(fn, target as object, args);
+      } catch {
+        return undefined;
+      }
+    };
+    const bindMethod = (target: unknown, key: string): unknown => {
+      const fn = readField(target, key);
+      if (typeof fn !== "function") return undefined;
+      return (...args: unknown[]) => callMethod(target, key, ...args);
+    };
+    extras.sessionManager = manager as ToolSession["sessionManager"];
+    if (typeof readField(manager, "getSessionId") === "function") {
+      extras.getSessionId = () => {
+        const value = callMethod(manager, "getSessionId");
+        return typeof value === "string" ? value : null;
+      };
+    }
+    if (typeof readField(manager, "getArtifactsDir") === "function") {
+      extras.getArtifactsDir = () => {
+        const value = callMethod(manager, "getArtifactsDir");
+        return typeof value === "string" ? value : null;
+      };
+    }
+    const additionalDirectories = callMethod(manager, "getAdditionalDirectories");
+    if (Array.isArray(additionalDirectories)) {
+      extras.additionalDirectories = additionalDirectories.filter(
+        (entry): entry is string => typeof entry === "string",
+      );
+    }
+    const agentRegistry = readField(session, "agentRegistry");
+    if (typeof agentRegistry === "object" && agentRegistry !== null) {
+      extras.agentRegistry = agentRegistry as ToolSession["agentRegistry"];
+    }
+    const asyncJobManager = readField(session, "asyncJobManager");
+    if (typeof asyncJobManager === "object" && asyncJobManager !== null) {
+      extras.asyncJobManager = asyncJobManager as ToolSession["asyncJobManager"];
+    }
+    if (typeof readField(session, "getAgentId") === "function") {
+      extras.getAgentId = () => {
+        const value = callMethod(session, "getAgentId");
+        return typeof value === "string" ? value : null;
+      };
+    }
+    if (typeof readField(session, "getSessionAgents") === "function") {
+      extras.getSessionAgents = () => {
+        const value = callMethod(session, "getSessionAgents");
+        return Array.isArray(value) ? (value as readonly AgentDefinition[]) : [];
+      };
+    }
+    if (typeof readField(session, "getActiveModel") === "function") {
+      extras.getActiveModel = bindMethod(session, "getActiveModel") as ToolSession["getActiveModel"];
+    }
+    if (typeof readField(session, "getActiveModelString") === "function") {
+      extras.getActiveModelString = () => {
+        const value = callMethod(session, "getActiveModelString");
+        return typeof value === "string" ? value : undefined;
+      };
+    }
+    const thinkingLevel = readField(session, "thinkingLevel");
+    if (typeof thinkingLevel === "string") {
+      extras.getThinkingLevel = (() =>
+        readField(session, "thinkingLevel")) as ToolSession["getThinkingLevel"];
+    }
+    const serviceTierByFamily = readField(session, "serviceTierByFamily");
+    if (typeof serviceTierByFamily === "object" && serviceTierByFamily !== null) {
+      extras.getServiceTierByFamily = (() =>
+        readField(session, "serviceTierByFamily")) as ToolSession["getServiceTierByFamily"];
+    }
+    const costGate = readField(session, "costGate");
+    if (typeof costGate === "object" && costGate !== null) {
+      extras.costGate = costGate as ToolSession["costGate"];
+    }
+    const backgroundLifecycle = readField(session, "backgroundLifecycle");
+    if (backgroundLifecycle === "interactive" || backgroundLifecycle === "externalHost") {
+      Object.assign(extras, { backgroundLifecycle });
+    }
+    const timedPromotion = readField(session, "timedPromotion");
+    if (typeof timedPromotion === "boolean") extras.timedPromotion = timedPromotion;
+    const enableLsp = readField(session, "enableLsp");
+    if (typeof enableLsp === "boolean") extras.enableLsp = enableLsp;
+    if (typeof readField(session, "getToolByName") === "function") {
+      extras.getToolByName = bindMethod(session, "getToolByName") as ToolSession["getToolByName"];
+    }
+    if (typeof readField(session, "getRootSessionId") === "function") {
+      extras.getRootSessionId = () => {
+        const value = callMethod(session, "getRootSessionId");
+        return typeof value === "string" ? value : undefined;
+      };
+    }
+    if (typeof readField(session, "emitBeforeSubagentSpawn") === "function") {
+      extras.emitBeforeSubagentSpawn = bindMethod(
+        session,
+        "emitBeforeSubagentSpawn",
+      ) as ToolSession["emitBeforeSubagentSpawn"];
+    }
+    if (typeof readField(session, "effectiveExtensionRoots") === "function") {
+      extras.effectiveExtensionRoots = bindMethod(
+        session,
+        "effectiveExtensionRoots",
+      ) as ToolSession["effectiveExtensionRoots"];
+    }
+    const agentOutputManager = readField(session, "agentOutputManager");
+    if (typeof agentOutputManager === "object" && agentOutputManager !== null) {
+      extras.agentOutputManager = agentOutputManager as ToolSession["agentOutputManager"];
+    }
+    const rawLocalProtocol = readField(session, "localProtocolOptions");
+    const localProtocol =
+      typeof rawLocalProtocol === "function"
+        ? callMethod(session, "localProtocolOptions")
+        : (rawLocalProtocol ?? readField(ctx, "localProtocolOptions"));
+    if (typeof localProtocol === "object" && localProtocol !== null) {
+      extras.localProtocolOptions = localProtocol as ToolSession["localProtocolOptions"];
+    }
+    const toolSession: ToolSession = {
+      cwd,
+      hasUI: ctx?.hasUI === true,
+      getSessionFile: () => {
+        try {
+          return Reflect.apply(getSessionFile, manager, []) || null;
+        } catch {
+          return null;
+        }
+      },
+      getSessionSpawns: () => "*",
+      settings: settings as ToolSession["settings"],
+      taskDepth: 0,
+      ...extras,
+      ...(events !== undefined
+        ? {
+            eventBus: events as ToolSession["eventBus"],
+            subagentEventBus: events as ToolSession["subagentEventBus"],
+          }
+        : {}),
+    };
+    return toolSession;
+  } catch (error) {
+    warnWorkerHostOnce(error instanceof Error ? error.message : String(error));
+    return undefined;
+  }
+}
+
+/** True when the session exposes every seam the worker tool session adapter and `wait` tool need. */
+export function workerHostAvailable(session: unknown, ctx: { hasUI?: boolean } | undefined): boolean {
+  try {
+    if (typeof session !== "object" || session === null) return false;
+    if (typeof ctx !== "object" || ctx === null) return false;
+    const manager = Reflect.get(session, "sessionManager");
+    if (typeof manager !== "object" || manager === null) return false;
+    if (typeof Reflect.get(manager, "getCwd") !== "function") return false;
+    if (typeof Reflect.get(manager, "getSessionFile") !== "function") return false;
+    const settings = Reflect.get(session, "settings");
+    if (settings === undefined || settings === null) return false;
+    if (typeof ctx.hasUI !== "boolean") return false;
+    const getToolByName = Reflect.get(session, "getToolByName");
+    if (typeof getToolByName !== "function") return false;
+    const waitTool = Reflect.apply(getToolByName, session, ["wait"]);
+    return waitTool !== undefined && waitTool !== null && waitTool !== false;
+  } catch {
+    return false;
+  }
+}
+
+function workerErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message !== "") return error.message;
+  if (typeof error === "string" && error !== "") return error;
+  return fallback;
+}
+
+/**
+ * Real `WorkerHost` over the local main session: spawns keep-alive subagents as async jobs, steers
+ * live sessions, and surfaces job lifecycle changes. Returns undefined when the local host session
+ * or its tool seams are unavailable, so the extension can decline worker tooling cleanly.
+ *
+ * shortcut: `definitions()` is synchronous (the `WorkerHost` contract), so it returns the latest
+ * background discovery cache and triggers a refresh at construction, on spawn, and when empty.
+ */
+export function createWorkerHost(pi: ExtensionAPI, ctx: ExtensionContext): WorkerHost | undefined {
+  const session = localMainSession(ctx.agent.id);
+  if (session === undefined || !workerHostAvailable(session, ctx)) return undefined;
+  const toolSession = createWorkerToolSession(session, ctx, pi.events);
+  if (toolSession === undefined) return undefined;
+
+  const agentById = new Map<string, AgentDefinition>();
+  const jobIdById = new Map<string, string>();
+  const managerById = new Map<string, AsyncJobManagerApi>();
+  const turnById = new Map<string, number>();
+  const tracked = new Map<string, WorkerEvent["state"]>();
+  const workerIdByJobId = new Map<string, string>();
+  const usageBaselineByJobId = new Map<string, { tokens: number; cost: number }>();
+  const retainedArtifactCleanups = new Map<string, () => Promise<void>>();
+  const listeners = new Set<(event: WorkerEvent) => void>();
+  let managerUnsubscribe: (() => void) | undefined;
+  let definitionsCache: WorkerDefinition[] = [];
+  let refreshingDefinitions = false;
+
+  let ownerId: string;
+  try {
+    ownerId = session.getAgentId?.() ?? MAIN_AGENT_ID;
+  } catch {
+    ownerId = MAIN_AGENT_ID;
+  }
+
+  const manager = (): AsyncJobManagerApi | undefined => {
+    try {
+      const fromSession = session.asyncJobManager;
+      if (fromSession !== undefined) return fromSession;
+    } catch {
+      // fall through to the process-global manager
+    }
+    return AsyncJobManager.instance();
+  };
+
+  const discoverDefinitions = async (): Promise<AgentDefinition[]> => {
+    const discovered = (await discoverAgents(session.sessionManager.getCwd())).agents;
+    let sessionAgents: readonly AgentDefinition[] = [];
+    try {
+      sessionAgents = session.getSessionAgents?.() ?? [];
+    } catch {
+      sessionAgents = [];
+    }
+    const byName = new Map<string, AgentDefinition>();
+    for (const def of [...discovered, ...sessionAgents]) {
+      if (!byName.has(def.name)) byName.set(def.name, def);
+    }
+    return [...byName.values()];
+  };
+
+  const refreshDefinitions = (): void => {
+    if (refreshingDefinitions) return;
+    refreshingDefinitions = true;
+    void discoverDefinitions()
+      .then(agents => {
+        definitionsCache = agents.map(agent => ({
+          name: agent.name,
+          description: agent.description,
+        }));
+      })
+      .catch(() => {
+        // keep the previous cache; spawn surfaces discovery failures with context
+      })
+      .finally(() => {
+        refreshingDefinitions = false;
+      });
+  };
+  refreshDefinitions();
+
+  const readWorkerUsage = (workerId: string): { tokens: number; cost: number } | undefined => {
+    try {
+      const usage = AgentRegistry.global().get(workerId)?.session?.sessionManager.getUsageStatistics();
+      if (usage === undefined || usage === null || typeof usage !== "object") return undefined;
+      const rawCost = Reflect.get(usage, "cost");
+      const cost = typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : 0;
+      return { tokens: billableTokens(usage), cost };
+    } catch {
+      return undefined;
+    }
+  };
+
+  // Session usage is cumulative across a worker's turns; report each job's delta from its registration baseline.
+  const jobUsage = (jobId: string): { tokens: number; cost: number } | undefined => {
+    const workerId = workerIdByJobId.get(jobId);
+    if (workerId === undefined) return undefined;
+    const current = readWorkerUsage(workerId);
+    if (current === undefined) return undefined;
+    const baseline = usageBaselineByJobId.get(jobId) ?? { tokens: 0, cost: 0 };
+    return {
+      tokens: Math.max(0, current.tokens - baseline.tokens),
+      cost: Math.max(0, current.cost - baseline.cost),
+    };
+  };
+
+  const retainedCleanup = (workerId: string, cleanup: () => Promise<void>): (() => Promise<void>) => {
+    let pending: Promise<void> | undefined;
+    return () => {
+      retainedArtifactCleanups.delete(workerId);
+      pending ??= Promise.resolve()
+        .then(cleanup)
+        .catch(error => {
+          logger.warn(
+            `ViBoard: worker ${workerId} artifact cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
+      return pending;
+    };
+  };
+
+  const emitJobChanges = (): void => {
+    for (const [jobId, lastState] of [...tracked]) {
+      const workerId = workerIdByJobId.get(jobId);
+      const active = (workerId === undefined ? undefined : managerById.get(workerId)) ?? manager();
+      if (active === undefined) continue;
+      const job = active.getJob(jobId);
+      if (job === undefined) {
+        const usage = jobUsage(jobId);
+        const evicted = active.getEvictedJob(jobId);
+        tracked.delete(jobId);
+        workerIdByJobId.delete(jobId);
+        usageBaselineByJobId.delete(jobId);
+        if (lastState !== "running") continue;
+        const recorded = evicted?.status;
+        const state: WorkerEvent["state"] =
+          recorded === "completed" || recorded === "failed" || recorded === "cancelled"
+            ? recorded
+            : "failed";
+        for (const listener of [...listeners]) {
+          listener({ jobId, state, ...(usage === undefined ? {} : { usage }) });
+        }
+        continue;
+      }
+      if (job.status === lastState) continue;
+      tracked.set(jobId, job.status);
+      const usage = jobUsage(jobId);
+      for (const listener of [...listeners]) {
+        listener({ jobId, state: job.status, ...(usage === undefined ? {} : { usage }) });
+      }
+      if (job.status !== "running") {
+        workerIdByJobId.delete(jobId);
+        usageBaselineByJobId.delete(jobId);
+      }
+    }
+  };
+
+  const registerJob = (
+    active: AsyncJobManagerApi,
+    workerId: string,
+    def: AgentDefinition,
+    label: string,
+    jobId: string,
+    run: (signal: AbortSignal) => Promise<string>,
+  ): string => {
+    const id = active.register(
+      "task",
+      label,
+      async ({ signal }) => {
+        const output = await run(signal);
+        return output;
+      },
+      { id: jobId, agentId: workerId, ownerId },
+    );
+    agentById.set(workerId, def);
+    jobIdById.set(workerId, id);
+    managerById.set(workerId, active);
+    workerIdByJobId.set(id, workerId);
+    usageBaselineByJobId.set(id, readWorkerUsage(workerId) ?? { tokens: 0, cost: 0 });
+    tracked.set(id, "running");
+    return id;
+  };
+
+  return {
+    async spawn({ agent, task, name, toolCallId }) {
+      try {
+        const definitions = await discoverDefinitions();
+        const def = getAgent(definitions, agent);
+        if (def === undefined) {
+          const available = definitions.map(entry => entry.name).join(", ");
+          return {
+            ok: false,
+            error: `Unknown worker agent "${agent}". Available: ${available}`,
+          };
+        }
+        const id = await reserveStructuredSubagentId(
+          toolSession,
+          name === undefined ? undefined : { label: name },
+        );
+        const active = manager();
+        if (active === undefined) return { ok: false, error: "Async job manager unavailable" };
+        const identity = { id, ...(name === undefined ? {} : { label: name }) };
+        let registeredJobId: string | undefined;
+        const jobId = registerJob(
+          active,
+          id,
+          def,
+          `worker ${agent} ${id}: ${task.slice(0, 60)}`,
+          `${id}-t1`,
+          async signal => {
+            const outcome = await runStructuredSubagent({
+              session: toolSession,
+              invocationKind: "task",
+              assignment: task,
+              agent: def.name,
+              detached: true,
+              keepAlive: true,
+              retainArtifacts: true,
+              ...(toolCallId === undefined || toolCallId === "" ? {} : { parentToolCallId: toolCallId }),
+              signal,
+              identity,
+              onArtifactsRetained: cleanup => {
+                const release = retainedCleanup(id, cleanup);
+                retainedArtifactCleanups.set(id, release);
+                const job = registeredJobId === undefined ? undefined : active.getJob(registeredJobId);
+                if (job !== undefined) job.retainedArtifactsCleanup = release;
+                else void release();
+              },
+            });
+            const single = outcome.result;
+            if (single.error) throw new Error(single.error);
+            return single.output;
+          },
+        );
+        registeredJobId = jobId;
+        turnById.set(id, 1);
+        refreshDefinitions();
+        return { ok: true, id, jobId };
+      } catch (error) {
+        return { ok: false, error: workerErrorMessage(error, "Worker spawn failed") };
+      }
+    },
+
+    async steer(id, message) {
+      try {
+        const live = AgentRegistry.global().get(id)?.session;
+        if (live === undefined || live === null) {
+          return { ok: false, error: `Worker is not live: ${id}` };
+        }
+        await live.steer(message, undefined, { attribution: "agent" });
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, error: workerErrorMessage(error, "Steer failed") };
+      }
+    },
+
+    async followUpTurn(id, message, toolCallId) {
+      try {
+        let def = agentById.get(id);
+        if (def === undefined) {
+          const agentName = AgentRegistry.global().get(id)?.history?.agent;
+          if (agentName !== undefined) {
+            def = getAgent(await discoverDefinitions(), agentName);
+          }
+        }
+        if (def === undefined) {
+          return { ok: false, error: `Unknown worker agent for "${id}"` };
+        }
+        const definition = def;
+        const active = managerById.get(id) ?? manager();
+        if (active === undefined) return { ok: false, error: "Async job manager unavailable" };
+        const turn = (turnById.get(id) ?? 0) + 1;
+        turnById.set(id, turn);
+        const jobId = registerJob(
+          active,
+          id,
+          definition,
+          `worker ${definition.name} ${id}: follow-up ${turn}`,
+          `${id}-t${turn}`,
+          async signal => {
+            const single = await runSubagentFollowUpTurn({
+              id,
+              agent: definition,
+              message,
+              signal,
+              eventBus: pi.events,
+              subagentEventBus: pi.events,
+              artifactsDir: session.sessionManager.getArtifactsDir?.() ?? undefined,
+              ...(toolCallId === undefined || toolCallId === "" ? {} : { parentToolCallId: toolCallId }),
+            });
+            if (single.error) throw new Error(single.error);
+            return single.output;
+          },
+        );
+        return { ok: true, jobId };
+      } catch (error) {
+        return { ok: false, error: workerErrorMessage(error, "Follow-up turn failed") };
+      }
+    },
+
+    async ensureLive(id) {
+      try {
+        await AgentLifecycleManager.global().ensureLive(id);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    async kill(id) {
+      const jobId = jobIdById.get(id);
+      if (jobId !== undefined) {
+        try {
+          (managerById.get(id) ?? manager())?.cancel(jobId, { ownerId });
+        } catch {
+          // cancellation is best effort; release below still tears the session down
+        }
+      }
+      const cleanup = retainedArtifactCleanups.get(id);
+      if (cleanup !== undefined) {
+        retainedArtifactCleanups.delete(id);
+        await cleanup();
+      }
+      jobIdById.delete(id);
+      managerById.delete(id);
+      turnById.delete(id);
+      if (jobId !== undefined) {
+        workerIdByJobId.delete(jobId);
+        usageBaselineByJobId.delete(jobId);
+      }
+      try {
+        const released = await AgentLifecycleManager.global().release(id, undefined, {
+          tombstone: true,
+        });
+        if (!released) return { ok: false, error: `Worker release failed: ${id}` };
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, error: workerErrorMessage(error, `Worker release failed: ${id}`) };
+      }
+    },
+
+    definitions() {
+      if (definitionsCache.length === 0) refreshDefinitions();
+      return definitionsCache;
+    },
+
+    persisted() {
+      try {
+        return AgentRegistry.global()
+          .list()
+          .filter(
+            ref =>
+              ref.kind === "sub" && (ref.status === "parked" || ref.status === "aborted"),
+          )
+          .map(ref => ({
+            id: ref.id,
+            agent: ref.history?.agent ?? "task",
+            ...(ref.displayName === "" ? {} : { name: ref.displayName }),
+          }));
+      } catch {
+        return [];
+      }
+    },
+
+    isDeliveryPending(jobId) {
+      try {
+        return manager()?.isDeliveryPending(jobId) ?? false;
+      } catch {
+        return false;
+      }
+    },
+
+    pendingDeliveryJobIds() {
+      try {
+        return manager()?.getDeliveryState({ ownerId }).pendingJobIds ?? [];
+      } catch {
+        return [];
+      }
+    },
+
+    subscribe(listener) {
+      listeners.add(listener);
+      if (managerUnsubscribe === undefined) {
+        const active = manager();
+        if (active !== undefined) managerUnsubscribe = active.onJobsChanged(emitJobChanges);
+      }
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0 && managerUnsubscribe !== undefined) {
+          managerUnsubscribe();
+          managerUnsubscribe = undefined;
+        }
+      };
+    },
+
+    warn(message) {
+      logger.warn(`ViBoard: ${message}`);
+    },
+  };
 }
 
 /**

@@ -42,11 +42,13 @@ import {
   askPlanCandidate,
   askPlanSplit,
   borrowMouseCaptureFor,
+  createWorkerHost,
   localBuiltinHost,
   localMainSession,
   readAgentNames,
   readCompactionMap,
   readContextView,
+  workerHostAvailable,
   type BuiltinHostSession,
   type ContextViewSnapshot,
 } from "./host";
@@ -63,6 +65,7 @@ import {
   normalizeViboardArgs,
   stripDerivedEditKeys,
 } from "./tool-args";
+import { WorkerRuntime, type WorkerHost, type WorkerState } from "./worker-runtime";
 import {
   PLAN_GATE_BIND,
   PLAN_GATE_BLOCK,
@@ -293,7 +296,7 @@ import {
 export const VIBOARD_TOOL_NAMES = {
   open: "viboard_open",
   post: "viboard_post",
-  list: "viboard_list",
+  list: "viboard_threads",
   read: "viboard_read",
   close: "viboard_close",
   plan: "viboard_plan",
@@ -302,6 +305,19 @@ export const VIBOARD_TOOL_NAMES = {
 } as const;
 export type ViboardAction = keyof typeof VIBOARD_TOOL_NAMES;
 const VIBOARD_TOOLS: readonly string[] = Object.values(VIBOARD_TOOL_NAMES);
+/** One tool per worker action, same exact-shape discipline as the board tools. */
+export const VIBOARD_WORKER_TOOL_NAMES = {
+  spawn: "viboard_spawn",
+  send: "viboard_send",
+  kill: "viboard_kill",
+  list: "viboard_list",
+} as const;
+export type ViboardWorkerAction = keyof typeof VIBOARD_WORKER_TOOL_NAMES;
+const VIBOARD_WORKER_TOOLS: readonly string[] = Object.values(VIBOARD_WORKER_TOOL_NAMES);
+/** Host `vibe_*` tools masked while vibe is active on a worker-capable host. */
+const MASKED_VIBE_TOOLS: readonly string[] = ["vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"];
+/** The host wait tool, offered alongside the worker tools whenever they are. */
+const WAIT_TOOL_NAME = "wait";
 const CONTEXT_TOOL_NAME = "viboard_context";
 const WIDGET_KEY = "omp-viboard";
 
@@ -318,11 +334,14 @@ export const VIBOARD_RULES_MARKER = "ViBoard rules:";
 
 /** Byte-stable rules for vibe mode. Never embed turn state or terminal dimensions here. */
 export const VIBOARD_RULES = `<system-reminder>
-${VIBOARD_RULES_MARKER} threaded conversations with the operator. Each thread is one topic; open one per topic, never bundle unrelated questions, and keep working — replies arrive as user messages, so never wait or poll. Put status and questions in the thread that owns the topic; when a thread is settled call viboard_close — after a ctrl-r review request it closes directly, otherwise it asks the operator to agree and stays open until they do; when asked to review a thread, ask to close it if settled, otherwise post the remaining question. Use viboard_list/read to reorient. Write plainly for a non-expert: short sentences, no jargon, file paths, or tool chatter; state the question, options, and next step. Free prose belongs only in your final assistant message (General); a turn that posts to General (a form or a status) is not mirrored.
+${VIBOARD_RULES_MARKER} threaded conversations with the operator. Each thread is one topic; open one per topic, never bundle unrelated questions, and keep working — replies arrive as user messages, so never wait or poll. Put status and questions in the thread that owns the topic; when a thread is settled call viboard_close — after a ctrl-r review request it closes directly, otherwise it asks the operator to agree and stays open until they do; when asked to review a thread, ask to close it if settled, otherwise post the remaining question. Use viboard_threads/read to reorient. Write plainly for a non-expert: short sentences, no jargon, file paths, or tool chatter; state the question, options, and next step. Free prose belongs only in your final assistant message (General); a turn that posts to General (a form or a status) is not mirrored.
 
 Forms: one <form> per message: named radio/checkbox groups, <select>, text inputs, <textarea>; checked/selected preselect; no button/script/style; choice groups get a free-text "Other" row. The latest form renders in the Input pane; keep it short. If the operator replies while a form is open, update it with viboard_post plus html when the answer changes a question.
 
-Plans: a drafting worker is read-only and answers only about the plan; nothing is implemented before the operator approves. The drafting worker writes local://<slug>-plan.md; verify with read, then call viboard_propose with the thread (query for open questions, at most 6 of 500 characters). A plan whose markdown asks a question is refused without query. The thread cannot close before the decision; Save closes it unexecuted. Start every worker brief with \`[ViBoard thread <id>]\` (plan research may use \`[ViBoard plan <id> <slug>]\`) so spend lands on the card.
+Plans: a drafting worker is read-only and answers only about the plan; nothing is implemented before the operator approves. The drafting worker writes local://<slug>-plan.md; verify with read, then call viboard_propose with the thread (query for open questions, at most 6 of 500 characters). A plan whose markdown asks a question is refused without query. The thread cannot close before the decision; Save closes it unexecuted.
+
+Workers: \`viboard_spawn\` (optional \`agent\`), \`viboard_send\`, \`viboard_kill\`, \`viboard_list\`, host \`wait\` (results also self-deliver). Start every worker brief with \`[ViBoard thread <id>]\` (plan research may use \`[ViBoard plan <id> <slug>]\`) so spend lands on the card.
+
 
 Budgets: viboard_budget sets tokens, cost, or seconds caps on a thread; when one warns, keep posts brief, and when exhausted wrap up, post what remains, and ask the operator for a raise.
 
@@ -336,7 +355,7 @@ export const VIBOARD_COMPACT_RULES_MARKER = "ViBoard compact rules:";
 
 /** Small-context replacement for the four director blocks: one compact block plus the availability note. */
 export const VIBOARD_COMPACT_RULES = `<system-reminder>
-${VIBOARD_COMPACT_RULES_MARKER} keep each topic in its own thread; never wait or poll — replies arrive as messages. Put questions in the owning thread with a <form>; free prose only in the final message (General). Plans are read-only until approved: brief a worker to write the plan file, verify it, then viboard_propose (query for open questions). Start briefs with [ViBoard thread <id>], and plan-worker briefs with [ViBoard plan <id> <slug>]. Answer worker questions with vibe_send; otherwise ask the operator in the owning thread and relay the answer. Pack briefs with files, constraints, stop lines, facts, and evidence. Reading is your only work tool; delegate work to vibe_spawn and read only to verify claims or audit diffs.
+${VIBOARD_COMPACT_RULES_MARKER} keep each topic in its own thread; never wait or poll — replies arrive as messages. Put questions in the owning thread with a <form>; free prose only in the final message (General). Plans are read-only until approved: brief a worker to write the plan file, verify it, then viboard_propose (query for open questions). Start briefs with [ViBoard thread <id>], and plan-worker briefs with [ViBoard plan <id> <slug>]. Answer worker questions with viboard_send; otherwise ask the operator in the owning thread and relay the answer. Pack briefs with files, constraints, stop lines, facts, and evidence. Reading is your only work tool; delegate work to viboard_spawn and read only to verify claims or audit diffs.
 </system-reminder>`;
 
 /**
@@ -359,7 +378,7 @@ export function compactPromptFor(
 }
 
 /** A short periodic nudge on the ephemeral context tail; never part of the cached system prompt. */
-export const VIBOARD_NUDGE = `<system-reminder>\nViBoard reminder: keep each topic in its own thread, check open threads with viboard_list before posting, and ask to close settled threads.\n</system-reminder>`;
+export const VIBOARD_NUDGE = `<system-reminder>\nViBoard reminder: keep each topic in its own thread, check open threads with viboard_threads before posting, and ask to close settled threads.\n</system-reminder>`;
 
 export const VIBOARD_ACK_PROMPT_MARKER = "The operator messaged ViBoard";
 
@@ -374,7 +393,7 @@ export const VIBE_TOOLSET_NOTE_MARKER = "Vibe toolset note:";
 export const VIBE_TOOLSET_TOOLS = [
   "viboard_open",
   "viboard_post",
-  "viboard_list",
+  "viboard_threads",
   "viboard_read",
   "viboard_close",
   "viboard_plan",
@@ -382,11 +401,11 @@ export const VIBE_TOOLSET_TOOLS = [
   "viboard_budget",
   "read",
   "todo",
-  "vibe_spawn",
-  "vibe_send",
-  "vibe_wait",
-  "vibe_kill",
-  "vibe_list",
+  "viboard_spawn",
+  "viboard_send",
+  "viboard_kill",
+  "viboard_list",
+  "wait",
 ] as const;
 
 /** The host's rewritten Toolset line and tool inventory carry the list; the note only names its authority. */
@@ -413,7 +432,7 @@ export const VIBE_DELEGATE_NOTE_MARKER = "Vibe delegation:";
 
 /** Vibe's toolset has no `task`, so the director's only work tool is `read`; point work at workers. */
 export const VIBE_DELEGATE_NOTE = `<system-reminder>
-${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool. Delegate investigation and implementation to \`vibe_spawn\`. Pack each brief with exact files, constraints, stop lines, the facts it must use, and what evidence to report; the worker finishes in one turn. Answer worker questions: reply with \`vibe_send\` when you know. Otherwise ask the operator in the owning thread and relay the answer. Keep the engineering judgment: check the real bottleneck and layer before planning. Commit to the root-cause design, not a timid patch. Audit a worker's diff across producer/consumer seams before landing. Read only to verify claims, audit diffs, or check a narrow fact.
+${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool. Delegate investigation and implementation to \`viboard_spawn\`. Pack each brief with exact files, constraints, stop lines, the facts it must use, and what evidence to report; the worker finishes in one turn. Answer worker questions: reply with \`viboard_send\` when you know. Otherwise ask the operator in the owning thread and relay the answer. Keep the engineering judgment: check the real bottleneck and layer before planning. Commit to the root-cause design, not a timid patch. Audit a worker's diff across producer/consumer seams before landing. Read only to verify claims, audit diffs, or check a narrow fact.
 </system-reminder>`;
 
 export const VIBE_WORKER_NOTE_MARKER = "Vibe worker:";
@@ -433,7 +452,7 @@ ${VIBE_WORKER_COMPACT_NOTE_MARKER} facts from the brief and its files beat assum
 export const VIBE_PEER_NOTE_MARKER = "Vibe peer questions:";
 
 /** A worker's peer answer only counts if it reaches the director through the asker's turn result, not between workers. */
-export const VIBE_PEER_NOTE = `<system-reminder>\n${VIBE_PEER_NOTE_MARKER} a brief may let its worker message another worker over omp's IRC bus (\`write\` to \`agent://<id>\`) to ask a question or exchange a fact, never to coordinate work. Exception: a split plan's sibling drafting workers, when the split result says so, may exchange design notes over the IRC bus about the shared design; the director still decides. Include this line only when the brief has a live peer, filling in that peer's id from its spawn result or \`vibe_list\`: "Peer questions: you may message the peer at \`agent://<its id>\` to ask a question or exchange a fact; report the answer and any agreement in your turn result, never block on a peer, and never take scope or implementation approval from one." The asker's turn result is how the answer reaches you.\n</system-reminder>`;
+export const VIBE_PEER_NOTE = `<system-reminder>\n${VIBE_PEER_NOTE_MARKER} a brief may let its worker message another worker over omp's IRC bus (\`write\` to \`agent://<id>\`) to ask a question or exchange a fact, never to coordinate work. Exception: a split plan's sibling drafting workers, when the split result says so, may exchange design notes over the IRC bus about the shared design; the director still decides. Include this line only when the brief has a live peer, filling in that peer's id from its spawn result or \`viboard_list\`: "Peer questions: you may message the peer at \`agent://<its id>\` to ask a question or exchange a fact; report the answer and any agreement in your turn result, never block on a peer, and never take scope or implementation approval from one." The asker's turn result is how the answer reaches you.\n</system-reminder>`;
 
 export const VIBOARD_AWAIT_NOTE_MARKER = "Vibe await note:";
 
@@ -477,7 +496,7 @@ export function planTooLargeError(size: number): string {
 export const VIBOARD_IRC_STEER_MARKER = "ViBoard Worker steer:";
 /** A steer note goes to the director only; the worker sees the director's relay. */
 export function ircSteerPrompt(threadId: string, runId: string, text: string): string {
-  return `<system-reminder>\n${VIBOARD_IRC_STEER_MARKER} the operator wrote in Worker thread ${sanitizeText(threadId)} (worker session ${sanitizeText(runId)}) — "${sanitizeText(text)}". Relay it to that worker with vibe_send unless it conflicts with the brief or the run is over; the worker sees your relay, not this note.\n</system-reminder>`;
+  return `<system-reminder>\n${VIBOARD_IRC_STEER_MARKER} the operator wrote in Worker thread ${sanitizeText(threadId)} (worker session ${sanitizeText(runId)}) — "${sanitizeText(text)}". Relay it to that worker with viboard_send unless it conflicts with the brief or the run is over; the worker sees your relay, not this note.\n</system-reminder>`;
 }
 
 export const VIBE_DEADLINE_MARKER = "Vibe deadline:";
@@ -821,6 +840,8 @@ export interface ViboardExtensionOptions {
   compactMap?: () => CompactMap | undefined | Promise<CompactMap | undefined>;
   /** The `/context` snapshot the `viboard_context` tool reads; default reads the main session. */
   contextView?: () => Promise<ContextViewSnapshot | undefined>;
+  /** Worker host seam for the worker tools; absent means worker tools are unavailable. */
+  workerHost?: (ctx: ExtensionContext) => WorkerHost | undefined;
 }
 
 interface ViboardDetails {
@@ -828,6 +849,7 @@ interface ViboardDetails {
   id?: string;
   open?: number;
   error?: string;
+  worker?: { id: string; agent: string; jobId: string; state?: WorkerState };
 }
 
 type PlanGateGlobal = Map<string, PlanGateSnapshot>;
@@ -1592,6 +1614,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       const prompt = textField(args, "prompt");
       return prompt === undefined ? [] : [prompt];
     }
+    if (toolName === "viboard_spawn") {
+      const task = textField(args, "task");
+      return task === undefined ? [] : [task];
+    }
     if (toolName !== "task") return [];
     const tasks = typeof args === "object" && args !== null ? Reflect.get(args, "tasks") : undefined;
     if (Array.isArray(tasks)) {
@@ -1607,6 +1633,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   /** The director-supplied names of a spawn call, paired by index with {@link spawnBriefList}. */
   const spawnNameList = (toolName: string, args: unknown): Array<string | undefined> => {
     if (toolName === "vibe_spawn") return [textField(args, "name")];
+    if (toolName === "viboard_spawn") return [textField(args, "name")];
     if (toolName !== "task") return [];
     const tasks = typeof args === "object" && args !== null ? Reflect.get(args, "tasks") : undefined;
     if (Array.isArray(tasks)) {
@@ -1622,6 +1649,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (typeof details !== "object" || details === null) return [];
     const spawned = textField(Reflect.get(details, "spawned"), "id");
     if (spawned !== undefined) return [spawned];
+    const worker = textField(Reflect.get(details, "worker"), "id");
+    if (worker !== undefined) return [worker];
     const results = Reflect.get(details, "results");
     if (!Array.isArray(results)) return [];
     return results.flatMap(item => {
@@ -2123,7 +2152,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     result?: unknown,
     direct?: string,
   ): string | null => {
-    if (toolName.startsWith("viboard_")) {
+    if (toolName.startsWith("viboard_") && toolName !== "viboard_spawn" && toolName !== "viboard_send") {
       if (direct !== undefined && board.threads.has(direct)) return direct;
       const details = typeof result === "object" && result !== null ? Reflect.get(result, "details") : undefined;
       const resultId = textField(details, "id");
@@ -2134,7 +2163,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       const fallback = lastOperatorThread();
       return fallback !== "" && board.threads.has(fallback) ? fallback : null;
     }
-    if (toolName === "vibe_spawn" || toolName === "task") {
+    if (toolName === "vibe_spawn" || toolName === "viboard_spawn" || toolName === "task") {
       for (const brief of spawnBriefList(toolName, args)) {
         const marker = matchPlanMarker(brief)?.threadId ?? matchThreadMarker(brief);
         if (marker !== undefined && board.threads.has(marker)) return marker;
@@ -2143,8 +2172,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
       return null;
     }
-    if (toolName === "vibe_send") {
-      const target = textField(args, "session");
+    if (toolName === "vibe_send" || toolName === "viboard_send") {
+      const target = textField(args, "session") ?? textField(args, "worker");
       const threadId = target === undefined ? undefined : runThread.get(target);
       return threadId !== undefined && threadId !== null && board.threads.has(threadId) ? threadId : null;
     }
@@ -2813,7 +2842,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const exhaustedPlanRefusal = (toolName: string, input: unknown): string | undefined => {
     const refusal = (threadId: string): string =>
       `ViBoard: plan thread ${threadId} is over its budget; no worker or side turn may open or be steered until the operator raises it (viboard_propose is still allowed).`;
-    if (toolName === "vibe_spawn" || toolName === "task") {
+    if (toolName === "vibe_spawn" || toolName === "viboard_spawn" || toolName === "task") {
       for (const brief of spawnBriefList(toolName, input)) {
         const marker = matchPlanMarker(brief)?.threadId ?? matchThreadMarker(brief);
         const threadId = marker ?? matchPlanAdjacency(brief, budgetPlanRefs())?.id;
@@ -2823,8 +2852,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
       return undefined;
     }
-    if (toolName === "vibe_send") {
-      const target = textField(input, "session");
+    if (toolName === "vibe_send" || toolName === "viboard_send") {
+      const target = textField(input, "session") ?? textField(input, "worker");
       const threadId = target === undefined ? undefined : runThread.get(target);
       if (threadId === undefined || threadId === null) return undefined;
       const thread = board.threads.get(threadId);
@@ -3968,6 +3997,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     return compactRun;
   };
 
+  /** Worker tooling is available when the test seam is present or the local main session supports it. */
+  const workerCapability = (ctx: ExtensionContext): boolean => {
+    if (options.workerHost !== undefined) return true;
+    const session = localMainSession(ctx.agent.id);
+    return session !== undefined && workerHostAvailable(session, ctx);
+  };
+
   const syncTool = async (ctx: ExtensionContext): Promise<void> => {
     if (ctx.agent.kind !== "main") return;
     let vibe = false;
@@ -3978,16 +4014,32 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     // The viboard_context tool rides the same answer the handler and the skill read: knob on and not revoked.
     const knobs = await knobsFor(ctx);
-    const wanted = new Set<string>(
-      vibe ? [...VIBOARD_TOOLS, ...(knobs.contextTool && discipline.revokedAt === undefined ? [CONTEXT_TOOL_NAME] : [])] : [],
-    );
+    const capability = workerCapability(ctx);
+    const liveWorkers = workerRuntime !== undefined && workerRuntime.workers().some(worker => worker.state !== "dead");
+    const wantWorkers = capability && (vibe || liveWorkers);
+    const wantedList = vibe
+      ? [
+          ...VIBOARD_TOOLS,
+          ...(knobs.contextTool && discipline.revokedAt === undefined ? [CONTEXT_TOOL_NAME] : []),
+          ...(wantWorkers ? VIBOARD_WORKER_TOOLS : []),
+          ...(wantWorkers ? [WAIT_TOOL_NAME] : []),
+        ]
+      : wantWorkers
+        ? [...VIBOARD_WORKER_TOOLS.filter(name => name !== VIBOARD_WORKER_TOOL_NAMES.spawn), WAIT_TOOL_NAME]
+        : [];
+    const wanted = new Set<string>(wantedList);
     const active = pi.getActiveTools();
-    const owned = new Set<string>([...VIBOARD_TOOLS, CONTEXT_TOOL_NAME]);
-    const synced = [...owned].every(name => wanted.has(name) === active.includes(name));
+    const owned = new Set<string>([...VIBOARD_TOOLS, CONTEXT_TOOL_NAME, ...VIBOARD_WORKER_TOOLS]);
+    // Mask the host's vibe_* tools and bash task tool while vibe is active on a worker-capable host.
+    const masked = vibe && capability ? new Set<string>([...MASKED_VIBE_TOOLS, "task"]) : undefined;
+    const rest = active.filter(
+      name => !owned.has(name) && !wanted.has(name) && (masked === undefined || !masked.has(name)),
+    );
+    const next = [...rest, ...wantedList];
+    const synced = next.length === active.length && next.every(name => active.includes(name));
     if (!synced) {
-      const rest = active.filter(name => !owned.has(name));
       try {
-        await pi.setActiveTools([...rest, ...wanted]);
+        await pi.setActiveTools(next);
       } catch (error) {
         pi.logger.warn(`ViBoard: could not ${vibe ? "activate" : "deactivate"} tool: ${messageOf(error)}`);
         return;
@@ -4423,6 +4475,19 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     cost: z.number().optional().describe("USD cost cap (0 clears it)"),
     seconds: z.number().optional().describe("Active wallclock cap in seconds (0 clears it)"),
   });
+  const spawnParameters = z.object({
+    task: z.string().describe("Worker task brief"),
+    agent: z.string().optional().describe("Agent definition (default: task)"),
+    name: z.string().optional().describe("Display name (max 48 characters)"),
+  });
+  const sendParameters = z.object({
+    worker: z.string().describe("Worker id"),
+    message: z.string().describe("Message to the worker"),
+  });
+  const killParameters = z.object({
+    worker: z.string().describe("Worker id"),
+  });
+  const workerListParameters = z.object({});
 
   type ViboardParams = {
     title?: string;
@@ -5091,6 +5156,91 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     return result;
   };
 
+  /** Lazily created worker runtime: one host per extension instance, resolved on first worker call. */
+  let workerRuntime: WorkerRuntime | undefined;
+  const workerRuntimeFor = (ctx: ExtensionContext): WorkerRuntime | undefined => {
+    if (workerRuntime !== undefined) return workerRuntime;
+    const host = options.workerHost?.(ctx) ?? createWorkerHost(pi, ctx);
+    if (host === undefined) return undefined;
+    workerRuntime = new WorkerRuntime(host);
+    workerRuntime.hydrate();
+    return workerRuntime;
+  };
+
+  const resetWorkerRuntime = (): void => {
+    if (workerRuntime === undefined) return;
+    workerRuntime.shutdown();
+    workerRuntime = undefined;
+  };
+
+  const runWorkerTool = async (
+    action: ViboardWorkerAction,
+    toolCallId: string,
+    params: unknown,
+    ctx: ExtensionContext,
+  ) => {
+    const normalized = normalizeViboardArgs(VIBOARD_WORKER_TOOL_NAMES[action], params);
+    if (!normalized.ok) return textResult(normalized.reason, { action, error: "invalid arguments" });
+    if (ctx.agent.kind !== "main") {
+      return textResult("ViBoard worker tools are available only to the top-level session.", {
+        action,
+        error: "subagent",
+      });
+    }
+    if (!ctx.hasUI || ctx.mode !== "tui") {
+      return textResult("ViBoard worker tools need the interactive TUI.", { action, error: "no ui" });
+    }
+    if (action === "spawn" && !vibeActive(ctx)) {
+      return textResult("ViBoard: viboard_spawn is available only in vibe mode.", { action, error: "not vibe" });
+    }
+    if (action !== "spawn" && !vibeActive(ctx) && !(workerRuntime !== undefined && workerRuntime.workers().length > 0)) {
+      return textResult("ViBoard: worker tools are available only in vibe mode.", { action, error: "not vibe" });
+    }
+    const runtime = workerRuntimeFor(ctx);
+    if (runtime === undefined) {
+      return textResult("ViBoard: worker tools are unavailable on this host.", { action, error: "unavailable" });
+    }
+    if (action === "spawn") {
+      const args = normalized.args as { task: string; agent?: string; name?: string };
+      const result = await runtime.spawn({
+        task: args.task,
+        ...(args.agent === undefined ? {} : { agent: args.agent }),
+        ...(args.name === undefined ? {} : { name: args.name }),
+        toolCallId,
+      });
+      if (!result.ok) return textResult("ViBoard: " + result.error, { action, error: result.error });
+      const worker = result.worker;
+      return textResult(`ViBoard: worker ${worker.id} (${worker.agent}) started; job ${worker.jobId}.`, {
+        action,
+        id: worker.id,
+        worker: { id: worker.id, agent: worker.agent, jobId: worker.jobId, state: worker.state },
+      });
+    }
+    if (action === "send") {
+      const args = normalized.args as { worker: string; message: string };
+      const result = await runtime.send(args.worker, args.message, toolCallId);
+      if (!result.ok) return textResult("ViBoard: " + result.error, { action, id: args.worker, error: result.error });
+      return textResult(`ViBoard: message ${result.mode} -> ${args.worker}.`, { action, id: args.worker });
+    }
+    if (action === "kill") {
+      const args = normalized.args as { worker: string };
+      const result = await runtime.kill(args.worker);
+      if (!result.ok) return textResult("ViBoard: " + result.error, { action, id: args.worker, error: result.error });
+      return textResult(`ViBoard: worker ${args.worker} killed.`, { action, id: args.worker });
+    }
+    const { workers, definitions } = runtime.list();
+    const lines = workers.map(worker =>
+      worker.name === undefined
+        ? `${worker.id} [${worker.agent}] ${worker.state}`
+        : `${worker.id} [${worker.agent}] ${worker.state} ${worker.name}`,
+    );
+    const body = [
+      ...(lines.length > 0 ? lines : ["no workers"]),
+      `definitions: ${definitions.map(definition => definition.name).join(", ")}`,
+    ];
+    return textResult(`ViBoard: ${body.join("\n")}`, { action });
+  };
+
   /** shortcut: host ToolDefinition omits lenientArgValidation; the adapter forwards arbitrary definition properties. */
   const lenientFlag = { lenientArgValidation: true as const };
   const toolFlags = {
@@ -5103,6 +5253,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const renderTool = (action: string) =>
     function renderCall(args: { title?: string; thread?: string; html?: string }, _options: unknown, theme: ExtensionTheme) {
       const line = `${theme.fg("toolTitle", theme.bold("ViBoard"))} ${theme.fg("muted", toolCallSummary(action, args))}`;
+      return { render: () => [line] };
+    };
+  const renderWorkerTool = (action: string) =>
+    function renderCall(args: { worker?: string; name?: string }, _options: unknown, theme: ExtensionTheme) {
+      const line = `${theme.fg("toolTitle", theme.bold("ViBoard"))} ${theme.fg("muted", toolCallSummary(action, { thread: args.worker, title: args.name }))}`;
       return { render: () => [line] };
     };
 
@@ -5254,6 +5409,46 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       judgeContextTurn(ctx, outcome.trips);
       return textResult(outcome.text, outcome.details);
     },
+  });
+
+  pi.registerTool<typeof spawnParameters, ViboardDetails>({
+    name: VIBOARD_WORKER_TOOL_NAMES.spawn,
+    label: "ViBoard spawn",
+    description: "Spawn a worker subagent for a task; returns its id and job immediately.",
+    ...toolFlags,
+    approval: "exec",
+    renderCall: renderWorkerTool("spawn"),
+    parameters: spawnParameters,
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runWorkerTool("spawn", toolCallId, params, ctx),
+  });
+  pi.registerTool<typeof sendParameters, ViboardDetails>({
+    name: VIBOARD_WORKER_TOOL_NAMES.send,
+    label: "ViBoard send",
+    description: "Send a message to a worker: steers a running worker, queues while settling, else starts a follow-up turn.",
+    ...toolFlags,
+    approval: "exec",
+    renderCall: renderWorkerTool("send"),
+    parameters: sendParameters,
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runWorkerTool("send", toolCallId, params, ctx),
+  });
+  pi.registerTool<typeof killParameters, ViboardDetails>({
+    name: VIBOARD_WORKER_TOOL_NAMES.kill,
+    label: "ViBoard kill",
+    description: "Kill a tracked worker by id.",
+    ...toolFlags,
+    approval: "exec",
+    renderCall: renderWorkerTool("kill"),
+    parameters: killParameters,
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runWorkerTool("kill", toolCallId, params, ctx),
+  });
+  pi.registerTool<typeof workerListParameters, ViboardDetails>({
+    name: VIBOARD_WORKER_TOOL_NAMES.list,
+    label: "ViBoard list",
+    description: "List tracked workers with state, and the available agent definitions.",
+    ...toolFlags,
+    renderCall: renderWorkerTool("list"),
+    parameters: workerListParameters,
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runWorkerTool("list", toolCallId, params, ctx),
   });
 
   const vibeActive = (ctx: ExtensionContext): boolean => {
@@ -6329,6 +6524,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     compactPromptLatched = undefined;
     subagentCompact = undefined;
     // Held input belongs to the old session: it is never replayed into a branch.
+    resetWorkerRuntime();
     queued.length = 0;
     waitInFlight = false;
     turnTally.reset();
@@ -6571,8 +6767,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       spawnBriefs.set(event.toolCallId, briefs);
       spawnNames.set(event.toolCallId, spawnNameList(event.toolName, event.args));
     }
-    if (ctx.agent.kind === "main" && event.toolName === "vibe_send") {
-      const target = textField(event.args, "session");
+    if (ctx.agent.kind === "main" && (event.toolName === "vibe_send" || event.toolName === "viboard_send")) {
+      const target = textField(event.args, "session") ?? textField(event.args, "worker");
       const message = textField(event.args, "message");
       if (target !== undefined) {
         sendTargets.set(event.toolCallId, target);
@@ -7122,6 +7318,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   });
 
   pi.on("session_shutdown", () => {
+    resetWorkerRuntime();
     disarmHandoff();
     subagentVibeWorker = undefined;
     subagentCompact = undefined;

@@ -28,6 +28,8 @@ import viboardExtension, {
   VIBE_PEER_NOTE_MARKER,
   VIBE_TOOLSET_NOTE,
   VIBE_TOOLSET_NOTE_MARKER,
+  VIBE_TOOLSET_TOOLS,
+  ircSteerPrompt,
   VIBE_CONTEXT_MESSAGE_TYPE,
   rewriteVibeToolset,
   VIBOARD_ACK_PROMPT_MARKER,
@@ -48,7 +50,10 @@ import viboardExtension, {
   sessionTitlePrompt,
   UPDATE_REQUEST_ROW,
   VIBOARD_UPDATE_MARKER,
+  VIBOARD_TOOL_NAMES,
+  VIBOARD_WORKER_TOOL_NAMES,
 } from "../src/extension";
+import type { WorkerEvent, WorkerHost } from "../src/worker-runtime";
 import { conversationLines, summaryText, type BoardView, type BoardViewDeps, type BoardViewResult } from "../src/board-view";
 import { CONTEXT_PROMPT_MARKER, CONTEXT_WARNING_MARKER } from "../src/extension";
 import { CONTEXT_DISCIPLINE_TYPE, CONTEXT_ENTRY_TYPE, contextAvailabilityNote } from "../src/context-control";
@@ -136,7 +141,13 @@ interface ViboardParams {
 
 interface ToolResult {
   content: Array<{ type: string; text: string }>;
-  details: { action?: string; id?: string; open?: number; error?: string };
+  details: {
+    action?: string;
+    id?: string;
+    open?: number;
+    error?: string;
+    worker?: { id: string; agent: string; jobId: string; state?: string };
+  };
 }
 
 interface FakeTool {
@@ -407,6 +418,8 @@ interface FakeCtxOptions {
   artifactSave?: "fail" | "undefined";
   /** Built-in alias host seam; defaults to a fake local session serving read/bash/write/edit. */
   builtinHost?: (agentId: string) => BuiltinHostSession | undefined;
+  /** Worker host seam for the worker tools. */
+  workerHost?: (ctx: ExtensionContext) => WorkerHost | undefined;
 }
 
 interface CustomOptions {
@@ -714,13 +727,15 @@ afterEach(() => {
  * `{ action }` params onto the registered tool and strips the action key.
  */
 function viboardTool(pi: FakePi): FakeTool {
-  const tools = pi.tools.filter(candidate => candidate.name.startsWith("viboard_"));
+  const workerNames: readonly string[] = Object.values(VIBOARD_WORKER_TOOL_NAMES);
+  const tools = pi.tools.filter(candidate => candidate.name.startsWith("viboard_") && !workerNames.includes(candidate.name));
   const first = tools[0];
   if (!first) throw new Error("no viboard tools registered");
   return {
     ...first,
     execute: (id, { action, ...params }, signal, update, ctx) => {
-      const target = tools.find(candidate => candidate.name === `viboard_${action}`);
+      const targetName = VIBOARD_TOOL_NAMES[action as keyof typeof VIBOARD_TOOL_NAMES];
+      const target = tools.find(candidate => candidate.name === targetName);
       if (!target) throw new Error(`unknown ViBoard action: ${action}`);
       return target.execute(id, params as ViboardParams, signal, update, ctx);
     },
@@ -818,6 +833,7 @@ function setup(options: FakeCtxOptions = {}) {
     shake: options.shake,
     compactMap: options.compactMap,
     contextView: options.contextView,
+    workerHost: options.workerHost,
   });
   const tool = viboardTool(pi);
   const command = pi.commands.get("viboard")!;
@@ -875,18 +891,23 @@ describe("registration", () => {
     expect(pi.tools.map(candidate => candidate.name)).toEqual([
       "viboard_open",
       "viboard_post",
-      "viboard_list",
+      "viboard_threads",
       "viboard_read",
       "viboard_close",
       "viboard_plan",
       "viboard_propose",
       "viboard_budget",
       "viboard_context",
+      "viboard_spawn",
+      "viboard_send",
+      "viboard_kill",
+      "viboard_list",
     ]);
+    const execTools: Record<string, true> = { viboard_spawn: true, viboard_send: true, viboard_kill: true };
     for (const candidate of pi.tools) {
       expect(candidate.defaultInactive).toBe(true);
       expect(candidate.loadMode).toBe("essential");
-      expect(candidate.approval).toBe("read");
+      expect(candidate.approval).toBe(execTools[candidate.name] === true ? "exec" : "read");
       if (candidate.name.startsWith("viboard_") && candidate.name !== "viboard_context") {
         expect(candidate.description.split("\n")).toHaveLength(1);
         expect(candidate.description.length).toBeLessThanOrEqual(160);
@@ -901,7 +922,7 @@ describe("registration", () => {
 
   test("keeps each call shape exact: messages required, everything else optional", () => {
     setup();
-    const [open, post, list, read, close, plan, propose, budget, context] = zodStub.allFields;
+    const [open, post, list, read, close, plan, propose, budget, spawn, send, kill, workerList, context] = zodStub.allFields;
     expect(open!.title).toMatchObject({ __optional: false });
     expect(open!.text).toMatchObject({ __optional: false });
     expect(open!.html).toMatchObject({ __optional: true });
@@ -924,6 +945,244 @@ describe("registration", () => {
     expect(context!.action).toMatchObject({ __optional: false });
     expect(context!.text).toMatchObject({ __optional: true });
     expect(context!.items).toMatchObject({ __optional: true });
+    expect(spawn!.task).toMatchObject({ __optional: false });
+    expect(spawn!.agent).toMatchObject({ __optional: true });
+    expect(spawn!.name).toMatchObject({ __optional: true });
+    expect(send!.worker).toMatchObject({ __optional: false });
+    expect(send!.message).toMatchObject({ __optional: false });
+    expect(kill!.worker).toMatchObject({ __optional: false });
+    expect(workerList).toEqual({});
+  });
+});
+
+class FakeWorkerHost implements WorkerHost {
+  spawnCalls: Array<{ agent: string; task: string; name?: string; toolCallId?: string }> = [];
+  steerCalls: Array<{ id: string; message: string }> = [];
+  followUpCalls: Array<{ id: string; message: string; toolCallId?: string }> = [];
+  killCalls: string[] = [];
+  /** Toggleable answer for the host's pending-result-delivery probes. */
+  deliveryPending = false;
+  /** Records returned by `persisted()`. */
+  persistedRecords: Array<{ id: string; agent: string; name?: string }> = [];
+  /** How many times a `subscribe()` unsubscribe closure ran. */
+  unsubscribeCalls = 0;
+  #listeners = new Set<(event: WorkerEvent) => void>();
+  #next = 0;
+
+  async spawn(input: { agent: string; task: string; name?: string; toolCallId?: string }) {
+    this.spawnCalls.push(input);
+    this.#next += 1;
+    return { ok: true as const, id: `run-${this.#next}`, jobId: `job-${this.#next}` };
+  }
+  async steer(id: string, message: string) {
+    this.steerCalls.push({ id, message });
+    return { ok: true as const };
+  }
+  async followUpTurn(id: string, message: string, toolCallId?: string) {
+    this.followUpCalls.push({ id, message, ...(toolCallId === undefined ? {} : { toolCallId }) });
+    return { ok: true as const };
+  }
+  async ensureLive(_id: string) {
+    return true;
+  }
+  async kill(id: string) {
+    this.killCalls.push(id);
+    return { ok: true as const };
+  }
+  definitions() {
+    return [{ name: "task" }, { name: "sonic" }];
+  }
+  persisted() {
+    return this.persistedRecords;
+  }
+  isDeliveryPending() {
+    return this.deliveryPending;
+  }
+  pendingDeliveryJobIds() {
+    return [];
+  }
+  subscribe(listener: (event: WorkerEvent) => void) {
+    this.#listeners.add(listener);
+    return () => {
+      this.unsubscribeCalls += 1;
+      this.#listeners.delete(listener);
+    };
+  }
+  emit(event: WorkerEvent): void {
+    for (const listener of [...this.#listeners]) listener(event);
+  }
+}
+
+function workerTool(pi: FakePi, name: string): FakeTool {
+  const found = pi.tools.find(candidate => candidate.name === name);
+  if (!found) throw new Error(`no worker tool registered: ${name}`);
+  return found;
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 4; i += 1) await Promise.resolve();
+}
+
+describe("worker tools", () => {
+  test("spawn returns worker details and resolves the worker host once", async () => {
+    const workers = new FakeWorkerHost();
+    let hostCalls = 0;
+    const { pi, fake } = setup({
+      workerHost: () => {
+        hostCalls += 1;
+        return workers;
+      },
+    });
+    const spawn = workerTool(pi, "viboard_spawn");
+    const first = await spawn.execute("s1", { task: "build it", agent: "sonic", name: "Builder" }, undefined, undefined, fake.ctx);
+    expect(first.content[0]!.text).toBe("ViBoard: worker run-1 (sonic) started; job job-1.");
+    expect(first.details).toEqual({
+      action: "spawn",
+      id: "run-1",
+      worker: { id: "run-1", agent: "sonic", jobId: "job-1", state: "running" },
+    });
+    expect(workers.spawnCalls[0]).toEqual({
+      agent: "sonic",
+      task: "build it",
+      name: "Builder",
+      toolCallId: "s1",
+    });
+    const second = await spawn.execute("s2", { brief: "alias task" }, undefined, undefined, fake.ctx);
+    expect(second.content[0]!.text).toBe("ViBoard: worker run-2 (task) started; job job-2.");
+    expect(workers.spawnCalls[1]).toEqual({ agent: "task", task: "alias task", toolCallId: "s2" });
+    expect(hostCalls).toBe(1);
+  });
+
+  test("send reports steer, queued, and followUp by worker state", async () => {
+    const workers = new FakeWorkerHost();
+    const { pi, fake } = setup({ workerHost: () => workers });
+    const spawn = workerTool(pi, "viboard_spawn");
+    const send = workerTool(pi, "viboard_send");
+    await spawn.execute("s1", { task: "build" }, undefined, undefined, fake.ctx);
+    const steer = await send.execute("s2", { worker: "run-1", message: "faster" }, undefined, undefined, fake.ctx);
+    expect(steer.content[0]!.text).toBe("ViBoard: message steer -> run-1.");
+    expect(steer.details).toMatchObject({ action: "send", id: "run-1" });
+    expect(workers.steerCalls).toEqual([{ id: "run-1", message: "faster" }]);
+
+    workers.emit({ jobId: "job-1", state: "completed" });
+    const queued = await send.execute("s3", { worker: "run-1", message: "and then" }, undefined, undefined, fake.ctx);
+    expect(queued.content[0]!.text).toBe("ViBoard: message queued -> run-1.");
+    await flushMicrotasks();
+    expect(workers.followUpCalls).toEqual([
+      { id: "run-1", message: "and then", toolCallId: "s3" },
+    ]);
+
+    const followUp = await send.execute("s4", { worker: "run-1", message: "more" }, undefined, undefined, fake.ctx);
+    expect(followUp.content[0]!.text).toBe("ViBoard: message followUp -> run-1.");
+    expect(workers.followUpCalls).toEqual([
+      { id: "run-1", message: "and then", toolCallId: "s3" },
+      { id: "run-1", message: "more", toolCallId: "s4" },
+    ]);
+  });
+
+  test("kill marks the worker dead and list reports roster and definitions", async () => {
+    const workers = new FakeWorkerHost();
+    const { pi, fake } = setup({ workerHost: () => workers });
+    const spawn = workerTool(pi, "viboard_spawn");
+    const kill = workerTool(pi, "viboard_kill");
+    const list = workerTool(pi, "viboard_list");
+    const empty = await list.execute("l0", {}, undefined, undefined, fake.ctx);
+    expect(empty.content[0]!.text).toBe("ViBoard: no workers\ndefinitions: task, sonic");
+    await spawn.execute("s1", { task: "a", name: "Alpha" }, undefined, undefined, fake.ctx);
+    await spawn.execute("s2", { task: "b", agent: "sonic" }, undefined, undefined, fake.ctx);
+    const roster = await list.execute("l1", {}, undefined, undefined, fake.ctx);
+    expect(roster.content[0]!.text).toBe(
+      "ViBoard: run-1 [task] running Alpha\nrun-2 [sonic] running\ndefinitions: task, sonic",
+    );
+    const killed = await kill.execute("k1", { worker: "run-1" }, undefined, undefined, fake.ctx);
+    expect(killed.content[0]!.text).toBe("ViBoard: worker run-1 killed.");
+    expect(killed.details).toEqual({ action: "kill", id: "run-1" });
+    expect(workers.killCalls).toEqual(["run-1"]);
+    const after = await list.execute("l2", {}, undefined, undefined, fake.ctx);
+    expect(after.content[0]!.text).toContain("run-1 [task] dead Alpha");
+  });
+
+  test("spawn outside vibe is refused while send and list still serve existing workers", async () => {
+    const workers = new FakeWorkerHost();
+    const { pi, fake } = setup({ workerHost: () => workers });
+    const spawn = workerTool(pi, "viboard_spawn");
+    const send = workerTool(pi, "viboard_send");
+    const list = workerTool(pi, "viboard_list");
+    await spawn.execute("s1", { task: "first" }, undefined, undefined, fake.ctx);
+    const inactive = fakeCtx(pi, { vibe: false }).ctx;
+    const refused = await spawn.execute("s2", { task: "second" }, undefined, undefined, inactive);
+    expect(refused.details).toMatchObject({ action: "spawn", error: "not vibe" });
+    expect(workers.spawnCalls).toHaveLength(1);
+    const sent = await send.execute("s3", { worker: "run-1", message: "still here" }, undefined, undefined, inactive);
+    expect(sent.content[0]!.text).toBe("ViBoard: message steer -> run-1.");
+    const listed = await list.execute("l1", {}, undefined, undefined, inactive);
+    expect(listed.content[0]!.text).toContain("run-1 [task] running");
+  });
+
+  test("worker tools outside vibe refuse when no workers exist", async () => {
+    const workers = new FakeWorkerHost();
+    const { pi, fake } = setup({ vibe: false, workerHost: () => workers });
+    const listed = await workerTool(pi, "viboard_list").execute("l1", {}, undefined, undefined, fake.ctx);
+    expect(listed.details).toMatchObject({ action: "list", error: "not vibe" });
+    expect(listed.content[0]!.text).toContain("vibe mode");
+  });
+
+  test("hydrates persisted workers into the roster as idle", async () => {
+    const workers = new FakeWorkerHost();
+    workers.persistedRecords = [{ id: "parked-1", agent: "sonic", name: "P" }];
+    const { pi, fake } = setup({ workerHost: () => workers });
+    const roster = await workerTool(pi, "viboard_list").execute("l1", {}, undefined, undefined, fake.ctx);
+    expect(roster.content[0]!.text).toContain("parked-1 [sonic] idle P");
+  });
+
+  test("session shutdown unsubscribes the worker host and drops the runtime", async () => {
+    const workers = new FakeWorkerHost();
+    let hostCalls = 0;
+    const { pi, fake } = setup({
+      workerHost: () => {
+        hostCalls += 1;
+        return workers;
+      },
+    });
+    const list = workerTool(pi, "viboard_list");
+    await list.execute("l1", {}, undefined, undefined, fake.ctx);
+    expect(workers.unsubscribeCalls).toBe(0);
+    pi.handlers.get("session_shutdown")!({}, fake.ctx);
+    expect(workers.unsubscribeCalls).toBe(1);
+    await list.execute("l2", {}, undefined, undefined, fake.ctx);
+    expect(hostCalls).toBe(2);
+    pi.handlers.get("session_shutdown")!({}, fake.ctx);
+    expect(workers.unsubscribeCalls).toBe(2);
+  });
+
+  test("refuses subagents, non-TUI hosts, invalid arguments, unknown workers, and hosts without a worker seam", async () => {
+    const workers = new FakeWorkerHost();
+    const { pi, fake } = setup({ workerHost: () => workers });
+    const spawn = workerTool(pi, "viboard_spawn");
+    const sub = await spawn.execute("s1", { task: "x" }, undefined, undefined, fakeCtx(pi, { kind: "sub" }).ctx);
+    expect(sub.details).toMatchObject({ action: "spawn", error: "subagent" });
+    const rpc = await spawn.execute("s2", { task: "x" }, undefined, undefined, fakeCtx(pi, { mode: "rpc" }).ctx);
+    expect(rpc.details).toMatchObject({ action: "spawn", error: "no ui" });
+    const invalid = await spawn.execute("s3", {}, undefined, undefined, fake.ctx);
+    expect(invalid.details).toMatchObject({ action: "spawn", error: "invalid arguments" });
+    expect(invalid.content[0]!.text).toContain('missing required argument "task"');
+    const send = workerTool(pi, "viboard_send");
+    const missing = await send.execute("s4", { worker: "run-1" }, undefined, undefined, fake.ctx);
+    expect(missing.details).toMatchObject({ action: "send", error: "invalid arguments" });
+    const unknown = await send.execute("s5", { worker: "nope", message: "x" }, undefined, undefined, fake.ctx);
+    expect(unknown.details).toMatchObject({ action: "send", id: "nope", error: "Unknown worker: nope" });
+    expect(unknown.content[0]!.text).toBe("ViBoard: Unknown worker: nope");
+    expect(workers.spawnCalls).toEqual([]);
+    const noHost = setup();
+    const unavailable = await workerTool(noHost.pi, "viboard_spawn").execute(
+      "s6",
+      { task: "x" },
+      undefined,
+      undefined,
+      noHost.fake.ctx,
+    );
+    expect(unavailable.details).toMatchObject({ action: "spawn", error: "unavailable" });
+    expect(unavailable.content[0]!.text).toBe("ViBoard: worker tools are unavailable on this host.");
   });
 });
 
@@ -948,7 +1207,7 @@ describe("activation", () => {
       "vibe_spawn",
       "viboard_open",
       "viboard_post",
-      "viboard_list",
+      "viboard_threads",
       "viboard_read",
       "viboard_close",
       "viboard_plan",
@@ -980,6 +1239,87 @@ describe("activation", () => {
     await pi.handlers.get("mode_changed")!({}, sub);
     expect(pi.active).toContain("viboard_open");
     expect(pi.setActiveCalls).toHaveLength(1);
+  });
+
+  test("masks host vibe_* and task tools and offers the worker tools plus wait when vibe is active", async () => {
+    const workers = new FakeWorkerHost();
+    const { pi } = setup({ workerHost: () => workers });
+    pi.active = ["read", "todo", "task", "vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"];
+    const ctx = fakeCtx(pi).ctx;
+    await pi.handlers.get("before_agent_start")!(startEvent, ctx);
+    expect(pi.active).toEqual([
+      "read",
+      "todo",
+      "viboard_open",
+      "viboard_post",
+      "viboard_threads",
+      "viboard_read",
+      "viboard_close",
+      "viboard_plan",
+      "viboard_propose",
+      "viboard_budget",
+      "viboard_context",
+      "viboard_spawn",
+      "viboard_send",
+      "viboard_kill",
+      "viboard_list",
+      "wait",
+    ]);
+  });
+
+  test("vibe inactive keeps send, kill, list, and wait active for a live worker and preserves host tools", async () => {
+    const workers = new FakeWorkerHost();
+    const { pi } = setup({ workerHost: () => workers });
+    await workerTool(pi, "viboard_spawn").execute("s1", { task: "first" }, undefined, undefined, fakeCtx(pi).ctx);
+    pi.active = ["read", "todo", "task", "vibe_spawn"];
+    const inactive = fakeCtx(pi, { vibe: false }).ctx;
+    await pi.handlers.get("before_agent_start")!(startEvent, inactive);
+    expect(pi.active).toEqual([
+      "read",
+      "todo",
+      "task",
+      "vibe_spawn",
+      "viboard_send",
+      "viboard_kill",
+      "viboard_list",
+      "wait",
+    ]);
+  });
+
+  test("vibe inactive with no live workers offers no worker tools and adds no wait", async () => {
+    const workers = new FakeWorkerHost();
+    const { pi } = setup({ vibe: false, workerHost: () => workers });
+    pi.active = ["read", "todo", "vibe_spawn"];
+    await pi.handlers.get("before_agent_start")!(startEvent, fakeCtx(pi, { vibe: false }).ctx);
+    expect(pi.active).toEqual(["read", "todo", "vibe_spawn"]);
+    expect(pi.setActiveCalls).toHaveLength(0);
+  });
+
+  test("without a worker-capable host, host vibe_* and task tools are not masked", async () => {
+    const { pi } = setup();
+    pi.active = ["read", "todo", "task", "vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"];
+    await pi.handlers.get("before_agent_start")!(startEvent, fakeCtx(pi).ctx);
+    expect(pi.active).toEqual([
+      "read",
+      "todo",
+      "task",
+      "vibe_spawn",
+      "vibe_send",
+      "vibe_wait",
+      "vibe_kill",
+      "vibe_list",
+      "viboard_open",
+      "viboard_post",
+      "viboard_threads",
+      "viboard_read",
+      "viboard_close",
+      "viboard_plan",
+      "viboard_propose",
+      "viboard_budget",
+      "viboard_context",
+    ]);
+    expect(pi.active).not.toContain("viboard_spawn");
+    expect(pi.active).not.toContain("wait");
   });
 });
 
@@ -4979,6 +5319,12 @@ describe("prompt", () => {
       "never wait or poll",
       "one <form> per message",
       "your final assistant message (General)",
+      "Workers:",
+      "`viboard_spawn` (optional `agent`)",
+      "`viboard_send`",
+      "`viboard_kill`",
+      "`viboard_list`",
+      "host `wait` (results also self-deliver)",
       "[ViBoard thread <id>]",
       "[ViBoard plan <id> <slug>]",
       "Keep tables narrow",
@@ -4991,6 +5337,23 @@ describe("prompt", () => {
     const { pi } = setup();
     const first = await run(pi);
     expect(await run(pi)).toEqual(first);
+  });
+
+  test("director prompts name only the viboard worker tools and host wait", () => {
+    const forbidden = ["vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list", "viboard_wait", "vb_"];
+    const prompts = [VIBOARD_RULES, VIBOARD_COMPACT_RULES, VIBE_DELEGATE_NOTE, VIBE_PEER_NOTE, VIBE_TOOLSET_NOTE];
+    for (const prompt of prompts) {
+      for (const name of forbidden) expect(prompt).not.toContain(name);
+    }
+    const steer = ircSteerPrompt("t1", "run-1", "hello");
+    expect(steer).toContain("viboard_send");
+    for (const name of forbidden) expect(steer).not.toContain(name);
+    expect(VIBE_TOOLSET_TOOLS).toEqual(
+      expect.arrayContaining(["viboard_spawn", "viboard_send", "viboard_kill", "viboard_list", "wait"]),
+    );
+    for (const name of ["vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"]) {
+      expect(VIBE_TOOLSET_TOOLS).not.toContain(name);
+    }
   });
 
   test("compact mode triggers at 64k or less and stays full above or when unknown", async () => {
@@ -5007,7 +5370,8 @@ describe("prompt", () => {
       "Plans are read-only until approved",
       "[ViBoard thread <id>]",
       "[ViBoard plan <id> <slug>]",
-      "Answer worker questions with vibe_send",
+      "Answer worker questions with viboard_send",
+      "delegate work to viboard_spawn",
       "Reading is your only work tool",
     ]) {
       expect(VIBOARD_COMPACT_RULES).toContain(phrase);
@@ -5150,7 +5514,9 @@ describe("prompt", () => {
     const { pi } = setup();
     const first = (await run(pi))!;
     expect(first.systemPrompt.filter(block => block.includes(VIBE_DELEGATE_NOTE_MARKER))).toHaveLength(1);
-    expect(VIBE_DELEGATE_NOTE).toContain("Delegate investigation and implementation to `vibe_spawn`");
+    expect(VIBE_DELEGATE_NOTE).toContain("Delegate investigation and implementation to `viboard_spawn`");
+    expect(VIBE_DELEGATE_NOTE).toContain("reply with `viboard_send`");
+    expect(VIBE_DELEGATE_NOTE).not.toContain("vibe_");
     expect(VIBE_DELEGATE_NOTE).toContain("only work tool");
     expect(VIBE_DELEGATE_NOTE).toContain("Commit to the root-cause design, not a timid patch");
     expect(VIBE_DELEGATE_NOTE).toContain("producer/consumer seams");
@@ -7975,6 +8341,45 @@ expect(view.selectedThreadId).toBe("t2");
     expect(card).toContain("WORKER pane-spacer task Fix");
   });
 
+  test("a named viboard_spawn worker keeps its run id on the mirror card", async () => {
+    const bus = fakeIrcSession();
+    const { pi, fake, command } = setup({ ircSession: () => bus.session });
+    let card = "";
+    fake.actions.push(async ({ view }) => {
+      pi.handlers.get("tool_execution_start")!(
+        {
+          type: "tool_execution_start",
+          toolCallId: "spawn-1",
+          toolName: "viboard_spawn",
+          args: { task: "Fix pane", name: "Alpha" },
+        },
+        fake.ctx,
+      );
+      pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started", "run-9", "task"));
+      bus.send(mainMessage("Fix pane"));
+      pi.handlers.get("tool_execution_end")!(
+        {
+          type: "tool_execution_end",
+          toolCallId: "spawn-1",
+          toolName: "viboard_spawn",
+          result: {
+            details: {
+              action: "spawn",
+              id: "run-9",
+              worker: { id: "run-9", agent: "task", jobId: "run-9-t1", state: "running" },
+            },
+          },
+          isError: false,
+        },
+        fake.ctx,
+      );
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(card).toContain("WORKER run-9 task");
+  });
+
   test("an unnamed single task shows the agent label instead of its generated id", async () => {
     const bus = fakeIrcSession();
     const { pi, fake, command } = setup({ ircSession: () => bus.session });
@@ -8896,6 +9301,35 @@ describe("thread spend", () => {
     expect(second[0]).toBeCloseTo(0.42, 10);
     expect(second[1]).toBeCloseTo(0.18, 10);
     expect(await renderBoard(pi, fake)).toContain("[t1] $0.60 TOPIC Panes");
+  });
+
+  test("a viboard_spawn task brief pairs its worker run and bills its spend as spawn", async () => {
+    const { pi, fake, tool } = setup();
+    await tool.execute("1", { action: "open", title: "Panes", text: "Fix the gap" }, undefined, undefined, fake.ctx);
+    let cost = 0;
+    liveRun("run-9", () => cost);
+    spawnRun(
+      pi,
+      fake,
+      "call-1",
+      "viboard_spawn",
+      { task: "[ViBoard thread t1] do work", name: "Alpha" },
+      {
+        details: {
+          action: "spawn",
+          id: "run-9",
+          worker: { id: "run-9", agent: "task", jobId: "run-9-t1", state: "running" },
+        },
+      },
+    );
+    cost = 0.42;
+    // In flight: the card reads the live figure, and nothing is written for it.
+    expect(costEntries(pi)).toHaveLength(0);
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.42 TOPIC Panes");
+    pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, settle("run-9"));
+    expect(costEntries(pi)).toHaveLength(1);
+    expect(costEntries(pi)[0]).toMatchObject({ id: "t1", runId: "run-9", cost: 0.42, source: "spawn" });
+    expect(await renderBoard(pi, fake)).toContain("[t1] $0.42 TOPIC Panes");
   });
 
   test("every terminal status folds the spend it sees", async () => {
@@ -11108,6 +11542,87 @@ describe("plan workspace isolation", () => {
     }
   });
 
+  test("a viboard_spawn task brief without a marker binds by the plan slug and publishes its worker", async () => {
+    const main = setup({ artifactsDir: artifacts });
+    await seed(main.pi, main.fake, DRAFTING_PLAN);
+    spawn(
+      main.pi,
+      main.fake,
+      "viboard_spawn",
+      { task: "research Auth-refresh" },
+      {
+        details: {
+          action: "spawn",
+          id: "0-Plan",
+          worker: { id: "0-Plan", agent: "task", jobId: "0-Plan-t1", state: "running" },
+        },
+      },
+    );
+    expect(snapshotRuns()).toEqual(["0-Plan"]);
+  });
+
+  test("a viboard_send naming the plan binds its worker", async () => {
+    const main = setup({ artifactsDir: artifacts });
+    await seed(main.pi, main.fake, DRAFTING_PLAN);
+    main.pi.handlers.get("tool_execution_start")!(
+      {
+        type: "tool_execution_start",
+        toolCallId: "send",
+        toolName: "viboard_send",
+        args: { worker: "0-Steer", message: `continue ${PLAN_PATH}` },
+      },
+      main.fake.ctx,
+    );
+    main.pi.handlers.get("tool_execution_end")!(
+      {
+        type: "tool_execution_end",
+        toolCallId: "send",
+        toolName: "viboard_send",
+        result: { details: { action: "send", id: "0-Steer" } },
+        isError: false,
+      },
+      main.fake.ctx,
+    );
+    expect(snapshotRuns()).toEqual(["0-Steer"]);
+  });
+
+  test("a viboard_send binds by the worker transcript even when the message is vague", async () => {
+    const registry = AgentRegistry.global();
+    registry.register({
+      id: "0-Hot",
+      displayName: "0-Hot",
+      kind: "sub",
+      status: "running",
+      session: { messages: [{ role: "user", content: `work ${PLAN_PATH}` }] } as never,
+    });
+    try {
+      const main = setup({ artifactsDir: artifacts });
+      await seed(main.pi, main.fake, DRAFTING_PLAN);
+      main.pi.handlers.get("tool_execution_start")!(
+        {
+          type: "tool_execution_start",
+          toolCallId: "send",
+          toolName: "viboard_send",
+          args: { worker: "0-Hot", message: "continue" },
+        },
+        main.fake.ctx,
+      );
+      main.pi.handlers.get("tool_execution_end")!(
+        {
+          type: "tool_execution_end",
+          toolCallId: "send",
+          toolName: "viboard_send",
+          result: { details: { action: "send", id: "0-Hot" } },
+          isError: false,
+        },
+        main.fake.ctx,
+      );
+      expect(snapshotRuns()).toEqual(["0-Hot"]);
+    } finally {
+      registry.unregister("0-Hot");
+    }
+  });
+
   test("approving the plan unpublishes its bound runs and releases the worker", async () => {
     const main = setup({ artifactsDir: artifacts });
     await seed(main.pi, main.fake, DRAFTING_PLAN);
@@ -11155,7 +11670,7 @@ describe("host vibe context", () => {
     const content = result.messages[1]!.content as string;
     const toolsetLines = content.split("\n").filter(line => line.startsWith("Toolset: "));
     expect(toolsetLines).toEqual([
-      "Toolset: `viboard_open`, `viboard_post`, `viboard_list`, `viboard_read`, `viboard_close`, `viboard_plan`, `viboard_propose`, `viboard_budget`, `read`, `todo`, `vibe_spawn`, `vibe_send`, `vibe_wait`, `vibe_kill`, `vibe_list`. That list is authoritative; do not reason about whether a tool exists.",
+      "Toolset: `viboard_open`, `viboard_post`, `viboard_threads`, `viboard_read`, `viboard_close`, `viboard_plan`, `viboard_propose`, `viboard_budget`, `read`, `todo`, `viboard_spawn`, `viboard_send`, `viboard_kill`, `viboard_list`, `wait`. That list is authoritative; do not reason about whether a tool exists.",
     ]);
     expect(content).toContain("# Workers");
     // The message the host stored is untouched, and a second request rewrites to the same bytes.
@@ -11187,18 +11702,18 @@ describe("host vibe context", () => {
     for (const name of [
       "viboard_open",
       "viboard_post",
-      "viboard_list",
+      "viboard_threads",
       "viboard_read",
       "viboard_close",
       "viboard_plan",
       "viboard_propose",
       "read",
       "todo",
-      "vibe_spawn",
-      "vibe_send",
-      "vibe_wait",
-      "vibe_kill",
-      "vibe_list",
+      "viboard_spawn",
+      "viboard_send",
+      "viboard_kill",
+      "viboard_list",
+      "wait",
     ]) {
       expect(rewritten).toContain(`\`${name}\``);
     }
@@ -11564,8 +12079,8 @@ describe("prompt cache stability", () => {
         ok: false,
       });
 
-    acceptsBase("viboard_list", {});
-    acceptsStrict("viboard_list", {});
+    acceptsBase("viboard_threads", {});
+    acceptsStrict("viboard_threads", {});
     acceptsBase("viboard_close", { thread: "t1" });
     acceptsStrict("viboard_close", { thread: "t1" });
     refuses("viboard_close", false, {});
@@ -11598,20 +12113,35 @@ describe("prompt cache stability", () => {
     acceptsBase("viboard_budget", { thread: "t1", tokens: 200000, cost: 5, seconds: 600 });
     acceptsStrict("viboard_budget", { thread: "t1", tokens: null, cost: null, seconds: null });
     refuses("viboard_budget", false, {});
+    acceptsBase("viboard_spawn", { task: "do it" });
+    acceptsStrict("viboard_spawn", { task: "do it", agent: null, name: null });
+    refuses("viboard_spawn", false, {});
+    acceptsBase("viboard_send", { worker: "run-1", message: "hi" });
+    acceptsStrict("viboard_send", { worker: "run-1", message: "hi" });
+    refuses("viboard_send", false, { worker: "run-1" });
+    acceptsBase("viboard_kill", { worker: "run-1" });
+    acceptsStrict("viboard_kill", { worker: "run-1" });
+    refuses("viboard_kill", false, {});
+    acceptsBase("viboard_list", {});
+    acceptsStrict("viboard_list", {});
   });
 
-  test("keeps the nine ViBoard tools strict while opting them into lenient argument validation", () => {
+  test("keeps the thirteen ViBoard tools strict while opting them into lenient argument validation", () => {
     const pi = registerWithRealZod();
     expect(pi.tools.map(candidate => candidate.name)).toEqual([
       "viboard_open",
       "viboard_post",
-      "viboard_list",
+      "viboard_threads",
       "viboard_read",
       "viboard_close",
       "viboard_plan",
       "viboard_propose",
       "viboard_budget",
       "viboard_context",
+      "viboard_spawn",
+      "viboard_send",
+      "viboard_kill",
+      "viboard_list",
     ]);
     for (const candidate of pi.tools) {
       expect(candidate.strict).toBe(true);
@@ -11631,18 +12161,20 @@ describe("prompt cache stability", () => {
       if (registered.name === "viboard_context") context = serialized;
       else viboard.push(serialized);
     }
-    // Measured at this content: eight tools 889 strict, viboard_context 472 strict, rules 448,
-    // toolset 38, delegation 147, availability 51, static prompt 684, compact rules 169,
-    // worker note 164, compact worker note 102, compact static prompt 220.
+    // Measured at this content: thirteen tools 1643 strict — board 889, workers 282
+    // (viboard_spawn 114, viboard_send 80, viboard_kill 48, viboard_list 40) — viboard_context 472
+    // strict; rules 538, toolset 38, delegation 149, availability 51, static prompt 776, compact
+    // rules 171, worker note 164, compact worker note 102, compact static prompt 222. The host wait
+    // tool (~358, host-side) brings the active surface to ~2001.
     // (The plan's 520/530 prototypes counted parameters alone, without name+description.)
-    expect(tokens(viboard.join("\n"))).toBeLessThanOrEqual(900);
+    expect(tokens(viboard.join("\n"))).toBeLessThanOrEqual(1171);
     expect(tokens(context)).toBeLessThanOrEqual(530);
-    expect(tokens(VIBOARD_RULES)).toBeLessThanOrEqual(450);
+    expect(tokens(VIBOARD_RULES)).toBeLessThanOrEqual(540);
     expect(tokens(VIBE_WORKER_NOTE)).toBeLessThanOrEqual(170);
     expect(tokens(VIBOARD_COMPACT_RULES)).toBeLessThanOrEqual(180);
     expect(tokens(VIBE_WORKER_COMPACT_NOTE)).toBeLessThanOrEqual(115);
     const staticPrompt = [VIBOARD_RULES, VIBE_TOOLSET_NOTE, VIBE_DELEGATE_NOTE, contextAvailabilityNote("on")];
-    expect(tokens(staticPrompt.join("\n"))).toBeLessThanOrEqual(700);
+    expect(tokens(staticPrompt.join("\n"))).toBeLessThanOrEqual(780);
     const compactPrompt = [VIBOARD_COMPACT_RULES, contextAvailabilityNote("on")];
     expect(tokens(compactPrompt.join("\n"))).toBeLessThanOrEqual(235);
   });
@@ -12790,6 +13322,96 @@ describe("per-thread budgets", () => {
     await close();
   });
 
+  test("viboard_spawn and viboard_send slots bill the thread their brief or worker serves", async () => {
+    const { pi, fake, tool } = setup({ idle: true });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tool.execute("o1", { action: "open", title: "First", text: "one" }, undefined, undefined, fake.ctx);
+    await tool.execute("o2", { action: "open", title: "Second", text: "two" }, undefined, undefined, fake.ctx);
+    const directorCost = () => eventsOf(pi, "cost").filter(entry => entry.source === "director");
+    const touch = async (...ids: string[]) => {
+      for (const id of ids) {
+        await pi.handlers.get("message_end")!(
+          usageMessage([{ id: `touch-${id}`, name: "viboard_read", arguments: { thread: id } }], 0, 0),
+          fake.ctx,
+        );
+      }
+    };
+
+    // A viboard_spawn brief marker bills its thread over the touched ones and pairs its worker.
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await touch("t1", "t2");
+    await pi.handlers.get("message_end")!(
+      usageMessage(
+        [{ id: "vsp-a", name: "viboard_spawn", arguments: { task: "[ViBoard thread t2] work", name: "Alpha" } }],
+        10,
+        1,
+      ),
+      fake.ctx,
+    );
+    pi.handlers.get("tool_execution_start")!(
+      {
+        type: "tool_execution_start",
+        toolCallId: "vsp-a",
+        toolName: "viboard_spawn",
+        args: { task: "[ViBoard thread t2] work", name: "Alpha" },
+      },
+      fake.ctx,
+    );
+    pi.handlers.get("tool_execution_end")!(
+      {
+        type: "tool_execution_end",
+        toolCallId: "vsp-a",
+        toolName: "viboard_spawn",
+        result: {
+          details: {
+            action: "spawn",
+            id: "run-2",
+            worker: { id: "run-2", agent: "task", jobId: "run-2-t2", state: "running" },
+          },
+        },
+        isError: false,
+      },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    let turn = directorCost();
+    expect(turn).toHaveLength(1);
+    expect(turn[0]).toMatchObject({ id: "t2", tokens: 10, cost: 1 });
+
+    // A viboard_send start records the worker target; its slot bills the run's served thread.
+    const beforeSend = directorCost().length;
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await touch("t1", "t2");
+    pi.handlers.get("tool_execution_start")!(
+      {
+        type: "tool_execution_start",
+        toolCallId: "send-a",
+        toolName: "viboard_send",
+        args: { worker: "run-2", message: "status?" },
+      },
+      fake.ctx,
+    );
+    await pi.handlers.get("message_end")!(
+      usageMessage([{ id: "send-a", name: "viboard_send", arguments: { worker: "run-2", message: "status?" } }], 6, 0.6),
+      fake.ctx,
+    );
+    pi.handlers.get("tool_execution_end")!(
+      {
+        type: "tool_execution_end",
+        toolCallId: "send-a",
+        toolName: "viboard_send",
+        result: { details: { action: "send", id: "run-2" } },
+        isError: false,
+      },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    turn = directorCost().slice(beforeSend);
+    expect(turn).toHaveLength(1);
+    expect(turn[0]).toMatchObject({ id: "t2", tokens: 6, cost: 0.6 });
+    expect(directorCost().some(entry => entry.id === "t1")).toBe(false);
+  });
+
   test("vibe_send to a worker on an exhausted plan is refused until the budget is raised or cleared", async () => {
     const { pi, fake, tool } = setup({ idle: true });
     await pi.handlers.get("session_start")!({}, fake.ctx);
@@ -12878,6 +13500,108 @@ describe("per-thread budgets", () => {
     expect(
       await pi.handlers.get("tool_call")!(
         { toolName: "vibe_send", input: { session: "run-plan", message: "go" } },
+        fake.ctx,
+      ),
+    ).toBeUndefined();
+  });
+
+  test("viboard_spawn and viboard_send toward an exhausted plan are refused until the budget is raised or cleared", async () => {
+    const { pi, fake, tool } = setup({ idle: true });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tool.execute("p1", { action: "plan", title: "Auth", text: "brief" }, undefined, undefined, fake.ctx);
+    await tool.execute("o2", { action: "open", title: "Topic", text: "hello" }, undefined, undefined, fake.ctx);
+    const planPath = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t2")!.planPath!;
+    const slug = planSlug(planPath)!;
+    // Pair one worker with the plan and one with the topic from their spawn results.
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    const spawnWorker = (callId: string, task: string, id: string) => {
+      pi.handlers.get("tool_execution_start")!(
+        { type: "tool_execution_start", toolCallId: callId, toolName: "viboard_spawn", args: { task } },
+        fake.ctx,
+      );
+      pi.handlers.get("tool_execution_end")!(
+        {
+          type: "tool_execution_end",
+          toolCallId: callId,
+          toolName: "viboard_spawn",
+          result: {
+            details: {
+              action: "spawn",
+              id,
+              worker: { id, agent: "task", jobId: `${id}-t1`, state: "running" },
+            },
+          },
+          isError: false,
+        },
+        fake.ctx,
+      );
+    };
+    spawnWorker("sp-plan", `[ViBoard plan t2 ${slug}] work`, "run-plan");
+    spawnWorker("sp-topic", "[ViBoard thread t3] work", "run-topic");
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    await tool.execute("b0", { action: "budget", thread: "t2", tokens: 10 }, undefined, undefined, fake.ctx);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    await pi.handlers.get("message_end")!(
+      usageMessage([{ id: "read-plan", name: "viboard_read", arguments: { thread: "t2" } }], 11, 0.01),
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    const spawnRefusal = await pi.handlers.get("tool_call")!(
+      { toolName: "viboard_spawn", input: { task: `[ViBoard plan t2 ${slug}] more` } },
+      fake.ctx,
+    );
+    expect(spawnRefusal).toMatchObject({ block: true });
+    expect(
+      typeof spawnRefusal === "object" && spawnRefusal !== null && "reason" in spawnRefusal ? spawnRefusal.reason : "",
+    ).toContain("plan thread t2 is over its budget");
+    const sendRefusal = await pi.handlers.get("tool_call")!(
+      { toolName: "viboard_send", input: { worker: "run-plan", message: "status?" } },
+      fake.ctx,
+    );
+    expect(sendRefusal).toMatchObject({ block: true });
+    expect(
+      await pi.handlers.get("tool_call")!(
+        { toolName: "viboard_send", input: { worker: "run-topic", message: "status?" } },
+        fake.ctx,
+      ),
+    ).toBeUndefined();
+    // Raising the cap lifts the block; re-exhausting reinstates it, and clearing lifts it too.
+    await tool.execute("b1", { action: "budget", thread: "t2", tokens: 1_000 }, undefined, undefined, fake.ctx);
+    expect(
+      await pi.handlers.get("tool_call")!(
+        { toolName: "viboard_spawn", input: { task: `[ViBoard plan t2 ${slug}] more` } },
+        fake.ctx,
+      ),
+    ).toBeUndefined();
+    expect(
+      await pi.handlers.get("tool_call")!(
+        { toolName: "viboard_send", input: { worker: "run-plan", message: "go" } },
+        fake.ctx,
+      ),
+    ).toBeUndefined();
+    await tool.execute("b2", { action: "budget", thread: "t2", tokens: 10 }, undefined, undefined, fake.ctx);
+    expect(
+      await pi.handlers.get("tool_call")!(
+        { toolName: "viboard_spawn", input: { task: `[ViBoard plan t2 ${slug}] more` } },
+        fake.ctx,
+      ),
+    ).toMatchObject({ block: true });
+    expect(
+      await pi.handlers.get("tool_call")!(
+        { toolName: "viboard_send", input: { worker: "run-plan", message: "go" } },
+        fake.ctx,
+      ),
+    ).toMatchObject({ block: true });
+    await tool.execute("b3", { action: "budget", thread: "t2" }, undefined, undefined, fake.ctx);
+    expect(
+      await pi.handlers.get("tool_call")!(
+        { toolName: "viboard_spawn", input: { task: `[ViBoard plan t2 ${slug}] more` } },
+        fake.ctx,
+      ),
+    ).toBeUndefined();
+    expect(
+      await pi.handlers.get("tool_call")!(
+        { toolName: "viboard_send", input: { worker: "run-plan", message: "go" } },
         fake.ctx,
       ),
     ).toBeUndefined();

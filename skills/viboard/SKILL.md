@@ -13,20 +13,20 @@ viboard tools are available, use them for anything you need from the operator.
 ## Threads and their ids
 
 `viboard_open` returns an id such as `t3`. That id is how everything else names the thread:
-`viboard_post`, `viboard_read`, and `viboard_close` all take it, and `viboard_list` shows the
+`viboard_post`, `viboard_read`, and `viboard_close` all take it, and `viboard_threads` shows the
 open threads with their ids and titles so you can find it again. `viboard_read` gives one
 thread's messages in order. A long thread keeps its opening and newest messages and prints an
 omission marker naming the omitted message range and the full transcript's `local://` file; read
 that file with `read` and line selectors when an older message matters, and never guess or
-re-ask the operator for text the thread already holds. Reach for `viboard_list` when you are
+re-ask the operator for text the thread already holds. Reach for `viboard_threads` when you are
 unsure which id is which — it is cheap, and guessing from a title costs a failed call.
 
 ## Ask on the board, not in chat
 
 Open a thread with `viboard_open` as soon as a decision, a preference, or a missing fact genuinely
 changes what you do next. "Genuinely changes" is the test: if you can settle it yourself by
-reading code, running a command, or asking a worker, do that. The board is for what only the
-operator knows or decides — priorities, trade-offs, taste, facts from outside the repo.
+reading code, running a command, or asking a worker with `viboard_spawn`, do that. The board is
+for what only the operator knows or decides — priorities, trade-offs, taste, facts from outside the repo.
 
 Open it as early as the decision appears, not after you have finished everything else. The
 operator's answer can then shape work you have not done yet, which is cheaper for everyone.
@@ -167,12 +167,32 @@ A passing test run is a floor, not proof. Before you land a diff, read it across
 does not pin: the director prompt against the worker prompt, the schema against its validation, a
 renamed string across error messages and docs, loops that take more than one item, and teardown.
 
+## Worker tools
+
+In vibe mode the board offers four worker tools alongside the thread tools; the host's
+`vibe_*` tools and `task` are masked there, so these are how you delegate. `viboard_spawn`
+takes a `task` brief, an optional `agent` definition (default `task`; `fast` resolves to
+`sonic`, `good` to `task`), and an optional display `name` of at most 48 characters. Any
+discovered agent definition works: the bundled `task`, `sonic`, `reviewer`, `scout`, and
+`security-reviewer`, user definitions in `~/.omp/agent/agents/*.md`, project definitions in
+`.omp/agents/*.md`, and plugin agents. `viboard_list` lists your tracked workers and the
+available definitions.
+
+`viboard_send` takes a `worker` id and a `message`: it steers a running worker, queues the
+message while the worker is settling, and starts a follow-up turn when it is idle.
+`viboard_kill` stops a worker. Worker results arrive on their own as `async-result`
+messages, and the host's native `wait` tool is the waiter when you need to block for pending
+results; there is no `viboard_wait`.
+
+Outside vibe mode, `viboard_send`, `viboard_kill`, `viboard_list`, and `wait` stay available
+while tracked workers are live; `viboard_spawn` is vibe-only.
+
 ## Worker streams are a looking glass
 
 A thread tagged as a Worker mirror is a read-only view of a subagent's conversation, not one of
-your board threads. Your `viboard_list` and `viboard_read` never name them, and posting there is not possible.
+your board threads. Your `viboard_threads` and `viboard_read` never name them, and posting there is not possible.
 Use it to see what a worker is doing and how it is responding. When the operator steers from
-the board, that note reaches you, not the worker: relay it with `vibe_send` unless it
+the board, that note reaches you, not the worker: relay it with `viboard_send` unless it
 conflicts with the brief or the run is over.
 
 The mirror disappearing does not mean the work vanished; it means a finished worker's stream
@@ -182,7 +202,7 @@ was cleaned up. The thread's outcome belongs in a board thread if the operator n
 
 Threads outlive your context: a compaction or a resumed session leaves the board as it was
 while your memory of the conversation is gone. Before answering something that seems to come
-from nowhere, run `viboard_list` for the open threads and `viboard_read` the one you mean to answer: trust what
+from nowhere, run `viboard_threads` for the open threads and `viboard_read` the one you mean to answer: trust what
 the thread records over what you remember about it, so the reply lands in the thread that asked
 instead of in an invented history. Worker mirrors are runtime-only, so a resumed session starts
 without them; their absence is normal, not lost work.

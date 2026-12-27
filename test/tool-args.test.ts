@@ -98,6 +98,21 @@ describe("ViBoard argument aliases", () => {
       text: "fact",
     });
     expect(okArgs(normalizeViboardArgs("viboard_context", { action: "status" }))).toEqual({ action: "status" });
+    expect(okArgs(normalizeViboardArgs("viboard_threads", {}))).toEqual({});
+    expect(okArgs(normalizeViboardArgs("viboard_spawn", { brief: "Do it", kind: "sonic", title: "Builder" }))).toEqual({
+      task: "Do it",
+      agent: "sonic",
+      name: "Builder",
+    });
+    expect(okArgs(normalizeViboardArgs("viboard_spawn", { prompt: "P", definition: "task" }))).toEqual({
+      task: "P",
+      agent: "task",
+    });
+    expect(okArgs(normalizeViboardArgs("viboard_send", { worker_id: "run-1", body: "hello" }))).toEqual({
+      worker: "run-1",
+      message: "hello",
+    });
+    expect(okArgs(normalizeViboardArgs("viboard_kill", { id: "run-1" }))).toEqual({ worker: "run-1" });
     expect(okArgs(normalizeViboardArgs("viboard_list", {}))).toEqual({});
     for (const name of Object.keys(VIBOARD_ARG_SPECS)) expect(VIBOARD_ARG_SPECS[name]!.tool).toBe(name);
   });
@@ -149,6 +164,20 @@ describe("ViBoard argument aliases", () => {
     expect(normalizeViboardArgs("viboard_post", { a: 1, b: 2 })).toMatchObject({
       block: true,
       reason: expect.stringContaining('Unknown arguments "a", "b".'),
+    });
+    expect(normalizeViboardArgs("viboard_spawn", {})).toEqual({
+      ok: false,
+      block: true,
+      reason:
+        'viboard_spawn: missing required argument "task". viboard_spawn takes: task (string, required), agent (string, optional), name (string, optional).',
+      args: {},
+    });
+    expect(normalizeViboardArgs("viboard_send", { worker: "run-1" })).toEqual({
+      ok: false,
+      block: true,
+      reason:
+        'viboard_send: missing required argument "message". viboard_send takes: worker (string, required), message (string, required).',
+      args: { worker: "run-1" },
     });
   });
 
@@ -252,7 +281,7 @@ describe("exported helpers", () => {
     expect(formatExpectedParams(VIBOARD_ARG_SPECS.viboard_post!, ["text", "thread"])).toBe(
       "viboard_post takes: text (string, required), thread (string, optional)",
     );
-    expect(formatExpectedParams(VIBOARD_ARG_SPECS.viboard_list!)).toBe("viboard_list takes: no arguments");
+    expect(formatExpectedParams(VIBOARD_ARG_SPECS.viboard_threads!)).toBe("viboard_threads takes: no arguments");
     expect(formatExpectedParams(BUILTIN_ARG_SPECS.edit.editModes!.input, ["input"])).toBe(
       "edit takes: input (string, required)",
     );

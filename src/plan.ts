@@ -273,11 +273,11 @@ export function parsePlanParts(reply: string): PlanPart[] | undefined {
 /** The split tool result: what closed, what opened, and how the child workers coordinate. */
 export function formatSplitResult(parentId: string, parts: readonly SplitPart[], size?: ConversationSize): string {
   const list = parts.map(part => `${part.id} "${part.title}" (${part.path})`).join("; ");
-  return `Plan ${parentId} was decomposed into ${parts.length} child plan threads: ${list}. ${parentId} is closed as decomposed; do not post or implement it. Brief one \`good\` worker per child with the holistic goal, that child's scope, its plan file and the sibling ids. The sibling drafting workers may coordinate over omp's IRC bus (\`write\` to \`agent://<id>\`) about the shared design; decide any disagreement yourself. Propose and review each child separately; never implement a child before its own approval.${conversationHint(size)}`;
+  return `Plan ${parentId} was decomposed into ${parts.length} child plan threads: ${list}. ${parentId} is closed as decomposed; do not post or implement it. Brief one \`good\` worker per child with \`viboard_spawn\` (\`agent\` "good" or "task"), giving the holistic goal, that child's scope, its plan file and the sibling ids. The sibling drafting workers may coordinate over omp's IRC bus (\`write\` to \`agent://<id>\`) about the shared design; decide any disagreement yourself. Propose and review each child separately; never implement a child before its own approval.${conversationHint(size)}`;
 }
 
 /**
- * The plan-thread contract. Vibe's toolset has no `task`, so exploration goes to `vibe_spawn`
+ * The plan-thread contract. Vibe's toolset has no `task`, so exploration goes to `viboard_spawn`
  * workers; the marker plumbing stays for a host that exposes `task` again.
  */
 export function formatPlanPrompt(threads: readonly Thread[]): string {
@@ -286,7 +286,7 @@ export function formatPlanPrompt(threads: readonly Thread[]): string {
     `ViBoard plan thread(s): ${threads.map(thread => `${thread.id} (${thread.planPath}, ${thread.planStage ?? "drafting"})`).join("; ")}.`,
     "- The plan's drafting worker is read-only and answers only about the plan; other threads, workers, and changes continue normally. Never steer it into unrelated work.",
     `- ${PLAN_FORM_SENTENCE}`,
-    "- Brief a `good` vibe worker with `[ViBoard plan <id> <slug>]` to write local://<slug>-plan.md (research, exact files and symbols, ordered steps, Verification, Assumptions, no repo edits); verify its critical claims, then call viboard_propose with the thread — it reads the file as it stands.",
+    "- Brief a `good` worker with `viboard_spawn` (`agent` \"good\" or \"task\") and `[ViBoard plan <id> <slug>]` to write local://<slug>-plan.md (research, exact files and symbols, ordered steps, Verification, Assumptions, no repo edits); verify its critical claims, then call viboard_propose with the thread — it reads the file as it stands.",
     "- Pass the plan's open questions to propose as `query`; their answers arrive as a refine pass, so update the brief and re-propose. Never implement before the operator approves; a pending review is never approval.",
     "- A propose may come back split into child plan threads: draft and propose each child separately.",
     "</system-reminder>",
