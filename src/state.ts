@@ -1240,6 +1240,18 @@ interface Lifecycle {
   formKind?: "propose" | "other";
 }
 
+/** A real named form control; `data-name` metadata does not make a form answerable. */
+const NAMED_FORM_CONTROL = /<(?:input|select|textarea)\b[^>]*\sname\s*=/i;
+
+function hasNamedFormControl(html: string): boolean {
+  return NAMED_FORM_CONTROL.test(html);
+}
+
+/** Mirrors the accepted-form check `formHtml` applies to a director message body. */
+function acceptedDirectorForm(html: string | undefined, text: string): boolean {
+  const candidate = html || messageForm(text);
+  return candidate !== undefined && candidate.length <= MAX_HTML && hasNamedFormControl(candidate);
+}
 
 /**
  * Pre-scan the parsed branch for prune markers so replay can skip events of threads that will be
@@ -2120,7 +2132,7 @@ export function formHtml(message: Message): string | undefined {
   if (message.author !== "director") return undefined;
   if (FORM_HTML_CACHE.has(message)) return FORM_HTML_CACHE.get(message);
   const html = message.html || messageForm(message.text);
-  const accepted = html === undefined || html.length > MAX_HTML || !/\bname\s*=/i.test(html) ? undefined : html;
+  const accepted = html === undefined || html.length > MAX_HTML || !hasNamedFormControl(html) ? undefined : html;
   FORM_HTML_CACHE.set(message, accepted);
   return accepted;
 }
@@ -2559,7 +2571,7 @@ export function normalizeHtml(value: unknown): HtmlValidation {
   if (!html) return { ok: true, html: undefined };
   if (html.length > MAX_HTML) return { ok: false, error: `ViBoard: form is too long (${html.length} > 20000 characters).` };
   if (!/<form\b/i.test(html)) return { ok: false, error: "ViBoard: form must contain one <form>." };
-  if (!/\bname\s*=/i.test(html)) return { ok: false, error: "ViBoard: the form needs at least one control with a name." };
+  if (!hasNamedFormControl(html)) return { ok: false, error: "ViBoard: the form needs at least one control with a name." };
   return { ok: true, html };
 }
 

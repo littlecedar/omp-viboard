@@ -441,6 +441,16 @@ describe("events", () => {
     expect(messageText(message)).toBe("Before  after");
   });
 
+  test("formHtml requires a named control instead of data-name metadata", () => {
+    const dataNameOnly = '<form><p>Pick one</p><div data-name="x"></div></form>';
+    const named = '<form><input name="x"></form>';
+    const state = createBoard();
+    open(state, "One", "Pick", 10, dataNameOnly);
+    expect(formHtml(state.threads.get("t1")!.messages[0]!)).toBeUndefined();
+    open(state, "Two", "Pick", 20, named);
+    expect(formHtml(state.threads.get("t2")!.messages[0]!)).toBe(named);
+  });
+
   test("tag-only lines are dropped outside fences and kept inside them", () => {
     const state = createBoard();
     const text = [
@@ -940,6 +950,21 @@ describe("normalization", () => {
     });
   });
 
+  test("normalizeHtml rejects data-name metadata without a named control", () => {
+    const html = '<form><p>Pick one</p><div data-name="x"></div></form>';
+    expect(normalizeHtml(html)).toEqual({
+      ok: false,
+      error: "ViBoard: the form needs at least one control with a name.",
+    });
+  });
+
+  test("normalizeHtml accepts named input, select, and textarea controls", () => {
+    for (const control of ['<input name="x">', '<select name="x"></select>', '<textarea name="x"></textarea>']) {
+      const html = `<form>${control}</form>`;
+      expect(normalizeHtml(html)).toEqual({ ok: true, html });
+    }
+  });
+
   test("sanitizeText strips escapes and controls but keeps newline and tab", () => {
     expect(sanitizeText("\x1b[31mred\x1b[0m")).toBe("red");
     expect(sanitizeText("\x00a\x01b\x7f")).toBe("ab");
@@ -1355,6 +1380,41 @@ describe("plan threads", () => {
       entry({ v: 1, kind: "reply", id: "t1", text: "answer", at: 30, data: { decision: "compact" } }),
     ]);
     expect(state.threads.get("t1")!.planStage).toBe("approved");
+  });
+
+  test("replay requires a named proposal form for the decision and close path", () => {
+    const state = rebuildBoard([
+      entry({ v: 1, kind: "open", id: "t1", title: "Auth refresh", text: "plan it", at: 10, plan: { path: planPath } }),
+      entry({ v: 1, kind: "open", id: "t2", title: "Other refresh", text: "plan it", at: 11, plan: { path: planPath } }),
+      entry({
+        v: 1,
+        kind: "propose",
+        id: "t1",
+        path: planPath,
+        text: "Plan: body",
+        html: '<form><input name="decision" value="execute"></form>',
+        at: 20,
+      }),
+      entry({
+        v: 1,
+        kind: "propose",
+        id: "t2",
+        path: planPath,
+        text: "Plan: body",
+        html: '<form><p>Pick one</p><div data-name="x"></div></form>',
+        at: 21,
+      }),
+      entry({ v: 1, kind: "reply", id: "t1", text: "answer", at: 30, data: { decision: "execute" } }),
+      entry({ v: 1, kind: "reply", id: "t2", text: "answer", at: 31, data: { decision: "execute" } }),
+      entry({ v: 1, kind: "close", id: "t1", at: 40 }),
+      entry({ v: 1, kind: "close", id: "t2", at: 41 }),
+      entry({ v: 1, kind: "prune", threads: ["t1", "t2"], seq: 2, at: 50 }),
+    ]);
+    // Pruning makes the replay pre-scan visible: the named proposal is decided, closed, and removed;
+    // the data-name-only proposal cannot answer its decision, so its close and prune do not apply.
+    expect(state.threads.has("t1")).toBe(false);
+    expect(state.threads.get("t2")?.status).toBe("open");
+    expect(state.threads.get("t2")?.planStage).toBe("review");
   });
 
   test("a close before the decision is refused and after approval it applies", () => {
