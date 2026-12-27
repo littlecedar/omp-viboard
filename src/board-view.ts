@@ -4343,6 +4343,16 @@ export class BoardView {
     return [this.#chromeRule(width), bar];
   }
 
+  #budgetEditAt(
+    threadId: string,
+    caps: BudgetCaps,
+    field: BudgetField,
+    selectAll: boolean,
+    error: boolean,
+  ): { threadId: string; field: BudgetField; draft: string; selectAll: boolean; error: boolean } {
+    return { threadId, field, draft: this.#budgetDraftFor(caps, field), selectAll, error };
+  }
+
   #budgetClick(field: BudgetField): void {
     const selected = this.#selectedBudget();
     if (selected === undefined || !this.#budgetEditable(selected.thread)) return;
@@ -4350,13 +4360,7 @@ export class BoardView {
     const view = this.#budgetViewForId(selected.thread.id);
     if (view === undefined) return;
     this.#focus = "input";
-    this.#budgetEdit = {
-      threadId: selected.thread.id,
-      field,
-      draft: this.#budgetDraftFor(view.caps, field),
-      selectAll: true,
-      error: false,
-    };
+    this.#budgetEdit = this.#budgetEditAt(selected.thread.id, view.caps, field, true, false);
     this.#deps.host.requestRender();
   }
 
@@ -4372,12 +4376,7 @@ export class BoardView {
     const parsed = parseBudgetField(edit.field, edit.draft);
     if (!parsed.ok) {
       this.#showNotice(parsed.error, edit.threadId);
-      this.#budgetEdit = {
-        ...edit,
-        draft: this.#budgetDraftFor(view.caps, edit.field),
-        selectAll: false,
-        error: true,
-      };
+      this.#budgetEdit = this.#budgetEditAt(edit.threadId, view.caps, edit.field, false, true);
       this.#deps.host.requestRender();
       return false;
     }
@@ -4392,22 +4391,12 @@ export class BoardView {
       );
       if (!result.ok) {
         this.#showNotice(result.error, edit.threadId);
-        this.#budgetEdit = {
-          ...edit,
-          draft: this.#budgetDraftFor(view.caps, edit.field),
-          selectAll: false,
-          error: true,
-        };
+        this.#budgetEdit = this.#budgetEditAt(edit.threadId, view.caps, edit.field, false, true);
         this.#deps.host.requestRender();
         return false;
       }
     }
-    this.#budgetEdit = {
-      ...edit,
-      draft: this.#budgetDraftFor(caps, edit.field),
-      selectAll: false,
-      error: false,
-    };
+    this.#budgetEdit = this.#budgetEditAt(edit.threadId, caps, edit.field, false, false);
     return true;
   }
 
@@ -4419,13 +4408,7 @@ export class BoardView {
       this.#budgetEdit = undefined;
       return;
     }
-    this.#budgetEdit = {
-      threadId: edit.threadId,
-      field,
-      draft: this.#budgetDraftFor(view.caps, field),
-      selectAll: true,
-      error: false,
-    };
+    this.#budgetEdit = this.#budgetEditAt(edit.threadId, view.caps, field, true, false);
     this.#deps.host.requestRender();
   }
 

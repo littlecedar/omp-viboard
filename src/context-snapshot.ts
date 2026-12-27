@@ -3,13 +3,7 @@
  * model can act on, with one copyable anchor per elidable entry. Host-free; the extension feeds it
  * what `readContextView` read. Every token figure is the host's own estimate, shown with `~`.
  */
-import {
-  anchorKey,
-  parseAnchorKey,
-  type ContextAnchor,
-  type ContextMark,
-  type ElideMark,
-} from "./context-control";
+import { anchorKey, type ContextAnchor, type ContextMark, type ElideMark } from "./context-control";
 import { formatTokenCount } from "./tui/format";
 
 const TOP_ENTRIES = 12;
@@ -88,8 +82,8 @@ function topEntries(view: SnapshotView): string[] {
   return [...byAnchor.entries()]
     .sort((left, right) => right[1].tokens - left[1].tokens || (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0))
     .slice(0, TOP_ENTRIES)
-    .flatMap(([key, entry]) => {
-      const anchor = parseAnchorKey(key);
+    .flatMap(([, entry]) => {
+      const anchor = anchorOf(entry);
       return anchor === undefined ? [] : [entryLine(entry, anchor)];
     });
 }

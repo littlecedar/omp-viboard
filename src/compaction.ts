@@ -145,6 +145,43 @@ export function compactMapGeometry(
 }
 
 /**
+ * One winner per equal slice of `window` over `count` cells: the range covering most of the cell,
+ * with its overlap in window units; undefined when no range reaches it. Every cell is returned so
+ * rows stay aligned.
+ */
+export function dominantCellRanges(
+  segments: readonly { id: string; tokens: number }[],
+  window: number,
+  count: number,
+): Array<{ id: string; overlap: number } | undefined> {
+  const perCell = window / count;
+  const ranges: { id: string; start: number; end: number }[] = [];
+  let cursor = 0;
+  for (const segment of segments) {
+    if (!Number.isFinite(segment.tokens) || segment.tokens <= 0) continue;
+    const end = Math.min(window, cursor + segment.tokens);
+    if (end > cursor) ranges.push({ id: segment.id, start: cursor, end });
+    cursor = end;
+    if (cursor >= window) break;
+  }
+  let first = 0;
+  const cells: Array<{ id: string; overlap: number } | undefined> = [];
+  for (let index = 0; index < count; index += 1) {
+    const start = index * perCell;
+    const end = (index + 1) * perCell;
+    while (first < ranges.length && ranges[first]!.end <= start) first += 1;
+    let winner: { id: string; overlap: number } | undefined;
+    for (let part = first; part < ranges.length && ranges[part]!.start < end; part += 1) {
+      const range = ranges[part]!;
+      const covered = Math.min(end, range.end) - Math.max(start, range.start);
+      if (covered > (winner?.overlap ?? 0)) winner = { id: range.id, overlap: covered };
+    }
+    cells.push(winner);
+  }
+  return cells;
+}
+
+/**
  * One cell per slice of the window, in window order (categories, then one padding run to the
  * rectangle); a cell takes the range covering most of it and is `full` at 70%. Free and buffer
  * tokens never own cells: the padding is only what completes the grid. Every cell is returned so
@@ -168,33 +205,9 @@ export function compactMapCells(
   );
   const segments = [...map.segments, { id: "free", tokens: Math.max(0, map.window - used) }];
   const perCell = map.window / count;
-  const ranges: { id: string; start: number; end: number }[] = [];
-  let cursor = 0;
-  for (const segment of segments) {
-    if (!Number.isFinite(segment.tokens) || segment.tokens <= 0) continue;
-    const end = Math.min(map.window, cursor + segment.tokens);
-    if (end > cursor) ranges.push({ id: segment.id, start: cursor, end });
-    cursor = end;
-    if (cursor >= map.window) break;
-  }
-  let first = 0;
-  for (let index = 0; index < count; index += 1) {
-    const start = index * perCell;
-    const end = (index + 1) * perCell;
-    while (first < ranges.length && ranges[first]!.end <= start) first += 1;
-    let winner: string | undefined;
-    let overlap = 0;
-    for (let part = first; part < ranges.length && ranges[part]!.start < end; part += 1) {
-      const range = ranges[part]!;
-      const covered = Math.min(end, range.end) - Math.max(start, range.start);
-      if (covered > overlap) {
-        overlap = covered;
-        winner = range.id;
-      }
-    }
-    cells.push(winner === undefined ? { id: "free", full: false } : { id: winner, full: overlap / perCell >= 0.7 });
-  }
-  return cells;
+  return dominantCellRanges(segments, map.window, count).map(cell =>
+    cell === undefined ? { id: "free", full: false } : { id: cell.id, full: cell.overlap / perCell >= 0.7 },
+  );
 }
 
 /** Map the host's breakdown and top-level category weights onto the compact snapshot. */

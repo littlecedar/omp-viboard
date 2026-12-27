@@ -151,7 +151,6 @@ export const DEFAULT_STATUS_SETTINGS: StatusSettings = {
 };
 
 const STREAM_BASE: readonly StripSegmentId[] = ["form", "model"];
-const INPUT_BASE: readonly StripSegmentId[] = [];
 const STREAM_EXTRAS: Partial<Record<StripSegmentId, true>> = {
   context_total: true,
   token_in: true,
@@ -161,8 +160,6 @@ const STREAM_EXTRAS: Partial<Record<StripSegmentId, true>> = {
   cache_write: true,
   time_spent: true,
 };
-const INPUT_EXTRAS: Partial<Record<StripSegmentId, true>> = {};
-
 function extrasFrom(
   configured: readonly StatusLineSegmentId[],
   supported: Partial<Record<StripSegmentId, true>>,
@@ -207,7 +204,7 @@ export function statusSettingsFrom(settings: Settings): StatusSettings {
   const model = (raw.model ?? {}) as { showThinkingLevel?: unknown };
   return {
     stream: extrasFrom(configured, STREAM_EXTRAS, STREAM_BASE),
-    input: extrasFrom(configured, INPUT_EXTRAS, INPUT_BASE),
+    input: [],
     separator: cfgStatusLineSeparator.get(settings) ?? "powerline-thin",
     contextLine: cfgStatusLineContextLine.get(settings) ?? "embedded",
     showThinkingLevel: model.showThinkingLevel !== false,

@@ -331,16 +331,10 @@ export function rewriteImageRead<C extends ToolResultContentBlock>(
   if (event.toolName !== "read") return undefined;
   const path = event.input.path;
   if (typeof path !== "string" || path.length === 0) return undefined;
-  let changed = false;
-  const content: RewrittenToolResultContent<C> = [...event.content];
-  for (const [index, block] of event.content.entries()) {
-    if (block.type !== "text" || typeof block.text !== "string") continue;
-    const prefix = IMAGE_READ_PREFIXES.find(candidate => block.text?.startsWith(candidate) === true);
-    if (prefix === undefined) continue;
-    content[index] = { type: "text", text: `Image ${path} [${block.text.slice(prefix.length)}` };
-    changed = true;
-  }
-  return changed ? content : undefined;
+  return mapTextBlocks(event, text => {
+    const prefix = IMAGE_READ_PREFIXES.find(candidate => text.startsWith(candidate));
+    return prefix === undefined ? text : `Image ${path} [${text.slice(prefix.length)}`;
+  });
 }
 
 /** Runs the applicable tool-result rewrite; undefined when nothing changes. */

@@ -192,11 +192,7 @@ export class Viewport {
 
   /** Whether `render(width)` draws the scrollbar column: `always`, or `auto` with content past the fold. */
   #showsScrollbar(): boolean {
-    return this.#scrollbar === "never"
-      ? false
-      : this.#scrollbar === "always"
-        ? true
-        : this.#lines.length > this.#height;
+    return this.#scrollbar === "always" || (this.#scrollbar === "auto" && this.#lines.length > this.#height);
   }
 
   /** The drawn thumb at a render width: its local rows and the track height, or undefined when no bar is drawn. */

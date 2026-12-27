@@ -248,7 +248,6 @@ import {
   type BudgetSnapshot,
   type BudgetState,
   type CostSource,
-  type Message,
   type PlanDecision,
   type PlanMeta,
   type PlanStage,
@@ -321,7 +320,6 @@ import {
   contextLedger,
   contextNoticeText,
   contextWarningNote,
-  elidedAnchorText,
   noteCompact,
   noteElide,
   notePin,
@@ -1977,6 +1975,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const gateSubscriptions = new Map<string, () => void>();
   /** Run id → its spawning run, so a grandchild inherits its ancestor's plan. */
   const gateParents = new Map<string, string | undefined>();
+  /** Drop every plan-gate binding for one run: unsubscribe its watcher and forget its state. */
+  const dropGateRun = (runId: string): void => {
+    gateSubscriptions.get(runId)?.();
+    gateSubscriptions.delete(runId);
+    gateRuns.delete(runId);
+    gateParents.delete(runId);
+    gateFlagged.delete(runId);
+  };
   /** Plan bindings a subagent learned locally, before main's snapshot catches up. */
   const localPlanBindings = new Map<string, string>();
   /** Plan slugs a worker read before it knew the thread id; the snapshot resolves them. */
@@ -2171,11 +2177,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (!planGateIsMain) return;
     for (const [runId, threadId] of [...gateRuns]) {
       if (unapprovedPlan(threadId) !== undefined) continue;
-      gateSubscriptions.get(runId)?.();
-      gateSubscriptions.delete(runId);
-      gateRuns.delete(runId);
-      gateParents.delete(runId);
-      gateFlagged.delete(runId);
+      dropGateRun(runId);
     }
     publishPlanGate(ctx);
   };
@@ -2262,12 +2264,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const bindPlanRun = (runId: string, threadId: string, parentRunId?: string): void => {
     if (unapprovedPlan(threadId) === undefined) return;
     const existing = gateRuns.get(runId);
-    if (existing !== undefined && existing !== threadId) {
-      gateSubscriptions.get(runId)?.();
-      gateSubscriptions.delete(runId);
-      gateRuns.delete(runId);
-      gateFlagged.delete(runId);
-    }
+    if (existing !== undefined && existing !== threadId) dropGateRun(runId);
     watchGateRun(runId, threadId);
     if (parentRunId === undefined) gateParents.delete(runId);
     else gateParents.set(runId, parentRunId);
@@ -3424,11 +3421,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         evaluateBudgets(budgetCtx);
         armBudgetTimer(budgetCtx);
       }
-      gateSubscriptions.get(event.ref.id)?.();
-      gateSubscriptions.delete(event.ref.id);
-      gateRuns.delete(event.ref.id);
-      gateParents.delete(event.ref.id);
-      gateFlagged.delete(event.ref.id);
+      dropGateRun(event.ref.id);
       publishPlanGate();
       irc.finish(event.ref.id);
       // The last mirror gone leaves nothing to expire.
@@ -4504,6 +4497,24 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     bump();
   };
 
+  /** Append one notice row to every open non-IRC thread; a failed append skips that thread. */
+  const postNoticeToOpenThreads = (text: string, label: string, warn: string): boolean => {
+    let appended = false;
+    for (const thread of openThreads(board)) {
+      if (thread.kind === "irc") continue;
+      const event = buildPostEvent(thread.id, text, undefined, Date.now(), label, "compaction");
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not record ${warn} (${messageOf(error)}); row skipped.`);
+        continue;
+      }
+      applyEvent(board, event);
+      appended = true;
+    }
+    return appended;
+  };
+
   /**
    * Compaction notice: one director row labelled `Compaction` in every open non-IRC thread, so the
    * operator reads where the context shrank. IRC mirrors keep only real messages, and a closed
@@ -4514,20 +4525,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (typeof before !== "number" || !Number.isFinite(before) || before <= 0) return;
     const tokensAfter = typeof after === "number" && Number.isFinite(after) ? after : undefined;
     const text = formatCompactResult({ beforeTokens: before, afterTokens: tokensAfter });
-    let appended = false;
-    for (const thread of openThreads(board)) {
-      if (thread.kind === "irc") continue;
-      const event = buildPostEvent(thread.id, text, undefined, Date.now(), COMPACTION_LABEL, "compaction");
-      try {
-        pi.appendEntry(EVENT_TYPE, event);
-      } catch (error) {
-        pi.logger.warn(`ViBoard: could not record compaction notice (${messageOf(error)}); row skipped.`);
-        continue;
-      }
-      applyEvent(board, event);
-      appended = true;
-    }
-    if (!appended) return;
+    if (!postNoticeToOpenThreads(text, COMPACTION_LABEL, "compaction notice")) return;
     afterBoardChange(ctx);
   };
 
@@ -4542,15 +4540,16 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   ): void => {
     if (ctx.agent.kind !== "main") return;
     const turn = turnStartedAt ?? 0;
+    const pending = openThreads(board).filter(
+      thread => thread.kind !== "irc" && !contextNotices.has(`${thread.id}:${turn}:${move.action}`),
+    );
+    if (pending.length === 0) return;
+    const text =
+      move.beforeTokens !== undefined && move.windowTokens !== undefined && move.windowTokens > 0
+        ? formatContextMove(move.beforeTokens, move.afterTokens, move.windowTokens, move.detail)
+        : `context · ${move.detail}`;
     let appended = false;
-    for (const thread of openThreads(board)) {
-      if (thread.kind === "irc") continue;
-      const key = `${thread.id}:${turn}:${move.action}`;
-      if (contextNotices.has(key)) continue;
-      const text =
-        move.beforeTokens !== undefined && move.windowTokens !== undefined && move.windowTokens > 0
-          ? formatContextMove(move.beforeTokens, move.afterTokens, move.windowTokens, move.detail)
-          : `context · ${move.detail}`;
+    for (const thread of pending) {
       const event = buildPostEvent(thread.id, text, undefined, Date.now(), CONTEXT_LABEL, "compaction");
       try {
         pi.appendEntry(EVENT_TYPE, event);
@@ -4559,7 +4558,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         continue;
       }
       applyEvent(board, event);
-      contextNotices.set(key, true);
+      contextNotices.set(`${thread.id}:${turn}:${move.action}`, true);
       appended = true;
     }
     if (!appended) return;
@@ -4573,20 +4572,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    */
   const postContextRow = (ctx: ExtensionContext, text: string): void => {
     if (ctx.agent.kind !== "main") return;
-    let appended = false;
-    for (const thread of openThreads(board)) {
-      if (thread.kind === "irc") continue;
-      const event = buildPostEvent(thread.id, text, undefined, Date.now(), CONTEXT_LABEL, "compaction");
-      try {
-        pi.appendEntry(EVENT_TYPE, event);
-      } catch (error) {
-        pi.logger.warn(`ViBoard: could not record context notice (${messageOf(error)}); row skipped.`);
-        continue;
-      }
-      applyEvent(board, event);
-      appended = true;
-    }
-    if (!appended) return;
+    if (!postNoticeToOpenThreads(text, CONTEXT_LABEL, "context notice")) return;
     afterBoardChange(ctx);
   };
 
@@ -4843,7 +4829,6 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     if (params.action === "restore") {
       const elides = contextMarks.filter((mark): mark is ElideMark => mark.kind === "elide");
-      const pins = contextMarks.length - elides.length;
       if (contextMarks.length === 0) {
         return { text: "ViBoard: no context marks to restore.", details: { action: "restore" }, trips: [] };
       }
@@ -5216,6 +5201,15 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     compactHold = undefined;
   };
 
+  /** The `/context` snapshot for a compaction run; a missing or throwing loader reads as absent. */
+  const readCompactMap = async (): Promise<CompactMap | undefined> => {
+    try {
+      return await (options.compactMap?.() ?? readCompactionMap(MAIN_AGENT_ID));
+    } catch {
+      return undefined;
+    }
+  };
+
   /**
    * Start one board-initiated compaction run: the `/context` snapshot first (import and tokenization
    * cost must not read as compaction time), then the run slot, then the footer/overlay repaint. A
@@ -5225,14 +5219,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const startBoardCompaction = async (ctx: ExtensionContext): Promise<CompactRun | undefined> => {
     if (compactStarting || compactRun?.initiator === "board") return undefined;
     compactStarting = true;
-    let map: CompactMap | undefined;
-    try {
-      map = await (options.compactMap?.() ?? readCompactionMap(MAIN_AGENT_ID));
-    } catch {
-      map = undefined;
-    } finally {
-      compactStarting = false;
-    }
+    const map = await readCompactMap();
+    compactStarting = false;
     const active = compactRun;
     // Any run that appeared during the await wins: the host may have announced its own compaction.
     if (active !== undefined) return undefined;
@@ -9070,12 +9058,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     armClock(ctx);
     if (openView === undefined) return;
     void (async () => {
-      let map: CompactMap | undefined;
-      try {
-        map = await (options.compactMap?.() ?? readCompactionMap(MAIN_AGENT_ID));
-      } catch {
-        map = undefined;
-      }
+      const map = await readCompactMap();
       // A closed board paints nothing; a commit that already landed owns the counts; a settled run
       // owns the pane. Drop the snapshot in any of those cases.
       if (openView === undefined) return;

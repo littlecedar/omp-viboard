@@ -741,6 +741,22 @@ export function allocateThreadId(state: BoardState): string {
   return `t${state.seq}`;
 }
 
+/** Parse the tokens/cost/seconds caps and elapsedMs of a budget event; undefined when any field is invalid. */
+function parseBudgetFields(value: Record<string, unknown>): {
+  tokens: number | null;
+  cost: number | null;
+  seconds: number | null;
+  elapsedMs: number;
+} | undefined {
+  const tokens = parseBudgetCapValue("tokens", value.tokens);
+  const cost = parseBudgetCapValue("cost", value.cost);
+  const seconds = parseBudgetCapValue("seconds", value.seconds);
+  if (tokens === false || cost === false || seconds === false) return undefined;
+  const elapsedMs = value.elapsedMs === undefined ? 0 : value.elapsedMs;
+  if (typeof elapsedMs !== "number" || !Number.isFinite(elapsedMs) || elapsedMs < 0) return undefined;
+  return { tokens, cost, seconds, elapsedMs: Math.floor(elapsedMs) };
+}
+
 export function parseEvent(value: unknown): BoardEvent | undefined {
   if (!isPlainObject(value)) return undefined;
   if (value.v !== EVENT_VERSION) return undefined;
@@ -901,22 +917,9 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       return { v: EVENT_VERSION, kind: "deadline", id, muted: value.muted, at };
     }
     case "budget": {
-      const tokens = parseBudgetCapValue("tokens", value.tokens);
-      const cost = parseBudgetCapValue("cost", value.cost);
-      const seconds = parseBudgetCapValue("seconds", value.seconds);
-      if (tokens === false || cost === false || seconds === false) return undefined;
-      const elapsedMs = value.elapsedMs === undefined ? 0 : value.elapsedMs;
-      if (typeof elapsedMs !== "number" || !Number.isFinite(elapsedMs) || elapsedMs < 0) return undefined;
-      return {
-        v: EVENT_VERSION,
-        kind: "budget",
-        id,
-        tokens,
-        cost,
-        seconds,
-        elapsedMs: Math.floor(elapsedMs),
-        at,
-      };
+      const fields = parseBudgetFields(value);
+      if (fields === undefined) return undefined;
+      return { v: EVENT_VERSION, kind: "budget", id, ...fields, at };
     }
     case "budget-time": {
       if (typeof value.elapsedMs !== "number" || !Number.isFinite(value.elapsedMs) || value.elapsedMs < 0) {
