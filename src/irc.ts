@@ -192,7 +192,7 @@ export class IrcThreads {
   /** That worker's live stream for the Stream pane; undefined once the mirror is gone. */
   stream(id: string, now: number = Date.now()): StreamSnapshot | undefined {
     const entry = this.#lookup(id);
-    return entry === undefined ? undefined : this.#feeds.get(entry.runId)?.snapshot(now);
+    return entry === undefined ? undefined : this.#feeds.get(entry.runId)?.cachedSnapshot(now);
   }
 
   /**

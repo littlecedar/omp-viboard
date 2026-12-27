@@ -26,6 +26,7 @@ omp plugin config get omp-viboard <knob>
 | --- | ---: | --- |
 | `promptNudgeGap` | 0 | Quiet turns between reminders. `0` every turn; `2` on turns 1, 4, 7… |
 | `awaitNudge` | `true` | Remind when the director asked in prose without the board. |
+| `telegraphicNudge` | `true` | Telegraphic compression: explain a long message or plan in plain prose. |
 | `awaitJudgeThreshold` | 70 | With `judge`, the 0–100 score that fires the await reminder. |
 | `initialReplyDeadlineSeconds` | 30 | Seconds for the first response after your first reply. `0` disables. |
 | `initialReplyDeadlineMode` | `nudge` | `nudge`: during the turn. `turn`: next boundary. |
@@ -37,6 +38,10 @@ The await reminder tells the director to ask in the owning thread. Without `judg
 checks the last prose line for `?` or an ask phrase. With `judge`, its score measures whether the
 turn stopped and waited. The four hunger levels score 0, 33, 67, and 100, so the default 70 admits
 only a stop. A timeout falls back to the heuristic. `awaitNudge: false` disables it.
+
+`telegraphicNudge` covers long messages: with the `judge` role configured, when a long message or
+plan near the length cap reads as compressed notes, the next prompt once asks the director to
+explain it in plain prose on a topic. `telegraphicNudge: false` disables it.
 
 When the director asks to close a thread, the board posts a close form with two choices: **Close
 the thread** and **Keep it open**. The thread stays open until you pick Close; Keep it open records
@@ -60,6 +65,29 @@ instead of being sent without a row.
 suppresses nudges, turn-mode blocks, and the hard backstop for that thread only; on re-arms the normal
 rules from its last reply. The choice is stored as a thread event, so a reload keeps it. Worker cards
 ignore the key; plan and Oversight threads accept it.
+
+### Retention
+
+| Setting | Default | Description |
+| --- | ---: | --- |
+| `closedThreadRetentionSeconds` | 900 | Seconds after a thread is explicitly closed before ViBoard prunes it. `0` disables the age trigger. |
+| `closedThreadRetentionMax` | 100 | Keep at most this many closed threads, newest first. `0` disables the count cap. |
+| `threadMessageRetention` | 100 | Messages kept per open thread; once over the limit, the oldest rows trim down to 80%. `0` disables. |
+| `todoCompletedRetentionSeconds` | 600 | Seconds a completed TODO task stays before ViBoard removes it. `0` disables automatic removal. |
+
+Only explicitly closed threads are pruned; an inactive open thread is never closed or archived
+automatically. `Oversight` and `TODO` are never deleted, though their message history may trim.
+Trimming waits while a thread has an active form, an undecided plan review, a pending close request,
+or queued operator input, and always keeps the newest row, the latest director proposal or form,
+and the newest operator row. Retention runs when a board opens, on reload or branch switch, at the
+end of a main turn when the session is idle and no compaction or handoff is in flight, and from
+`/viboard prune [closed|messages|all]`; it never runs in side turns or subagent sessions, and no
+background timer drives thread or message retention (completed TODO task retention uses its own host
+timer; see [TODO Checklist](#todo-checklist)). The command runs both passes with no argument or with `all`, only closed
+pruning with `closed`, and only message trimming with `messages`, reporting its counts in-board (or
+as a notification when the board is closed). Pruned threads and trimmed rows disappear from the
+board and `viboard_read`, and pruning drops the thread's draft, seen, plan-reveal, deadline, budget,
+and plan-gate runtime state; the host's raw session file keeps its append-only entries.
 
 ### Small-context compact mode
 
@@ -91,13 +119,16 @@ and active-session wallclock seconds. The tightest remaining ratio governs the l
 from 80%, `exhausted` at or over a cap. Zero, blank or omitted caps unset that cap; all three unset
 removes the budget. There is no settings knob.
 
-Set caps from the bar at the bottom of Input: click a field, type (digits, `.`, `k`/`m` for
-tokens; `$` for cost; `s`/`m`/`h` or `mm:ss` for time), then Enter or blur to commit, Tab or the
+Set caps from the bar at the bottom of Input, which sits below a dim horizontal rule. Unset caps
+show `∞` as the denominator. Click a field, type (digits, `.`, `k`/`m` for tokens; `$` for cost;
+`s`/`m`/`h` or `mm:ss` for time), then Enter or blur to commit, Tab or the
 arrow keys to move between fields, Esc to cancel. Blank or `0` clears one cap; clearing all three
 removes the budget. Invalid text reverts with a notice and writes nothing. The director can set the
 same caps with `viboard_budget`, and `/budget` on the selected thread accepts `off`, `200k`, `$5`,
 `90s`, `1h`, `01:30` and bare token counts; bare `/budget` prints the budget and spend. Worker
-mirrors are muted and read-only.
+mirrors are muted and read-only. The permanent TODO card mirrors Oversight's session-wide caps and
+spend in its bar and spend slot; editing that bar or running `/budget` on TODO writes Oversight's
+budget, and its notices appear on Oversight.
 
 Wallclock counts while the session is alive, even with the board closed, and pauses only when the
 agent has no work and you are away (terminal focus-out, or ten minutes without interaction); it
@@ -114,7 +145,67 @@ closes the thread, changes a plan stage, or completes a goal. Raising the budget
 once; a raise below spend stays exhausted. Oversight's budget covers the session-wide cap: the
 host's usage total plus detached spawn runs (deduped by run id) plus old cost events classified as
 legacy, capped against the host's subagent cost so task children are not counted twice. Director
-and task spend is already in the host total and is never added again.
+Director and task spend is already in the host total and is never added again.
+
+### TODO Checklist
+
+The permanent `TODO` card sits directly below `Oversight` and tracks the host todo list. Its subject
+lists open task names, including the active one; the two summary rows show the first two pending
+tasks (`☐`), stay blank when only an active task is open, or read `no tasks` when none are open,
+and the status reads counts like `1/3 done · 1 active` plus a clickable ` · ledger` link when it
+fits. Its spend and budget bar mirror Oversight's session-wide numbers (see [Budgets](#budgets)).
+
+Select the TODO card to edit the checklist; tasks are indented under their phase rows. `↑↓`/`j k`,
+`PageUp`/`PageDown`, and `Home`/`End` move;
+`space` or `d` toggles done; `s` starts the task; `x` drops it; `a` adds a task; `n` adds a phase;
+`r` renames the selected task or phase; `del`/`backspace` asks to delete; on a selected phase row it
+deletes the phase and all its tasks, as does `/todo rm <phase>`; `b` edits the task's
+budget; `u` undoes the last checklist commit; `ctrl+↑`/`ctrl+↓` (or `ctrl+shift+↑`/`↓`) reorders;
+dragging a task onto a row or between phases moves it. A commit opens a modal prompt in Input for
+add, new phase, and rename, or a two-choice confirm for delete; Enter commits, Esc cancels, and an
+error keeps your text. `l` or the clickable `l ledger` hint switches to the newest-first change ledger
+(`l list` returns; `j k`, PageUp/PageDown, Home/End scroll it). The hints sit directly above the
+Input strip, below a muted horizontal rule matching the budget footer rule with a blank spacer
+above the rule. Input remains
+the composer in checklist mode: type and press Enter to send, `Tab`/`Shift+Tab` or clicking Input
+focuses it, and `Ctrl+Up` recalls earlier input. `c` toggles the checklist against the thread's
+conversation and hides the rule and hints in conversation mode; `c` or Esc returns to the checklist.
+While an edit prompt is open, `Ctrl+Up` reorders instead of recalling.
+
+Task budgets are keyed by the stable tag of the task text (e.g. `task-fix-build`). The `b` editor
+shows tokens, cost, and time fields (`tab`/arrows switch, `enter` or blur commits, `esc` cancels);
+blank or `0` clears one cap, and clearing all removes the budget. Invalid text reverts with a notice.
+The task row shows a meter at the right edge; warning and exhaustion alerts ride the director's
+context tail. Renaming a task migrates its budget, time, and spend to the new tag; removing it drops
+them; undo restores the previous commit's budget snapshot. The director's assistant usage charges
+the in-progress task, and a bound worker brief (`[ViBoard thread tN task <tag>]`) charges that tag's
+settled usage. Task spend is runtime-only.
+
+Completed tasks stay in the list for ten minutes by default (`todoCompletedRetentionSeconds`), then
+ViBoard removes them automatically while keeping their phase. Completion times persist in the
+session branch, so a reload or branch switch honors the elapsed time and removes an overdue task
+right away; a task completed before its timestamp existed seeds a full window when first seen.
+Reopening, dropping, removing, or abandoning a task cancels the pending removal, while renaming a
+completed task carries its timestamp to the new name. The removal commits through the normal todo
+seam as `Operator (retention)` in the ledger and clears the task's budget, time, and spend. Undo
+restores the previous completion timestamps too. Set `todoCompletedRetentionSeconds` to `0` to
+disable automatic removal; changes take effect on the next load or board open.
+
+`/todo` stays in the board and never hands off to the host composer: `/todo` (or `list`/`edit`)
+selects the checklist; `ledger` selects the ledger; `copy` copies Markdown to the clipboard; `export
+|[<path>]` and `import [<path>]` round-trip the default `TODO.md`; `append [<phase>] <task...>` adds
+a task (fuzzy phase match or auto-create); `start <task>`, `done [<task|phase>]`, `drop
+|[<task|phase>]`, and immediate `rm [<task|phase>]` mutate using fuzzy content/tag/phase matches;
+`rm <phase>` deletes the phase and all its tasks. `collapse`, `expand`, `help`/`?` cover the rest.
+Errors show a notice and write nothing.
+
+The director may mark existing tasks from assistant prose with `{{todo:start <tag>}}`,
+`{{todo:done <tag>}}`, or `{{todo:drop <tag>}}`; `{% ... %}`, `[[...]]`, and `[todo ...]` forms work
+too. Markers inside code fences or inline code are ignored, only existing task tags apply (up to
+eight per message), a no-op writes nothing, and Oversight mirror strips the markers. When work tools
+run while the TODO list is empty, finished, or lacks an active task and no `todo` call accounts for
+the batch, the director gets one advisory reminder per batch; it never blocks a tool and clears at
+the turn end.
 
 ### Context Control
 
@@ -149,7 +240,7 @@ stops future writes but does not restore omp's automatic naming in this session;
 `/new` to hand it back.
 
 Layout applies next open; drag dividers for this session. Most settings wait for the next open.
-Reminders, await, rename, mirror expiry, and deadlines apply from the next turn.
+Reminders, await, rename, mirror expiry, deadlines, and retention apply from the next turn or open.
 
 ### Appearance
 
@@ -188,11 +279,13 @@ secondary-tone placeholder.
 
 - **Mouse input does nothing.** Mouse capture is temporary and restored on close. Check your
   terminal sends mouse reports; tmux forwards the requested modes even with `mouse` off, and
-  `set -g mouse on` only adds tmux bindings. Shift-drag selects. Keyboard works without reports.
-- **A reply seems ignored.** While the director works, replies wait for `vibe_wait` or turn end; an
-  idle director or running wait takes them now. A reply on a thread with an unanswered form stays
-  held until the form is answered or the thread closes. `waiting` means a form blocks the director.
-  See [queue rules](#queue-and-deferred-prompts).
+  `set -g mouse on` only adds tmux bindings. Left-drag selects text inside Threads, Stream, or
+  Conversation, and `Alt+C` copies it; terminal Shift-drag selects physical screen rows across
+  panes. Keyboard works without reports.
+- **A reply seems ignored.** While the director works, replies wait for a host `wait`, turn end, or
+  an advisor handoff; an idle director or running wait takes them now. A reply on a thread with an
+  unanswered form stays held until the form is answered or the thread closes. `waiting` means a form
+  blocks the director. See [queue rules](#queue-and-deferred-prompts).
 - **The director keeps getting reminders.** Increase `initialReplyDeadlineSeconds` or
   `successiveReplyDeadlineSeconds`, or set the relevant value to `0`. `hardUpdateDeadlineSeconds`
   is a separate backstop, including for `turn` mode.
@@ -203,10 +296,27 @@ secondary-tone placeholder.
   tmux version that forwards them.
 - **A key conflicts with tmux.** Board shortcuts avoid tmux's `C-b` and byobu's `C-a`; `Tab`,
   arrows, `PgUp`/`PgDn`, and `Esc` arrive directly.
+- **Clipboard copy does not paste in tmux.** tmux's defaults ignore app OSC 52: `set-clipboard
+  external` forwards only tmux's own selections, and `allow-passthrough off` swallows DCS
+  passthrough on tmux 3.3+, so copied text lands only in the tmux paste buffer. Paste it with
+  `prefix + ]` (`paste-buffer -p`) or `tmux paste-buffer -p -t <pane>`; terminal chords such as
+  `Ctrl+Shift+V` and `Shift+Insert` paste only the system clipboard. For system-clipboard copy,
+  run `tmux set -s set-clipboard on` once (preferred, optionally add it to `~/.tmux.conf`), or
+  enable `allow-passthrough on` in a visible pane; `allow-passthrough` exists in tmux 3.3+, and
+  earlier tmux forwards DCS by default. The attached client must also advertise clipboard support
+  (for example a `clipboard` entry from `Ms` or `terminal-features`). Without forwarding, ViBoard
+  shows the partial guidance (`ViBoard: tmux blocks clipboard forwarding ... text is in the tmux
+  paste buffer ... press C-a ] ... tmux set -s set-clipboard on`) instead of a `copy failed: ...`
+  error; `/todo copy` follows the same path.
 - **A form disappeared.** Only the newest active form is shown; answered or replaced forms are not
   restored. Ask the director to post it again.
 - **Threads are missing after resuming.** Topic, plan, and Oversight threads persist; `WORKER` mirrors
-  are runtime-only and start empty.
+  are runtime-only and start empty. Closed threads prune after `closedThreadRetentionSeconds` (or
+  beyond `closedThreadRetentionMax`); set either to `0` to keep closed threads.
+- **A long thread lost its oldest messages.** Open threads trim to 80% of `threadMessageRetention`
+  when they pass the limit. Set it to `0` to keep every row. Active forms, undecided plan reviews,
+  pending close requests, and queued input pause trimming, and the newest rows, latest proposal or
+  form, and newest operator row survive.
 - **An idle worker card disappeared.** Yielded `WORKER` cards expire after `ircMirrorIdleSeconds`; set
   it to `0` to keep every mirror. Stream redraws use the host's shimmer timer.
 - **A tool call was rejected for an argument name.** ViBoard and omp's `read`/`bash`/`write`/`edit`
@@ -216,6 +326,25 @@ secondary-tone placeholder.
   if an argument-mapping bug appears).
 
 ## How It Works
+
+### Copying text
+
+Drag inside Threads, Stream or Conversation to select that pane's text; releasing copies it.
+`Alt+C` copies the selection, or the focused pane's visible rows when nothing is selected.
+`/todo copy` uses the same clipboard path. Terminal Shift-drag still selects physical screen rows
+across panes.
+
+A copy reaches the system clipboard through a local GUI tool (`wl-copy`, or `xclip`/`xsel`) on a
+local session, the native clipboard on non-Linux hosts, or OSC 52 through the terminal. Inside
+tmux, ViBoard probes tmux's forwarding options and sends only a sequence tmux honours: plain
+OSC 52 when `set-clipboard on` proves tmux parsed it, or DCS passthrough when `allow-passthrough`
+allows it in the visible pane. When tmux blocks forwarding or the client lacks clipboard support,
+ViBoard still loads the tmux paste buffer and reports a partial notice instead of claiming the
+system clipboard was updated, naming the probed prefix key and the one-time enabling command.
+
+Paste the system clipboard with the terminal's chord (Konsole `Ctrl+Shift+V` or `Shift+Insert`, or
+a mapped middle-click). Paste the tmux paste buffer with `prefix + ]` (`paste-buffer -p`) or
+`tmux paste-buffer -p -t <pane>`; that tmux paste path works under default tmux settings.
 
 ### Thread Roles
 
@@ -283,8 +412,21 @@ it back.
 
 ### Queue and Deferred Prompts
 
-- Replies sent while the director works wait for its next `vibe_wait` or turn end; a reply sent
-  while a wait runs goes through immediately.
+- Replies sent while the director works wait for its next turn end, a host `wait`, or session end;
+  a reply sent while a wait runs goes through immediately.
+- When advisor notes arrive during a live turn, held replies hand off at the next turn boundary
+  through the host's follow-up queue instead of waiting for the whole run to end. They still commit
+  their row first, keep form holds and queue order, and are sent as plain replies without running
+  commands or prompt resets. When a wait starts, handed-off replies move ahead of newer steering
+  when the host is safe to move them. When moving is unsafe, ViBoard keeps that handed-off reply
+  tracked while it is queued or on its way into the transcript, and withholds the wait's newer
+  replies; automatic flush points and replies arriving during the wait also wait. While that reply
+  stays tracked and withheld, a bounded 100 ms retry at idle/wait yield points flushes the queued
+  plain replies once the host follow-up clears, with no further turn or end event needed; during a
+  live non-wait run, replies still wait for the next wait/yield or turn end. If the host queue
+  cannot be inspected, normal flushing resumes. Newer replies stay queued for a later flush or stop
+  so they cannot steer ahead of the older handed-off reply. A tracked worker result still pending
+  host delivery withholds the same automatic flushes and wait sends until it clears.
 - An unsent reply is not in the conversation yet: it waits in a muted band below the messages, in
   queue order, with a live `queued for:` age. Its row lands at the send, and the band entry goes
   with it. The band is view-only: `read`, `list` and the card summary never show unsent text.
@@ -298,23 +440,25 @@ it back.
   `skill:<name>` and namespaced file commands work. An unknown name, and any multi-line buffer, is
   sent as an ordinary reply.
 - ViBoard runs `/goal`, `/vibe`, `/loop`, `/rename <title>`, and `/btw <question>` in place; bare
-  `/rename` and `/btw`, and every other known host command, use the handoff above except the six
+  `/rename` and `/btw`, and every other known host command, use the handoff above except the seven
   below.
-- Six names stay in the board instead of handing off. `/plan <brief>` opens a plan thread and
+- Seven names stay in the board instead of handing off. `/plan <brief>` opens a plan thread and
   selects it, the board's plan surface where the host's plan-mode toggle cannot run: the title is
   the brief's first sentence, the whole text is its opening message, and the plan file name is
   derived from the title (sanitized, cut to 64 characters, numbered until free) so a brief is never
-  refused. `/plan-review` selects the newest plan whose review form is still undecided and puts the
+  refused. `/todo` runs the checklist verbs in place (see [TODO Checklist](#todo-checklist)).
+  `/plan-review` selects the newest plan whose review form is still undecided and puts the
   caret in that form. `/budget` edits the selected thread's caps (see [Budgets](#budgets)).
   `/compact [mode] [focus]` and `/handoff [--local|focus]` run a compaction when the session is
   idle and queue it for the end of the turn otherwise; `--local` writes a model-free continuation
   brief and paints its path, calling no model. `/shake [elide|images|thinking]` trims the context
   and paints the host's summary as a `Context` row. These shadow the host commands only while the
-  board is open.
+  board is open. Bare `/context` also stays in the board while it is open and opens Context detail;
+  `/context` with arguments still hands off to the host.
 - `Enter` on an empty composer sends the oldest non-deferred queued prompt now; its row lands and
   the band entry clears. `Ctrl+Up` recalls the newest into Input as plain text; the next `Enter`
   sends it as an ordinary reply, and a recall leaves no row behind. The placeholder reads
-  `enter sends the next queued prompt`, or `ctrl+up recalls the next queued prompt` when only
+  `enter sends the next queued prompt`, or `C+up recalls the next queued prompt` when only
   deferred remain.
 - A queued reply on a thread with an unanswered form waits until the form is answered or the thread
   closes. A queued form answer goes to the front.
@@ -340,11 +484,28 @@ committed row already in every thread carries the result, so no result line or f
 painted. Clears ride slight per-item delays; the commit cuts any unplayed. Foreground only. The host's
 own auto-compaction paints the same overlay.
 
+The Input strip gauge also shows the viewed agent's compactions as `×N` after the window,
+scheduled cold-resume/model-switch compaction as an accent shrink mark with a dotted cut through the
+used share (click the mark to cancel it), and speculative compaction as an armed accent tick or a
+running shimmer. Clicking the gauge, or typing bare `/context` while the board is open, opens
+Context detail in Input: the host `/context` overview with usage, room before auto-compaction,
+compaction count, speculation and pending-compaction lines, stacked meter, category legend,
+snapcompact savings and notices; pick a category to preview entries and open one for its full
+sanitized body. `Up`/`Down` browse or scroll, `Enter`/`Right` opens, `Esc`/`Left` backs out, `Page`
+/`Home`/`End` and the wheel scroll, and `Esc` from the overview closes the panel without closing the
+board. Worker mirrors show their own meter-only context facts plus `Category breakdown unavailable
+for worker sessions on this host.`; a gone worker shows `Context unavailable for this worker
+session.` Director threads load the full snapshot on open. Everything on the strips, Stream
+`context_total` and the overlay follows the viewed thread, never borrowing the main session's
+numbers for a worker.
+
 The director's prose appears in `Oversight` as each assistant message finishes; advisor notes appear
 there or in the relevant `WORKER` card. Advisor and system notices do not count as a speaker or change
 the waiting side. Compaction, status, review, and form notices appear as labelled rules in
-Conversation; a failed request is one `Error` rule in `General`, never the director's words; a
-failed send or submit appears as a temporary notice.
+Conversation; a notice longer than its pane wraps inside the rule frame, aligning its continuation
+rows under the text, and a narrow pane too small to frame wraps under the glyph. A failed request is
+one `Error` rule in `General`, never the director's words; a failed send or submit appears as a
+temporary notice.
 
 Context actions add one labelled `Context` row per action per turn to every open thread
 (`context 62% → 41% · elided 3 results (~24.1k tokens)`); discipline warnings and the revocation land

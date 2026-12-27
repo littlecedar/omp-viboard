@@ -39,6 +39,7 @@ import {
   buildPostEvent,
   budgetState,
   buildReplyEvent,
+  buildTodoThreadEvent,
   COMPACTION_LABEL,
   createBoard,
   formatFormInput,
@@ -52,7 +53,10 @@ import {
 } from "../src/state";
 import { blendHex } from "../src/tui/theme";
 import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "../src/composer";
+import type { ContextDetailSnapshot } from "../src/context-detail";
 import { PLAN_OFFER_TEXT, planChoiceHtml, planOfferHtml } from "../src/plan";
+import { cloneTodoPhases, todoTaskBudgetView, type TodoLedgerEntry, type TodoPhase } from "../src/todo";
+import type { TaskBudgetView } from "../src/todo";
 import type { PaneLayout } from "../src/settings";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type StatusSettings } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
@@ -216,23 +220,38 @@ interface HarnessOptions {
   ircThreads?: () => readonly Thread[];
   ircStream?: (id: string) => StreamSnapshot | undefined;
   updateCountdown?: (threadId: string) => number | undefined;
+  countdownMap?: BoardViewDeps["countdownMap"];
+  threadActivity?: BoardViewDeps["threadActivity"];
+  queuedRepliesByThread?: BoardViewDeps["queuedRepliesByThread"];
+  budgetEpoch?: BoardViewDeps["budgetEpoch"];
+  threadCost?: BoardViewDeps["threadCost"];
   requestUpdate?: (threadId: string) => void;
   toggleDeadlines?: (threadId: string) => boolean | undefined;
   compact?: () => Promise<void> | void;
   compactRun?: () => CompactRun | undefined;
   shimmer?: BoardViewDeps["shimmer"];
+  readContextDetail?: BoardViewDeps["readContextDetail"];
+  cancelPendingCompaction?: BoardViewDeps["cancelPendingCompaction"];
+  onThreadSelect?: BoardViewDeps["onThreadSelect"];
   factsForThread?: (threadId: string) => BoardStatusFacts | undefined;
   threadSort?: ThreadSort;
   /** Leave the dep unset so the board's own fallback decides the order. */
   omitThreadSort?: boolean;
   budget?: BoardViewDeps["budget"];
   setBudget?: BoardViewDeps["setBudget"];
+  todoPhases?: BoardViewDeps["todoPhases"];
+  todoLedger?: BoardViewDeps["todoLedger"];
+  commitTodo?: BoardViewDeps["commitTodo"];
+  todoTaskBudget?: BoardViewDeps["todoTaskBudget"];
+  setTodoTaskBudget?: BoardViewDeps["setTodoTaskBudget"];
   onActivity?: BoardViewDeps["onActivity"];
   cwd?: string;
   theme?: Theme;
   /** The extension-owned read record; absent gives this view its own map, baselined on first render. */
   seen?: Map<string, number>;
   markdown?: (text: string, width: number, theme: Theme, textStyle?: string) => readonly string[];
+  /** Records clipboard text and returns a settle result; defaults to ok. */
+  copy?: BoardViewDeps["copyText"];
   themeEpoch?: () => number;
 }
 
@@ -289,6 +308,7 @@ function harness(options: HarnessOptions): Harness {
   };
   const deps: BoardViewDeps = {
     host,
+    copyText: options.copy ?? (async () => ({ ok: true })),
     theme: options.theme ?? identityTheme,
     board: () => {
       boardCalls += 1;
@@ -301,13 +321,26 @@ function harness(options: HarnessOptions): Harness {
     ircThreads: options.ircThreads,
     ircStream: options.ircStream,
     updateCountdown: options.updateCountdown,
+    countdownMap: options.countdownMap,
+    threadActivity: options.threadActivity,
+    queuedRepliesByThread: options.queuedRepliesByThread,
+    budgetEpoch: options.budgetEpoch,
+    threadCost: options.threadCost,
     requestUpdate: options.requestUpdate,
     toggleDeadlines: options.toggleDeadlines,
     compact: options.compact,
     compactRun: options.compactRun,
+    readContextDetail: options.readContextDetail,
+    cancelPendingCompaction: options.cancelPendingCompaction,
+    onThreadSelect: options.onThreadSelect,
     factsForThread: options.factsForThread,
     budget: options.budget,
     setBudget: options.setBudget,
+    todoPhases: options.todoPhases,
+    todoLedger: options.todoLedger,
+    commitTodo: options.commitTodo,
+    todoTaskBudget: options.todoTaskBudget,
+    setTodoTaskBudget: options.setTodoTaskBudget,
     onActivity: options.onActivity,
     threadSort: options.omitThreadSort ? undefined : (options.threadSort ?? "created"),
     drafts: () => options.drafts ?? new Map(),
@@ -890,13 +923,17 @@ describe("board view", () => {
       expect(side(body[strip - 1]!).trim()).toBe("");
       expect(side(body[strip - 2]!).trim()).not.toBe("");
     }
-    // Lower panes: Stream ends blank above the separator; Input ends on the budget bar with its spacer above.
+    // Lower panes: Stream ends blank above the separator; Input ends on the budget bar with a rule above it
+    // and a blank spacer above the rule.
     const last = body.length - 1;
     expect(sides[0]!(body[last]!).trim()).toBe("");
     expect(sides[0]!(body[last - 1]!).trim()).not.toBe("");
     expect(sides[1]!(body[last]!)).toContain("budget  tokens");
-    expect(sides[1]!(body[last - 1]!).trim()).toBe("");
-    expect(sides[1]!(body[last - 2]!).trim()).not.toBe("");
+    const ruleRow = sides[1]!(body[last - 1]!);
+    expect(ruleRow.trim()).toMatch(/^─+$/);
+    expect(ruleRow.length).toBe(sides[1]!(body[last]!).length);
+    expect(sides[1]!(body[last - 2]!).trim()).toBe("");
+    expect(sides[1]!(body[last - 3]!).trim()).not.toBe("");
     expect(plain(lines[body.length + 1]!).startsWith("├")).toBe(true);
     expect(plain(lines[body.length + 2]!).startsWith("│")).toBe(true);
     // A short terminal keeps the Stream row and, at two Input rows, both composer and bar (no spacer).
@@ -1215,9 +1252,9 @@ describe("board view", () => {
     expect(raw).toContain("\x1b[38;5;244m>\x1b[39m");
     expect(raw).toContain("\x1b[38;5;141m👥 3\x1b[39m");
     // The review action moved to the bottom row; the top carries no action run.
-    expect(raw).not.toContain("ctrl-r");
+    expect(raw).not.toContain("C-r");
     const lines = h.view.render(200);
-    expect(lines[footerTop(lines)]!).toContain("\x1b[38;5;244mctrl-r review & close\x1b[39m");
+    expect(lines[footerTop(lines)]!).toContain("\x1b[38;5;244mC-r review & close\x1b[39m");
     expect(plain(raw).endsWith("╮")).toBe(true);
   });
 
@@ -2465,7 +2502,7 @@ describe("board view", () => {
     h.view.render(120);
     h.view.handleInput("\x0e");
     expect(leftText(h.view.render(120))).not.toContain("New thread");
-    expect(plain(h.view.render(120).at(-1)!)).not.toContain("ctrl-n");
+    expect(plain(h.view.render(120).at(-1)!)).not.toContain("C-n");
   });
 
   test("ctrl-p opens the title prompt in plan mode", () => {
@@ -2552,13 +2589,13 @@ describe("board view", () => {
       createPlanThread: () => ({ ok: true, id: "t3" }),
     });
     const lines = h.view.render(200);
-    expect(plain(lines[0]!)).not.toContain("ctrl-");
+    expect(plain(lines[0]!)).not.toContain("C-");
     const bottom = footerText(lines);
     // Review first, then the create actions, across the wrapped rows.
-    expect(bottom.indexOf("ctrl-r review & close")).toBeLessThan(bottom.indexOf("ctrl-p plan"));
-    expect(bottom.indexOf("ctrl-p plan")).toBeLessThan(bottom.indexOf("ctrl-n new"));
+    expect(bottom.indexOf("C-r review & close")).toBeLessThan(bottom.indexOf("C-p plan"));
+    expect(bottom.indexOf("C-p plan")).toBeLessThan(bottom.indexOf("C-n new"));
     const topicOnly = harness({ board, initialThreadId: t1, createThread: () => ({ ok: true, id: "t2" }) });
-    expect(footerText(topicOnly.view.render(200))).not.toContain("ctrl-p");
+    expect(footerText(topicOnly.view.render(200))).not.toContain("C-p");
   });
 
   test("bottom hints advertise ctrl-n only when the board can create threads", () => {
@@ -2566,13 +2603,13 @@ describe("board view", () => {
     const t1 = open(board, "One", "first", 10);
     const h = harness({ board, initialThreadId: t1, createThread: () => ({ ok: true, id: "t2" }) });
     const lines = h.view.render(200);
-    expect(plain(lines[0]!)).not.toContain("ctrl-");
-    expect(footerText(lines)).toContain("ctrl-n new");
-    expect(footerText(lines)).toContain("ctrl-r review & close");
+    expect(plain(lines[0]!)).not.toContain("C-");
+    expect(footerText(lines)).toContain("C-n new");
+    expect(footerText(lines)).toContain("C-r review & close");
     // The top border is brand, counts and the right path segment.
     const narrow = plain(h.view.render(50)[0]!);
     expect(narrow).toContain("📁");
-    expect(narrow).not.toContain("ctrl-");
+    expect(narrow).not.toContain("C-");
   });
 
   test("an oversight thread offers no review & close", async () => {
@@ -2587,9 +2624,9 @@ describe("board view", () => {
     });
     expect(h.view.selectedThreadId).toBe("t1");
     const bottom = footerText(h.view.render(200));
-    expect(bottom).not.toContain("ctrl-r review & close");
-    expect(bottom).toContain("ctrl-p plan");
-    expect(bottom).toContain("ctrl-n new");
+    expect(bottom).not.toContain("C-r review & close");
+    expect(bottom).toContain("C-p plan");
+    expect(bottom).toContain("C-n new");
     expect(plain(h.view.render(200)[0]!)).not.toContain("OVERSIGHT");
     // No review hint, so a click on that stretch cannot request a review.
     h.view.handleInput("\x1b[<0;40;40M");
@@ -2606,9 +2643,9 @@ describe("board view", () => {
         createPlanThread: () => ({ ok: true, id: "t3" }),
       }).view.render(200),
     );
-    expect(topicBottom).toContain("ctrl-r review & close");
-    expect(topicBottom).toContain("ctrl-p plan");
-    expect(topicBottom).toContain("ctrl-n new");
+    expect(topicBottom).toContain("C-r review & close");
+    expect(topicBottom).toContain("C-p plan");
+    expect(topicBottom).toContain("C-n new");
   });
 
   test("bottom actions share the hint style instead of accent", () => {
@@ -2623,14 +2660,14 @@ describe("board view", () => {
     });
     const lines = h.view.render(200);
     const dim = `\x1b[38;5;${FRAME_COLORS.dim}m`;
-    const reviewLine = lines.find(line => plain(line).includes("ctrl-r review & close"))!;
-    const newLine = lines.find(line => plain(line).includes("ctrl-n new"))!;
-    expect(reviewLine).toContain(`${dim}ctrl-r review & close\x1b[39m`);
-    expect(newLine).toContain(`${dim}ctrl-n new\x1b[39m`);
-    expect(lines.join("")).not.toContain(`\x1b[38;5;${FRAME_COLORS.accent}mctrl-r review & close`);
+    const reviewLine = lines.find(line => plain(line).includes("C-r review & close"))!;
+    const newLine = lines.find(line => plain(line).includes("C-n new"))!;
+    expect(reviewLine).toContain(`${dim}C-r review & close\x1b[39m`);
+    expect(newLine).toContain(`${dim}C-n new\x1b[39m`);
+    expect(lines.join("")).not.toContain(`\x1b[38;5;${FRAME_COLORS.accent}mC-r review & close`);
     // The top border carries no hints at all.
     expect(lines[0]!).not.toContain("↑/↓ select");
-    expect(lines[0]!).not.toContain("ctrl-r");
+    expect(lines[0]!).not.toContain("C-r");
   });
 
   test("ctrl-r records and sends the review request", async () => {
@@ -2651,22 +2688,22 @@ describe("board view", () => {
     expect(o.sent).toEqual([]);
   });
 
-  test("bottom hints advertise ctrl-k compact only when the seam exists", () => {
+  test("bottom hints advertise C-k compact only when the seam exists", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     const withSeam = harness({ board, initialThreadId: t1, initialFocus: "input", compact: () => {} });
     const wide = footerText(withSeam.view.render(200));
     // Review first (the click target never moves), then compact before the create actions.
-    expect(wide.indexOf("ctrl-r review & close")).toBeLessThan(wide.indexOf("ctrl-k compact"));
-    expect(wide.indexOf("ctrl-k compact")).toBeLessThan(wide.indexOf("esc exit"));
+    expect(wide.indexOf("C-r review & close")).toBeLessThan(wide.indexOf("C-k compact"));
+    expect(wide.indexOf("C-k compact")).toBeLessThan(wide.indexOf("esc exit"));
     const inputRun = (width: number): string => footerText(withSeam.view.render(width));
-    expect(inputRun(120)).toContain("ctrl-k compact");
+    expect(inputRun(120)).toContain("C-k compact");
     // The narrow frame keeps its invariants: review survives, nothing is cut mid-word.
-    expect(inputRun(85)).toContain("ctrl-r review & close");
-    expect(inputRun(85)).toContain("ctrl-k compact");
+    expect(inputRun(85)).toContain("C-r review & close");
+    expect(inputRun(85)).toContain("C-k compact");
     expect(inputRun(85)).not.toContain("…");
     const without = harness({ board, initialThreadId: t1, initialFocus: "input" });
-    expect(footerText(without.view.render(200))).not.toContain("ctrl-k");
+    expect(footerText(without.view.render(200))).not.toContain("C-k");
   });
 
   test("ctrl-k compacts once while the injected run holds the marker", () => {
@@ -2714,7 +2751,7 @@ describe("board view", () => {
     // The repeating marquee fills the footer row and keeps every hint out.
     expect(row).toContain(" · Compacting... · Compacting...");
     expect(footerText(lines)).not.toContain("tab pane");
-    expect(row).not.toMatch(/ctrl-/);
+    expect(row).not.toMatch(/C-/);
     expect(visibleWidth(lines[footerTop(lines)]!)).toBe(120);
     expect(bottomBorderText(lines)).toMatch(/^╰─+╯$/u);
     run = undefined;
@@ -2823,9 +2860,9 @@ describe("board view", () => {
     const t1 = open(board, "One", "first", 10);
     const h = harness({ board, initialThreadId: t1, initialFocus: "threads", rows: 40 });
     const lines = h.view.render(160);
-    const hintRow = lines.findIndex(line => plain(line).includes("ctrl-r review & close"));
+    const hintRow = lines.findIndex(line => plain(line).includes("C-r review & close"));
     expect(hintRow).toBeGreaterThan(0);
-    const col = plain(lines[hintRow]!).indexOf("ctrl-r review & close");
+    const col = plain(lines[hintRow]!).indexOf("C-r review & close");
     expect(col).toBeGreaterThan(0);
     // Mouse rows and columns are 1-based.
     h.view.handleInput(`\x1b[<0;${col + 1};${hintRow + 1}M`);
@@ -2842,7 +2879,7 @@ describe("board view", () => {
     // At 120 the review sits inside the single run: the rect follows its drawn offset.
     const narrow = h.view.render(120);
     const narrowRow = footerTop(narrow);
-    const narrowCol = plain(narrow[narrowRow]!).indexOf("ctrl-r review & close");
+    const narrowCol = plain(narrow[narrowRow]!).indexOf("C-r review & close");
     expect(narrowCol).toBeGreaterThan(0);
     h.view.handleInput(`\x1b[<0;${narrowCol + 1};${narrowRow + 1}M`);
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -2865,23 +2902,29 @@ describe("board view", () => {
     const cases = [
       {
         width: 120,
-        start: 6,
+        start: 21,
         visible: [
           "tab pane",
-          "ctrl-u request update",
-          "ctrl-r review & close",
-          "ctrl-k compact",
-          "ctrl-p plan",
-          "ctrl-n new",
+          "C-u request update",
+          "C-r review & close",
+          "C-k compact",
+          "C-p plan",
+          "C-n new",
           "esc exit",
         ],
         dropped: [] as string[],
       },
       {
         width: 85,
-        start: 9,
-        visible: ["tab pane", "ctrl-u request update", "ctrl-r review & close", "ctrl-k compact"],
-        dropped: ["ctrl-p plan", "ctrl-n new", "esc exit"],
+        start: 7,
+        visible: [
+          "tab pane",
+          "C-u request update",
+          "C-r review & close",
+          "C-k compact",
+          "C-p plan",
+        ],
+        dropped: ["C-n new", "esc exit"],
       },
     ];
     for (const { width, start, visible, dropped } of cases) {
@@ -3212,14 +3255,14 @@ test("row 0 puts path in the right segment after muted counts", () => {
       }).view.render(width);
       return footerText(lines);
     };
-    expect(run("input", 120)).toContain("tab pane > ctrl-u request update");
-    expect(run("input", 120)).toContain("ctrl-r review & close");
-    expect(run("input", 85)).toContain("ctrl-u request update");
+    expect(run("input", 120)).toContain("tab pane > C-u request update");
+    expect(run("input", 120)).toContain("C-r review & close");
+    expect(run("input", 85)).toContain("C-u request update");
     expect(run("input", 85)).not.toContain("…");
     expect(run("threads", 120)).toContain("↑/↓ select > tab pane");
-    expect(run("threads", 120)).toContain("ctrl-u request update");
+    expect(run("threads", 120)).toContain("C-u request update");
     expect(run("threads", 85)).toContain("↑/↓ select");
-    expect(run("threads", 85)).toContain("ctrl-u request update");
+    expect(run("threads", 85)).toContain("C-u request update");
   });
 
   test("the tab hint survives the full action set at 120 columns", () => {
@@ -3235,14 +3278,14 @@ test("row 0 puts path in the right segment after muted counts", () => {
     };
     const input = footerText(harness({ ...deps, initialFocus: "input" }).view.render(120));
     const threads = footerText(harness({ ...deps, initialFocus: "threads" }).view.render(120));
-    expect(input).toContain("tab pane > ctrl-u request update");
-    expect(threads).toContain("↑/↓ select > tab pane > ctrl-u request update");
+    expect(input).toContain("tab pane > C-u request update");
+    expect(threads).toContain("↑/↓ select > tab pane > C-u request update");
     // The action run starts whole; the tail drops as whole indicators, never cut.
-    for (const hint of ["ctrl-r review & close", "ctrl-k compact"]) {
+    for (const hint of ["C-r review & close", "C-k compact"]) {
       expect(input).toContain(hint);
       expect(threads).toContain(hint);
     }
-    for (const hint of ["ctrl-p plan", "ctrl-n new", "esc exit"]) {
+    for (const hint of ["C-p plan", "C-n new", "esc exit"]) {
       for (const block of [input, threads]) {
         if (!block.includes(hint)) expect(block).not.toContain(hint.slice(0, 6));
       }
@@ -3288,17 +3331,18 @@ test("row 0 puts path in the right segment after muted counts", () => {
         visible: [
           "↑/↓ select",
           "tab pane",
-          "ctrl-u request update",
+          "C-u request update",
           "enter or type to reply",
-          "ctrl-r review & close",
-          "ctrl-k compact",
+          "C-r review & close",
+          "C-k compact",
+          "C-p plan",
         ],
-        dropped: ["ctrl-p plan", "ctrl-n new", "esc exit", "ctrl-s sort"],
+        dropped: ["C-n new", "esc exit", "C-s sort"],
       },
       {
         width: 85,
-        visible: ["↑/↓ select", "tab pane", "ctrl-u request update", "enter or type to reply"],
-        dropped: ["ctrl-r review & close", "ctrl-k compact", "ctrl-p plan", "ctrl-n new", "esc exit", "ctrl-s sort"],
+        visible: ["↑/↓ select", "tab pane", "C-u request update", "enter or type to reply"],
+        dropped: ["C-r review & close", "C-k compact", "C-p plan", "C-n new", "esc exit", "C-s sort"],
       },
     ];
     for (const { width, visible, dropped } of cases) {
@@ -3925,6 +3969,277 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(h.view.render(120).join("")).toContain("second-model");
   });
 
+  test("a composer key reuses unchanged panes and reads only the frame's cheap seams", () => {
+    const board = createBoard();
+    for (let index = 1; index <= 20; index += 1) open(board, `T${index}`, `body ${index}`, 1_000 + index);
+    const selected = "t20";
+    for (let index = 0; index < 40; index += 1) post(board, selected, `row ${index}`, 2_000 + index);
+    const mirrors: Thread[] = Array.from({ length: 8 }, (_, index) => ({
+      id: `run-${index}`,
+      title: `Worker ${index}`,
+      status: "open",
+      createdAt: 3_000 + index,
+      messages: [{ author: "director", text: "work", at: 3_100 + index }],
+      kind: "irc",
+      agentId: `run-${index}`,
+      agentName: `run-${index}`,
+      agentType: "task",
+    }));
+    const feed = new StreamFeed();
+    feed.begin(1);
+    feed.startBlock("text");
+    feed.delta("text", "stream body ".repeat(700));
+    const spend = { tokens: 10, cost: 0.25 };
+    const budgetView = {
+      caps: { tokens: 100, cost: null, seconds: null },
+      spend,
+      wallclockMs: 0,
+      state: budgetState({ tokens: 100, cost: null, seconds: null, elapsedMs: 0 }, spend, 0),
+    };
+    let factsCalls = 0;
+    let countdownPasses = 0;
+    let markdownCalls = 0;
+    let budgetCalls = 0;
+    let costCalls = 0;
+    let composerChanges = 0;
+    const h = harness({
+      board,
+      initialThreadId: selected,
+      initialFocus: "input",
+      ircThreads: () => mirrors,
+      threadActivity: id => (id.startsWith("run-") ? "running read" : undefined),
+      factsForThread: id => {
+        factsCalls += 1;
+        return { cwd: "/tmp/viboard", working: "running read" };
+      },
+      countdownMap: () => {
+        countdownPasses += 1;
+        return new Map();
+      },
+      budget: () => {
+        budgetCalls += 1;
+        return budgetView;
+      },
+      threadCost: () => {
+        costCalls += 1;
+        return 0.25;
+      },
+      stream: () => feed.cachedSnapshot(),
+      markdown: (text, width, theme, style) => {
+        markdownCalls += 1;
+        return hostMarkdown(text, width, theme, style);
+      },
+      onComposerChange: () => {
+        composerChanges += 1;
+      },
+      shimmer: () => undefined,
+    });
+    h.view.render(120);
+    factsCalls = 0;
+    countdownPasses = 0;
+    markdownCalls = 0;
+    budgetCalls = 0;
+    costCalls = 0;
+    composerChanges = 0;
+    h.view.handleInput("a");
+    h.view.render(120);
+    expect(factsCalls).toBe(0);
+    expect(countdownPasses).toBe(1);
+    expect(markdownCalls).toBe(0);
+    // Only the Input pane's selected budget bar reads spend on a composer key.
+    expect(budgetCalls).toBe(1);
+    expect(costCalls).toBe(0);
+    expect(composerChanges).toBe(0);
+    // A change on an unselected card repaints only Threads: conversation and stream stay cached,
+    // and the shared budget/spend view is read once per card, never twice.
+    const budgetsBeforePost = budgetCalls;
+    post(board, "t1", "fresh row", 9_000);
+    h.view.render(120);
+    expect(markdownCalls).toBe(0);
+    expect(factsCalls).toBe(0);
+    expect(costCalls).toBe(0);
+    expect(budgetCalls - budgetsBeforePost).toBe(28);
+    expect(countdownPasses).toBe(2);
+  });
+
+  test("StreamFeed cached snapshots reuse block objects until the feed changes", () => {
+    const feed = new StreamFeed();
+    feed.begin(1);
+    feed.delta("text", "one");
+    feed.tool("read", "a.ts");
+    const first = feed.cachedSnapshot();
+    const second = feed.cachedSnapshot();
+    expect(second.blocks).toBe(first.blocks);
+    expect(second.blocks[0]).toBe(first.blocks[0]);
+    expect(second.version).toBe(first.version);
+    // The public snapshot still copies its blocks.
+    const copied = feed.snapshot();
+    expect(copied.blocks).not.toBe(first.blocks);
+    expect(copied.blocks[0]).not.toBe(first.blocks[0]);
+    copied.blocks[0]!.text = "mutated";
+    expect(feed.cachedSnapshot().blocks[0]!.text).toBe("one");
+    feed.tool("read", "b.ts");
+    const third = feed.cachedSnapshot();
+    expect(third.version).toBeGreaterThan(first.version!);
+    expect(third.blocks).not.toBe(first.blocks);
+    // Unchanged earlier blocks keep their cloned object across versions.
+    expect(third.blocks[0]).toBe(first.blocks[0]);
+  });
+
+  test("threads pane invalidates on selection, resize, theme, seen, queue, budget, sort, focus", () => {
+    const board = createBoard();
+    const one = open(board, "One", "first", 10);
+    const two = open(board, "Two", "second", 20);
+    post(board, two, "news from director", 30);
+    const seen = new Map<string, number>([
+      [one, board.threads.get(one)!.messages.length],
+      [two, 2],
+    ]);
+    let queued = 0;
+    let epoch = 0;
+    let spend = { tokens: 10, cost: 0 };
+    const caps = { tokens: 100, cost: null, seconds: null };
+    let delay = 90_000;
+    const h = harness({
+      board,
+      initialThreadId: one,
+      initialFocus: "threads",
+      theme: frameTheme,
+      seen,
+      queuedReplies: id => (id === one ? queued : 0),
+      budget: id =>
+        id === one
+          ? {
+              caps,
+              spend,
+              wallclockMs: 0,
+              state: budgetState({ ...caps, elapsedMs: 0 }, spend, 0),
+            }
+          : undefined,
+      budgetEpoch: () => epoch,
+      countdownMap: () => new Map([[one, delay]]),
+    });
+    let previous = h.view.render(120).join("\n");
+    const changed = (label: string): void => {
+      const next = h.view.render(120).join("\n");
+      expect(next, label).not.toBe(previous);
+      previous = next;
+    };
+    // Seen/unread: a director row beyond the last look flips the id paint.
+    seen.set(two, 1);
+    changed("seen");
+    queued = 1;
+    changed("queue");
+    spend = { tokens: 40, cost: 0 };
+    epoch += 1;
+    changed("budget");
+    delay = 89_000;
+    changed("countdown");
+    post(board, one, "another row", 40);
+    changed("board");
+    h.view.reveal(two, "threads");
+    changed("selection");
+    expect(h.view.render(100).join("\n")).not.toBe(previous);
+    previous = h.view.render(120).join("\n");
+    h.deps.theme = fakeTheme({ fg: (color, text) => `<${color}>${text}</${color}>` });
+    changed("theme");
+  });
+
+  test("threads pane invalidates on sort, focus, and a one-second countdown tick", () => {
+    vi.useFakeTimers();
+    try {
+      const board = createBoard();
+      const one = open(board, "One", "first", 10);
+      open(board, "Two", "second", 20);
+      post(board, "t2", "later activity", 30);
+      const start = Date.now();
+      const h = harness({
+        board,
+        initialThreadId: one,
+        initialFocus: "threads",
+        theme: frameTheme,
+        countdownMap: () => new Map([[one, 61_000 - (Date.now() - start)]]),
+      });
+      expect(plain(leftText(h.view.render(120)))).toContain("01:01");
+      vi.advanceTimersByTime(1_000);
+      expect(plain(leftText(h.view.render(120)))).toContain("01:00");
+      const beforeSort = h.view.render(120).join("\n");
+      h.view.handleInput("\x13"); // ctrl+s
+      const afterSort = h.view.render(120).join("\n");
+      expect(afterSort).not.toBe(beforeSort);
+      const beforeFocus = h.view.render(120).join("\n");
+      h.view.handleInput("\t");
+      expect(h.view.focus).toBe("conversation");
+      h.view.handleInput("\t");
+      h.view.handleInput("\t");
+      h.view.handleInput("\t");
+      expect(h.view.focus).toBe("threads");
+      h.view.handleInput("\t");
+      const afterFocus = h.view.render(120).join("\n");
+      expect(afterFocus).not.toBe(beforeFocus);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("plain composer keys do not re-arm the shimmer; a deferred marker transition does", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    let changes = 0;
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      onComposerChange: () => {
+        changes += 1;
+      },
+    });
+    h.view.render(120);
+    h.view.handleInput("a");
+    h.view.handleInput("b");
+    h.view.handleInput("c");
+    expect(changes).toBe(0);
+    h.view.handleInput("\x7f");
+    h.view.handleInput("\x7f");
+    h.view.handleInput("\x7f");
+    expect(changes).toBe(0);
+    h.view.handleInput("->");
+    expect(changes).toBe(1);
+    h.view.handleInput(" x");
+    expect(changes).toBe(1);
+  });
+
+  test("plain prose keys never reach the host autocomplete provider", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    let suggestions = 0;
+    let mentions = 0;
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      autocomplete: {
+        getSuggestions: async () => {
+          suggestions += 1;
+          return null;
+        },
+        trySyncMentionCompletion: () => {
+          mentions += 1;
+          return null;
+        },
+      },
+    });
+    h.view.render(120);
+    h.view.handleInput("hello");
+    await Promise.resolve();
+    expect(suggestions).toBe(0);
+    expect(mentions).toBe(0);
+    h.view.handleInput("@");
+    await Promise.resolve();
+    expect(mentions).toBeGreaterThan(0);
+    expect(suggestions).toBeGreaterThan(0);
+  });
+
   test("a form posted after a frame flips the card status on the next one", () => {
     const board = createBoard();
     const id = open(board, "Pick", "which one?", 10);
@@ -3968,9 +4283,9 @@ test("row 0 puts path in the right segment after muted counts", () => {
       "↑/↓ select",
       "tab pane",
       "enter or type to reply",
-      "ctrl-r review & close",
+      "C-r review & close",
       "esc exit",
-      "ctrl-s sort",
+      "C-s sort",
     ];
     for (const hint of order) expect(threads).toContain(hint);
     for (let index = 1; index < order.length; index += 1) {
@@ -3980,18 +4295,18 @@ test("row 0 puts path in the right segment after muted counts", () => {
     const conversation = footerText(
       harness({ board, initialThreadId: t1, initialFocus: "conversation" }).view.render(120),
     );
-    for (const hint of ["↑/↓ pgup pgdn home end scroll", "tab pane", "ctrl-r review & close", "esc exit"]) {
+    for (const hint of ["↑/↓/pg/home/end scroll", "tab pane", "C-r review & close", "esc exit"]) {
       expect(conversation).toContain(hint);
     }
     expect(conversation).not.toContain("pgup/pgdn page");
-    expect(conversation).not.toContain("home/end");
+    expect(conversation).not.toMatch(/home\/end(?! scroll)/);
     expect(conversation).not.toContain("…");
     const formBoard = createBoard();
     const formId = open(formBoard, "One", "Which?", 10, FORM_HTML);
     const form = footerText(
       harness({ board: formBoard, initialThreadId: formId, initialFocus: "threads" }).view.render(120),
     );
-    for (const hint of ["↑/↓ move", "tab fields", "enter submit", "ctrl-r review & close", "esc back", "space pick"]) {
+    for (const hint of ["↑/↓ move", "tab fields", "enter submit", "C-r review & close", "esc back", "space pick"]) {
       expect(form).toContain(hint);
     }
     expect(form).not.toContain("…");
@@ -4343,7 +4658,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     const rendered = (queueHint: (thread: string) => "ship" | "recall" | undefined): string =>
       rightText(harness({ board, initialThreadId: id, initialFocus: "input", queueHint }).view.render(120));
     expect(rendered(() => "ship")).toContain("enter sends the next queued prompt");
-    expect(rendered(() => "recall")).toContain("ctrl+up recalls the next queued prompt");
+    expect(rendered(() => "recall")).toContain("C+up recalls the next queued prompt");
     expect(rendered(() => undefined)).toContain("Reply to this thread");
     const h = harness({ board, initialThreadId: id, initialFocus: "input", queueHint: () => "ship" });
     h.view.handleInput("x");
@@ -5756,9 +6071,9 @@ test("the input pane leads with context then the large prompt pip; the stream st
     for (let step = 0; step < 3; step += 1) h.view.handleInput("\t");
     expect(h.view.focus).toBe("stream");
     const footer = footerText(h.view.render(120));
-    for (const hint of ["↑/↓ pgup pgdn home end scroll", "tab pane"]) expect(footer).toContain(hint);
+    for (const hint of ["↑/↓/pg/home/end scroll", "tab pane"]) expect(footer).toContain(hint);
     expect(footer).not.toContain("pgup/pgdn page");
-    expect(footer).not.toContain("home/end");
+    expect(footer).not.toMatch(/home\/end(?! scroll)/);
     h.view.handleInput("\t");
     expect(h.view.focus).toBe("threads");
     // Shift+Tab from the head reaches the appended tail.
@@ -6040,7 +6355,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     }
   });
 
-  test("a long error notice truncates with an ellipsis inside the pane", async () => {
+  test("a long error notice wraps inside the pane without losing text", async () => {
     const board = createBoard();
     const id = open(board, "One", "first", 10);
     const { promise: pending, resolve: finish } = Promise.withResolvers<{ ok: false; error: string }>();
@@ -6058,12 +6373,20 @@ test("the input pane leads with context then the large prompt pip; the stream st
     await pending;
     await Promise.resolve();
     const lines = h.view.render(120);
-    const row = lines.find(line => plain(line).includes("ⓘ ViBoard: xxx"))!;
-    expect(row).toBeDefined();
-    expect(plain(row)).toContain("…");
-    expect(plain(row)).not.toContain("end.");
-    expect(visibleWidth(row)).toBe(120);
-    expect(sgrAt(row, plain(row).indexOf("ViBoard"))).toBe(`\x1b[38;5;${FRAME_COLORS.error}m`);
+    const text = rightText(lines);
+    const first = lines.find(line => plain(line).includes("ⓘ ViBoard:"))!;
+    expect(first).toBeDefined();
+    expect(visibleWidth(first)).toBe(120);
+    expect(sgrAt(first, plain(first).indexOf("ViBoard"))).toBe(`\x1b[38;5;${FRAME_COLORS.error}m`);
+    const noticeRows = text.split("\n").filter(row => row.includes("ViBoard:") || /x{2,}|end\./.test(row));
+    expect(noticeRows.length).toBeGreaterThan(1);
+    const last = noticeRows.at(-1)!;
+    expect(last).toContain("end.");
+    expect(last).not.toContain("ⓘ");
+    expect(text).not.toContain("…");
+    for (const row of noticeRows) expect(row).toContain("──");
+    const lastLine = lines.find(line => plain(line).includes("end."))!;
+    expect(sgrAt(lastLine, plain(lastLine).indexOf("end."))).toBe(`\x1b[38;5;${FRAME_COLORS.error}m`);
   });
 
   test("a notice belongs to its thread and a switch clears it", async () => {
@@ -6677,7 +7000,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
       requestUpdate: id => updates.push(id),
     });
     const hintLines = h.view.render(200);
-    expect(plain(hintLines[footerTop(hintLines)]!)).toContain("ctrl-u request update");
+    expect(plain(hintLines[footerTop(hintLines)]!)).toContain("C-u request update");
     h.view.handleInput("\x15");
     expect(updates).toEqual([t1]);
   });
@@ -6705,7 +7028,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
       initialFocus: "input",
       requestUpdate: id => updates.push(id),
     });
-    expect(plain(h.view.render(120).at(-1)!)).not.toContain("ctrl-u request update");
+    expect(plain(h.view.render(120).at(-1)!)).not.toContain("C-u request update");
     const ircCard = leftText(h.view.render(120))
       .split("\n")
       .find(line => line.includes("0-Explore"))!;
@@ -6734,18 +7057,18 @@ test("the input pane leads with context then the large prompt pip; the stream st
     });
     const before = h.view.render(200);
     expect(leftText(before)).toContain("[t1] 01:30 ");
-    expect(plain(before[footerTop(before)]!)).toContain("ctrl-t mute timer");
+    expect(plain(before[footerTop(before)]!)).toContain("C-t mute timer");
     h.view.handleInput("\x14");
     expect(toggles).toEqual([t1]);
     const muted = h.view.render(200);
     expect(leftText(muted)).not.toContain("01:30");
     expect(rightText(muted)).toContain("ViBoard: update countdown off for t1.");
-    expect(plain(muted[footerTop(muted)]!)).toContain("ctrl-t unmute timer");
+    expect(plain(muted[footerTop(muted)]!)).toContain("C-t unmute timer");
     h.view.handleInput("\x14");
     const unmuted = h.view.render(200);
     expect(leftText(unmuted)).toContain("[t1] 01:30 ");
     expect(rightText(unmuted)).toContain("ViBoard: update countdown on for t1.");
-    expect(plain(unmuted[footerTop(unmuted)]!)).toContain("ctrl-t mute timer");
+    expect(plain(unmuted[footerTop(unmuted)]!)).toContain("C-t mute timer");
   });
 
   test("ctrl-t stays inert on a Worker mirror and its hint is absent", () => {
@@ -6774,7 +7097,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
         return true;
       },
     });
-    expect(plain(h.view.render(120).at(-1)!)).not.toContain("ctrl-t");
+    expect(plain(h.view.render(120).at(-1)!)).not.toContain("C-t");
     h.view.handleInput("\x14");
     const after = h.view.render(120);
     expect(toggles).toEqual([]);
@@ -6796,7 +7119,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     for (const id of ["t1", "t2"]) {
       const h = harness({ board, initialThreadId: id, initialFocus: "input", toggleDeadlines });
       const lines = h.view.render(200);
-      expect(plain(lines[footerTop(lines)]!)).toContain("ctrl-t mute timer");
+      expect(plain(lines[footerTop(lines)]!)).toContain("C-t mute timer");
       h.view.handleInput("\x14");
       expect(toggles.at(-1)).toBe(id);
     }
@@ -8054,12 +8377,12 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(plain(initial[0]!)).toContain("sort created");
     expect(leftText(initial).indexOf("Old")).toBeLessThan(leftText(initial).indexOf("New"));
     // Wide footer carries the sort toggle; the notice never takes it over.
-    expect(plain(initial[footerTop(initial)]!)).toContain("ctrl-s sort");
+    expect(plain(initial[footerTop(initial)]!)).toContain("C-s sort");
     h.view.handleInput("\x13");
     const toggled = h.view.render(200);
     // The notice lands at the conversation tail and the hints stay on the bottom row.
     expect(rightText(toggled)).toContain("ViBoard: thread order: activity");
-    expect(plain(toggled[footerTop(toggled)]!)).toContain("ctrl-s sort");
+    expect(plain(toggled[footerTop(toggled)]!)).toContain("C-s sort");
     expect(plain(toggled[footerTop(toggled)]!)).not.toContain("ViBoard: thread order");
     expect(plain(toggled[0]!)).toContain("sort activity");
     expect(leftText(toggled).indexOf("New")).toBeLessThan(leftText(toggled).indexOf("Old"));
@@ -9484,22 +9807,83 @@ describe("irc threads", () => {
     expect(rightText(after).match(/Director · /g) ?? []).toHaveLength(1);
   });
 
-  test("a narrow pane degrades the notice to a bare truncated label", () => {
+  test("a long persisted notice wraps inside the rule frame with aligned continuation rows", () => {
     const board = createBoard();
     open(board, "One", "first", 1_000);
-    applyEvent(board, buildPostEvent("t1", "compacted · 182.4k → 40k tokens", undefined, 2_000, COMPACTION_LABEL, "compaction"));
+    const text = `compacted · ${"context detail words ".repeat(16)}final context line.`;
+    applyEvent(board, buildPostEvent("t1", text, undefined, 2_000, COMPACTION_LABEL, "compaction"));
     const rows = conversationLines(
       board.threads.get("t1")!,
-      24,
+      60,
       identityTheme.fg,
-      (text, textStyle) => plainMarkdown(text, 22),
+      (body, textStyle) => plainMarkdown(body, 58),
       2_000,
       identityTheme,
     );
-    const notice = rows.find(row => plain(row).includes("ⓘ"))!;
-    expect(notice.startsWith("  ⓘ compacted")).toBe(true);
-    expect(plain(notice)).not.toContain("──");
-    expect(visibleWidth(notice)).toBeLessThanOrEqual(24);
+    const noticeRows = rows.filter(row => plain(row).startsWith("  ──"));
+    expect(noticeRows.length).toBeGreaterThan(1);
+    expect(plain(noticeRows[0]!)).toContain("  ── ⓘ compacted");
+    expect(plain(noticeRows[0]!)).not.toContain("final context line.");
+    expect(plain(noticeRows[1]!)).toMatch(/^  ──   \S/);
+    const joined = noticeRows.map(row => plain(row)).join(" ");
+    expect(joined).toContain("final context line.");
+    expect(joined).not.toContain("…");
+    for (const row of noticeRows) expect(visibleWidth(row)).toBe(60);
+  });
+
+  test("a narrow pane wraps a notice instead of truncating it", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    applyEvent(board, buildPostEvent("t1", "compacted · 182.4k → 40k tokens", undefined, 2_000, COMPACTION_LABEL, "compaction"));
+    for (const width of [24, 12]) {
+      const rows = conversationLines(
+        board.threads.get("t1")!,
+        width,
+        identityTheme.fg,
+        (text, textStyle) => plainMarkdown(text, width - 2),
+        2_000,
+        identityTheme,
+      );
+      const start = rows.findIndex(row => plain(row).includes("ⓘ"));
+      expect(start).toBeGreaterThanOrEqual(0);
+      const noticeRows = rows.slice(start);
+      const joined = noticeRows.map(row => plain(row)).join(" ");
+      const compact = joined.replace(/[─\s]/g, "");
+      expect(compact).toBe("ⓘcompacted·182.4k→40ktokens");
+      expect(joined).toContain("tokens");
+      expect(joined).not.toContain("…");
+      for (const row of noticeRows) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+      if (width === 24) {
+        expect(plain(noticeRows[0]!)).toMatch(/^  ── ⓘ compacted/);
+        expect(plain(noticeRows[1]!)).toMatch(/^  ──   /);
+        expect(noticeRows.length).toBeGreaterThan(1);
+      } else {
+        expect(plain(noticeRows[0]!)).toMatch(/^  ⓘ /);
+        expect(plain(noticeRows[1]!)).toMatch(/^    \S/);
+        expect(noticeRows.length).toBeGreaterThan(1);
+      }
+    }
+  });
+
+  test("a wide-glyph notice wraps by display cells without losing text", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const text = "通知：上下文已压缩😀😀这是一条很长的中文通知用于检查宽字符换行。";
+    applyEvent(board, buildPostEvent("t1", text, undefined, 2_000, "Context", "compaction"));
+    const rows = conversationLines(
+      board.threads.get("t1")!,
+      30,
+      identityTheme.fg,
+      (body, textStyle) => plainMarkdown(body, 28),
+      2_000,
+      identityTheme,
+    );
+    const noticeRows = rows.filter(row => plain(row).startsWith("  ──"));
+    expect(noticeRows.length).toBeGreaterThan(1);
+    expect(plain(noticeRows[0]!)).toContain("ⓘ 通知：");
+    expect(noticeRows.map(row => plain(row)).join("")).not.toContain("…");
+    expect(noticeRows.map(row => plain(row).replace(/[─\s]/g, "")).join("")).toBe(`ⓘ${text}`);
+    for (const row of noticeRows) expect(visibleWidth(row)).toBe(30);
   });
 
   test("speaker gradient falls back to single-color labels when the theme cannot resolve hexes", () => {
@@ -9595,10 +9979,10 @@ describe("irc threads", () => {
     h.view.render(120);
     expect(h.view.selectedThreadId).toBe("0-Explore");
     const lines = h.view.render(120);
-    expect(plain(lines[0]!)).not.toContain("ctrl-");
+    expect(plain(lines[0]!)).not.toContain("C-");
     const footer = footerText(lines);
-    expect(footer).not.toContain("ctrl-r review & close");
-    expect(footer).toContain("ctrl-n new");
+    expect(footer).not.toContain("C-r review & close");
+    expect(footer).toContain("C-n new");
     expect(footer).not.toContain("enter or type reply");
     expect(footer).toContain("enter or type to steer");
     expect(footer).toContain("↑/↓ select > tab pane");
@@ -9777,9 +10161,9 @@ describe("plan threads", () => {
     const h = harness({ board: reviewBoard(), createThread: () => ({ ok: true, id: "t9" }) });
     const lines = h.view.render(200);
     expect(leftText(lines)).toContain("● plan review");
-    expect(plain(lines[0]!)).not.toContain("ctrl-");
-    expect(plain(lines[footerTop(lines)]!)).toContain("ctrl-n new");
-    expect(plain(lines[footerTop(lines)]!)).not.toContain("ctrl-r review & close");
+    expect(plain(lines[0]!)).not.toContain("C-");
+    expect(plain(lines[footerTop(lines)]!)).toContain("C-n new");
+    expect(plain(lines[footerTop(lines)]!)).not.toContain("C-r review & close");
   });
 
   test("the footer hint names the plan review", () => {
@@ -9787,7 +10171,7 @@ describe("plan threads", () => {
     h.view.render(120);
     h.view.handleInput("\x1b");
     const lines = h.view.render(120);
-    expect(plain(lines[footerTop(lines)]!)).toContain("ctrl-f plan review");
+    expect(plain(lines[footerTop(lines)]!)).toContain("C-f plan review");
   });
 
 test("an ask form still uses the topic title and the review action", () => {
@@ -9796,8 +10180,8 @@ test("an ask form still uses the topic title and the review action", () => {
     const h = harness({ board });
     const lines = h.view.render(200);
     expect(leftText(lines)).toContain("● ask form");
-    expect(plain(lines[0]!)).not.toContain("ctrl-");
-    expect(plain(lines[footerTop(lines)]!)).toContain("ctrl-r review & close");
+    expect(plain(lines[0]!)).not.toContain("C-");
+    expect(plain(lines[footerTop(lines)]!)).toContain("C-r review & close");
   });
 });
 
@@ -10238,14 +10622,15 @@ describe("form pane", () => {
     expect(body.at(-1)).toContain("esc cancel");
   });
 
-  test("the composer keeps its blank row above the budget bar", () => {
+  test("the composer keeps its blank spacer above the budget footer rule and bar", () => {
     const board = createBoard();
     const t1 = open(board, "One", "no form here", 10);
     const lines = harness({ board, initialThreadId: t1, initialFocus: "input" }).view.render(120);
     const body = inputRows(lines);
     expect(body[0]).toContain("❯");
     expect(body.at(-1)).toContain("budget  tokens");
-    expect(body.at(-2)!.trim()).toBe("");
+    expect(body.at(-2)!.trim()).toMatch(/^─+$/);
+    expect(body.at(-3)!.trim()).toBe("");
   });
 
   test("the form's title and its active block keep their own chrome paints", () => {
@@ -10753,7 +11138,7 @@ describe("frame paint cache", () => {
       hash ^= char.codePointAt(0)!;
       hash = Math.imul(hash, 0x01000193) >>> 0;
     }
-    expect(hash.toString(16)).toBe("b63e0e35");
+    expect(hash.toString(16)).toBe("db169227");
     expect(lines.every(line => visibleWidth(line) === 64)).toBe(true);
     expect(lines.map(line => plain(line))).toEqual([
       "\u256d\u2500 ViBoard > 1 open \u2500\u2500\u2500\u2500\u2500\u252c\u2500 Fix context rows \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e",
@@ -10764,7 +11149,7 @@ describe("frame paint cache", () => {
       "\u2502                        \u2502                                     \u2502",
       "\u251c\u2500 \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524",
       "\u2502  no output yet         \u2502 \u276f              Reply to this thread \u2502",
-      "\u2502                        \u2502 budget  tokens 0/  cost $0.00/  tim \u2502",
+      "\u2502                        \u2502 budget  tokens 0/∞  cost $0.00/∞  t \u2502",
       "\u251c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524",
       "\u2502              \u2191/\u2193 select > tab pane > enter or type to reply  \u2502",
       "\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f",
@@ -10933,10 +11318,18 @@ describe("budget bar", () => {
       },
     });
     const rows = inputRows(h.view.render(120));
-    expect(plain(rows.at(-1)!)).toContain("budget  tokens 25/");
-    expect(plain(rows.at(-1)!)).toContain("cost $0.50/");
-    expect(plain(rows.at(-1)!)).toContain("time 15s/");
-    expect(plain(rows.at(-2)!).trim()).toBe("");
+    expect(plain(rows.at(-1)!)).toContain("budget  tokens 25/∞");
+    expect(plain(rows.at(-1)!)).toContain("cost $0.50/∞");
+    expect(plain(rows.at(-1)!)).toContain("time 15s/∞");
+    expect(plain(rows.at(-2)!).trim()).toMatch(/^─+$/);
+    expect(plain(rows.at(-3)!).trim()).toBe("");
+    // Edited unset field shows its draft with no slash or infinity, restoring /∞ on Esc.
+    clickField(h.view, "tokens");
+    const editing = inputRows(h.view.render(120));
+    expect(plain(editing.at(-1)!)).toContain("tokens ");
+    expect(plain(editing.at(-1)!)).not.toContain("tokens 25/∞");
+    h.view.handleInput("\x1b");
+    expect(plain(inputRows(h.view.render(120)).at(-1)!)).toContain("tokens 25/∞");
     // Composer text survives the bar edit round-trip.
     h.view.handleInput("draft text");
     clickField(h.view, "tokens");
@@ -11024,5 +11417,1990 @@ describe("budget bar", () => {
     h.view.handleInput("\r");
     expect(calls).toHaveLength(0);
   });
+
+  describe("TODO thread", () => {
+    function todoSetup(phases?: TodoPhase[]) {
+      const board = createBoard();
+      applyEvent(board, buildCreateEvent(board, "General", 10, undefined, true));
+      const todoEvent = buildTodoThreadEvent(board, 20, "t0");
+      applyEvent(board, todoEvent);
+      const topic = open(board, "Topic", "hello", 30);
+      let current = cloneTodoPhases(
+        phases ?? [
+          { name: "Plan", tasks: [{ content: "Fix build", status: "completed" }, { content: "Add tests", status: "in_progress" }] },
+          { name: "Ship", tasks: [{ content: "Write notes", status: "pending" }] },
+        ],
+      );
+      const commits: Array<{ phases: TodoPhase[]; actor: string }> = [];
+      const ledger: TodoLedgerEntry[] = [
+        { at: 200, kind: "completed", actor: "director-tool", task: "Fix build", tag: "task-fix-build", op: "done" },
+        { at: 210, kind: "task-budget", actor: "operator-command", tag: "task-fix-build", budget: { tokens: 1000, cost: null, seconds: null } },
+      ];
+      return {
+        board,
+        todoId: todoEvent.id,
+        topic,
+        ledger,
+        commits,
+        phases: () => current,
+        commitTodo: (next: TodoPhase[], actor: string) => {
+          current = cloneTodoPhases(next);
+          commits.push({ phases: cloneTodoPhases(next), actor });
+          return { ok: true as const };
+        },
+      };
+    }
+
+    test("card sits below OVERSIGHT with warning token, subject, status and ledger link", () => {
+      const setup = todoSetup();
+      const theme = fakeTheme({ fg: (color, text) => (color === "warning" ? `<w>${text}</w>` : text) });
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        theme,
+        initialThreadId: setup.todoId,
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+      });
+      const lines = h.view.render(200);
+      const left = leftText(lines);
+      expect(left).toContain("<w>TODO</w>");
+      expect(left).toContain("[t0] <w>TODO</w> Add tests, Write notes");
+      // The active task stays in the title subject only; preview rows show pending tasks.
+      expect(left).not.toContain("▣ Add tests");
+      expect(left).toContain("☐ Write notes");
+      expect(left).toContain("1/3 done · 1 active · ledger");
+      const oversightAt = left.indexOf("[t1]");
+      const todoAt = left.indexOf("[t0]");
+      const topicAt = left.indexOf("[t2]");
+      expect(oversightAt).toBeGreaterThanOrEqual(0);
+      expect(todoAt).toBeGreaterThan(oversightAt);
+      expect(topicAt).toBeGreaterThan(todoAt);
+      // Card spend comes from the dep callback; no cost renders at zero.
+      expect(plain(lines.join("\n"))).not.toContain("$0.00 TODO");
+    });
+
+    test("card preview blanks when only active tasks remain and reads no tasks when none are open", () => {
+      const activeOnly = todoSetup([
+        { name: "Plan", tasks: [{ content: "Fix build", status: "completed" }, { content: "Add tests", status: "in_progress" }] },
+      ]);
+      const activeHarness = harness({
+        board: activeOnly.board,
+        rows: 40,
+        initialThreadId: activeOnly.todoId,
+        todoPhases: activeOnly.phases,
+        todoLedger: () => activeOnly.ledger,
+      });
+      const activeLeft = leftText(activeHarness.view.render(200));
+      expect(activeLeft).toContain("[t0] TODO Add tests");
+      expect(activeLeft).toContain("1/2 done · 1 active · ledger");
+      expect(activeLeft).not.toContain("▣ Add tests");
+      expect(activeLeft).not.toContain("☐");
+      const activeRows = activeLeft.split("\n");
+      const activeCard = activeRows.findIndex(line => line.includes("[t0]"));
+      expect(activeRows[activeCard + 1]!.trim()).toBe("▌");
+      expect(activeRows[activeCard + 2]!.trim()).toBe("▌");
+
+      const none = todoSetup([{ name: "Plan", tasks: [{ content: "Fix build", status: "completed" }] }]);
+      const noneHarness = harness({
+        board: none.board,
+        rows: 40,
+        initialThreadId: none.todoId,
+        todoPhases: none.phases,
+        todoLedger: () => none.ledger,
+      });
+      const noneLeft = leftText(noneHarness.view.render(200));
+      expect(noneLeft).toContain("[t0] TODO all 1 done");
+      const noneRows = noneLeft.split("\n");
+      const noneCard = noneRows.findIndex(line => line.includes("[t0]"));
+      expect(noneRows[noneCard + 1]!.replace("▌", "").trim()).toBe("no tasks");
+    });
+
+    test("checklist task glyph sits at column 4 and clicking it toggles done", () => {
+      const setup = todoSetup();
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+        commitTodo: setup.commitTodo,
+      });
+      const lines = h.view.render(120);
+      const row = lines.findIndex(line => plain(line).includes("✓ Fix build"));
+      const divider = dividerColumn(lines);
+      const glyphCol = plain(lines[row]!).indexOf("✓");
+      expect(glyphCol).toBe(divider + 2 + 4);
+      h.view.handleInput(`\x1b[<0;${glyphCol + 1};${row + 1}M`);
+      expect(setup.commits).toHaveLength(1);
+      expect(setup.commits[0]!.phases[0]!.tasks[0]!.status).not.toBe("completed");
+    });
+
+    test("editor header, phase/task rows, hints, prompts, ledger toggle and clickable hits", () => {
+      const setup = todoSetup();
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        theme: frameTheme,
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+        commitTodo: setup.commitTodo,
+      });
+      const firstLines = h.view.render(120);
+      const first = plain(firstLines.join("\n"));
+      expect(first).toContain("TODO · 1/3 done · 1 active");
+      expect(first).toContain("▸ Plan (1/2)");
+      expect(first).toContain("✓ Fix build");
+      expect(first).toContain("▣ Add tests");
+      const paneRows = rightText(h.view.render(120)).split("\n");
+      const taskRow = paneRows.find(row => row.includes("✓ Fix build"))!;
+      const pendingRow = paneRows.find(row => row.includes("▣ Add tests"))!;
+      const phaseRow = paneRows.find(row => row.includes("▸ Plan (1/2)"))!;
+      // `rightText` keeps the pane's one-cell pad; body col 0 is index 1.
+      // Tasks sit two cells under phases: glyph column 4, content column 6; gutter stays in 0-1.
+      expect(taskRow.slice(1, 3)).toMatch(/^(?:▌ |  )$/u);
+      expect(taskRow.slice(3, 7)).toMatch(/^  [✓▣] $/u);
+      expect(taskRow[5]).toBe("✓");
+      expect(taskRow[7]).toBe("F");
+      expect(pendingRow.slice(1, 5)).toBe("    ");
+      expect(pendingRow[5]).toBe("▣");
+      expect(phaseRow.slice(1, 4)).toMatch(/^(?:▌ |  )▸$/u);
+      expect(first).toContain("l ledger");
+      expect(first).toContain("C+↑/↓");
+      expect(first).toContain("reorder");
+      expect(first).toContain("C+shift+↑/↓");
+      expect(first).toContain("drag task");
+
+      // Hints live in Conversation, below a full-width borderMuted chrome rule; Input has no hints.
+      const divider = dividerColumn(firstLines);
+      const strip = stripRows(firstLines).at(-1)!;
+      const firstPaneRows = rightText(firstLines).split("\n");
+      const hintPaneRow = firstPaneRows.findIndex(row => row.includes("l ledger"));
+      expect(hintPaneRow).toBeGreaterThan(0);
+      expect(hintPaneRow).toBeLessThan(strip);
+      const hintLine = firstLines.findIndex(line => plain(line).includes("l ledger"));
+      const ruleLine = hintLine - 1;
+      const ruleText = plain(firstLines[ruleLine]!).slice(divider + 2, -1);
+      expect(ruleText).toMatch(/^─+$/u);
+      // A blank spacer sits above the rule; the last hint row sits directly above the Input strip.
+      expect(firstPaneRows[hintPaneRow - 2]!.trim()).toBe("");
+      expect(firstPaneRows[strip - 1]).toContain("drag task");
+      const rightEdge = visibleWidth(firstLines[ruleLine]!) - 2;
+      expect(cellAt(firstLines[ruleLine]!, divider + 2)).toBe("─");
+      expect(cellAt(firstLines[ruleLine]!, rightEdge)).toBe("─");
+      const borderMuted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
+      expect(sgrAt(firstLines[ruleLine]!, divider + 2)).toBe(borderMuted);
+      expect(sgrAt(firstLines[ruleLine]!, rightEdge)).toBe(borderMuted);
+      const inputText = plain(inputRows(firstLines).join("\n"));
+      expect(inputText).not.toContain("l ledger");
+      expect(inputText).not.toContain("l list");
+      expect(inputText).not.toContain("c messages");
+      expect(inputText).not.toContain("drag task");
+      expect(inputText).toContain("❯");
+
+      // Prompt label and buffer render on a modally, replacing the composer; Escape cancels.
+      h.view.handleInput("a");
+      expect(h.view.focus).toBe("input");
+      const promptedLines = h.view.render(120);
+      const prompted = plain(promptedLines.join("\n"));
+      expect(prompted).toContain("Add task:");
+      expect(prompted).toContain("Enter to add · Esc to cancel");
+      expect(plain(inputRows(promptedLines).join("\n"))).not.toContain("❯");
+      h.view.handleInput("\x1b");
+      expect(h.view.focus).toBe("conversation");
+      const afterCancel = h.view.render(120);
+      expect(plain(afterCancel.join("\n"))).not.toContain("Add task:");
+      expect(plain(inputRows(afterCancel).join("\n"))).toContain("❯");
+
+      // l toggles to the ledger newest-first and renders actor provenance and task budget rows.
+      h.view.handleInput("l");
+      const ledger = plain(h.view.render(120).join("\n"));
+      expect(ledger).toContain("✓ Fix build");
+      expect(ledger).toContain("Director (todo done)");
+      expect(ledger).toContain("Operator (task budget)");
+      expect(ledger).toContain("l list");
+      expect(ledger.indexOf("task-fix-build")).toBeLessThan(ledger.indexOf("Director (todo done)"));
+      h.view.handleInput("l");
+      expect(plain(h.view.render(120).join("\n"))).toContain("▸ Plan (1/2)");
+
+      // Header hit toggles to ledger and back; the Conversation hint hit toggles too.
+      let lines = h.view.render(120);
+      let row = plain(lines.find(line => plain(line).includes("TODO · 1/3 done"))!);
+      h.view.handleInput(`\x1b[<0;${row.indexOf("ledger") + 1};${lines.findIndex(line => plain(line).includes("TODO · 1/3 done")) + 1}M`);
+      expect(plain(h.view.render(120).join("\n"))).toContain("l list");
+      // A repeated render hits #todoPaneCache and restores the cached hint hit rect.
+      h.view.render(120);
+      lines = h.view.render(120);
+      const ledgerHintPaneRow = rightText(lines).split("\n").findIndex(paneRow => paneRow.includes("l list"));
+      expect(ledgerHintPaneRow).toBeGreaterThan(0);
+      expect(ledgerHintPaneRow).toBeLessThan(stripRows(lines).at(-1)!);
+      const hintRow = lines.findIndex(line => plain(line).includes("l list"));
+      row = plain(lines[hintRow]!);
+      h.view.handleInput(`\x1b[<0;${row.indexOf("l list") + 1};${hintRow + 1}M`);
+      expect(plain(h.view.render(120).join("\n"))).toContain("▸ Plan (1/2)");
+
+      // Card fourth-row ` · ledger` hit selects the TODO thread in ledger mode.
+      const cardLinesNow = plain(h.view.render(120).join("\n")).split("\n");
+      const cardRow = cardLinesNow.findIndex(line => line.includes("1/3 done · 1 active · ledger"));
+      const suffixAt = cardLinesNow[cardRow]!.indexOf("· ledger");
+      h.view.handleInput(`\x1b[<0;${suffixAt + 1};${cardRow + 1}M`);
+      expect(h.view.selectedThreadId).toBe(setup.todoId);
+      expect(plain(h.view.render(120).join("\n"))).toContain("Operator (task budget)");
+    });
+
+    test("checklist footer keeps a blank spacer above the rule and hints against the Input strip", () => {
+      const tasks = Array.from({ length: 30 }, (_, index) => ({
+        content: `Task ${index + 1}`,
+        status: "pending" as const,
+      }));
+      const setup = todoSetup([{ name: "Plan", tasks }]);
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+        commitTodo: setup.commitTodo,
+      });
+      let lines = h.view.render(120);
+      let strip = stripRows(lines).at(-1)!;
+      let paneRows = rightText(lines).split("\n");
+      const ruleRow = paneRows.slice(0, strip).findIndex(row => /^ *─+ *$/u.test(row));
+      const hintRow = paneRows.findIndex(row => row.includes("l ledger"));
+      expect(ruleRow).toBeGreaterThan(1);
+      expect(hintRow).toBe(ruleRow + 1);
+      // Blank spacer directly above the rule, checklist content directly above the spacer.
+      expect(paneRows[ruleRow - 1]!.trim()).toBe("");
+      expect(paneRows[ruleRow - 2]!.trim()).not.toBe("");
+      // Wrapped hints run from the rule to the Input strip with no trailing blank row.
+      expect(paneRows[strip - 1]).toContain("drag task");
+      for (let row = hintRow; row < strip; row += 1) {
+        expect(paneRows[row]!.trim()).not.toBe("");
+      }
+
+      // Hint clicks still hit their shifted rows: ledger from the checklist, list from the ledger.
+      const clickHint = (label: string): void => {
+        lines = h.view.render(120);
+        const line = lines.findIndex(row => plain(row).includes(label));
+        const col = plain(lines[line]!).indexOf(label);
+        h.view.handleInput(`\x1b[<0;${col + 1};${line + 1}M`);
+      };
+      h.view.render(120);
+      clickHint("l ledger");
+      lines = h.view.render(120);
+      strip = stripRows(lines).at(-1)!;
+      paneRows = rightText(lines).split("\n");
+      const listHintRow = paneRows.findIndex(row => row.includes("l list"));
+      expect(listHintRow).toBeGreaterThan(0);
+      expect(listHintRow).toBeLessThan(strip);
+      expect(paneRows[strip - 1]).toContain("drag task");
+      expect(plain(rightText(lines))).toContain("Operator (task budget)");
+      clickHint("l list");
+      expect(plain(rightText(h.view.render(120)))).toContain("l ledger");
+
+      // Short panes keep the footer; the spacer returns as soon as one body row fits alongside it.
+      h.setRows(12);
+      lines = h.view.render(120);
+      strip = stripRows(lines).at(-1)!;
+      paneRows = rightText(lines).split("\n");
+      let shortRule = paneRows.slice(0, strip).findIndex(row => /^ *─+ *$/u.test(row));
+      expect(shortRule).toBeGreaterThan(0);
+      expect(paneRows[shortRule - 1]!.trim()).not.toBe("");
+      expect(paneRows[strip - 1]).toContain("drag task");
+      h.setRows(14);
+      lines = h.view.render(120);
+      strip = stripRows(lines).at(-1)!;
+      paneRows = rightText(lines).split("\n");
+      shortRule = paneRows.slice(0, strip).findIndex(row => /^ *─+ *$/u.test(row));
+      expect(paneRows[shortRule - 1]!.trim()).toBe("");
+      expect(paneRows[shortRule - 2]!.trim()).not.toBe("");
+      expect(paneRows[strip - 1]).toContain("drag task");
+    });
+
+    test("scrolled TODO footer clicks stay inert while visible rows still drag and click hints", () => {
+      const buildScrolled = () => {
+        const tasks = Array.from({ length: 50 }, (_, index) => ({
+          content: `Task ${index + 1}`,
+          status: "pending" as const,
+        }));
+        const setup = todoSetup([{ name: "Plan", tasks }]);
+        const h = harness({
+          board: setup.board,
+          rows: 40,
+          initialThreadId: setup.todoId,
+          initialFocus: "conversation",
+          todoPhases: setup.phases,
+          todoLedger: () => setup.ledger,
+          commitTodo: setup.commitTodo,
+        });
+        h.view.render(120);
+        h.view.handleInput("\x1b[H");
+        h.view.render(120);
+        for (let step = 0; step < 20; step += 1) h.view.handleInput("\x1b[B");
+        const lines = h.view.render(120);
+        const strip = stripRows(lines).at(-1)!;
+        const paneRows = rightText(lines).split("\n");
+        const ruleRow = paneRows.slice(0, strip).findIndex(row => /^ *─+ *$/u.test(row));
+        const contentHeight = ruleRow - 1;
+        return { setup, h, lines, strip, paneRows, ruleRow, contentHeight };
+      };
+
+      const base = buildScrolled();
+      expect(base.paneRows[0]).toContain("Task 2");
+      expect(base.paneRows[base.contentHeight - 1]).toContain("Task 20");
+      expect(base.paneRows.join("\n")).not.toContain("Task 21");
+      expect(base.paneRows[base.contentHeight]!.trim()).toBe("");
+      expect(base.paneRows[base.ruleRow]!.trim()).toMatch(/^─+$/u);
+
+      for (const target of ["spacer", "rule", "hint"] as const) {
+        const { setup, h, lines, paneRows, ruleRow, contentHeight } = buildScrolled();
+        const divider = dividerColumn(lines);
+        const before = rightText(lines);
+        const paneRow = target === "spacer" ? contentHeight : target === "rule" ? ruleRow : ruleRow + 1;
+        const clickRow = paneRow + 1;
+        const clickCol = divider + 2 + 20;
+        const targetRow = paneRows.findIndex(row => row.includes("Task 10")) + 1;
+        const targetCol = plain(lines[targetRow]!).indexOf("Task 10");
+        h.view.handleInput(`\x1b[<0;${clickCol + 1};${clickRow + 1}M`);
+        h.view.handleInput(`\x1b[<32;${targetCol + 1};${targetRow + 1}M`);
+        h.view.handleInput(`\x1b[<0;${targetCol + 1};${targetRow + 1}m`);
+        expect(setup.commits).toHaveLength(0);
+        expect(rightText(h.view.render(120))).toBe(before);
+      }
+
+      const hint = buildScrolled();
+      const hintPaneRow = hint.paneRows.findIndex(row => row.includes("l ledger"));
+      const hintCol = plain(hint.lines[hintPaneRow + 1]!).indexOf("l ledger");
+      hint.h.view.handleInput(`\x1b[<0;${hintCol + 1};${hintPaneRow + 2}M`);
+      expect(plain(rightText(hint.h.view.render(120)))).toContain("Operator (task budget)");
+
+      const drag = buildScrolled();
+      const boardRow = (label: string): number => drag.paneRows.findIndex(row => row.includes(label)) + 1;
+      const fromRow = boardRow("Task 10");
+      const fromCol = plain(drag.lines[fromRow]!).indexOf("Task 10");
+      const toRow = boardRow("Task 15");
+      const toCol = plain(drag.lines[toRow]!).indexOf("Task 15");
+      drag.h.view.handleInput(`\x1b[<0;${fromCol + 1};${fromRow + 1}M`);
+      drag.h.view.handleInput(`\x1b[<32;${toCol + 1};${toRow + 1}M`);
+      drag.h.view.handleInput(`\x1b[<0;${toCol + 1};${toRow + 1}m`);
+      expect(drag.setup.commits).toHaveLength(1);
+      const moved = drag.setup.commits[0]!.phases[0]!.tasks.map(task => task.content);
+      expect(moved.indexOf("Task 10")).toBeGreaterThan(moved.indexOf("Task 15"));
+    });
+
+    test("TODO selection dragged into the footer stays on visible content rows", async () => {
+      const entries: TodoLedgerEntry[] = Array.from({ length: 60 }, (_, index) => ({
+        at: 1_000 + index,
+        kind: "completed",
+        actor: "director-tool",
+        task: `Entry ${String(index).padStart(2, "0")}`,
+        tag: `task-entry-${index}`,
+        op: "done",
+      }));
+      const setup = todoSetup();
+      const copies: string[] = [];
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        todoLedger: () => entries,
+        copy: async text => {
+          copies.push(text);
+          return { ok: true };
+        },
+      });
+      h.view.render(120);
+      h.view.handleInput("l");
+      h.view.render(120);
+      h.view.handleInput("\x1b[H");
+      h.view.render(120);
+      h.view.handleInput("\x1b[6~");
+      const lines = h.view.render(120);
+      const strip = stripRows(lines).at(-1)!;
+      const paneRows = rightText(lines).split("\n");
+      const ruleRow = paneRows.slice(0, strip).findIndex(row => /^ *─+ *$/u.test(row));
+      const contentHeight = ruleRow - 1;
+      const lastVisible = paneRows[contentHeight - 1]!;
+      const text = rightText(lines);
+      expect(lastVisible).toContain("Entry 24");
+      expect(text).not.toContain("Entry 23");
+      expect(paneRows[contentHeight]!.trim()).toBe("");
+      expect(paneRows[ruleRow]!.trim()).toMatch(/^─+$/u);
+      const divider = dividerColumn(lines);
+      const expected = lastVisible.slice(1, -1).trimEnd();
+      expect(expected).toContain("Entry 24");
+      const startRow = contentHeight;
+      const startCol = divider + 2;
+      const endRow = ruleRow + 2;
+      const endCol = visibleWidth(lines[0]!) - 3;
+      h.view.handleInput(`\x1b[<0;${startCol + 1};${startRow + 1}M`);
+      h.view.handleInput(`\x1b[<32;${endCol + 1};${endRow + 1}M`);
+      h.view.handleInput(`\x1b[<0;${endCol + 1};${endRow + 1}m`);
+      const after = h.view.render(120);
+      expect(after[contentHeight]!).toContain("\x1b[7m");
+      for (let paneRow = contentHeight; paneRow < strip; paneRow += 1) {
+        expect(after[paneRow + 1]!).not.toContain("\x1b[7m");
+      }
+      for (let turn = 0; turn < 8; turn += 1) await Promise.resolve();
+      expect(copies).toEqual([expected]);
+      expect(copies[0]).not.toMatch(/[─│]/u);
+      expect(copies[0]).not.toContain("l ledger");
+      expect(copies[0]).not.toContain("drag task");
+    });
+
+    test("budget bar mirrors Oversight session-wide, edits target Oversight, and task meter renders", () => {
+      const setup = todoSetup();
+      const caps: BudgetCaps = { tokens: null, cost: null, seconds: null };
+      const budgetView = {
+        caps,
+        spend: { tokens: 0, cost: 0 },
+        wallclockMs: 0,
+        state: budgetState({ ...caps, elapsedMs: 0 }, { tokens: 0, cost: 0 }, 0),
+      };
+      const setCalls: Array<{ id: string; caps: BudgetCaps | null }> = [];
+      const taskView: TaskBudgetView = todoTaskBudgetView(
+        { tokens: 1000, cost: null, seconds: null, elapsedMs: 0 },
+        { tokens: 820, cost: 0 },
+        0,
+      );
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+        budget: id => (id === "t1" ? budgetView : undefined),
+        setBudget: (id, next) => {
+          setCalls.push({ id, caps: next });
+          return { ok: true };
+        },
+        todoTaskBudget: tag => (tag === "task-fix-build" ? taskView : undefined),
+        setTodoTaskBudget: () => ({ ok: true }),
+      });
+      const text = plain(h.view.render(120).join("\n"));
+      expect(text).toContain("budget session-wide");
+      expect(text).toContain("82%");
+      const lines = h.view.render(120);
+      const barRow = lines.findIndex(line => plain(line).includes("budget session-wide"));
+      expect(plain(lines[barRow - 1]!).slice(dividerColumn(lines) + 2, -2).trim()).toMatch(/^─+$/);
+      const bar = plain(lines[barRow]!);
+      const col = bar.indexOf("tokens", bar.indexOf("budget session-wide"));
+      h.view.handleInput(`\x1b[<0;${col + 1};${barRow + 1}M`);
+      h.view.handleInput("100");
+      h.view.handleInput("\r");
+      expect(setCalls).toEqual([{ id: "t1", caps: { tokens: 100, cost: null, seconds: null } }]);
+
+      // Clicking the task meter opens the three-field task budget prompt.
+      const meterLines = h.view.render(120);
+      const meterRow = meterLines.findIndex(line => plain(line).includes("82%"));
+      const meterCol = plain(meterLines[meterRow]!).indexOf("82%");
+      h.view.handleInput(`\x1b[<0;${meterCol + 1};${meterRow + 1}M`);
+      const prompt = plain(h.view.render(120).join("\n"));
+      expect(prompt).toContain("Task budget: Fix build");
+      expect(prompt).toContain("tab next · enter save · esc cancel");
+    });
+
+    test("returning to OVERSIGHT from TODO shows its conversation again", () => {
+      const setup = todoSetup();
+      const long = Array.from({ length: 40 }, (_, index) => `oversight line ${index}`).join("\n");
+      post(setup.board, "t1", long, 25);
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: "t1",
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+      });
+      expect(rightText(h.view.render(120))).toContain("oversight line 39");
+      h.view.handleInput("\x1b[B");
+      expect(h.view.selectedThreadId).toBe(setup.todoId);
+      expect(rightText(h.view.render(120))).toContain("TODO · 1/3 done");
+      h.view.handleInput("\x1b[A");
+      expect(h.view.selectedThreadId).toBe("t1");
+      const back = rightText(h.view.render(120));
+      expect(back).toContain("oversight line 39");
+      expect(back).not.toContain("▸ Plan (1/2)");
+    });
+
+    test("form overrides the TODO editor and returns afterward", () => {
+      const setup = todoSetup();
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        commitTodo: setup.commitTodo,
+      });
+      // A form on the TODO thread: normal conversation under the form, editor after answering.
+      post(setup.board, setup.todoId, "Which?", 40, FORM_HTML);
+      const withForm = plain(h.view.render(120).join("\n"));
+      expect(withForm).toContain("Which database?");
+      expect(withForm).not.toContain("▸ Plan (1/2)");
+      h.view.handleInput("\x1b");
+      h.view.handleInput("\x1b");
+      expect(plain(h.view.render(120).join("\n"))).toContain("▸ Plan (1/2)");
+    });
+
+    test("Input stays the composer with the checklist visible; Enter sends and Ctrl+Up recalls", async () => {
+      const setup = todoSetup();
+      post(setup.board, setup.todoId, "Director check-in", 25);
+      const recalls: string[] = [];
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+        commitTodo: setup.commitTodo,
+        recallQueued: id => {
+          recalls.push(id);
+          return "queued note";
+        },
+      });
+
+      // The composer shows its prompt pip even while Conversation owns the checklist.
+      let lines = h.view.render(120);
+      expect(h.view.focus).toBe("conversation");
+      const initialInput = plain(inputRows(lines).join("\n"));
+      expect(initialInput).toContain("❯");
+      expect(initialInput).not.toContain("l ledger");
+      expect(initialInput).not.toContain("c messages");
+
+      // Tab and Shift+Tab reach the composer; Enter from Conversation falls through to focus Input.
+      h.view.handleInput("\t");
+      expect(h.view.focus).toBe("input");
+      h.view.handleInput("\x1b[Z");
+      expect(h.view.focus).toBe("conversation");
+      h.view.handleInput("\r");
+      expect(h.view.focus).toBe("input");
+      expect(plain(rightText(h.view.render(120)))).toContain("▸ Plan (1/2)");
+
+      // Single-letter TODO shortcuts do not fire while the composer has focus.
+      h.view.handleInput("a checklist note");
+      lines = h.view.render(120);
+      expect(composerText(lines)).toBe("a checklist note");
+      expect(plain(lines.join("\n"))).not.toContain("Add task:");
+      expect(plain(rightText(lines))).toContain("▸ Plan (1/2)");
+      expect(plain(rightText(lines))).toContain("l ledger");
+
+      // Enter sends through the normal composer path; the checklist stays visible.
+      h.view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      expect(h.sent).toEqual([[setup.todoId, "a checklist note"]]);
+      lines = h.view.render(120);
+      expect(composerText(lines)).toBe("Reply to this thread");
+      expect(plain(rightText(lines))).toContain("▸ Plan (1/2)");
+      expect(plain(rightText(lines))).toContain("l ledger");
+
+      // Ctrl+Up in the empty composer still recalls the queued prompt.
+      h.view.handleInput("\x1b[1;5A");
+      expect(recalls).toEqual([setup.todoId]);
+      expect(composerText(h.view.render(120))).toBe("queued note");
+
+      // Clicking a checklist row focuses Conversation; clicking Input reaches the composer.
+      lines = h.view.render(120);
+      const phaseRow = lines.findIndex(line => plain(line).includes("▸ Plan (1/2)"));
+      const phaseCol = plain(lines[phaseRow]!).indexOf("Plan");
+      h.view.handleInput(`\x1b[<0;${phaseCol + 1};${phaseRow + 1}M`);
+      expect(h.view.focus).toBe("conversation");
+      lines = h.view.render(120);
+      const composerRow = lines.findIndex(line => plain(line).includes("queued note"));
+      const composerCol = plain(lines[composerRow]!).indexOf("queued note");
+      h.view.handleInput(`\x1b[<0;${composerCol + 1};${composerRow + 1}M`);
+      expect(h.view.focus).toBe("input");
+    });
+
+    test("c toggles Conversation between checklist and thread messages, hiding the footer", () => {
+      const setup = todoSetup();
+      post(setup.board, setup.todoId, "Director check-in", 25);
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        theme: frameTheme,
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+      });
+      let lines = h.view.render(120);
+      expect(plain(rightText(lines))).toContain("▸ Plan (1/2)");
+      expect(plain(rightText(lines))).toContain("l ledger");
+      expect(plain(rightText(lines))).not.toContain("Director check-in");
+
+      h.view.handleInput("c");
+      expect(h.view.focus).toBe("conversation");
+      lines = h.view.render(120);
+      let paneRows = rightText(lines).split("\n");
+      let strip = stripRows(lines).at(-1)!;
+      let conversation = paneRows.slice(0, strip).join("\n");
+      expect(conversation).toContain("Director check-in");
+      expect(conversation).not.toContain("▸ Plan (1/2)");
+      expect(conversation).not.toContain("l ledger");
+      expect(conversation).not.toContain("c messages");
+      expect(conversation).not.toContain("drag task");
+      expect(paneRows.slice(0, strip).some(row => /^ *─+ *$/u.test(row))).toBe(false);
+      const modeInput = plain(inputRows(lines).join("\n"));
+      expect(modeInput).toContain("❯");
+      expect(modeInput).not.toContain("l ledger");
+      expect(modeInput).not.toContain("c messages");
+
+      // c returns to the checklist with its rule and hints.
+      h.view.handleInput("c");
+      lines = h.view.render(120);
+      paneRows = rightText(lines).split("\n");
+      strip = stripRows(lines).at(-1)!;
+      const hintPaneRow = paneRows.findIndex(row => row.includes("l ledger"));
+      expect(hintPaneRow).toBeGreaterThan(0);
+      expect(hintPaneRow).toBeLessThan(strip);
+      expect(paneRows[hintPaneRow - 1]!.trim()).toMatch(/^─+$/u);
+      expect(plain(rightText(lines))).toContain("▸ Plan (1/2)");
+    });
+
+    test("delete prompt names the phase and tasks, owns keys, and returns focus to Conversation", () => {
+      const setup = todoSetup();
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+        commitTodo: setup.commitTodo,
+      });
+      h.view.render(120);
+      // Select the phase row (default selection is the first task) and open delete confirmation.
+      h.view.handleInput("\x1b[A");
+      h.view.handleInput("\x7f");
+      let lines = h.view.render(120);
+      let text = plain(lines.join("\n"));
+      expect(h.view.focus).toBe("input");
+      expect(text).toContain('Delete phase "Plan" and 2 tasks');
+      expect(text).toContain("Enter to confirm · Esc to cancel");
+      const promptInput = plain(inputRows(lines).join("\n"));
+      expect(promptInput).not.toContain("❯");
+      expect(promptInput).toContain('Delete phase "Plan" and 2 tasks');
+
+      // The modal prompt owns keys: typing does nothing and c does not toggle conversation.
+      h.view.handleInput("x");
+      h.view.handleInput("c");
+      lines = h.view.render(120);
+      expect(plain(lines.join("\n"))).toContain('Delete phase "Plan" and 2 tasks');
+      expect(plain(rightText(lines))).toContain("▸ Plan (1/2)");
+
+      // Escape cancels and returns to Conversation with the composer restored.
+      h.view.handleInput("\x1b");
+      expect(h.view.focus).toBe("conversation");
+      lines = h.view.render(120);
+      expect(plain(lines.join("\n"))).not.toContain('Delete phase "Plan"');
+      expect(plain(inputRows(lines).join("\n"))).toContain("❯");
+      expect(setup.commits).toHaveLength(0);
+
+      // Reopen and confirm: the phase and its two tasks are deleted.
+      h.view.handleInput("\x7f");
+      h.view.handleInput("\r");
+      expect(h.view.focus).toBe("conversation");
+      expect(setup.commits).toHaveLength(1);
+      expect(setup.commits[0]!.actor).toBe("operator-editor");
+      expect(setup.commits[0]!.phases.map(phase => phase.name)).toEqual(["Ship"]);
+      lines = h.view.render(120);
+      text = plain(lines.join("\n"));
+      expect(text).not.toContain("▸ Plan (1/2)");
+      expect(text).not.toContain("✓ Fix build");
+      expect(text).toContain("▸ Ship (0/1)");
+      expect(plain(inputRows(lines).join("\n"))).toContain("❯");
+    });
+  });
 });
 
+describe("context meter extras", () => {
+  const GLYPHS = presetSymbols("unicode");
+  const SHRINK = GLYPHS["context.shrink"]!;
+  const SPEC = GLYPHS["context.speculation"]!;
+  const THRESHOLD = GLYPHS["context.compaction"]!;
+  const LONG_BODY = Array.from({ length: 40 }, (_, index) => `Body line ${index + 1}`).join("\n");
+
+  function mainFacts(overrides: Partial<BoardStatusFacts> = {}): BoardStatusFacts {
+    return {
+      cwd: "/tmp/viboard",
+      model: "demo-model",
+      contextPercent: 42,
+      contextTokens: 84_000,
+      contextWindow: 200_000,
+      compactionPercent: 85,
+      speculationPercent: 70,
+      ...overrides,
+    };
+  }
+
+  function workerThread(id = "0-Explore"): Thread {
+    return {
+      id,
+      title: "Explore #1",
+      status: "open",
+      createdAt: 5_000,
+      messages: [{ author: "operator", text: "Audit", at: 5_000, label: "Director" }],
+      kind: "irc",
+      agentId: id,
+      agentName: "Explore",
+    };
+  }
+
+  function workerFacts(overrides: Partial<BoardStatusFacts> = {}): BoardStatusFacts {
+    return {
+      cwd: "/tmp/viboard",
+      model: "worker-model",
+      thinkingLevel: "low",
+      contextPercent: 12,
+      contextTokens: 12_000,
+      contextWindow: 100_000,
+      compactionPercent: 80,
+      speculationPercent: 60,
+      compactionCount: 3,
+      speculationState: "running",
+      ...overrides,
+    };
+  }
+
+  function detailSnapshot(): ContextDetailSnapshot {
+    return {
+      breakdown: {
+        contextWindow: 200_000,
+        usedTokens: 84_000,
+        autoCompactBufferTokens: 16_000,
+        freeTokens: 100_000,
+        thresholdTokens: 170_000,
+        snapcompact: {
+          visionCapable: true,
+          systemPrompt: {
+            applied: true,
+            textTokens: 20_000,
+            frames: 2,
+            imageTokens: 8_000,
+            savedTokens: 12_000,
+            scope: "agents-md",
+          },
+          toolResults: {
+            total: 3,
+            swapped: 2,
+            textTokens: 15_000,
+            frames: 2,
+            imageTokens: 7_000,
+            savedTokens: 7_000,
+          },
+          savedTokens: 19_000,
+        },
+      },
+      view: {
+        categories: [
+          {
+            id: "system-prompt",
+            label: "System Prompt",
+            tokens: 10_000,
+            entries: [{ id: "sys", label: "System Prompt", text: "Base instructions", tokens: 10_000 }],
+          },
+          {
+            id: "assistant-messages",
+            label: "Assistant Messages",
+            tokens: 60_000,
+            entries: [
+              {
+                id: "a1",
+                label: "Reply one",
+                text: LONG_BODY,
+                tokens: 45_000,
+                info: "assistant",
+                path: "/tmp/project/src/file.ts",
+                callId: "call_1",
+              },
+              { id: "a2", label: "Reply two", text: "Second reply body", tokens: 15_000 },
+            ],
+          },
+          {
+            id: "tool-output",
+            label: "Tool Output",
+            tokens: 6_000,
+            entries: Array.from({ length: 12 }, (_, index) => ({
+              id: `tool-${index}`,
+              label: `Result ${index}`,
+              text: index === 0 ? LONG_BODY : `Tool body ${index}`,
+              tokens: 500,
+            })),
+          },
+          {
+            id: "user-messages",
+            label: "User / Developer Messages",
+            tokens: 8_000,
+            entries: [
+              { id: "u1", label: "User one", text: "First user request", tokens: 5_000 },
+              { id: "u2", label: "User two", text: "Second user request", tokens: 3_000 },
+            ],
+          },
+        ],
+        notices: ["Notice line"],
+      },
+    };
+  }
+
+  function stripRow(lines: readonly string[]): number {
+    return stripRows(lines)[0]!;
+  }
+
+  /** Plain text of the right pane's Input strip row. */
+  function inputStripText(lines: readonly string[]): string {
+    const row = stripRow(lines);
+    const divider = dividerColumn(lines);
+    return plain(inner(lines)[row]!).slice(divider + 1, -1);
+  }
+
+  function clickInputCell(view: BoardView, localCol: number, width = 120): readonly string[] {
+    const lines = view.render(width);
+    const divider = dividerColumn(lines);
+    const x = divider + 2 + localCol;
+    const y = stripRow(lines) + 2;
+    view.handleInput(`\x1b[<0;${x};${y}M`);
+    return lines;
+  }
+
+  /** Click a row showing `text` in the Input pane. */
+  function clickDetailRow(view: BoardView, text: string, width = 120): void {
+    const lines = view.render(width);
+    const divider = dividerColumn(lines);
+    const strip = stripRow(lines);
+    const index = lines.findIndex((line, at) => {
+      if (at < strip + 2) return false;
+      return plain(line).slice(divider + 1, -1).includes(text);
+    });
+    expect(index).toBeGreaterThanOrEqual(0);
+    view.handleInput(`\x1b[<0;${divider + 4};${index + 1}M`);
+  }
+
+  async function flush(): Promise<void> {
+    for (let step = 0; step < 8; step += 1) await Promise.resolve();
+  }
+
+  test("gauge paints mark, ×2 and speculation states at 120 and 85 columns without changing height", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    let facts = mainFacts({
+      compactionCount: 2,
+      pendingCompaction: { method: "snapcompact", targetTokens: 120_000 },
+      speculationState: "armed",
+    });
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 40,
+      theme: frameTheme,
+      status: () => facts,
+    });
+    const armed = new Map<number, readonly string[]>();
+    for (const width of [120, 85]) {
+      const lines = h.view.render(width);
+      expect(lines).toHaveLength(40);
+      for (const line of lines) expect(visibleWidth(line)).toBe(width);
+      const strip = inputStripText(lines);
+      expect(strip).toContain("200K ×2");
+      expect(strip).toContain(SHRINK);
+      expect(strip).toContain(SPEC);
+      expect(strip).toContain(THRESHOLD);
+      armed.set(width, lines);
+      // The extra marks and count never change the height of the frame.
+      expect(lines).toHaveLength(h.view.render(width).length);
+    }
+    // Baseline without extras keeps the same frame height.
+    facts = mainFacts();
+    for (const width of [120, 85]) expect(h.view.render(width)).toHaveLength(40);
+    // Running speculation repaints the strip differently from the armed accent, at both widths.
+    for (const width of [120, 85]) {
+      facts = mainFacts({
+        compactionCount: 2,
+        pendingCompaction: { method: "snapcompact", targetTokens: 120_000 },
+        speculationState: "running",
+      });
+      const running = h.view.render(width);
+      expect(running).toHaveLength(40);
+      for (const line of running) expect(visibleWidth(line)).toBe(width);
+      expect(plain(running.join("\n"))).toBe(plain(armed.get(width)!.join("\n")));
+      expect(running.join("\n")).not.toBe(armed.get(width)!.join("\n"));
+      expect(inputStripText(running)).toContain(SPEC);
+    }
+  });
+
+  test("shrink click cancels the viewed thread's pending compaction and opens no panel", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const cancelled: Array<string | undefined> = [];
+    const facts = mainFacts({
+      pendingCompaction: { method: "snapcompact", targetTokens: 120_000 },
+    });
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 40,
+      status: () => facts,
+      cancelPendingCompaction: threadId => cancelled.push(threadId),
+    });
+    const lines = h.view.render(120);
+    const strip = inputStripText(lines);
+    const at = strip.indexOf(SHRINK);
+    expect(at).toBeGreaterThanOrEqual(0);
+    const localCol = visibleWidth(strip.slice(0, at));
+    clickInputCell(h.view, localCol);
+    expect(cancelled).toEqual([id]);
+    const after = h.view.render(120);
+    expect(rightText(after)).not.toContain("↑↓ browse · enter open · esc close");
+    expect(rightText(after)).toContain("Reply to this thread");
+    expect(h.results).toEqual([]);
+  });
+
+  test("gauge click opens Context detail with loading facts then the full director overview", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const deferred = Promise.withResolvers<ContextDetailSnapshot | undefined>();
+    const calls: string[] = [];
+    const facts = mainFacts({
+      compactionCount: 2,
+      pendingCompaction: { method: "remote", reason: "model-switch", targetTokens: 64_000 },
+      speculationState: "armed",
+    });
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 90,
+      status: () => facts,
+      readContextDetail: threadId => {
+        calls.push(threadId);
+        return deferred.promise;
+      },
+    });
+    const initial = clickInputCell(h.view, 3);
+    expect(inputStripText(initial)).toContain(THRESHOLD);
+    expect(calls).toEqual([id]);
+    const loading = h.view.render(120);
+    const loadingRight = rightText(loading);
+    expect(loadingRight).toContain("Context · loading…");
+    expect(loadingRight).toContain("84K of 200K tokens");
+    expect(loadingRight).toContain("Compacted 2 times");
+    expect(loadingRight).toContain("Auto-compact at 85%");
+    expect(loadingRight).toContain("Compaction summary ready");
+    expect(loadingRight.replace(/\s+/g, " ")).toContain(
+      "Server compaction to <64k tokens on send (model switch) · click ⇲ to cancel",
+    );
+    expect(loadingRight).not.toContain("Reply to this thread");
+    expect(calls).toEqual([id]);
+
+    deferred.resolve(detailSnapshot());
+    await flush();
+    const overview = h.view.render(120);
+    const right = rightText(overview);
+    expect(right).toContain("Context · 42% used · 84K of 200K");
+    expect(right).toContain("86K left before auto-compaction at 85%");
+    expect(right).toContain("System Prompt");
+    expect(right).toContain("Assistant Messages");
+    expect(right).toContain("Auto-Compact Buffer");
+    expect(right).toContain("Free Space");
+    expect(right).toContain("Snapcompact (estimated wire savings)");
+    expect(right).toContain("Next request: ~65K tokens on the wire");
+    expect(right).toContain("Notice line");
+    expect(right).toContain("↑↓ browse · enter open · esc close");
+    expect(right).not.toContain("Reply to this thread");
+    expect(calls).toEqual([id]);
+  });
+
+  test("missing, undefined or failing detail reads paint facts plus the unavailable note", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const facts = mainFacts({ compactionCount: 2, speculationState: "armed" });
+    const cases: Array<(() => Promise<ContextDetailSnapshot | undefined>) | undefined> = [
+      undefined,
+      async () => undefined,
+      async () => {
+        throw new Error("snapshot failed");
+      },
+    ];
+    for (const reader of cases) {
+      const h = harness({
+        board,
+        initialThreadId: id,
+        initialFocus: "input",
+        rows: 70,
+        status: () => facts,
+        readContextDetail: reader,
+      });
+      h.view.openContextDetail();
+      await flush();
+      const right = rightText(h.view.render(120));
+      expect(right).toContain("84K of 200K tokens");
+      expect(right).toContain("Compacted 2 times");
+      expect(right).toContain("Auto-compact at 85%");
+      expect(right).toContain("Compaction summary ready");
+      expect(right).toContain("Full breakdown unavailable on this host.");
+      expect(right).toContain("↑↓ browse · enter open · esc close");
+      expect(right).not.toContain("Auto-Compact Buffer");
+      expect(right).not.toContain("Reply to this thread");
+    }
+  });
+
+  test("overview, category and entry views navigate by keys, row clicks and back, Restoring the composer", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const drafts = new Map([[id, "draft text"]]);
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 90,
+      drafts,
+      status: () => mainFacts(),
+      readContextDetail: async () => detailSnapshot(),
+    });
+    h.view.openContextDetail();
+    await flush();
+    let right = rightText(h.view.render(120));
+    expect(right).toContain("Context · 42% used · 84K of 200K");
+    expect(right).toContain("↑↓ browse · enter open · esc close");
+    const selectedRow = right.split("\n").find(row => row.includes("System Prompt") && row.includes("▌"));
+    expect(selectedRow).toBeDefined();
+
+    h.view.handleInput("\x1b[B");
+    right = rightText(h.view.render(120));
+    expect(right.split("\n").find(row => row.includes("Assistant Messages") && row.includes("▌"))).toBeDefined();
+    h.view.handleInput("\r");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("Context · Assistant Messages · 60K tokens · 30.0%");
+    expect(right).toContain("↑↓ select · enter view · esc back");
+    expect(right).toContain("[Reply one] 45,000 tokens");
+    expect(right).toContain("[Reply two] 15,000 tokens");
+    expect(right).toContain("assistant · /tmp/project/src/file.ts");
+    expect(right).toContain("call_1");
+    expect(right).toContain("… more · enter view");
+    h.view.handleInput("\x1b[B");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("Second reply body");
+    h.view.handleInput("\r");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("Context · Assistant Messages · Reply two");
+    expect(right).toContain("↑↓ scroll · esc back");
+    expect(right).toContain("Second reply body");
+    h.view.handleInput("\x1b[D");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ select · enter view · esc back");
+    h.view.handleInput("\x1b[D");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ browse · enter open · esc close");
+    // Right opens the selected category again; Esc backs out, then closes from the overview.
+    h.view.handleInput("\x1b[C");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ select · enter view · esc back");
+    h.view.handleInput("\x1b");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ browse · enter open · esc close");
+    h.view.handleInput("\x1b");
+    expect(h.results).toEqual([]);
+    expect(composerText(h.view.render(120))).toBe("draft text");
+    expect(rightText(h.view.render(120))).not.toContain("↑↓ browse · enter open · esc close");
+
+    // Row clicks: click selects, clicking the selected row opens; same for entries.
+    h.view.openContextDetail();
+    await flush();
+    clickDetailRow(h.view, "Assistant Messages");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ browse · enter open · esc close");
+    expect(right.split("\n").find(row => row.includes("Assistant Messages") && row.includes("▌"))).toBeDefined();
+    clickDetailRow(h.view, "Assistant Messages");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ select · enter view · esc back");
+    clickDetailRow(h.view, "[Reply two]");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("Second reply body");
+    clickDetailRow(h.view, "[Reply two]");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("Context · Assistant Messages · Reply two");
+    h.view.handleInput("\x1b[D");
+    h.view.handleInput("\x1b");
+    h.view.handleInput("\x1b");
+
+    // Back at the composer with the draft intact; Esc closed the panel, not the board.
+    expect(h.results).toEqual([]);
+    expect(h.view.focus).toBe("input");
+    expect(composerText(h.view.render(120))).toBe("draft text");
+    expect(drafts.get(id)).toBe("draft text");
+  });
+
+  test("modal keys swallow typing and paste, tab still moves focus, and Esc restores the form", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "Which?", 10, FORM_HTML);
+    const drafts = new Map<string, string>();
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 70,
+      drafts,
+      status: () => mainFacts(),
+      readContextDetail: async () => detailSnapshot(),
+    });
+    h.view.render(120);
+    tabToForm(h.view);
+    h.view.openContextDetail();
+    await flush();
+    expect(rightText(h.view.render(120))).toContain("↑↓ browse · enter open · esc close");
+    // Typing and paste are swallowed while the panel is modal.
+    h.view.handleInput("abc");
+    h.view.handleInput(`\x1b[200~pasted\x1b[201~`);
+    expect(drafts.get(id)).toBeUndefined();
+    // Tab passes through: focus moves, while the panel stays mounted.
+    h.view.handleInput("\t");
+    expect(h.view.focus).not.toBe("form");
+    expect(rightText(h.view.render(120))).toContain("↑↓ browse · enter open · esc close");
+    expect(h.view.selectedThreadId).toBe(id);
+    // Escape closes only the panel and returns focus to the form with answers intact.
+    h.view.handleInput("\x1b");
+    const after = h.view.render(120);
+    expect(h.results).toEqual([]);
+    expect(h.view.focus).toBe("form");
+    expect(rightText(after)).toContain("Which database?");
+    expect(rightText(after)).toContain("Submit");
+    expect(rightText(after)).not.toContain("↑↓ browse · enter open · esc close");
+  });
+
+  test("category list and entry body scroll with Page, Home, End, arrows and the wheel", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 70,
+      status: () => mainFacts(),
+      readContextDetail: async () => detailSnapshot(),
+    });
+    h.view.openContextDetail();
+    await flush();
+    // Select Tool Output (fourth overview row; arrows skip non-openable buffer/free).
+    clickDetailRow(h.view, "Tool Output");
+    clickDetailRow(h.view, "Tool Output");
+    let right = rightText(h.view.render(120));
+    expect(right).toContain("Context · Tool Output · 6K tokens · 3.0%");
+    expect(right).toContain("[Result 0] 500 tokens");
+    expect(right).toContain("… more · enter view");
+    expect(right).not.toContain("Body line 40");
+    // PageDown scrolls a category with many entries.
+    const beforePage = right;
+    h.view.handleInput("\x1b[6~");
+    right = rightText(h.view.render(120));
+    expect(right).not.toBe(beforePage);
+    expect(right).toContain("↑↓ select · enter view · esc back");
+    // Home jumps the list back and the arrow moves selection, revealing Result 0.
+    h.view.handleInput("\x1b[H");
+    h.view.handleInput("\x1b[A");
+    h.view.handleInput("\x1b[A");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("[Result 0] 500 tokens");
+    h.view.handleInput("\r");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("Context · Tool Output · Result 0");
+    expect(right).toContain("↑↓ scroll · esc back");
+    const showsBodyLine = (text: string, line: number): boolean =>
+      text.split("\n").some(row => row.trim() === `Body line ${line}`);
+    expect(showsBodyLine(right, 1)).toBe(true);
+    expect(showsBodyLine(right, 40)).toBe(false);
+
+    // PageDown / End / Home / Down move the entry body.
+    h.view.handleInput("\x1b[6~");
+    right = rightText(h.view.render(120));
+    expect(showsBodyLine(right, 1)).toBe(false);
+    h.view.handleInput("\x1b[F");
+    right = rightText(h.view.render(120));
+    expect(showsBodyLine(right, 40)).toBe(true);
+    h.view.handleInput("\x1b[H");
+    right = rightText(h.view.render(120));
+    expect(showsBodyLine(right, 1)).toBe(true);
+    h.view.handleInput("\x1b[B");
+    right = rightText(h.view.render(120));
+    expect(showsBodyLine(right, 1)).toBe(false);
+    expect(showsBodyLine(right, 2)).toBe(true);
+    // Wheel down over the body scrolls by three rows and repaints.
+    const wheelLine = h.view.render(120).findIndex(line => plain(line).includes("Context · Tool Output · Result 0"));
+    expect(wheelLine).toBeGreaterThan(0);
+    const divider = dividerColumn(h.view.render(120));
+    const beforeWheel = rightText(h.view.render(120));
+    h.view.handleInput(`\x1b[<65;${divider + 4};${wheelLine + 1}M`);
+    const afterWheel = rightText(h.view.render(120));
+    expect(afterWheel).not.toBe(beforeWheel);
+  });
+
+  test("compaction overlay outranks Context detail and keeps its Escape behavior", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    let run: CompactRun | undefined;
+    let compacts = 0;
+    let compactsStarted = 0;
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 70,
+      status: () => mainFacts(),
+      readContextDetail: async () => detailSnapshot(),
+      compactRun: () => run,
+      compact: async () => {
+        compactsStarted += 1;
+      },
+    });
+    h.view.openContextDetail();
+    await flush();
+    expect(rightText(h.view.render(120))).toContain("↑↓ browse · enter open · esc close");
+
+    run = { initiator: "board", phase: "running", startedAt: Date.now() - 500, map: compactMapFixture() };
+    let lines = h.view.render(120);
+    expect(rightText(lines)).toContain("Compacting");
+    expect(rightText(lines)).not.toContain("↑↓ browse · enter open · esc close");
+    // Escape on the covering overlay moves focus to Threads without closing the board.
+    h.view.handleInput("\x1b");
+    expect(h.view.focus).toBe("threads");
+    expect(h.results).toEqual([]);
+    lines = h.view.render(120);
+    expect(rightText(lines)).toContain("Compacting");
+    run = undefined;
+    // The detail was dismissed by compaction and stays closed afterward.
+    lines = h.view.render(120);
+    expect(rightText(lines)).not.toContain("↑↓ browse · enter open · esc close");
+    expect(rightText(lines)).toContain("Reply to this thread");
+
+    // Ctrl+K closes the detail and starts a board compaction.
+    h.view.openContextDetail();
+    await flush();
+    expect(rightText(h.view.render(120))).toContain("↑↓ browse · enter open · esc close");
+    h.view.handleInput("\x0b");
+    await flush();
+    expect(compactsStarted).toBe(1);
+    expect(compacts).toBe(0);
+    expect(rightText(h.view.render(120))).not.toContain("↑↓ browse · enter open · esc close");
+  });
+
+  test("strips follow the viewed agent, restore the director, and clear a gone worker", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    let worker: BoardStatusFacts | undefined = workerFacts();
+    const selected: Array<string | undefined> = [];
+    const main = mainFacts({
+      compactionCount: 2,
+      pendingCompaction: { method: "remote", targetTokens: 120_000 },
+      speculationState: "armed",
+    });
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "threads",
+      rows: 40,
+      status: () => main,
+      statusSettings: { ...DEFAULT_STATUS_SETTINGS, stream: ["context_total"] },
+      ircThreads: () => [workerThread()],
+      factsForThread: threadId => (threadId === "0-Explore" ? worker : undefined),
+      onThreadSelect: threadId => selected.push(threadId),
+    });
+    const director = h.view.render(120);
+    expect(leftText(director)).toContain("200K ×2");
+    const directorStrip = inputStripText(director);
+    expect(directorStrip).toContain("42%");
+    expect(directorStrip).toContain("200K ×2");
+    expect(directorStrip).toContain(SHRINK);
+    expect(directorStrip).toContain(SPEC);
+    expect(directorStrip).toContain(THRESHOLD);
+
+    h.view.handleInput("\x1b[B");
+    expect(h.view.selectedThreadId).toBe("0-Explore");
+    expect(selected).toContain("0-Explore");
+    const mirror = h.view.render(120);
+    expect(leftText(mirror)).toContain("100K ×3");
+    expect(leftText(mirror)).not.toContain("200K ×2");
+    const mirrorStrip = inputStripText(mirror);
+    expect(mirrorStrip).toContain("12%");
+    expect(mirrorStrip).toContain("100K ×3");
+    expect(mirrorStrip).toContain(SPEC);
+    expect(mirrorStrip).toContain(THRESHOLD);
+    // The worker has no pending compaction, so main's shrink mark never leaks onto its strip.
+    expect(mirrorStrip).not.toContain(SHRINK);
+    expect(mirrorStrip).not.toContain("42%");
+
+    h.view.handleInput("\x1b[A");
+    const restored = h.view.render(120);
+    expect(leftText(restored)).toContain("200K ×2");
+    expect(inputStripText(restored)).toContain("42%");
+    expect(inputStripText(restored)).toContain(SHRINK);
+
+    // A gone worker clears its own context reading without borrowing main's.
+    worker = undefined;
+    h.view.handleInput("\x1b[B");
+    const gone = h.view.render(120);
+    expect(leftText(gone)).not.toContain("100K ×3");
+    expect(leftText(gone)).not.toContain("200K ×2");
+    const goneStrip = inputStripText(gone);
+    expect(goneStrip).not.toContain("12%");
+    expect(goneStrip).not.toContain("42%");
+    expect(goneStrip).not.toContain(SHRINK);
+    expect(goneStrip).not.toContain(SPEC);
+  });
+
+  test("worker overlay is meter-only; gone worker is unavailable; director loads full snapshot once per open", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    let worker: BoardStatusFacts | undefined = workerFacts();
+    const calls: string[] = [];
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 90,
+      status: () => mainFacts(),
+      ircThreads: () => [workerThread()],
+      factsForThread: threadId => (threadId === "0-Explore" ? worker : undefined),
+      readContextDetail: async threadId => {
+        calls.push(threadId);
+        return detailSnapshot();
+      },
+    });
+    h.view.openContextDetail();
+    await flush();
+    let right = rightText(h.view.render(120));
+    expect(calls).toEqual([id]);
+    expect(right).toContain("Context · 42% used · 84K of 200K");
+    expect(right).toContain("86K left before auto-compaction at 85%");
+    expect(right).toContain("Auto-Compact Buffer");
+    expect(right).toContain("Snapcompact (estimated wire savings)");
+    h.view.handleInput("\x1b");
+    expect(h.results).toEqual([]);
+
+    // Select the worker while the board is open, then open detail: no snapshot read, meter only.
+    h.view.reveal("0-Explore", "input");
+    expect(h.view.selectedThreadId).toBe("0-Explore");
+    h.view.openContextDetail();
+    await flush();
+    right = rightText(h.view.render(120));
+    expect(calls).toEqual([id]);
+    expect(right).toContain("Context · 12% used · 12K of 100K");
+    expect(right).toContain("12K of 100K tokens");
+    expect(right).toContain("Compacted 3 times");
+    expect(right).toContain("Auto-compact at 80%");
+    expect(right).toContain("Compaction summary in progress");
+    expect(right).toContain("Category breakdown unavailable for worker sessions on this host.");
+    expect(right).not.toContain("Auto-Compact Buffer");
+    expect(right).not.toContain("Free Space");
+    expect(right).not.toContain("Snapcompact");
+    expect(right).not.toContain("left before auto-compaction");
+    h.view.handleInput("\x1b");
+    expect(h.results).toEqual([]);
+
+    // A gone worker paints the unavailable-context note, never the director's numbers.
+    worker = undefined;
+    h.view.openContextDetail();
+    await flush();
+    right = rightText(h.view.render(120));
+    expect(calls).toEqual([id]);
+    expect(right).toContain("Context unavailable for this worker session.");
+    expect(right).not.toContain("12K of 100K tokens");
+    expect(right).not.toContain("84K of 200K tokens");
+    expect(right).not.toContain("Category breakdown unavailable for worker sessions on this host.");
+  });
+
+  test("plain fallback strip is inert to clicks", () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const cancelled: Array<string | undefined> = [];
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 40,
+      status: () => mainFacts({ pendingCompaction: { method: "soft" } }),
+      cancelPendingCompaction: threadId => cancelled.push(threadId),
+    });
+    const lines = h.view.render(14);
+    const divider = dividerColumn(lines);
+    const stripLine = plain(inner(lines)[stripRow(lines)]!).slice(divider + 1, -1);
+    expect(stripLine).toContain("42.0%");
+    expect(stripLine).not.toContain(SHRINK);
+    expect(stripLine).not.toContain(SPEC);
+    // Any local strip cell is inert: neither the cancel mark nor the gauge is hit.
+    for (const localCol of [0, 1, 2]) {
+      const x = divider + 2 + localCol;
+      const y = stripRow(lines) + 2;
+      h.view.handleInput(`\x1b[<0;${x};${y}M`);
+    }
+    expect(cancelled).toEqual([]);
+    expect(rightText(h.view.render(14))).not.toContain("↑↓ browse · enter open · esc close");
+    expect(h.results).toEqual([]);
+  });
+});
+
+describe("pane text selection — drag and copy", () => {
+  const threadWithPost = () => {
+    const board = createBoard();
+    const id = open(board, "One", "first line", 1_000);
+    post(board, id, "alpha line one\nalpha line two\nalpha line three", 1_001);
+    return { board, id };
+  };
+
+  /** 0-based board cell of `needle`'s first character in the Conversation pane, derived from rendered rows. */
+  const conversationCell = (lines: readonly string[], needle: string): { row: number; col: number } => {
+    const divider = dividerColumn(lines);
+    const row = lines.findIndex(line => plain(line).slice(divider + 1, -1).includes(needle));
+    expect(row).toBeGreaterThan(0);
+    const right = plain(lines[row]!).slice(divider + 1, -1);
+    return { row, col: divider + 1 + right.indexOf(needle) };
+  };
+
+  /** SGR mouse report at a 0-based board cell; the protocol counts both axes from 1. */
+  const mouse = (view: BoardView, action: "press" | "drag" | "release", col: number, row: number): void => {
+    const button = action === "drag" ? 32 : 0;
+    const suffix = action === "release" ? "m" : "M";
+    view.handleInput(`\x1b[<${button};${col + 1};${row + 1}${suffix}`);
+  };
+
+  const drain = async (): Promise<void> => {
+    for (let index = 0; index < 8; index += 1) await Promise.resolve();
+  };
+
+  test("pane text selection — drag and copy: multi-line drag copies only Conversation text", async () => {
+    const { board, id } = threadWithPost();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const one = conversationCell(lines, "alpha line one");
+    const two = conversationCell(lines, "alpha line two");
+    const three = conversationCell(lines, "alpha line three");
+    const end = three.col + "alpha line three".length;
+    const messagesBefore = board.threads.get(id)!.messages.map(message => message.text);
+
+    mouse(h.view, "press", one.col, one.row);
+    mouse(h.view, "drag", one.col, two.row);
+    mouse(h.view, "drag", end, three.row);
+    mouse(h.view, "release", end, three.row);
+    await drain();
+
+    expect(copies).toEqual(["alpha line one\n  alpha line two\n  alpha line three"]);
+    const copied = copies[0]!;
+    expect(copied).not.toMatch(/[│─╭╮╰╯]/);
+    expect(copied).not.toContain("Reply to this thread");
+    expect(copied).not.toContain("TOPIC");
+    expect(copied).not.toContain("waiting for agent");
+    expect(copied).not.toContain("Director ·");
+    expect(board.threads.get(id)!.messages.map(message => message.text)).toEqual(messagesBefore);
+    expect(rightText(h.view.render(120))).toContain("ViBoard: copied 3 lines.");
+  });
+
+  test("pane text selection — drag and copy: a drag past the pane clamps to Conversation content", async () => {
+    const { board, id } = threadWithPost();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const start = conversationCell(lines, "alpha line one");
+
+    mouse(h.view, "press", start.col, start.row);
+    // Board cell (119, 39) is the bottom-right frame corner, far outside the Conversation body.
+    mouse(h.view, "drag", 119, 39);
+    mouse(h.view, "release", 119, 39);
+    await drain();
+
+    expect(copies).toEqual(["alpha line one\n  alpha line two\n  alpha line three"]);
+    const copied = copies[0]!;
+    expect(copied).not.toMatch(/[│─╭╮╰╯]/);
+    expect(copied).not.toContain("Reply to this thread");
+    expect(copied).not.toContain("TOPIC");
+    expect(copied).not.toContain("waiting for agent");
+    expect(copied).not.toContain("Director ·");
+    expect(copied).not.toContain("[t1]");
+  });
+
+  test("pane text selection — drag and copy: plain clicks select and focus without copying", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    open(board, "Two", "second", 11);
+    const copies: string[] = [];
+    const selected: Array<string | undefined> = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: t1,
+      initialFocus: "input",
+      onThreadSelect: id => selected.push(id),
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const cardRow = lines.findIndex(line => plain(line).slice(0, divider).includes("[t2]"));
+    expect(cardRow).toBeGreaterThan(0);
+    const cardCol = plain(lines[cardRow]!).indexOf("[t2]");
+
+    mouse(h.view, "press", cardCol, cardRow);
+    mouse(h.view, "release", cardCol, cardRow);
+    await drain();
+    expect(h.view.selectedThreadId).toBe("t2");
+    expect(h.view.focus).toBe("threads");
+    expect(selected).toEqual(["t2"]);
+    expect(copies).toEqual([]);
+
+    const next = h.view.render(120);
+    const body = conversationCell(next, "second");
+    mouse(h.view, "press", body.col, body.row);
+    mouse(h.view, "release", body.col, body.row);
+    await drain();
+    expect(h.view.focus).toBe("conversation");
+    expect(copies).toEqual([]);
+    expect(rightText(h.view.render(120))).not.toContain("ViBoard: copied");
+  });
+
+  test("pane text selection — drag and copy: a failed clipboard write surfaces a notice", async () => {
+    const { board, id } = threadWithPost();
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async () => ({ ok: false, error: "clipboard unavailable" }),
+    });
+    const lines = h.view.render(120);
+    const one = conversationCell(lines, "alpha line one");
+    const two = conversationCell(lines, "alpha line two");
+    const end = two.col + "alpha line two".length;
+
+    mouse(h.view, "press", one.col, one.row);
+    mouse(h.view, "drag", end, two.row);
+    mouse(h.view, "release", end, two.row);
+    await drain();
+
+    const rendered = rightText(h.view.render(120));
+    expect(rendered).toContain("ViBoard: copy failed: clipboard unavailable");
+    expect(rendered).not.toContain("ViBoard: copied");
+  });
+
+  test("pane text selection — drag and copy: a partial clipboard write surfaces tmux paste-buffer guidance", async () => {
+    const { board, id } = threadWithPost();
+    const guidance =
+      "tmux blocks clipboard forwarding; text is in the tmux paste buffer; press C-a ] to paste; run tmux set -s set-clipboard on";
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async () => ({ ok: false, partial: true, tmuxBuffer: true, error: guidance }),
+    });
+    const lines = h.view.render(120);
+    const one = conversationCell(lines, "alpha line one");
+    const two = conversationCell(lines, "alpha line two");
+    const end = two.col + "alpha line two".length;
+
+    mouse(h.view, "press", one.col, one.row);
+    mouse(h.view, "drag", end, two.row);
+    mouse(h.view, "release", end, two.row);
+    await drain();
+
+    const rendered = rightText(h.view.render(240));
+    expect(rendered).toContain(`ViBoard: ${guidance}`);
+    expect(rendered).not.toContain("ViBoard: copy failed");
+    expect(rendered).not.toContain("ViBoard: copied");
+  });
+
+  test("pane text selection — drag and copy: a plain click after a drag does not copy again", async () => {
+    const { board, id } = threadWithPost();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const one = conversationCell(lines, "alpha line one");
+    const three = conversationCell(lines, "alpha line three");
+    const end = three.col + "alpha line three".length;
+
+    mouse(h.view, "press", one.col, one.row);
+    mouse(h.view, "drag", end, three.row);
+    mouse(h.view, "release", end, three.row);
+    await drain();
+    expect(copies).toHaveLength(1);
+
+    const again = h.view.render(120);
+    const two = conversationCell(again, "alpha line two");
+    mouse(h.view, "press", two.col, two.row);
+    mouse(h.view, "release", two.col, two.row);
+    await drain();
+    expect(copies).toHaveLength(1);
+  });
+});
+
+describe("pane text selection — glyphs and clipping", () => {
+  /** Whether an SGR sequence sets inverse (7) rather than clearing it (27). */
+  const hasInverse = (sgr: string): boolean => {
+    const match = /^\x1b\[([0-9;]*)m$/.exec(sgr);
+    if (match === null) return false;
+    return match[1]!.split(";").filter(Boolean).map(Number).includes(7);
+  };
+  const settle = async (): Promise<void> => {
+    for (let turn = 0; turn < 8; turn += 1) await Promise.resolve();
+  };
+  /** Board columns are 0-based; SGR mouse sequences count from 1. */
+  const dragSelect = (view: BoardView, from: { col: number; row: number }, to: { col: number; row: number }): void => {
+    view.handleInput(`\x1b[<0;${from.col + 1};${from.row + 1}M`);
+    view.handleInput(`\x1b[<32;${to.col + 1};${to.row + 1}M`);
+    view.handleInput(`\x1b[<0;${to.col + 1};${to.row + 1}m`);
+  };
+  const conversationRow = (lines: readonly string[], needle: string): number => {
+    const divider = dividerColumn(lines);
+    return lines.findIndex(line => plain(line).slice(divider + 1, -1).includes(needle));
+  };
+
+  test("pane text selection — glyphs and clipping: a drag ending inside a wide glyph copies the whole glyph", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "wide 中 and 😀 tail", 10);
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const contentLeft = divider + 2;
+    const row = conversationRow(lines, "😀");
+    expect(row).toBeGreaterThanOrEqual(0);
+    const line = lines[row]!;
+    let glyphCol = -1;
+    for (let col = contentLeft; col < 118; col += 1) {
+      if (cellAt(line, col) === "😀") {
+        glyphCol = col;
+        break;
+      }
+    }
+    expect(glyphCol).toBeGreaterThanOrEqual(contentLeft);
+    // Press at the first content cell, drag into the glyph's second cell, release.
+    dragSelect(h.view, { col: contentLeft, row }, { col: glyphCol + 1, row });
+    await settle();
+    expect(copies).toHaveLength(1);
+    const copied = copies[0]!;
+    expect(copied).toBe("  wide 中 and 😀");
+    expect(copied).not.toContain("\uFFFD");
+    // No lone surrogate half survived the cell cut.
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(copied)).toBe(false);
+  });
+
+  test("pane text selection — glyphs and clipping: a clipped Stream row copies its visible prefix and not the hidden suffix", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 10);
+    const toolText = `read ${"x".repeat(200)}HIDDEN_SUFFIX`;
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "stream",
+      stream: () => ({
+        blocks: [{ id: 1, kind: "tool" as const, text: toolText }],
+        active: false,
+        updatedAt: undefined,
+      }),
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const row = lines.findIndex(line => plain(line).slice(1, divider).includes("▸ read"));
+    expect(row).toBeGreaterThan(0);
+    const visible = plain(lines[row]!).slice(2, divider).trimEnd();
+    expect(visible.startsWith("▸ read ")).toBe(true);
+    expect(visible.endsWith("…")).toBe(true);
+    expect(plain(lines[row]!)).not.toContain("HIDDEN_SUFFIX");
+    // Drag from the first content cell across the pane's full inner width to its last cell.
+    dragSelect(h.view, { col: 2, row }, { col: divider - 1, row });
+    await settle();
+    expect(copies).toHaveLength(1);
+    expect(copies[0]).toBe(visible);
+    expect(copies[0]).toContain("…");
+    expect(copies[0]).not.toContain("HIDDEN_SUFFIX");
+  });
+
+  test("pane text selection — glyphs and clipping: inverse highlight stays inside the selected Conversation cells", async () => {
+    const board = createBoard();
+    const id = open(board, "One", "hello selection world", 10);
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: id,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const linesBefore = h.view.render(120);
+    const divider = dividerColumn(linesBefore);
+    const contentLeft = divider + 2;
+    const row = conversationRow(linesBefore, "hello selection world");
+    expect(row).toBeGreaterThanOrEqual(0);
+    const selectedCol = contentLeft + 3;
+    expect(hasInverse(sgrAt(linesBefore[row]!, selectedCol))).toBe(false);
+    dragSelect(h.view, { col: contentLeft, row }, { col: contentLeft + 6, row });
+    await settle();
+    expect(copies).toHaveLength(1);
+    const linesAfter = h.view.render(120);
+    // A selected cell between the pane's text columns carries inverse styling.
+    expect(selectedCol).toBeGreaterThan(divider + 1);
+    expect(selectedCol).toBeLessThan(118);
+    expect(hasInverse(sgrAt(linesAfter[row]!, selectedCol))).toBe(true);
+    expect(sgrAt(linesAfter[row]!, selectedCol)).toContain("7");
+    expect(linesAfter[row]).toContain("\x1b[7m");
+    // The top border row keeps its pre-drag SGR and never gains inverse.
+    for (let col = 0; col < 120; col += 1) {
+      expect(sgrAt(linesAfter[0]!, col)).toBe(sgrAt(linesBefore[0]!, col));
+      expect(hasInverse(sgrAt(linesAfter[0]!, col))).toBe(false);
+    }
+    // The divider column, and every cell left of the pane, stay untouched on every row.
+    for (let index = 0; index < linesAfter.length; index += 1) {
+      for (let col = 0; col <= divider; col += 1) {
+        expect(sgrAt(linesAfter[index]!, col)).toBe(sgrAt(linesBefore[index]!, col));
+        expect(hasInverse(sgrAt(linesAfter[index]!, col))).toBe(false);
+      }
+    }
+    // The selected row's scrollbar cell sits outside the selected range too.
+    expect(hasInverse(sgrAt(linesAfter[row]!, 118))).toBe(false);
+    expect(hasInverse(sgrAt(linesAfter[row]!, contentLeft + 20))).toBe(false);
+  });
+});
+
+describe("pane text selection — keys and notices", () => {
+  const drain = async (): Promise<void> => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+  };
+
+  const buildConversation = (): { board: BoardState; threadId: string } => {
+    const board = createBoard();
+    const threadId = open(board, "Alpha thread", "first message", 10);
+    for (let index = 1; index <= 12; index += 1) {
+      post(board, threadId, `message number ${index} with enough words to wrap around maybe`, 20 + index);
+    }
+    return { board, threadId };
+  };
+
+  const drag = (h: Harness, fromCol: number, fromRow: number, toCol: number, toRow: number): void => {
+    h.view.handleInput(`\x1b[<0;${fromCol + 1};${fromRow + 1}M`);
+    h.view.handleInput(`\x1b[<32;${toCol + 1};${toRow + 1}M`);
+    h.view.handleInput(`\x1b[<0;${toCol + 1};${toRow + 1}m`);
+  };
+
+  const wheelUp = (h: Harness, col: number, row: number): void => {
+    h.view.handleInput(`\x1b[<64;${col + 1};${row + 1}M`);
+  };
+
+  test("pane text selection — keys and notices: scrolling after a drag keeps the selected text for Alt+C", async () => {
+    const { board, threadId } = buildConversation();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: threadId,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const before = h.view.render(120);
+    const divider = dividerColumn(before);
+    const msgRow = rightRow(before, "message number 12");
+    expect(msgRow).toBeGreaterThan(0);
+    drag(h, divider + 2, msgRow - 1, divider + 2 + 60, msgRow);
+    await drain();
+    const selected = "Director · 1970-01-01\n  message number 12 with enough words to wrap around maybe";
+    expect(copies).toEqual([selected]);
+    const afterDrag = h.view.render(120);
+    // The copy notice lands at the tail and scrolls the viewport; the selected rows stay visible.
+    expect(rightRow(afterDrag, "message number 12")).toBeGreaterThan(0);
+    expect(afterDrag.some(line => line.includes("\x1b[7m"))).toBe(true);
+    const topBefore = rightText(afterDrag).split("\n")[0];
+    for (let step = 0; step < 6; step += 1) wheelUp(h, divider + 10, 3);
+    const afterScroll = h.view.render(120);
+    expect(rightText(afterScroll).split("\n")[0]).not.toBe(topBefore);
+    expect(rightText(afterScroll)).toContain("message number 1 with");
+    expect(rightRow(afterScroll, "message number 12")).toBe(-1);
+    expect(afterScroll.some(line => line.includes("\x1b[7m"))).toBe(false);
+    h.view.handleInput("\x1bc");
+    await drain();
+    expect(copies).toEqual([selected, selected]);
+  });
+
+  test("pane text selection — keys and notices: Alt+C with no selection copies the focused pane's visible rows", async () => {
+    const { board, threadId } = buildConversation();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: threadId,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const width = 120;
+    const lines = h.view.render(width);
+    const divider = dividerColumn(lines);
+    const boundary = inner(lines).findIndex(line => /^[─ ]+$/.test(plain(line).slice(divider + 1, -1)));
+    expect(boundary).toBeGreaterThan(0);
+    const visibleRows = inner(lines)
+      .slice(0, boundary + 1)
+      .map(line => plain(line).slice(divider + 2, width - 2).trimEnd());
+    const expected = visibleRows.join("\n").replace(/^(?:[ \t]*\n)+/, "").replace(/\s+$/, "");
+    expect(expected).toContain("message number 5 with enough words to wrap around maybe");
+    expect(expected).toContain("message number 12 with enough words to wrap around maybe");
+    expect(expected).not.toContain("message number 4 with enough words to wrap around maybe");
+    expect(expected).not.toContain("Alpha thread");
+    expect(expected).not.toContain("Reply to this thread");
+    expect(expected).not.toContain("no output yet");
+    h.view.handleInput("\x1bc");
+    await drain();
+    expect(copies).toEqual([expected]);
+  });
+
+  test("pane text selection — keys and notices: first escape clears the selection, second closes the board", async () => {
+    const { board, threadId } = buildConversation();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: threadId,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const msgRow = rightRow(lines, "message number 12");
+    expect(msgRow).toBeGreaterThan(0);
+    drag(h, divider + 2, msgRow - 1, divider + 2 + 6, msgRow);
+    await drain();
+    expect(copies).toHaveLength(1);
+    const selected = h.view.render(120);
+    expect(selected.some(line => line.includes("\x1b[7m"))).toBe(true);
+    h.view.handleInput("\x1b");
+    const cleared = h.view.render(120);
+    expect(cleared.some(line => line.includes("\x1b[7m"))).toBe(false);
+    expect(plain(cleared[0]!)).toContain("ViBoard");
+    expect(h.results).toEqual([]);
+    h.view.handleInput("\x1b");
+    expect(h.results).toEqual([{ kind: "close" }]);
+  });
+
+  test("pane text selection — keys and notices: copy failure shows a notice and keeps the board open", async () => {
+    const { board, threadId } = buildConversation();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: threadId,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: false, error: "nope" };
+      },
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const row = rightRow(lines, "Director");
+    expect(row).toBeGreaterThan(0);
+    drag(h, divider + 2, row, divider + 10, row);
+    await drain();
+    expect(copies).toEqual(["Director"]);
+    const after = h.view.render(120);
+    expect(after.map(plain).join("\n")).toContain("ViBoard: copy failed: nope");
+    expect(plain(after[0]!)).toContain("ViBoard");
+    expect(h.results).toEqual([]);
+  });
+
+  test("pane text selection — keys and notices: successful copy shows the copied line count notice", async () => {
+    const { board, threadId } = buildConversation();
+    const h = harness({ board, rows: 40, initialThreadId: threadId, initialFocus: "conversation" });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    const row = rightRow(lines, "Director");
+    expect(row).toBeGreaterThan(0);
+    drag(h, divider + 2, row, divider + 10, row);
+    await drain();
+    const after = h.view.render(120);
+    expect(after.map(plain).join("\n")).toContain("ViBoard: copied 1 line.");
+    expect(h.results).toEqual([]);
+  });
+
+  test("pane text selection — keys and notices: divider drag still resizes and copies nothing", () => {
+    const { board, threadId } = buildConversation();
+    const copies: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: threadId,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const lines = h.view.render(120);
+    const divider = dividerColumn(lines);
+    h.view.handleInput(`\x1b[<0;${divider + 1};2M`);
+    h.view.handleInput(`\x1b[<32;${divider + 11};8M`);
+    h.view.handleInput(`\x1b[<0;${divider + 11};8m`);
+    const resized = h.view.render(120);
+    expect(dividerColumn(resized)).toBeGreaterThan(divider);
+    expect(copies).toEqual([]);
+    expect(resized.map(plain).join("\n")).not.toContain("ViBoard: copy");
+    expect(h.results).toEqual([]);
+  });
+});

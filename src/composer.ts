@@ -1,7 +1,4 @@
-import type {
-  AutocompleteItem,
-  AutocompleteProvider,
-} from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+import type { AutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { findScopedSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
   cfgAutocompleteMaxVisible,

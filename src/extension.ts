@@ -41,15 +41,32 @@ import {
   askAwaitJudge,
   askPlanCandidate,
   askPlanSplit,
+  askTelegraphicJudge,
   borrowMouseCaptureFor,
+  cancelPendingColdCompaction,
+  commitTodoPhases as commitTodoSeam,
+  createWorkerHost,
+  getBranchView,
+  copyTextToClipboard,
   localBuiltinHost,
+  localMainFollowUpBridge,
   localMainSession,
+  readAgentMeter,
   readAgentNames,
   readCompactionMap,
+  readContextDetail as readContextDetailSnapshot,
   readContextView,
+  readTodoPhases as readTodoSeam,
+  workerHostAvailable,
   type BuiltinHostSession,
+  type ClipboardCopyResult,
   type ContextViewSnapshot,
+  type HostMeterExtras,
+  type HostPendingCompaction,
+  type MainFollowUpBridge,
 } from "./host";
+import { TelegraphicGuard, detectTelegraphic, telegraphicExcerpt, telegraphicNote } from "./telegraphic";
+
 import { rewriteToolResult } from "./tool-results";
 import { BUILTIN_PROXY_TOOL_NAMES, installBuiltinProxies } from "./builtin-proxy";
 import {
@@ -63,6 +80,7 @@ import {
   normalizeViboardArgs,
   stripDerivedEditKeys,
 } from "./tool-args";
+import { WorkerRuntime, type WorkerHost, type WorkerState } from "./worker-runtime";
 import {
   PLAN_GATE_BIND,
   PLAN_GATE_BLOCK,
@@ -71,6 +89,7 @@ import {
   PLAN_GATE_QUERY,
   PLAN_OFFER_TEXT,
   formatDecisionReply,
+  SPLIT_INPUT_MAX,
   formatPlanPrompt,
   formatPromoteReply,
   formatQueryRefineReply,
@@ -79,6 +98,7 @@ import {
   isPlanOfferForm,
   matchPlanAdjacency,
   matchPlanMarker,
+  matchTaskMarker,
   matchThreadMarker,
   normalizePlanQuery,
   parsePlanParts,
@@ -134,6 +154,7 @@ import {
   BUDGET_GLOBAL_KEY,
   BUDGET_LABEL,
   BUDGET_QUERY,
+  TODO_TASK_GLOBAL_KEY,
   COMPACTION_LABEL,
   COMPACT_READ_CHARS,
   CONTEXT_LABEL,
@@ -166,11 +187,17 @@ import {
   buildDeadlineEvent,
   buildDraftEvent,
   buildOpenEvent,
+  buildOversightThreadEvent,
   buildPostEvent,
   buildProposeEvent,
   buildPromoteEvent,
   buildReplyEvent,
   buildSplitEvent,
+  buildTodoActorEvent,
+  buildTodoCompletionEvent,
+  buildTodoTaskBudgetEvent,
+  buildTodoTaskTimeEvent,
+  buildTodoThreadEvent,
   createBoard,
   allocateThreadId,
   awaitingOperator,
@@ -196,7 +223,8 @@ import {
   markFormAnswered,
   nearDuplicate,
   parseBudgetArgs,
-  parseBudgetField,
+  planClosedThreadPrune,
+  planThreadTrim,
   REVIEW_REQUEST,
   REVIEW_ROW,
   sanitizeText,
@@ -213,13 +241,13 @@ import {
   sanitizeFormData,
   splitThreadSpend,
   takeQueued,
+  type BoardEvent,
   type BoardState,
   type BudgetCaps,
   type BudgetLevel,
   type BudgetSnapshot,
   type BudgetState,
   type CostSource,
-  type Message,
   type PlanDecision,
   type PlanMeta,
   type PlanStage,
@@ -229,8 +257,36 @@ import {
   type ThreadBudget,
   type ThreadKind,
   type ThreadSpend,
+  type TodoActorSource,
   type Validation,
 } from "./state";
+import {
+  MAX_TODO_LEDGER_ROWS,
+  applyTodoMarkers,
+  buildTodoLedger,
+  cloneTodoPhases,
+  committedTodoPhasesFromResult,
+  deriveTodoTaskTags,
+  diffTodoPhases,
+  migrateTaskBudgets,
+  parseTodoMarkers,
+  pruneCompletedTodoTasks,
+  runTodoVerb,
+  scanTodoPhases,
+  stripTodoMarkers,
+  taskBudgetNote,
+  taskBudgetState,
+  todoCounts,
+  todoHeaderText,
+  todoSubject,
+  todoToolNote,
+  todoTaskBudgetView,
+  todoPhasesFingerprint,
+  validateTodoPhases,
+  type TaskBudgetView,
+  type TodoLedgerEntry,
+  type TodoPhase,
+} from "./todo";
 import { StreamFeed, toolDetail, toolSummary } from "./stream";
 import { IrcThreads, MAX_IRC_TITLE, type IrcSession } from "./irc";
 import { brandWord } from "./brand";
@@ -264,7 +320,6 @@ import {
   contextLedger,
   contextNoticeText,
   contextWarningNote,
-  elidedAnchorText,
   noteCompact,
   noteElide,
   notePin,
@@ -293,7 +348,7 @@ import {
 export const VIBOARD_TOOL_NAMES = {
   open: "viboard_open",
   post: "viboard_post",
-  list: "viboard_list",
+  list: "viboard_threads",
   read: "viboard_read",
   close: "viboard_close",
   plan: "viboard_plan",
@@ -302,6 +357,19 @@ export const VIBOARD_TOOL_NAMES = {
 } as const;
 export type ViboardAction = keyof typeof VIBOARD_TOOL_NAMES;
 const VIBOARD_TOOLS: readonly string[] = Object.values(VIBOARD_TOOL_NAMES);
+/** One tool per worker action, same exact-shape discipline as the board tools. */
+export const VIBOARD_WORKER_TOOL_NAMES = {
+  spawn: "viboard_spawn",
+  send: "viboard_send",
+  kill: "viboard_kill",
+  list: "viboard_list",
+} as const;
+export type ViboardWorkerAction = keyof typeof VIBOARD_WORKER_TOOL_NAMES;
+const VIBOARD_WORKER_TOOLS: readonly string[] = Object.values(VIBOARD_WORKER_TOOL_NAMES);
+/** Host `vibe_*` tools masked while vibe is active on a worker-capable host. */
+const MASKED_VIBE_TOOLS: readonly string[] = ["vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"];
+/** The host wait tool, offered alongside the worker tools whenever they are. */
+const WAIT_TOOL_NAME = "wait";
 const CONTEXT_TOOL_NAME = "viboard_context";
 const WIDGET_KEY = "omp-viboard";
 
@@ -318,11 +386,15 @@ export const VIBOARD_RULES_MARKER = "ViBoard rules:";
 
 /** Byte-stable rules for vibe mode. Never embed turn state or terminal dimensions here. */
 export const VIBOARD_RULES = `<system-reminder>
-${VIBOARD_RULES_MARKER} threaded conversations with the operator. Each thread is one topic; open one per topic, never bundle unrelated questions, and keep working — replies arrive as user messages, so never wait or poll. Put status and questions in the thread that owns the topic; when a thread is settled call viboard_close — after a ctrl-r review request it closes directly, otherwise it asks the operator to agree and stays open until they do; when asked to review a thread, ask to close it if settled, otherwise post the remaining question. Use viboard_list/read to reorient. Write plainly for a non-expert: short sentences, no jargon, file paths, or tool chatter; state the question, options, and next step. Free prose belongs only in your final assistant message (General); a turn that posts to General (a form or a status) is not mirrored.
+${VIBOARD_RULES_MARKER} threaded conversations with the operator. Each thread is one topic; open one per topic, never bundle unrelated questions, and keep working — replies arrive as user messages, so never wait or poll. Put status and questions in the thread that owns the topic; when a thread is settled call viboard_close — after a ctrl-r review request it closes directly, otherwise it asks the operator to agree and stays open until they do; when asked to review a thread, ask to close it if settled, otherwise post the remaining question. Use viboard_threads/read to reorient. Write plainly for a non-expert: short sentences, no jargon, file paths, or tool chatter; state the question, options, and next step. Free prose belongs only in your final assistant message (General); a turn that posts to General (a form or a status) is not mirrored.
 
 Forms: one <form> per message: named radio/checkbox groups, <select>, text inputs, <textarea>; checked/selected preselect; no button/script/style; choice groups get a free-text "Other" row. The latest form renders in the Input pane; keep it short. If the operator replies while a form is open, update it with viboard_post plus html when the answer changes a question.
 
-Plans: a drafting worker is read-only and answers only about the plan; nothing is implemented before the operator approves. The drafting worker writes local://<slug>-plan.md; verify with read, then call viboard_propose with the thread (query for open questions, at most 6 of 500 characters). A plan whose markdown asks a question is refused without query. The thread cannot close before the decision; Save closes it unexecuted. Start every worker brief with \`[ViBoard thread <id>]\` (plan research may use \`[ViBoard plan <id> <slug>]\`) so spend lands on the card.
+Plans: a drafting worker is read-only and answers only about the plan; nothing is implemented before the operator approves. The drafting worker writes local://<slug>-plan.md; verify with read, then call viboard_propose with the thread (query for open questions, at most 6 of 500 characters). A plan whose markdown asks a question is refused without query. The thread cannot close before the decision; Save closes it unexecuted.
+
+Workers: \`viboard_spawn\` (optional \`agent\`), \`viboard_send\`, \`viboard_kill\`, \`viboard_list\`, host \`wait\` (results also self-deliver). Start every worker brief with \`[ViBoard thread <id>]\` (plan research may use \`[ViBoard plan <id> <slug>]\`) so spend lands on the card.
+
+Todo: keep one active task and mark progress on existing tasks with {{todo:start <tag>}}, {{todo:done <tag>}}, or {{todo:drop <tag>}} markers; create tasks with the todo tool.
 
 Budgets: viboard_budget sets tokens, cost, or seconds caps on a thread; when one warns, keep posts brief, and when exhausted wrap up, post what remains, and ask the operator for a raise.
 
@@ -336,7 +408,7 @@ export const VIBOARD_COMPACT_RULES_MARKER = "ViBoard compact rules:";
 
 /** Small-context replacement for the four director blocks: one compact block plus the availability note. */
 export const VIBOARD_COMPACT_RULES = `<system-reminder>
-${VIBOARD_COMPACT_RULES_MARKER} keep each topic in its own thread; never wait or poll — replies arrive as messages. Put questions in the owning thread with a <form>; free prose only in the final message (General). Plans are read-only until approved: brief a worker to write the plan file, verify it, then viboard_propose (query for open questions). Start briefs with [ViBoard thread <id>], and plan-worker briefs with [ViBoard plan <id> <slug>]. Answer worker questions with vibe_send; otherwise ask the operator in the owning thread and relay the answer. Pack briefs with files, constraints, stop lines, facts, and evidence. Reading is your only work tool; delegate work to vibe_spawn and read only to verify claims or audit diffs.
+${VIBOARD_COMPACT_RULES_MARKER} keep each topic in its own thread; never wait or poll — replies arrive as messages. Put questions in the owning thread with a <form>; free prose only in the final message (General). Plans are read-only until approved: brief a worker to write the plan file, verify it, then viboard_propose (query for open questions). Start briefs with [ViBoard thread <id>], and plan-worker briefs with [ViBoard plan <id> <slug>]. Answer worker questions with viboard_send; otherwise ask the operator in the owning thread and relay the answer. Pack briefs with files, constraints, stop lines, facts, and evidence. Reading is your only work tool; delegate work to viboard_spawn and read only to verify claims or audit diffs.
 </system-reminder>`;
 
 /**
@@ -359,7 +431,7 @@ export function compactPromptFor(
 }
 
 /** A short periodic nudge on the ephemeral context tail; never part of the cached system prompt. */
-export const VIBOARD_NUDGE = `<system-reminder>\nViBoard reminder: keep each topic in its own thread, check open threads with viboard_list before posting, and ask to close settled threads.\n</system-reminder>`;
+export const VIBOARD_NUDGE = `<system-reminder>\nViBoard reminder: keep each topic in its own thread, check open threads with viboard_threads before posting, and ask to close settled threads.\n</system-reminder>`;
 
 export const VIBOARD_ACK_PROMPT_MARKER = "The operator messaged ViBoard";
 
@@ -374,7 +446,7 @@ export const VIBE_TOOLSET_NOTE_MARKER = "Vibe toolset note:";
 export const VIBE_TOOLSET_TOOLS = [
   "viboard_open",
   "viboard_post",
-  "viboard_list",
+  "viboard_threads",
   "viboard_read",
   "viboard_close",
   "viboard_plan",
@@ -382,11 +454,11 @@ export const VIBE_TOOLSET_TOOLS = [
   "viboard_budget",
   "read",
   "todo",
-  "vibe_spawn",
-  "vibe_send",
-  "vibe_wait",
-  "vibe_kill",
-  "vibe_list",
+  "viboard_spawn",
+  "viboard_send",
+  "viboard_kill",
+  "viboard_list",
+  "wait",
 ] as const;
 
 /** The host's rewritten Toolset line and tool inventory carry the list; the note only names its authority. */
@@ -394,6 +466,19 @@ export const VIBE_TOOLSET_NOTE = `<system-reminder>\n${VIBE_TOOLSET_NOTE_MARKER}
 
 /** Tool names that park the director at a yield point, where held operator input is delivered. */
 export const QUEUE_YIELD_TOOLS: Readonly<Record<string, true>> = { vibe_wait: true, wait: true };
+
+/** Work tools whose batches need an active todo task (reads, todo, and board traffic do not count). */
+export const TODO_WORK_TOOLS: Readonly<Record<string, true>> = {
+  edit: true,
+  write: true,
+  ast_edit: true,
+  bash: true,
+  eval: true,
+  python: true,
+  vibe_spawn: true,
+  viboard_spawn: true,
+  task: true,
+};
 
 /** The host's own vibe directive (`vibe-mode-active.md`); its toolset sentence predates this tool. */
 export const VIBE_CONTEXT_MESSAGE_TYPE = "vibe-mode-context";
@@ -413,7 +498,7 @@ export const VIBE_DELEGATE_NOTE_MARKER = "Vibe delegation:";
 
 /** Vibe's toolset has no `task`, so the director's only work tool is `read`; point work at workers. */
 export const VIBE_DELEGATE_NOTE = `<system-reminder>
-${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool. Delegate investigation and implementation to \`vibe_spawn\`. Pack each brief with exact files, constraints, stop lines, the facts it must use, and what evidence to report; the worker finishes in one turn. Answer worker questions: reply with \`vibe_send\` when you know. Otherwise ask the operator in the owning thread and relay the answer. Keep the engineering judgment: check the real bottleneck and layer before planning. Commit to the root-cause design, not a timid patch. Audit a worker's diff across producer/consumer seams before landing. Read only to verify claims, audit diffs, or check a narrow fact.
+${VIBE_DELEGATE_NOTE_MARKER} reading is your only work tool. Delegate investigation and implementation to \`viboard_spawn\`. Pack each brief with exact files, constraints, stop lines, the facts it must use, and what evidence to report; the worker finishes in one turn. Answer worker questions: reply with \`viboard_send\` when you know. Otherwise ask the operator in the owning thread and relay the answer. Keep the engineering judgment: check the real bottleneck and layer before planning. Commit to the root-cause design, not a timid patch. Audit a worker's diff across producer/consumer seams before landing. Read only to verify claims, audit diffs, or check a narrow fact.
 </system-reminder>`;
 
 export const VIBE_WORKER_NOTE_MARKER = "Vibe worker:";
@@ -433,7 +518,7 @@ ${VIBE_WORKER_COMPACT_NOTE_MARKER} facts from the brief and its files beat assum
 export const VIBE_PEER_NOTE_MARKER = "Vibe peer questions:";
 
 /** A worker's peer answer only counts if it reaches the director through the asker's turn result, not between workers. */
-export const VIBE_PEER_NOTE = `<system-reminder>\n${VIBE_PEER_NOTE_MARKER} a brief may let its worker message another worker over omp's IRC bus (\`write\` to \`agent://<id>\`) to ask a question or exchange a fact, never to coordinate work. Exception: a split plan's sibling drafting workers, when the split result says so, may exchange design notes over the IRC bus about the shared design; the director still decides. Include this line only when the brief has a live peer, filling in that peer's id from its spawn result or \`vibe_list\`: "Peer questions: you may message the peer at \`agent://<its id>\` to ask a question or exchange a fact; report the answer and any agreement in your turn result, never block on a peer, and never take scope or implementation approval from one." The asker's turn result is how the answer reaches you.\n</system-reminder>`;
+export const VIBE_PEER_NOTE = `<system-reminder>\n${VIBE_PEER_NOTE_MARKER} a brief may let its worker message another worker over omp's IRC bus (\`write\` to \`agent://<id>\`) to ask a question or exchange a fact, never to coordinate work. Exception: a split plan's sibling drafting workers, when the split result says so, may exchange design notes over the IRC bus about the shared design; the director still decides. Include this line only when the brief has a live peer, filling in that peer's id from its spawn result or \`viboard_list\`: "Peer questions: you may message the peer at \`agent://<its id>\` to ask a question or exchange a fact; report the answer and any agreement in your turn result, never block on a peer, and never take scope or implementation approval from one." The asker's turn result is how the answer reaches you.\n</system-reminder>`;
 
 export const VIBOARD_AWAIT_NOTE_MARKER = "Vibe await note:";
 
@@ -477,7 +562,7 @@ export function planTooLargeError(size: number): string {
 export const VIBOARD_IRC_STEER_MARKER = "ViBoard Worker steer:";
 /** A steer note goes to the director only; the worker sees the director's relay. */
 export function ircSteerPrompt(threadId: string, runId: string, text: string): string {
-  return `<system-reminder>\n${VIBOARD_IRC_STEER_MARKER} the operator wrote in Worker thread ${sanitizeText(threadId)} (worker session ${sanitizeText(runId)}) — "${sanitizeText(text)}". Relay it to that worker with vibe_send unless it conflicts with the brief or the run is over; the worker sees your relay, not this note.\n</system-reminder>`;
+  return `<system-reminder>\n${VIBOARD_IRC_STEER_MARKER} the operator wrote in Worker thread ${sanitizeText(threadId)} (worker session ${sanitizeText(runId)}) — "${sanitizeText(text)}". Relay it to that worker with viboard_send unless it conflicts with the brief or the run is over; the worker sees your relay, not this note.\n</system-reminder>`;
 }
 
 export const VIBE_DEADLINE_MARKER = "Vibe deadline:";
@@ -734,14 +819,22 @@ type BoundarySession = {
  */
 export function compactionBoundaryFacts(
   contextWindow: number | undefined,
-  getRef: (id: string) => { session: BoundarySession | null } | undefined = id => {
-    const session = AgentRegistry.global().get(id)?.session;
-    return session && isAgentViewSession(session) ? { session } : undefined;
-  },
+  source?:
+    | ((id: string) => { session: BoundarySession | null } | undefined)
+    | BoundarySession
+    | null,
 ): CompactionFacts {
   if (contextWindow === undefined || contextWindow <= 0) return {};
   try {
-    const session = getRef(MAIN_AGENT_ID)?.session;
+    let session: BoundarySession | null | undefined;
+    if (typeof source === "function") {
+      session = source(MAIN_AGENT_ID)?.session;
+    } else if (source !== undefined) {
+      session = source;
+    } else {
+      const handle = AgentRegistry.global().get(MAIN_AGENT_ID)?.session;
+      session = handle && isAgentViewSession(handle) ? handle : undefined;
+    }
     if (!session) return {};
     const boundaries = getSessionCompactionBoundaries(session.settings, contextWindow, session.model);
     if (!boundaries) return {};
@@ -804,16 +897,22 @@ export interface ViboardExtensionOptions {
   planJudge?: (plan: string, title: string) => Promise<boolean | undefined>;
   /** JUDGE-role vote on whether a topic has outgrown a topic thread; default calls `askPlanCandidate`. */
   planCandidateJudge?: (title: string, transcript: string) => Promise<boolean | undefined>;
+  /** JUDGE-role vote on whether a posted message reads as compressed notes; default calls `askTelegraphicJudge`. */
+  telegraphicJudge?: (ctx: ExtensionContext, excerpt: string) => Promise<boolean | undefined>;
   /** Live subagent session for an IRC thread; default resolves the registry handle. */
   ircSession?: (id: string) => IrcSession | null;
   /** Observes the dependency object handed to the board view (a test seam, like `settings`). */
   boardDeps?: (deps: BoardViewDeps) => void;
   /** Observes the built board view (a test seam, like `boardDeps`). */
   boardView?: (view: BoardView) => void;
+  /** Observes one full turn-allocation pass (test seam). */
+  onTurnAllocation?: () => void;
   /** The host's shimmer style for this board open; default reads `display.shimmer` and `tui.motion`. */
   shimmer?: (ctx: ExtensionContext) => Promise<ShimmerMode | undefined>;
   /** Built-in alias host seam; default reads the local AgentSession through the registry. */
   builtinHost?: (agentId: string) => BuiltinHostSession | undefined;
+  /** Follow-up queue seam for advisor handoff and wait promotion; default reads local main. */
+  followUpBridge?: () => MainFollowUpBridge | undefined;
   compact?: (ctx: ExtensionContext, request?: ContextCompactRequest) => Promise<void>;
   /** One `/shake` run; default resolves the local main session and calls its `shake`. */
   shake?: (ctx: ExtensionContext, mode: ShakeMode) => Promise<ShakeResult>;
@@ -821,6 +920,14 @@ export interface ViboardExtensionOptions {
   compactMap?: () => CompactMap | undefined | Promise<CompactMap | undefined>;
   /** The `/context` snapshot the `viboard_context` tool reads; default reads the main session. */
   contextView?: () => Promise<ContextViewSnapshot | undefined>;
+  /** The `/context` snapshot the Context detail overlay reads; default reads main with savings. */
+  contextDetail?: () => Promise<ContextViewSnapshot | undefined>;
+  /** Clipboard test seam for `/todo copy`; carries optional partial/tmuxBuffer/via extras. */
+  copyClipboard?: (
+    text: string,
+  ) => Promise<ClipboardCopyResult | { ok: true } | { ok: false; error: string }>;
+  /** Worker host seam for the worker tools; absent means worker tools are unavailable. */
+  workerHost?: (ctx: ExtensionContext) => WorkerHost | undefined;
 }
 
 interface ViboardDetails {
@@ -828,6 +935,7 @@ interface ViboardDetails {
   id?: string;
   open?: number;
   error?: string;
+  worker?: { id: string; agent: string; jobId: string; state?: WorkerState };
 }
 
 type PlanGateGlobal = Map<string, PlanGateSnapshot>;
@@ -850,14 +958,109 @@ function budgetSnapshotMap(): BudgetGlobal {
   return created;
 }
 
+/** Cross-factory run id → task tag attribution map, shared through a global symbol. */
+function todoTaskBindingMap(): Map<string, string> {
+  const current = Reflect.get(globalThis, TODO_TASK_GLOBAL_KEY);
+  if (current instanceof Map) return current as Map<string, string>;
+  const created = new Map<string, string>();
+  Reflect.set(globalThis, TODO_TASK_GLOBAL_KEY, created);
+  return created;
+}
+
 export default function viboardExtension(pi: ExtensionAPI, options: ViboardExtensionOptions = {}): void {
   pi.setLabel("ViBoard");
   let board: BoardState = createBoard();
   let drafts = new Map<string, string>();
+  /** Canonical todo cache: live tracker with a local handle, branch snapshot on reload. */
+  let todoPhases: TodoPhase[] = [];
+  /** Deterministic ledger rebuilt from branch entries alongside the cache. */
+  let todoLedgerEntries: TodoLedgerEntry[] = [];
+  /** Bumped whenever the ledger changes; the board keeps one stable view per version. */
+  let todoLedgerVersion = 0;
+  let todoLedgerViewCache: { version: number; view: TodoLedgerEntry[] } | undefined;
+  /** Branch cursor of the last ledger scan, so refills inspect only new entries. */
+  let todoLedgerScan: { length: number; last: unknown } | undefined;
+  const touchTodoLedger = (): void => {
+    todoLedgerVersion += 1;
+  };
+  /** Append one ledger row per transition; a non-empty batch bumps the stable board view. */
+  const appendTodoTransitions = (
+    transitions: ReturnType<typeof diffTodoPhases>,
+    at: number,
+    actor: TodoLedgerEntry["actor"],
+    op: string | undefined,
+  ): void => {
+    for (const transition of transitions) {
+      todoLedgerEntries.push({
+        at,
+        kind: transition.kind,
+        actor,
+        ...(transition.task === undefined ? {} : { task: transition.task }),
+        ...(transition.previous === undefined ? {} : { previous: transition.previous }),
+        ...(transition.phase === undefined ? {} : { phase: transition.phase }),
+        ...(transition.fromPhase === undefined ? {} : { fromPhase: transition.fromPhase }),
+        ...(transition.tag === undefined ? {} : { tag: transition.tag }),
+        ...(op === undefined ? {} : { op }),
+      });
+    }
+    if (transitions.length > 0) touchTodoLedger();
+  };
+  /** Runtime tags: in-progress task anchor start times and directional spend attribution. */
+  const todoTaskAnchors = new Map<string, number>();
+  const todoTaskSpend = new Map<string, ThreadSpend>();
+  /** Run id -> task tag binding from `[ViBoard thread tN task <tag>]` briefs. */
+  const runTaskTag = new Map<string, string>();
+  const TODO_RETENTION_RETRY_MS = 60_000;
+  const MAX_TIMER_DELAY_MS = 2_147_483_647;
+  /** Completed-task retention: one host timer for the earliest completed task, plus the context that armed it. */
+  let todoRetentionTimer: { timer: Timer; ctx: ExtensionContext } | undefined;
+  let todoRetentionCtx: ExtensionContext | undefined;
+  /** Completed-task retention window in ms; `0` disables automatic pruning. */
+  let todoCompletedRetentionMs = DEFAULT_KNOBS.todoCompletedRetentionSeconds * 1_000;
+  /** Bumped on every arm, so a timer that still fires after being superseded is inert. */
+  let todoRetentionGeneration = 0;
+  let todoRetentionRetryAt: number | undefined;
+  let todoRetentionFailureLogged = false;
+  /** One-level editor commit snapshot for undo (task budgets/times/spend/anchors/completions). */
+  let todoUndoState:
+    | {
+        phases: TodoPhase[];
+        budgets: Map<string, ThreadBudget>;
+        times: Map<string, number>;
+        spend: Map<string, ThreadSpend>;
+        anchors: Map<string, number>;
+        taskCompletedAt: Map<string, number>;
+      }
+    | undefined;
+  /** Advisory batch flags: work happened, and a todo call/list change accounted for it. */
+  let todoBatchWork = false;
+  let todoBatchAccounted = false;
+  /** Messages already scanned for prose markers (a replayed/detached message scans once). */
+  const todoMarkerSeen = new WeakSet<object>();
+  let todoLedgerWarned = false;
   /** Operator input held while the director works; runtime only, cleared by a reload. */
   const queued: QueuedInput[] = [];
   /** True while a `vibe_wait` runs: the director is already at a yield point, so input goes at once. */
   let waitInFlight = false;
+  /** True after a live main advisor note until start/end/reload/shutdown. */
+  let advisorFollowUpArmed = false;
+  /** Host follow-up objects ViBoard sent during advisor handoff and claimed by identity. */
+  const pendingHostFollowUps: object[] = [];
+  /** Serializes queue sends and wait promotion so handoffs finish before promotion and flush. */
+  let flushTail: Promise<void> | undefined;
+  const serializeFlush = <T>(task: () => Promise<T>): Promise<T> => {
+    const tail = flushTail;
+    const run = tail === undefined ? task() : tail.then(task, task);
+    const tracked: Promise<void> = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    flushTail = tracked;
+    void tracked.then(() => {
+      if (flushTail === tracked) flushTail = undefined;
+    });
+    return run;
+  };
   let feed = new StreamFeed();
   const toolBlocks = new Map<string, number>();
   let openView: BoardView | undefined;
@@ -893,6 +1096,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let turnPostedOversight = false;
   /** One warn per judge failure streak; reset by the next call that resolves. */
   let judgeFailureLogged = false;
+  /** Telegraphic-nudge rate limiter: hashes, thread cooldowns, session cap and turn latch. */
+  const telegraphicGuard = new TelegraphicGuard();
+  /** One-shot telegraphic note waiting for the next main `context` tail. */
+  let pendingTelegraphicNote: { threadId: string; note: string } | undefined;
+  /** One warn per telegraphic judge failure streak; reset by the next call that resolves. */
+  let telegraphicJudgeFailureLogged = false;
   /** One plan-offer judgement at a time; at most one offer per `agent_end`. */
   let planOfferInFlight = false;
   // The agents option seam stays (a future host may expose `task` again); no prompt names them.
@@ -915,6 +1124,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
   let statusSettings: StatusSettings = DEFAULT_STATUS_SETTINGS;
   let styleSettings: StyleSettings = DEFAULT_STYLE_SETTINGS;
+  /** Bumped when spend, budgets, or live run usage change; cards key their cached rows on it. */
+  let cardEpoch = 0;
+  const bumpCardEpoch = (): void => {
+    cardEpoch += 1;
+  };
+  /** Per-agent meter extras: `main` and each live worker run id, refreshed on hooks and a 1s board timer. */
+  const MAIN_METER_KEY = "main";
+  const meterByAgent = new Map<string, HostMeterExtras>();
   let activeMs = 0;
   let activeSince: number | undefined;
   let gitFacts: BoardGit | null = null;
@@ -966,6 +1183,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
   };
   const awaitJudgeFor = options.awaitJudge ?? askAwaitJudge;
+  const telegraphicJudgeFor = options.telegraphicJudge ?? askTelegraphicJudge;
   /**
    * Fire-and-forget hunger vote for the turn that just ended; a judge failure falls back to the
    * heuristic with one warn per streak, and a late answer is dropped with its turn.
@@ -984,6 +1202,45 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
     }
   };
+  /**
+   * Fire-and-forget telegraphic-nudge check for a committed body: detector gate, judge vote,
+   * guard rate limit, and one pending tail note. Never blocks or alters the tool result.
+   */
+  const considerTelegraphic = (
+    ctx: ExtensionContext,
+    request: { threadId: string; text: string; cap?: number },
+  ): void => {
+    void (async () => {
+      try {
+        if (ctx.agent.kind !== "main" || sideTurnScope.getStore() === true) return;
+        const assessment = detectTelegraphic(request.text, { cap: request.cap });
+        if (!assessment.suspected) return;
+        const { telegraphicNudge } = await knobsFor(ctx);
+        if (!telegraphicNudge) return;
+        if (!telegraphicGuard.allows(request.threadId, assessment.hash, Date.now())) return;
+        let verdict: boolean | undefined;
+        try {
+          verdict = await runSideTurn(() => telegraphicJudgeFor(ctx, telegraphicExcerpt(request.text)));
+          telegraphicJudgeFailureLogged = false;
+        } catch (error) {
+          if (!telegraphicJudgeFailureLogged) {
+            telegraphicJudgeFailureLogged = true;
+            pi.logger.warn(`ViBoard: telegraphic judge failed: ${messageOf(error)}`);
+          }
+          return;
+        }
+        if (verdict !== true) return;
+        if (ctx.agent.kind !== "main" || !vibeActive(ctx)) return;
+        const now = Date.now();
+        if (!telegraphicGuard.allows(request.threadId, assessment.hash, now)) return;
+        telegraphicGuard.commit(request.threadId, assessment.hash, now);
+        pendingTelegraphicNote = { threadId: request.threadId, note: telegraphicNote(request.threadId) };
+      } catch (error) {
+        pi.logger.warn(`ViBoard: telegraphic check failed: ${messageOf(error)}`);
+      }
+    })();
+  };
+
   const composerFor = async (ctx: ExtensionContext): Promise<ComposerSettings> => {
     try {
       return await (options.composer ?? readComposerSettings)(ctx.cwd);
@@ -1119,6 +1376,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (model?.thinking === undefined) return undefined;
     return typeof level === "string" && level !== "" ? level : "off";
   };
+  const meterFactFields = (
+    meter: HostMeterExtras | undefined,
+  ): Pick<BoardStatusFacts, "compactionCount" | "pendingCompaction" | "speculationState"> => ({
+    ...(meter !== undefined && meter.compactionCount > 0 ? { compactionCount: meter.compactionCount } : {}),
+    ...(meter?.pendingCompaction === undefined ? {} : { pendingCompaction: meter.pendingCompaction }),
+    ...(meter !== undefined && meter.speculationState !== "idle" ? { speculationState: meter.speculationState } : {}),
+  });
   const statusFacts = (ctx: ExtensionContext): BoardStatusFacts => {
     const usage = ctx.sessionManager.getUsageStatistics();
     const context = ctx.getContextUsage?.();
@@ -1132,6 +1396,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       contextTokens: context?.tokens,
       contextWindow: context?.contextWindow,
       ...compactionBoundaryFacts(context?.contextWindow),
+      ...meterFactFields(meterByAgent.get(MAIN_METER_KEY)),
       usage,
       activeMs: activeMs + (activeSince === undefined ? 0 : Date.now() - activeSince),
       sessionName: ctx.sessionManager.getSessionName(),
@@ -1146,8 +1411,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
   const bump = (): void => {
     openView?.invalidate();
-    // A mirror's own frames also decide a card's activity row, so re-evaluate the shimmer.
-    if (shimmerCtx !== undefined) armShimmer(shimmerCtx);
+    // Re-evaluate the shimmer only when no tick is pending: an active clock re-checks itself.
+    if (shimmerMode !== undefined && shimmerTimer === undefined && shimmerCtx !== undefined) armShimmer(shimmerCtx);
   };
   // Reply deadlines: one host timer for the earliest nudge, one anchor per thread. The timer is
   // bound to the context that armed it, because a later event's context cannot clear it.
@@ -1312,6 +1577,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     ]);
     deadlineState.delete(threadId);
     budgetNoticed.delete(threadId);
+    telegraphicGuard.forgetThread(threadId);
+    if (pendingTelegraphicNote?.threadId === threadId) pendingTelegraphicNote = undefined;
   };
 
   /** Read the knobs, then recompute; every board or turn change goes through here. */
@@ -1349,21 +1616,42 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     nextId: () => allocateThreadId(board),
     name: nameIrcThread,
     changed: () => {
+      runUsageReads.clear();
+      bumpCardEpoch();
       bump();
       // A yield (or the event that unparks it) changes the sweep's cadence; nothing else does.
       if (countdownVisible() !== clockTicking) armClock();
     },
   });
-  /** Milliseconds until this thread's next reminder, normal or hard whichever is sooner; absent without one. */
-  const updateCountdown = (threadId: string): number | undefined => {
-    // A parked mirror counts down to its own expiry; a running one has no countdown at all.
-    const parkedAt = irc.parkedAt(threadId);
-    if (parkedAt !== undefined && ircIdleMs > 0) return Math.max(0, parkedAt + ircIdleMs - Date.now());
-    const wait = deadlineWaits(deadlineConfig).find(entry => entry.thread.id === threadId);
-    if (wait === undefined) return undefined;
-    const next = Math.min(wait.state.nextAt, wait.state.hardAt);
-    return Number.isFinite(next) ? Math.max(0, next - Date.now()) : undefined;
+  /**
+   * Countdowns for every rendered thread in one deadline pass: board waits plus parked mirror
+   * expiry. The board asks once per frame instead of running `deadlineWaits` per card.
+   */
+  const countdownMapFor = (): ReadonlyMap<string, number | undefined> => {
+    const now = Date.now();
+    const delays = new Map<string, number | undefined>();
+    const waits = new Map<string, DeadlineWait>();
+    for (const wait of deadlineWaits(deadlineConfig)) waits.set(wait.thread.id, wait);
+    for (const thread of openThreads(board)) {
+      const wait = waits.get(thread.id);
+      if (wait === undefined) continue;
+      const next = Math.min(wait.state.nextAt, wait.state.hardAt);
+      delays.set(thread.id, Number.isFinite(next) ? Math.max(0, next - now) : undefined);
+    }
+    try {
+      for (const thread of irc.threads()) {
+        const parkedAt = irc.parkedAt(thread.id);
+        if (parkedAt !== undefined && ircIdleMs > 0) {
+          delays.set(thread.id, Math.max(0, parkedAt + ircIdleMs - now));
+        }
+      }
+    } catch {
+      // A missing registry read leaves mirror countdowns absent.
+    }
+    return delays;
   };
+  /** Milliseconds until this thread's next reminder, normal or hard whichever is sooner; absent without one. */
+  const updateCountdown = (threadId: string): number | undefined => countdownMapFor().get(threadId);
   /**
    * `ctrl+t`: mute or re-arm a board thread's automatic update countdown. The flag is an event, so
    * a reload keeps it; muting also drops its anchor and any latched turn deadline block naming it.
@@ -1428,19 +1716,32 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     options.ircSession ??
     ((id: string): IrcSession | null => AgentRegistry.global().get(id)?.session ?? null);
 
-  /** What a mirror's own handle can answer about its model, level and context; every read guarded. */
-  interface MirrorReading {
+  /** What a mirror's own handle can answer about its model, level, context and meter; every read guarded. */
+  interface MirrorReading extends HostMeterExtras {
     model?: string;
     thinkingLevel?: string;
     percent?: number;
     tokens?: number;
     contextWindow?: number;
   }
+  const EMPTY_METER: HostMeterExtras = { compactionCount: 0, speculationState: "idle" };
   const finite = (value: unknown): number | undefined =>
     typeof value === "number" && Number.isFinite(value) ? value : undefined;
-  const readMirror = (handle: unknown): MirrorReading => {
+  const branchSourceFor = (handle: unknown): (() => readonly unknown[] | undefined) | undefined => {
     try {
-      if (typeof handle !== "object" || handle === null) return {};
+      if (typeof handle !== "object" || handle === null) return undefined;
+      const manager = Reflect.get(handle, "sessionManager");
+      if (typeof manager !== "object" || manager === null) return undefined;
+      const read = Reflect.get(manager, "getBranch");
+      if (typeof read !== "function") return undefined;
+      return () => Reflect.apply(read, manager, []) as readonly unknown[];
+    } catch {
+      return undefined;
+    }
+  };
+  const readMirror = (handle: unknown, meter: HostMeterExtras = EMPTY_METER): MirrorReading => {
+    try {
+      if (typeof handle !== "object" || handle === null) return { ...EMPTY_METER };
       const model = Reflect.get(handle, "model") as StripSession["state"]["model"];
       const named = model?.name ?? model?.id;
       // The host's own word, same adapter as `statusFacts`: capability gate, `off` default.
@@ -1449,6 +1750,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       const read = Reflect.get(handle, "getContextUsage");
       if (typeof read === "function") context = Reflect.apply(read, handle, []) as typeof context;
       return {
+        ...meter,
         model: typeof named === "string" && named !== "" ? named : undefined,
         thinkingLevel,
         percent: finite(context?.percent),
@@ -1457,13 +1759,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       };
     } catch {
       // A parked or replaced worker's handle throws on every read; the caller falls back to nothing.
-      return {};
+      return { ...EMPTY_METER };
     }
   };
   /**
-   * The selected mirror's own model, level, context and activity reading over the session's other facts.
-   * The mirror's model, level, context fields and activity line change; name, git, spend, and the rest
-   * stay the session's own.
+   * The selected mirror's own model, level, context, meter and activity reading over the session's
+   * other facts. Name, git, spend, and the rest stay the session's own; no director context or meter
+   * field leaks through when the worker lacks a reading.
    * A non-mirror thread, a pruned mirror, or a handle that throws all read as `undefined`.
    */
   const mirrorFacts = (threadId: string, ctx: ExtensionContext): BoardStatusFacts | undefined => {
@@ -1477,17 +1779,150 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       return undefined;
     }
     if (handle === null || handle === undefined) return undefined;
-    const reading = readMirror(handle);
+    // The render path reads the warmed meter cache; only a cold entry reads the handle's meter once.
+    let meter = meterByAgent.get(runId);
+    if (meter === undefined) {
+      meter = readAgentMeter(handle, branchSourceFor(handle));
+      meterByAgent.set(runId, meter);
+    }
+    const reading = readMirror(handle, meter);
+    const base = statusFacts(ctx);
+    const {
+      model: _model,
+      thinkingLevel: _thinkingLevel,
+      contextPercent: _contextPercent,
+      contextTokens: _contextTokens,
+      contextWindow: _contextWindow,
+      compactionPercent: _compactionPercent,
+      speculationPercent: _speculationPercent,
+      compactionCount: _compactionCount,
+      pendingCompaction: _pendingCompaction,
+      speculationState: _speculationState,
+      working: _working,
+      ...rest
+    } = base;
     return {
-      ...statusFacts(ctx),
+      ...rest,
       model: reading.model,
       thinkingLevel: reading.thinkingLevel,
       contextPercent: reading.percent,
       contextTokens: reading.tokens,
       contextWindow: reading.contextWindow,
-      ...compactionBoundaryFacts(reading.contextWindow),
+      ...compactionBoundaryFacts(reading.contextWindow, handle as BoundarySession),
+      ...meterFactFields(meter),
       working: runActivity(runId),
     };
+  };
+
+  const samePendingCompaction = (left: HostPendingCompaction | undefined, right: HostPendingCompaction | undefined): boolean =>
+    left === right ||
+    (left !== undefined &&
+      right !== undefined &&
+      left.method === right.method &&
+      left.reason === right.reason &&
+      left.targetTokens === right.targetTokens);
+  const sameMeter = (left: HostMeterExtras | undefined, right: HostMeterExtras): boolean => {
+    if (left === undefined) {
+      return (
+        right.compactionCount === 0 &&
+        right.speculationState === "idle" &&
+        right.pendingCompaction === undefined
+      );
+    }
+    return (
+      left.compactionCount === right.compactionCount &&
+      left.speculationState === right.speculationState &&
+      samePendingCompaction(left.pendingCompaction, right.pendingCompaction)
+    );
+  };
+
+  /**
+   * Refresh the main and live-mirror meter entries; bump the board only when a field changed.
+   * Missing or throwing handles write neutral entries so a gone worker never borrows the director.
+   */
+  const refreshMeterExtras = (ctx: ExtensionContext): void => {
+    if (ctx.agent.kind !== "main" || openView === undefined) return;
+    let changed = false;
+    const apply = (key: string, meter: HostMeterExtras): void => {
+      const previous = meterByAgent.get(key);
+      if (sameMeter(previous, meter)) return;
+      changed = true;
+      meterByAgent.set(key, meter);
+    };
+    let mainHandle: unknown;
+    try {
+      mainHandle = localMainSession();
+    } catch {
+      mainHandle = undefined;
+    }
+    const mainBranch = () => getBranchView(ctx);
+    apply(MAIN_METER_KEY, readAgentMeter(mainHandle, mainBranch));
+    const live = new Set<string>();
+    let threads: Thread[] = [];
+    try {
+      threads = irc.threads();
+    } catch {
+      threads = [];
+    }
+    for (const thread of threads) {
+      const runId = irc.runId(thread.id);
+      if (runId === undefined) continue;
+      live.add(runId);
+      let handle: unknown;
+      try {
+        handle = ircSessionFor(runId);
+      } catch {
+        handle = undefined;
+      }
+      apply(runId, readAgentMeter(handle, branchSourceFor(handle)));
+    }
+    for (const key of [...meterByAgent.keys()]) {
+      if (key === MAIN_METER_KEY || live.has(key)) continue;
+      meterByAgent.delete(key);
+      changed = true;
+    }
+    if (changed) bump();
+  };
+
+  const viewedMeter = (): HostMeterExtras | undefined => {
+    if (openView === undefined) return undefined;
+    const selected = openView.selectedThreadId;
+    if (selected !== undefined) {
+      const runId = irc.runId(selected);
+      if (runId !== undefined) return meterByAgent.get(runId);
+      if (irc.has(selected)) return undefined;
+    }
+    return meterByAgent.get(MAIN_METER_KEY);
+  };
+
+  let cancelCompactionWarned = false;
+  /** Cancel the viewed handle's queued cold compaction, refresh its meter entry, and repaint. */
+  const cancelPendingCompactionFor = (ctx: ExtensionContext, threadId: string): void => {
+    let handle: unknown;
+    try {
+      if (irc.has(threadId)) {
+        const runId = irc.runId(threadId);
+        handle = runId === undefined ? undefined : ircSessionFor(runId);
+      } else {
+        handle = localMainSession();
+      }
+    } catch {
+      handle = undefined;
+    }
+    if (handle === null || handle === undefined) return;
+    let cancelled: boolean | undefined;
+    try {
+      cancelled = cancelPendingColdCompaction(handle);
+    } catch (error) {
+      if (!cancelCompactionWarned) {
+        cancelCompactionWarned = true;
+        pi.logger.warn(`ViBoard: could not cancel the queued compaction (${messageOf(error)}).`);
+      }
+      return;
+    }
+    if (cancelled === undefined) return;
+    refreshMeterExtras(ctx);
+    if (cancelled) bump();
   };
 
   /**
@@ -1498,6 +1933,26 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    */
   /** Run id → the board thread its brief named; `null` when the brief named none, or the branch switched since. */
   const runThread = new Map<string, string | null>();
+  /** Inverse of `runThread`: board thread id → the live run ids bound to it (O(1) per-thread spend scans). */
+  const runsByThread = new Map<string, Set<string>>();
+  const setRunThread = (runId: string, threadId: string | null): void => {
+    const prior = runThread.get(runId);
+    if (prior !== undefined && prior !== null) {
+      const bound = runsByThread.get(prior);
+      if (bound !== undefined) {
+        bound.delete(runId);
+        if (bound.size === 0) runsByThread.delete(prior);
+      }
+    }
+    runThread.set(runId, threadId);
+    if (threadId === null) return;
+    const bound = runsByThread.get(threadId);
+    if (bound !== undefined) bound.add(runId);
+    else runsByThread.set(threadId, new Set([runId]));
+  };
+  /** Synchronous-frame run usage reads, so one card frame reads each run's registry handle once. */
+  const runUsageReads = new Map<string, ThreadSpend | undefined>();
+  let runUsageReadsScheduled = false;
   /** Run id → which spawn tool produced it, so Oversight counts only detached `spawn` runs. */
   const runSource = new Map<string, "task" | "spawn">();
   /** Run id → spend already folded into `board.spend`, so a later turn of that run adds only its delta. */
@@ -1520,6 +1975,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const gateSubscriptions = new Map<string, () => void>();
   /** Run id → its spawning run, so a grandchild inherits its ancestor's plan. */
   const gateParents = new Map<string, string | undefined>();
+  /** Drop every plan-gate binding for one run: unsubscribe its watcher and forget its state. */
+  const dropGateRun = (runId: string): void => {
+    gateSubscriptions.get(runId)?.();
+    gateSubscriptions.delete(runId);
+    gateRuns.delete(runId);
+    gateParents.delete(runId);
+    gateFlagged.delete(runId);
+  };
   /** Plan bindings a subagent learned locally, before main's snapshot catches up. */
   const localPlanBindings = new Map<string, string>();
   /** Plan slugs a worker read before it knew the thread id; the snapshot resolves them. */
@@ -1567,17 +2030,29 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
 
   const readRunUsage = (id: string): ThreadSpend | undefined => {
+    if (runUsageReads.has(id)) return runUsageReads.get(id);
+    let spend: ThreadSpend | undefined;
     try {
       const usage = AgentRegistry.global().get(id)?.session?.sessionManager.getUsageStatistics();
-      if (usage === undefined || usage === null) return runUsage.get(id);
-      const cost = usage.cost;
-      if (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0) return runUsage.get(id);
-      const spend = { tokens: billableTokens(usage), cost };
-      runUsage.set(id, spend);
-      return spend;
+      if (usage !== undefined && usage !== null) {
+        const cost = usage.cost;
+        if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
+          spend = { tokens: billableTokens(usage), cost };
+          runUsage.set(id, spend);
+        } else spend = runUsage.get(id);
+      } else spend = runUsage.get(id);
     } catch {
-      return runUsage.get(id);
+      spend = runUsage.get(id);
     }
+    runUsageReads.set(id, spend);
+    if (!runUsageReadsScheduled) {
+      runUsageReadsScheduled = true;
+      queueMicrotask(() => {
+        runUsageReadsScheduled = false;
+        runUsageReads.clear();
+      });
+    }
+    return spend;
   };
 
   /** The thread a brief serves: its own marker, else the plan marker the plan hook already parses. */
@@ -1591,6 +2066,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (toolName === "vibe_spawn") {
       const prompt = textField(args, "prompt");
       return prompt === undefined ? [] : [prompt];
+    }
+    if (toolName === "viboard_spawn") {
+      const task = textField(args, "task");
+      return task === undefined ? [] : [task];
     }
     if (toolName !== "task") return [];
     const tasks = typeof args === "object" && args !== null ? Reflect.get(args, "tasks") : undefined;
@@ -1607,6 +2086,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   /** The director-supplied names of a spawn call, paired by index with {@link spawnBriefList}. */
   const spawnNameList = (toolName: string, args: unknown): Array<string | undefined> => {
     if (toolName === "vibe_spawn") return [textField(args, "name")];
+    if (toolName === "viboard_spawn") return [textField(args, "name")];
     if (toolName !== "task") return [];
     const tasks = typeof args === "object" && args !== null ? Reflect.get(args, "tasks") : undefined;
     if (Array.isArray(tasks)) {
@@ -1622,6 +2102,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (typeof details !== "object" || details === null) return [];
     const spawned = textField(Reflect.get(details, "spawned"), "id");
     if (spawned !== undefined) return [spawned];
+    const worker = textField(Reflect.get(details, "worker"), "id");
+    if (worker !== undefined) return [worker];
     const results = Reflect.get(details, "results");
     if (!Array.isArray(results)) return [];
     return results.flatMap(item => {
@@ -1695,11 +2177,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (!planGateIsMain) return;
     for (const [runId, threadId] of [...gateRuns]) {
       if (unapprovedPlan(threadId) !== undefined) continue;
-      gateSubscriptions.get(runId)?.();
-      gateSubscriptions.delete(runId);
-      gateRuns.delete(runId);
-      gateParents.delete(runId);
-      gateFlagged.delete(runId);
+      dropGateRun(runId);
     }
     publishPlanGate(ctx);
   };
@@ -1786,12 +2264,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const bindPlanRun = (runId: string, threadId: string, parentRunId?: string): void => {
     if (unapprovedPlan(threadId) === undefined) return;
     const existing = gateRuns.get(runId);
-    if (existing !== undefined && existing !== threadId) {
-      gateSubscriptions.get(runId)?.();
-      gateSubscriptions.delete(runId);
-      gateRuns.delete(runId);
-      gateFlagged.delete(runId);
-    }
+    if (existing !== undefined && existing !== threadId) dropGateRun(runId);
     watchGateRun(runId, threadId);
     if (parentRunId === undefined) gateParents.delete(runId);
     else gateParents.set(runId, parentRunId);
@@ -2078,6 +2551,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   // shortcut: in-flight tail memory-only, upgrade if crash-loss needs recovery
   let turnCalls: TurnAssistantCall[] = [];
   let turnTouched = new Set<string>();
+  /** Bumped on every turn-ledger mutation so `allocateTurnCalls()` runs once per version, not per card. */
+  let turnLedgerVersion = 0;
+  let turnLedgerCache:
+    | { version: number; allocations: Map<string, ThreadSpend> }
+    | undefined;
+  const touchTurnLedger = (): void => {
+    turnLedgerVersion += 1;
+  };
   /** Replies delivered right before a turn starts seed that turn once it opens. */
   const turnSeed = new Set<string>();
   const orphanToolSlots: TurnToolSlot[] = [];
@@ -2123,7 +2604,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     result?: unknown,
     direct?: string,
   ): string | null => {
-    if (toolName.startsWith("viboard_")) {
+    if (toolName.startsWith("viboard_") && toolName !== "viboard_spawn" && toolName !== "viboard_send") {
       if (direct !== undefined && board.threads.has(direct)) return direct;
       const details = typeof result === "object" && result !== null ? Reflect.get(result, "details") : undefined;
       const resultId = textField(details, "id");
@@ -2134,7 +2615,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       const fallback = lastOperatorThread();
       return fallback !== "" && board.threads.has(fallback) ? fallback : null;
     }
-    if (toolName === "vibe_spawn" || toolName === "task") {
+    if (toolName === "vibe_spawn" || toolName === "viboard_spawn" || toolName === "task") {
       for (const brief of spawnBriefList(toolName, args)) {
         const marker = matchPlanMarker(brief)?.threadId ?? matchThreadMarker(brief);
         if (marker !== undefined && board.threads.has(marker)) return marker;
@@ -2143,8 +2624,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
       return null;
     }
-    if (toolName === "vibe_send") {
-      const target = textField(args, "session");
+    if (toolName === "vibe_send" || toolName === "viboard_send") {
+      const target = textField(args, "session") ?? textField(args, "worker");
       const threadId = target === undefined ? undefined : runThread.get(target);
       return threadId !== undefined && threadId !== null && board.threads.has(threadId) ? threadId : null;
     }
@@ -2204,9 +2685,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
     }
     turnCalls.push(call);
+    touchTurnLedger();
   };
 
   const noteToolStart = (toolCallId: string, toolName: string, args: unknown): void => {
+    touchTurnLedger();
     let slot = toolSlotById.get(toolCallId);
     if (slot === undefined) {
       slot = { toolCallId, toolName, args };
@@ -2226,6 +2709,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
 
   const noteToolEnd = (toolCallId: string, toolName: string, result: unknown): void => {
+    touchTurnLedger();
     let slot = toolSlotById.get(toolCallId);
     if (slot === undefined) {
       slot = { toolCallId, toolName };
@@ -2240,6 +2724,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
 
   const noteResolvedToolCall = (toolCallId: string, threadId: string): void => {
+    touchTurnLedger();
     toolResolvedThreads.set(toolCallId, threadId);
     const slot = toolSlotById.get(toolCallId);
     if (slot !== undefined) {
@@ -2261,8 +2746,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
 
   const seedTurnThread = (threadId: string | undefined): void => {
     if (threadId === undefined) return;
-    if (turnStartedAt !== undefined) turnTouched.add(threadId);
-    else turnSeed.add(threadId);
+    if (turnStartedAt !== undefined) {
+      turnTouched.add(threadId);
+      touchTurnLedger();
+    } else turnSeed.add(threadId);
   };
 
   const addSpend = (totals: Map<string, ThreadSpend>, id: string, share: ThreadSpend): void => {
@@ -2272,6 +2759,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
 
   /** Per-call subdivision: explicit thread per slot, unresolved slots fall back to turnTouched. */
   const allocateTurnCalls = (): Map<string, ThreadSpend> => {
+    if (turnLedgerCache?.version === turnLedgerVersion) return turnLedgerCache.allocations;
+    options.onTurnAllocation?.();
     const totals = new Map<string, ThreadSpend>();
     const fallback = [...turnTouched].filter(id => board.threads.has(id));
     for (const call of turnCalls) {
@@ -2292,6 +2781,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         for (const [id, part] of splitThreadSpend(share, fallback)) addSpend(totals, id, part);
       });
     }
+    turnLedgerCache = { version: turnLedgerVersion, allocations: totals };
     return totals;
   };
 
@@ -2317,6 +2807,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         pi.logger.warn(`ViBoard: could not save director spend for ${threadId}: ${messageOf(error)}`);
       }
     }
+    bumpCardEpoch();
   };
 
   const resetTurnLedger = (): void => {
@@ -2325,6 +2816,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     orphanToolSlots.length = 0;
     toolSlotById.clear();
     toolResolvedThreads.clear();
+    touchTurnLedger();
   };
 
   /** Oversight's session-wide cap: S already holds director/task spend; add spawn and capped legacy. */
@@ -2378,11 +2870,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (mirror !== undefined) return readRunUsage(mirror) ?? { tokens: 0, cost: 0 };
     const thread = board.threads.get(id);
     if (thread?.kind === "oversight") return oversightSpend(ctx);
+    if (thread?.kind === "todo") {
+      const oversight = openThreads(board).find(entry => entry.kind === "oversight");
+      return oversight === undefined ? { tokens: 0, cost: 0 } : oversightSpend(ctx);
+    }
     const settled = board.spend.get(id) ?? { tokens: 0, cost: 0 };
     let tokens = settled.tokens;
     let cost = settled.cost;
-    for (const [runId, threadId] of runThread) {
-      if (threadId !== id) continue;
+    for (const runId of runsByThread.get(id) ?? []) {
       const live = readRunUsage(runId);
       if (live === undefined) continue;
       const folded = foldedSpend.get(runId) ?? { tokens: 0, cost: 0 };
@@ -2402,6 +2897,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    * already inside S, so only a detached `spawn` run persists an Oversight-only event.
    */
   const foldRun = (id: string): void => {
+    runUsageReads.delete(id);
+    bumpCardEpoch();
     const live = readRunUsage(id);
     if (live === undefined) return;
     const folded = foldedSpend.get(id) ?? { tokens: 0, cost: 0 };
@@ -2410,6 +2907,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       cost: Math.max(0, live.cost - folded.cost),
     };
     if (!(delta.cost > 0 || delta.tokens > 0)) return;
+    chargeRunTaskSpend(id, delta);
     const source = runSource.get(id);
     const threadId = runThread.get(id);
     let targetId: string | null = null;
@@ -2423,13 +2921,19 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       pi.appendEntry(EVENT_TYPE, event);
       foldedSpend.set(id, live);
       applyEvent(board, event);
+      bumpCardEpoch();
     } catch (error) {
       pi.logger.warn(`ViBoard: could not save the spend of run ${id}: ${messageOf(error)}`);
     }
   };
 
   const cardCost = (id: string, ctx: ExtensionContext): number | undefined => {
-    const spend = threadSpend(id, ctx);
+    const thread = board.threads.get(id);
+    const targetId =
+      thread?.kind === "todo"
+        ? (openThreads(board).find(entry => entry.kind === "oversight")?.id ?? id)
+        : id;
+    const spend = threadSpend(targetId, ctx);
     return spend.cost > 0 ? spend.cost : undefined;
   };
 
@@ -2598,6 +3102,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     // At the cap the frozen elapsed is the whole truth: drop the anchor so nothing accrues past it.
     if (budgetAtCap(budget, now)) delete budget.anchorAt;
     else budget.anchorAt = now;
+    bumpCardEpoch();
   };
 
   const flushAllBudgets = (now = Date.now()): void => {
@@ -2788,8 +3293,37 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     armBudgetTimer(ctx);
     void reloadDeadlines(ctx);
     refreshWidget(ctx);
+    bumpCardEpoch();
     bump();
     return { ok: true };
+  };
+
+  const oversightThreadForBudget = (): Thread | undefined =>
+    openThreads(board).find(thread => thread.kind === "oversight");
+
+  /** Board bar/meter view: the TODO thread mirrors Oversight's session-wide budget and spend. */
+  const boardBudgetViewFor = (id: string, ctx?: ExtensionContext) => {
+    const thread = board.threads.get(id);
+    if (thread?.kind === "todo") {
+      const oversight = oversightThreadForBudget();
+      return oversight === undefined ? undefined : budgetViewFor(oversight.id, ctx);
+    }
+    return budgetViewFor(id, ctx);
+  };
+
+  /** Board bar edits: a TODO edit writes the Oversight budget event (notices stay on Oversight). */
+  const boardSetBudget = (
+    ctx: ExtensionContext,
+    id: string,
+    caps: BudgetCaps | null,
+  ): { ok: true } | { ok: false; error: string } => {
+    const thread = board.threads.get(id);
+    if (thread?.kind === "todo") {
+      const oversight = oversightThreadForBudget();
+      if (oversight === undefined) return { ok: false, error: "ViBoard: the Oversight thread is unavailable." };
+      return applyBudgetCaps(ctx, oversight.id, caps);
+    }
+    return applyBudgetCaps(ctx, id, caps);
   };
 
   const budgetExhaustedNow = (threadId: string): boolean => {
@@ -2813,7 +3347,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const exhaustedPlanRefusal = (toolName: string, input: unknown): string | undefined => {
     const refusal = (threadId: string): string =>
       `ViBoard: plan thread ${threadId} is over its budget; no worker or side turn may open or be steered until the operator raises it (viboard_propose is still allowed).`;
-    if (toolName === "vibe_spawn" || toolName === "task") {
+    if (toolName === "vibe_spawn" || toolName === "viboard_spawn" || toolName === "task") {
       for (const brief of spawnBriefList(toolName, input)) {
         const marker = matchPlanMarker(brief)?.threadId ?? matchThreadMarker(brief);
         const threadId = marker ?? matchPlanAdjacency(brief, budgetPlanRefs())?.id;
@@ -2823,8 +3357,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
       return undefined;
     }
-    if (toolName === "vibe_send") {
-      const target = textField(input, "session");
+    if (toolName === "vibe_send" || toolName === "viboard_send") {
+      const target = textField(input, "session") ?? textField(input, "worker");
       const threadId = target === undefined ? undefined : runThread.get(target);
       if (threadId === undefined || threadId === null) return undefined;
       const thread = board.threads.get(threadId);
@@ -2887,11 +3421,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         evaluateBudgets(budgetCtx);
         armBudgetTimer(budgetCtx);
       }
-      gateSubscriptions.get(event.ref.id)?.();
-      gateSubscriptions.delete(event.ref.id);
-      gateRuns.delete(event.ref.id);
-      gateParents.delete(event.ref.id);
-      gateFlagged.delete(event.ref.id);
+      dropGateRun(event.ref.id);
       publishPlanGate();
       irc.finish(event.ref.id);
       // The last mirror gone leaves nothing to expire.
@@ -3077,7 +3607,790 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const afterBoardChange = (ctx: ExtensionContext): void => {
     void reloadDeadlines(ctx);
     refreshWidget(ctx);
+    bumpCardEpoch();
+    touchTurnLedger();
     bump();
+  };
+
+  // TODO thread: the permanent board thread bound to the host todo list. The host list is
+  // authoritative; this cache mirrors it, rebuilds the ledger, and attributes task budgets.
+  const todoThreadId = (): string | undefined =>
+    [...board.threads.values()].find(thread => thread.kind === "todo")?.id;
+
+  /** Ensure the permanent TODO thread exists, persisting one `todo` event when the board lacks it. */
+  const ensureTodoThread = (ctx: ExtensionContext): string | undefined => {
+    const existing = todoThreadId();
+    if (existing !== undefined) return existing;
+    if (ctx.agent.kind !== "main") return undefined;
+    // Reserved low id: the permanent TODO thread never consumes the next operator thread number.
+    const event = buildTodoThreadEvent(board, Date.now(), "t0");
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not save the TODO thread (${messageOf(error)}); board unchanged.`);
+      return undefined;
+    }
+    if (!applyEvent(board, event)) return undefined;
+    return event.id;
+  };
+
+  // Oversight thread: the permanent session-wide card, seeded for branches that predate it.
+  const oversightThreadId = (): string | undefined =>
+    [...board.threads.values()].find(thread => thread.kind === "oversight")?.id;
+
+  /** Ensure the permanent Oversight thread exists, persisting one flagged `create` when needed. */
+  const ensureOversightThread = (ctx: ExtensionContext): string | undefined => {
+    const existing = oversightThreadId();
+    if (existing !== undefined) return existing;
+    if (ctx.agent.kind !== "main") return undefined;
+    const event = buildOversightThreadEvent(board, Date.now());
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not save the Oversight thread (${messageOf(error)}); board unchanged.`);
+      return undefined;
+    }
+    if (!applyEvent(board, event)) return undefined;
+    return event.id;
+  };
+
+  const addTaskSpend = (tag: string, tokens: number, cost: number): void => {
+    if (!(tokens > 0 || cost > 0)) return;
+    const prior = todoTaskSpend.get(tag) ?? { tokens: 0, cost: 0 };
+    todoTaskSpend.set(tag, { tokens: prior.tokens + tokens, cost: prior.cost + cost });
+  };
+
+  const inProgressTags = (phases: readonly TodoPhase[]): string[] => {
+    const tags = deriveTodoTaskTags(phases);
+    const out: string[] = [];
+    for (const phase of phases) {
+      for (const task of phase.tasks) {
+        if (task.status !== "in_progress") continue;
+        const tag = tags.get(task.content);
+        if (tag !== undefined) out.push(tag);
+      }
+    }
+    return out;
+  };
+
+  const activeTaskTag = (phases: readonly TodoPhase[]): string | undefined => inProgressTags(phases)[0];
+
+  const todoTaskWallclockMs = (tag: string, now: number): number => {
+    const budget = board.taskBudgets.get(tag);
+    const base = Math.max(board.taskTime.get(tag) ?? 0, budget?.elapsedMs ?? 0);
+    const anchor = todoTaskAnchors.get(tag);
+    const raw = base + (anchor === undefined ? 0 : Math.max(0, now - anchor));
+    const cap = budget?.seconds ?? null;
+    return cap !== null && cap > 0 ? Math.min(raw, cap * 1_000) : raw;
+  };
+
+  /** Checkpoint one in-progress tag's elapsed wallclock to `todo-task-time`; keeps/resets its anchor. */
+  const checkpointTodoAnchor = (id: string | undefined, tag: string, now: number, keepAnchor: boolean): void => {
+    const anchor = todoTaskAnchors.get(tag);
+    if (anchor === undefined) return;
+    const base = Math.max(board.taskTime.get(tag) ?? 0, board.taskBudgets.get(tag)?.elapsedMs ?? 0);
+    const elapsed = Math.max(0, Math.floor(base + Math.max(0, now - anchor)));
+    if (id !== undefined) {
+      const prior = board.taskTime.get(tag) ?? 0;
+      const budgetElapsed = board.taskBudgets.get(tag)?.elapsedMs ?? 0;
+      if (elapsed > prior || elapsed > budgetElapsed) {
+        const event = buildTodoTaskTimeEvent(id, tag, elapsed, now);
+        try {
+          pi.appendEntry(EVENT_TYPE, event);
+          applyEvent(board, event);
+        } catch (error) {
+          pi.logger.warn(`ViBoard: could not checkpoint todo task time for ${tag}: ${messageOf(error)}`);
+        }
+      }
+    }
+    if (keepAnchor) todoTaskAnchors.set(tag, now);
+    else todoTaskAnchors.delete(tag);
+  };
+
+  const flushTodoTaskAnchors = (now: number, phases: readonly TodoPhase[], keepActive: boolean): void => {
+    const id = todoThreadId();
+    const active = new Set(inProgressTags(phases));
+    for (const tag of active) checkpointTodoAnchor(id, tag, now, keepActive);
+    if (!keepActive) {
+      for (const tag of [...todoTaskAnchors.keys()]) if (!active.has(tag)) todoTaskAnchors.delete(tag);
+    }
+  };
+
+  /** Start/stop task-time anchors across a phase snapshot change; leaving tags flush a checkpoint. */
+  const syncTodoTaskAnchors = (now: number, prev: readonly TodoPhase[], next: readonly TodoPhase[]): void => {
+    const id = todoThreadId();
+    const prevActive = new Set(inProgressTags(prev));
+    const nextActive = new Set(inProgressTags(next));
+    for (const tag of prevActive) {
+      if (!nextActive.has(tag)) checkpointTodoAnchor(id, tag, now, false);
+    }
+    for (const tag of nextActive) {
+      if (!todoTaskAnchors.has(tag)) todoTaskAnchors.set(tag, now);
+    }
+    for (const tag of [...todoTaskAnchors.keys()]) {
+      if (!nextActive.has(tag)) todoTaskAnchors.delete(tag);
+    }
+  };
+
+  const todoTaskBudgetViewFor = (tag: string): TaskBudgetView => {
+    const now = Date.now();
+    const budget = board.taskBudgets.get(tag) ?? null;
+    const spend = todoTaskSpend.get(tag) ?? { tokens: 0, cost: 0 };
+    return todoTaskBudgetView(budget, spend, todoTaskWallclockMs(tag, now));
+  };
+
+  /** Context-tail lines for warned/exhausted task budgets. */
+  const todoTaskBudgetAlerts = (now: number): string[] => {
+    const lines: string[] = [];
+    for (const [tag, budget] of board.taskBudgets) {
+      const spend = todoTaskSpend.get(tag) ?? { tokens: 0, cost: 0 };
+      const state = taskBudgetState(budget, spend, todoTaskWallclockMs(tag, now));
+      const note = taskBudgetNote(tag, budget, state);
+      if (note !== undefined) lines.push(note);
+    }
+    return lines;
+  };
+
+  const cloneBudgetMap = (source: ReadonlyMap<string, ThreadBudget>): Map<string, ThreadBudget> => {
+    const out = new Map<string, ThreadBudget>();
+    for (const [tag, budget] of source) {
+      out.set(tag, {
+        tokens: budget.tokens,
+        cost: budget.cost,
+        seconds: budget.seconds,
+        elapsedMs: budget.elapsedMs,
+      });
+    }
+    return out;
+  };
+
+  const captureTodoUndoState = (phases: readonly TodoPhase[]) => ({
+    phases: cloneTodoPhases(phases),
+    budgets: cloneBudgetMap(board.taskBudgets),
+    times: new Map(board.taskTime),
+    spend: new Map([...todoTaskSpend].map(([tag, spend]) => [tag, { ...spend }] as const)),
+    anchors: new Map(todoTaskAnchors),
+    taskCompletedAt: new Map(board.taskCompletedAt),
+  });
+
+  const todoLedgerWarn = (error: unknown): void => {
+    if (todoLedgerWarned) return;
+    todoLedgerWarned = true;
+    pi.logger.warn(`ViBoard: could not rebuild the todo ledger: ${messageOf(error)}`);
+  };
+
+  /** Whether one branch entry can contribute ledger rows. */
+  const todoLedgerRelevant = (entry: unknown): boolean => {
+    if (typeof entry !== "object" || entry === null) return false;
+    const type = Reflect.get(entry, "type");
+    if (type === "custom") {
+      const customType = Reflect.get(entry, "customType");
+      if (customType === "user_todo_edit") return true;
+      if (customType !== "omp-viboard") return false;
+      const data = Reflect.get(entry, "data");
+      if (typeof data !== "object" || data === null) return false;
+      const kind = Reflect.get(data, "kind");
+      return kind === "todo-actor" || kind === "todo-task-budget";
+    }
+    if (type !== "message") return false;
+    const message = Reflect.get(entry, "message");
+    return (
+      typeof message === "object" &&
+      message !== null &&
+      Reflect.get(message, "role") === "toolResult" &&
+      Reflect.get(message, "toolName") === "todo"
+    );
+  };
+
+  /** Rebuild the ledger from the branch; only a new todo-relevant branch suffix pays a full scan. */
+  const rebuildTodoLedger = (ctx: ExtensionContext, mode: "replace" | "merge"): void => {
+    try {
+      const branch = getBranchView(ctx);
+      if (branch === undefined) return;
+      const scan = todoLedgerScan;
+      if (mode === "merge" && scan !== undefined && branch.length >= scan.length) {
+        if (branch.length === scan.length) return;
+        let relevant = false;
+        for (let index = scan.length; index < branch.length; index += 1) {
+          if (todoLedgerRelevant(branch[index])) {
+            relevant = true;
+            break;
+          }
+        }
+        todoLedgerScan = { length: branch.length, last: branch[branch.length - 1] };
+        if (!relevant) return;
+      } else {
+        todoLedgerScan = { length: branch.length, last: branch[branch.length - 1] };
+      }
+      const built = buildTodoLedger(branch);
+      if (mode === "replace" || built.length >= todoLedgerEntries.length) {
+        todoLedgerEntries = built;
+        touchTodoLedger();
+      }
+    } catch (error) {
+      todoLedgerWarn(error);
+    }
+  };
+
+  const appendTodoBudgetEvents = (
+    id: string,
+    budgets: ReadonlyArray<{ tag: string; budget: ThreadBudget | null }>,
+    now: number,
+  ): void => {
+    for (const entry of budgets) {
+      const event = buildTodoTaskBudgetEvent(
+        id,
+        entry.tag,
+        entry.budget === null
+          ? null
+          : { tokens: entry.budget.tokens, cost: entry.budget.cost, seconds: entry.budget.seconds },
+        now,
+        entry.budget?.elapsedMs ?? 0,
+      );
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+        applyEvent(board, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not save the task budget for ${entry.tag}: ${messageOf(error)}`);
+      }
+    }
+  };
+
+  const appendTodoTimeEvents = (
+    id: string,
+    times: ReadonlyArray<{ tag: string; elapsedMs: number }>,
+    now: number,
+  ): void => {
+    for (const entry of times) {
+      if (!(entry.elapsedMs > 0)) continue;
+      const event = buildTodoTaskTimeEvent(id, entry.tag, entry.elapsedMs, now);
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+        applyEvent(board, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not save the task time for ${entry.tag}: ${messageOf(error)}`);
+      }
+    }
+  };
+
+  /** Migrate/clear tag-keyed budgets and runtime attribution across a phases change. */
+  const reconcileTodoTaskBudgets = (
+    id: string,
+    prev: readonly TodoPhase[],
+    next: readonly TodoPhase[],
+    now: number,
+  ): void => {
+    if (todoPhasesFingerprint(prev) === todoPhasesFingerprint(next)) return;
+    const migration = migrateTaskBudgets(prev, next, board.taskBudgets, board.taskTime);
+    appendTodoBudgetEvents(id, migration.budgets, now);
+    appendTodoTimeEvents(id, migration.times, now);
+    for (const [oldTag, newTag] of migration.rebind) {
+      const spend = todoTaskSpend.get(oldTag);
+      if (spend !== undefined) {
+        todoTaskSpend.delete(oldTag);
+        todoTaskSpend.set(newTag, { tokens: (todoTaskSpend.get(newTag)?.tokens ?? 0) + spend.tokens, cost: (todoTaskSpend.get(newTag)?.cost ?? 0) + spend.cost });
+      }
+      const anchor = todoTaskAnchors.get(oldTag);
+      if (anchor !== undefined) {
+        todoTaskAnchors.delete(oldTag);
+        todoTaskAnchors.set(newTag, anchor);
+      }
+    }
+    const nextTags = new Set(deriveTodoTaskTags(next).values());
+    const prevTags = deriveTodoTaskTags(prev);
+    for (const transition of diffTodoPhases(prev, next)) {
+      if (transition.kind !== "removed" || transition.task === undefined) continue;
+      const tag = prevTags.get(transition.task);
+      if (tag !== undefined && !nextTags.has(tag) && !migration.rebind.has(tag)) {
+        todoTaskSpend.delete(tag);
+        todoTaskAnchors.delete(tag);
+      }
+    }
+  };
+
+  /** Restore checkpointed task budgets/times and runtime attribution captured before a commit (undo). */
+  const restoreTodoUndoState = (
+    id: string,
+    snapshot: {
+      budgets: Map<string, ThreadBudget>;
+      times: Map<string, number>;
+      spend: Map<string, ThreadSpend>;
+      anchors: Map<string, number>;
+      phases: TodoPhase[];
+      taskCompletedAt: Map<string, number>;
+    },
+    now: number,
+  ): void => {
+    const tags = new Set([...board.taskBudgets.keys(), ...snapshot.budgets.keys()]);
+    for (const tag of tags) {
+      const current = board.taskBudgets.get(tag);
+      const target = snapshot.budgets.get(tag);
+      if (target === undefined) {
+        if (current !== undefined) {
+          const event = buildTodoTaskBudgetEvent(id, tag, null, now, 0);
+          try {
+            pi.appendEntry(EVENT_TYPE, event);
+            applyEvent(board, event);
+          } catch (error) {
+            pi.logger.warn(`ViBoard: could not clear the task budget for ${tag}: ${messageOf(error)}`);
+          }
+        }
+        continue;
+      }
+      const caps = { tokens: target.tokens, cost: target.cost, seconds: target.seconds };
+      const changed =
+        current === undefined ||
+        current.tokens !== target.tokens ||
+        current.cost !== target.cost ||
+        current.seconds !== target.seconds ||
+        current.elapsedMs !== target.elapsedMs;
+      if (!changed) continue;
+      const event = buildTodoTaskBudgetEvent(id, tag, caps, now, target.elapsedMs);
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+        applyEvent(board, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not restore the task budget for ${tag}: ${messageOf(error)}`);
+      }
+    }
+    for (const [tag, elapsedMs] of snapshot.times) {
+      if (elapsedMs <= (board.taskTime.get(tag) ?? 0)) continue;
+      const event = buildTodoTaskTimeEvent(id, tag, elapsedMs, now);
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+        applyEvent(board, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not restore the task time for ${tag}: ${messageOf(error)}`);
+      }
+    }
+    const completionKeys = new Set([...board.taskCompletedAt.keys(), ...snapshot.taskCompletedAt.keys()]);
+    for (const task of completionKeys) {
+      const current = board.taskCompletedAt.get(task);
+      const target = snapshot.taskCompletedAt.get(task);
+      if (current === target) continue;
+      const event = buildTodoCompletionEvent(id, task, target ?? null, now);
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+        applyEvent(board, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not restore the task completion for ${task}: ${messageOf(error)}`);
+      }
+    }
+    todoTaskSpend.clear();
+    for (const [tag, spend] of snapshot.spend) todoTaskSpend.set(tag, { ...spend });
+    todoTaskAnchors.clear();
+    const active = new Set(inProgressTags(snapshot.phases));
+    for (const tag of active) todoTaskAnchors.set(tag, now);
+  };
+
+  const clearTodoRetentionTimer = (): void => {
+    todoRetentionGeneration += 1;
+    if (todoRetentionTimer !== undefined) {
+      todoRetentionTimer.ctx.clearTimer(todoRetentionTimer.timer);
+      todoRetentionTimer = undefined;
+    }
+  };
+
+  const resetTodoRetention = (): void => {
+    clearTodoRetentionTimer();
+    todoRetentionCtx = undefined;
+    todoRetentionRetryAt = undefined;
+    todoRetentionFailureLogged = false;
+  };
+
+  /**
+   * Keep persisted completion timestamps in step with a snapshot: renames carry the old timestamp
+   * to the new content, new completions seed at `now`, and removed, reopened, abandoned, or stale
+   * records clear. Retention `0` writes nothing and clears the timer.
+   */
+  const reconcileTodoCompletions = (
+    ctx: ExtensionContext,
+    now: number,
+    prev: readonly TodoPhase[],
+    next: readonly TodoPhase[],
+  ): void => {
+    if (todoCompletedRetentionMs <= 0) {
+      clearTodoRetentionTimer();
+      return;
+    }
+    if (ctx.agent.kind !== "main") return;
+    const id = todoThreadId();
+    if (id === undefined) return;
+    const completed = new Set<string>();
+    for (const phase of next) {
+      for (const task of phase.tasks) {
+        if (task.status === "completed") completed.add(task.content);
+      }
+    }
+    const desired = new Map(board.taskCompletedAt);
+    for (const transition of diffTodoPhases(prev, next)) {
+      if (transition.kind !== "renamed" || transition.previous === undefined || transition.task === undefined) continue;
+      const prior = desired.get(transition.previous);
+      if (prior === undefined) continue;
+      desired.delete(transition.previous);
+      if (completed.has(transition.task)) desired.set(transition.task, prior);
+    }
+    for (const task of completed) {
+      if (!desired.has(task)) desired.set(task, now);
+    }
+    for (const task of [...desired.keys()]) {
+      if (!completed.has(task)) desired.delete(task);
+    }
+    const keys = new Set([...board.taskCompletedAt.keys(), ...desired.keys()]);
+    for (const task of keys) {
+      const current = board.taskCompletedAt.get(task);
+      const target = desired.get(task);
+      if (current === target) continue;
+      const event = buildTodoCompletionEvent(id, task, target ?? null, now);
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+        applyEvent(board, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not record the task completion for ${task}: ${messageOf(error)}`);
+      }
+    }
+  };
+
+  /** Arm the single host timer for the earliest completed task due to age out. */
+  const armTodoRetention = (ctx?: ExtensionContext): void => {
+    if (ctx !== undefined && ctx.agent.kind === "main") todoRetentionCtx = ctx;
+    clearTodoRetentionTimer();
+    if (todoCompletedRetentionMs <= 0) return;
+    const armed = todoRetentionCtx;
+    if (armed === undefined) return;
+    const now = Date.now();
+    let dueAt: number | undefined;
+    for (const phase of todoPhases) {
+      for (const task of phase.tasks) {
+        if (task.status !== "completed") continue;
+        const completedAt = board.taskCompletedAt.get(task.content);
+        if (completedAt === undefined) continue;
+        const at = completedAt + todoCompletedRetentionMs;
+        if (dueAt === undefined || at < dueAt) dueAt = at;
+      }
+    }
+    if (dueAt === undefined) return;
+    if (todoRetentionRetryAt !== undefined && todoRetentionRetryAt > dueAt) dueAt = todoRetentionRetryAt;
+    const generation = todoRetentionGeneration;
+    const delay = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, dueAt - now));
+    todoRetentionTimer = {
+      timer: armed.setTimeout(() => fireTodoRetention(generation), delay),
+      ctx: armed,
+    };
+  };
+
+  const fireTodoRetention = (generation: number): void => {
+    if (generation !== todoRetentionGeneration) return;
+    todoRetentionTimer = undefined;
+    const ctx = todoRetentionCtx;
+    if (ctx === undefined || ctx.agent.kind !== "main") return;
+    if (todoCompletedRetentionMs <= 0) return;
+    const now = Date.now();
+    const due = new Set<string>();
+    for (const phase of todoPhases) {
+      for (const task of phase.tasks) {
+        if (task.status !== "completed") continue;
+        const completedAt = board.taskCompletedAt.get(task.content);
+        if (completedAt === undefined) continue;
+        if (completedAt + todoCompletedRetentionMs <= now) due.add(task.content);
+      }
+    }
+    if (due.size === 0) {
+      armTodoRetention(ctx);
+      return;
+    }
+    const prev = cloneTodoPhases(todoPhases);
+    const pruned = pruneCompletedTodoTasks(todoPhases, due);
+    if (!pruned.ok) {
+      if (!todoRetentionFailureLogged) {
+        todoRetentionFailureLogged = true;
+        pi.logger.warn(`ViBoard: could not remove aged completed tasks: ${pruned.error}`);
+      }
+      todoRetentionRetryAt = now + TODO_RETENTION_RETRY_MS;
+      armTodoRetention(ctx);
+      return;
+    }
+    if (!pruned.changed) {
+      armTodoRetention(ctx);
+      return;
+    }
+    const committed = commitTodoFromBoard(ctx, pruned.phases, "operator-retention", {
+      action: "retention",
+      retention: true,
+    });
+    if (committed.ok) {
+      todoRetentionFailureLogged = false;
+      todoRetentionRetryAt = undefined;
+      reconcileTodoCompletions(ctx, now, prev, pruned.phases);
+      armTodoRetention(ctx);
+      return;
+    }
+    if (!todoRetentionFailureLogged) {
+      todoRetentionFailureLogged = true;
+      pi.logger.warn(`ViBoard: could not remove aged completed tasks: ${committed.error}`);
+    }
+    todoRetentionRetryAt = now + TODO_RETENTION_RETRY_MS;
+    armTodoRetention(ctx);
+  };
+
+  /**
+   * Commit a board-originated todo edit: host commit (live seam or branch fallback), then the
+   * `todo-actor` provenance entry, budget/time migration (or undo restore), cache update and ledger.
+   */
+  const commitTodoFromBoard = (
+    ctx: ExtensionContext,
+    phases: readonly TodoPhase[],
+    actor: TodoActorSource,
+    options: { undo?: boolean; action?: string; removed?: boolean; retention?: boolean } = {},
+  ): { ok: true } | { ok: false; error: string } => {
+    if (ctx.agent.kind !== "main") return { ok: false, error: "ViBoard: the todo list belongs to the top-level session." };
+    const checked = validateTodoPhases(phases);
+    if (!checked.ok) return { ok: false, error: checked.error };
+    const next = checked.phases;
+    const id = todoThreadId() ?? ensureTodoThread(ctx);
+    if (id === undefined) return { ok: false, error: "ViBoard: the TODO thread is unavailable." };
+    const now = Date.now();
+    const prev = cloneTodoPhases(todoPhases);
+    const beforeSnapshot = captureTodoUndoState(prev);
+    flushTodoTaskAnchors(now, prev, true);
+    const committed = commitTodoSeam(
+      ctx,
+      next,
+      (customType, data) => pi.appendEntry(customType, data),
+      message => pi.logger.warn(message),
+    );
+    if (!committed.ok) return committed;
+    const actorEvent = buildTodoActorEvent(id, actor, now);
+    try {
+      pi.appendEntry(EVENT_TYPE, actorEvent);
+      applyEvent(board, actorEvent);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not annotate the todo edit (${messageOf(error)}).`);
+    }
+    if (options.retention === true) {
+      reconcileTodoTaskBudgets(id, prev, next, now);
+    } else if (options.undo === true && todoUndoState !== undefined) {
+      const target = todoUndoState;
+      todoUndoState = undefined;
+      restoreTodoUndoState(id, target, now);
+    } else {
+      reconcileTodoTaskBudgets(id, prev, next, now);
+      todoUndoState = beforeSnapshot;
+    }
+    todoPhases = cloneTodoPhases(next);
+    syncTodoTaskAnchors(now, prev, next);
+    reconcileTodoCompletions(ctx, now, prev, next);
+    appendTodoTransitions(diffTodoPhases(prev, next), now, actor, options.action);
+    rebuildTodoLedger(ctx, "merge");
+    if (options.retention !== true) todoBatchAccounted = true;
+    armTodoRetention(ctx);
+    bumpCardEpoch();
+    bump();
+    return { ok: true };
+  };
+
+  /** Read/commit cache refresh: live tracker with local handle, branch ledger and anchor sync. */
+  const refreshTodoState = (
+    ctx: ExtensionContext,
+    options: { reconcile?: boolean; ledger?: "replace" | "merge" | "none" } = {},
+  ): void => {
+    if (ctx.agent.kind !== "main") return;
+    const prev = todoPhases;
+    let next: TodoPhase[];
+    try {
+      next = readTodoSeam(ctx);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not refresh the todo list: ${messageOf(error)}`);
+      next = prev;
+    }
+    if (todoPhasesFingerprint(prev) !== todoPhasesFingerprint(next)) {
+      const now = Date.now();
+      const id = todoThreadId();
+      syncTodoTaskAnchors(now, prev, next);
+      if (options.reconcile !== false && id !== undefined) reconcileTodoTaskBudgets(id, prev, next, now);
+      todoPhases = cloneTodoPhases(next);
+      reconcileTodoCompletions(ctx, now, prev, next);
+      bump();
+    }
+    const ledgerMode = options.ledger ?? "merge";
+    if (ledgerMode !== "none") rebuildTodoLedger(ctx, ledgerMode);
+    armTodoRetention(ctx);
+  };
+
+  /** Fold a successful `todo` tool result into the cache even when the fake/old branch lags. */
+  const applyTodoToolResult = (ctx: ExtensionContext, result: unknown): void => {
+    const committed = committedTodoPhasesFromResult(result);
+    if (committed === undefined) return;
+    const next = committed.phases;
+    if (todoPhasesFingerprint(todoPhases) === todoPhasesFingerprint(next)) return;
+    const prev = todoPhases;
+    const now = Date.now();
+    const id = todoThreadId();
+    syncTodoTaskAnchors(now, prev, next);
+    if (id !== undefined) reconcileTodoTaskBudgets(id, prev, next, now);
+    todoPhases = cloneTodoPhases(next);
+    reconcileTodoCompletions(ctx, now, prev, next);
+    appendTodoTransitions(diffTodoPhases(prev, next), now, "director-tool", committed.op);
+    rebuildTodoLedger(ctx, "merge");
+    armTodoRetention(ctx);
+    bumpCardEpoch();
+    bump();
+  };
+
+  const setTodoTaskBudget = (
+    ctx: ExtensionContext,
+    tag: string,
+    caps: BudgetCaps | null,
+  ): { ok: true } | { ok: false; error: string } => {
+    if (ctx.agent.kind !== "main") return { ok: false, error: "ViBoard: task budgets belong to the top-level session." };
+    const id = todoThreadId() ?? ensureTodoThread(ctx);
+    if (id === undefined) return { ok: false, error: "ViBoard: the TODO thread is unavailable." };
+    if (caps !== null) {
+      const checks: Array<[string, number | null, number, boolean]> = [
+        ["tokens", caps.tokens, MAX_BUDGET_TOKENS, true],
+        ["cost", caps.cost, MAX_BUDGET_COST, false],
+        ["seconds", caps.seconds, MAX_BUDGET_SECONDS, true],
+      ];
+      for (const [label, value, max, whole] of checks) {
+        if (value === null) continue;
+        if (
+          typeof value !== "number" ||
+          !Number.isFinite(value) ||
+          value <= 0 ||
+          value > max ||
+          (whole && !Number.isInteger(value))
+        ) {
+          return { ok: false, error: `ViBoard: invalid ${label} task budget.` };
+        }
+      }
+    }
+    const now = Date.now();
+    checkpointTodoAnchor(id, tag, now, true);
+    const allUnset = caps === null || (caps.tokens === null && caps.cost === null && caps.seconds === null);
+    const elapsedMs = todoTaskWallclockMs(tag, now);
+    const event = buildTodoTaskBudgetEvent(id, tag, allUnset ? null : caps, now, allUnset ? 0 : elapsedMs);
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      return { ok: false, error: `ViBoard: could not save the task budget (${messageOf(error)}).` };
+    }
+    if (!applyEvent(board, event)) return { ok: false, error: "ViBoard: the task budget could not be applied." };
+    rebuildTodoLedger(ctx, "merge");
+    bumpCardEpoch();
+    bump();
+    return { ok: true };
+  };
+
+  /** Charge one assistant call's billable usage to the task in_progress at generation. */
+  const chargeDirectorTaskSpend = (usage: unknown, phases: readonly TodoPhase[]): void => {
+    const tag = activeTaskTag(phases);
+    if (tag === undefined) return;
+    const tokens = billableTokens(usage);
+    const cost = assistantCallCost(usage);
+    addTaskSpend(tag, tokens, cost);
+  };
+
+  const briefTaskTag = (brief: string): string | undefined => matchTaskMarker(brief);
+
+  /** Charge a settled worker-run delta to the task tag its brief binds (a no-op when unbound). */
+  const chargeRunTaskSpend = (runId: string, delta: ThreadSpend): void => {
+    const tag = runTaskTag.get(runId) ?? todoTaskBindingMap().get(runId);
+    if (tag === undefined) return;
+    addTaskSpend(tag, delta.tokens, delta.cost);
+  };
+
+  /** Prose status markers from main assistant text: existing tasks only, once per message, capped 8. */
+  const handleTodoProseMarkers = (ctx: ExtensionContext, message: unknown, prose: string): void => {
+    if (ctx.agent.kind !== "main" || sideTurnScope.getStore() === true) return;
+    if (typeof message === "object" && message !== null) {
+      if (todoMarkerSeen.has(message)) return;
+      todoMarkerSeen.add(message);
+    }
+    const parsed = parseTodoMarkers(prose, todoPhases);
+    if (parsed.length === 0) return;
+    const applied = applyTodoMarkers(todoPhases, parsed);
+    if (!applied.ok) {
+      pi.logger.warn(`ViBoard: todo prose markers rejected: ${applied.error}`);
+      return;
+    }
+    if (!applied.changed) return;
+    const result = commitTodoFromBoard(ctx, applied.phases, "prose", { action: "marker" });
+    if (!result.ok) pi.logger.warn(`ViBoard: todo prose markers could not commit: ${result.error}`);
+  };
+
+  /** One advisory line per work batch when no todo task accounts for it; never blocks a tool. */
+  const takeTodoBatchNag = (): string | undefined => {
+    if (!todoBatchWork) {
+      todoBatchAccounted = false;
+      return undefined;
+    }
+    const work = todoBatchWork;
+    const accounted = todoBatchAccounted;
+    todoBatchWork = false;
+    todoBatchAccounted = false;
+    if (!work || accounted) return undefined;
+    const counts = todoCounts(todoPhases);
+    if (counts.total === 0) {
+      return "[ViBoard] The TODO list is empty while work is happening. If this has steps, create tasks with the todo tool (init/append) and start one.";
+    }
+    if (counts.open === 0) {
+      return "[ViBoard] Every todo task is done but work continues. Add the next task with the todo tool and start it.";
+    }
+    if (counts.inProgress === 0) {
+      return '[ViBoard] This work is not on an active todo task. Start one with the todo tool (op:"start") or a {{todo:start <tag>}} marker; add unlisted work with todo op:"append".';
+    }
+    return undefined;
+  };
+
+  const todoTaskContextBlock = (now: number): string[] => {
+    const blocks: string[] = [];
+    if (todoCounts(todoPhases).open > 0) blocks.push(`[ViBoard] ${todoToolNote(todoPhases)}`);
+    const alerts = todoTaskBudgetAlerts(now);
+    if (alerts.length > 0) blocks.push(`[ViBoard] task budgets: ${alerts.join("; ")}`);
+    return blocks;
+  };
+
+  /** Board-native `/todo` verbs: mutations commit with `operator-command` provenance; never hand off. */
+  const todoBoardCommand = async (ctx: ExtensionContext, args: string): Promise<boolean> => {
+    if (ctx.agent.kind !== "main") return true;
+    refreshTodoState(ctx, { reconcile: true, ledger: "merge" });
+    const id = todoThreadId() ?? ensureTodoThread(ctx);
+    if (id === undefined) {
+      if (openView !== undefined) openView.showNotice("ViBoard: the TODO thread is unavailable.", id);
+      else ctx.ui.notify("ViBoard: the TODO thread is unavailable.", "warning");
+      return true;
+    }
+    const outcome = await runTodoVerb(args, {
+      phases: todoPhases,
+      cwd: ctx.cwd,
+      commit: (phases, action, opts) => commitTodoFromBoard(ctx, phases, "operator-command", { action, ...opts }),
+      copy: async text => {
+        try {
+          return await (options.copyClipboard ?? copyTextToClipboard)(text);
+        } catch (error) {
+          return { ok: false, error: messageOf(error) };
+        }
+      },
+    });
+    if (outcome.selection !== undefined) openView?.revealTodo(id, outcome.selection);
+    if (outcome.notice !== undefined) boardNotice(ctx, outcome.notice.text, id);
+    else bump();
+    return true;
+  };
+
+  /** The TODO thread's read header: dynamic subject, counts and open tasks with tags. */
+  const todoReadNote = (): string => {
+    const counts = todoCounts(todoPhases);
+    const header = `TODO · ${todoSubject(todoPhases)} · ${todoHeaderText(todoPhases)} (${counts.total} task${counts.total === 1 ? "" : "s"})`;
+    return `${header}\n${todoToolNote(todoPhases)}`;
+  };
+
+  /** Ledger rows newest first, capped at 500; one stable array per ledger version. */
+  const todoLedgerView = (): TodoLedgerEntry[] => {
+    if (todoLedgerViewCache?.version === todoLedgerVersion) return todoLedgerViewCache.view;
+    const view = todoLedgerEntries.slice(-MAX_TODO_LEDGER_ROWS).reverse();
+    todoLedgerViewCache = { version: todoLedgerVersion, view };
+    return view;
   };
 
   /**
@@ -3102,8 +4415,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     let appended = false;
     for (const text of prose) {
+      // Board strips prose markers from the mirror; the host keeps the raw assistant message.
       // shortcut: prose over one message row is truncated so the row survives replay validation
-      const body = text.slice(0, MAX_MESSAGE);
+      const body = stripTodoMarkers(text).slice(0, MAX_MESSAGE);
+      if (body.trim() === "") continue;
       if (posted.has(body)) continue;
       // The same reply posted to Oversight this turn can differ by markdown and a word or two.
       if (oversightPosted.some(existing => nearDuplicate(existing, body))) continue;
@@ -3182,6 +4497,24 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     bump();
   };
 
+  /** Append one notice row to every open non-IRC thread; a failed append skips that thread. */
+  const postNoticeToOpenThreads = (text: string, label: string, warn: string): boolean => {
+    let appended = false;
+    for (const thread of openThreads(board)) {
+      if (thread.kind === "irc") continue;
+      const event = buildPostEvent(thread.id, text, undefined, Date.now(), label, "compaction");
+      try {
+        pi.appendEntry(EVENT_TYPE, event);
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not record ${warn} (${messageOf(error)}); row skipped.`);
+        continue;
+      }
+      applyEvent(board, event);
+      appended = true;
+    }
+    return appended;
+  };
+
   /**
    * Compaction notice: one director row labelled `Compaction` in every open non-IRC thread, so the
    * operator reads where the context shrank. IRC mirrors keep only real messages, and a closed
@@ -3192,20 +4525,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (typeof before !== "number" || !Number.isFinite(before) || before <= 0) return;
     const tokensAfter = typeof after === "number" && Number.isFinite(after) ? after : undefined;
     const text = formatCompactResult({ beforeTokens: before, afterTokens: tokensAfter });
-    let appended = false;
-    for (const thread of openThreads(board)) {
-      if (thread.kind === "irc") continue;
-      const event = buildPostEvent(thread.id, text, undefined, Date.now(), COMPACTION_LABEL, "compaction");
-      try {
-        pi.appendEntry(EVENT_TYPE, event);
-      } catch (error) {
-        pi.logger.warn(`ViBoard: could not record compaction notice (${messageOf(error)}); row skipped.`);
-        continue;
-      }
-      applyEvent(board, event);
-      appended = true;
-    }
-    if (!appended) return;
+    if (!postNoticeToOpenThreads(text, COMPACTION_LABEL, "compaction notice")) return;
     afterBoardChange(ctx);
   };
 
@@ -3220,15 +4540,16 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   ): void => {
     if (ctx.agent.kind !== "main") return;
     const turn = turnStartedAt ?? 0;
+    const pending = openThreads(board).filter(
+      thread => thread.kind !== "irc" && !contextNotices.has(`${thread.id}:${turn}:${move.action}`),
+    );
+    if (pending.length === 0) return;
+    const text =
+      move.beforeTokens !== undefined && move.windowTokens !== undefined && move.windowTokens > 0
+        ? formatContextMove(move.beforeTokens, move.afterTokens, move.windowTokens, move.detail)
+        : `context · ${move.detail}`;
     let appended = false;
-    for (const thread of openThreads(board)) {
-      if (thread.kind === "irc") continue;
-      const key = `${thread.id}:${turn}:${move.action}`;
-      if (contextNotices.has(key)) continue;
-      const text =
-        move.beforeTokens !== undefined && move.windowTokens !== undefined && move.windowTokens > 0
-          ? formatContextMove(move.beforeTokens, move.afterTokens, move.windowTokens, move.detail)
-          : `context · ${move.detail}`;
+    for (const thread of pending) {
       const event = buildPostEvent(thread.id, text, undefined, Date.now(), CONTEXT_LABEL, "compaction");
       try {
         pi.appendEntry(EVENT_TYPE, event);
@@ -3237,7 +4558,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         continue;
       }
       applyEvent(board, event);
-      contextNotices.set(key, true);
+      contextNotices.set(`${thread.id}:${turn}:${move.action}`, true);
       appended = true;
     }
     if (!appended) return;
@@ -3251,20 +4572,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    */
   const postContextRow = (ctx: ExtensionContext, text: string): void => {
     if (ctx.agent.kind !== "main") return;
-    let appended = false;
-    for (const thread of openThreads(board)) {
-      if (thread.kind === "irc") continue;
-      const event = buildPostEvent(thread.id, text, undefined, Date.now(), CONTEXT_LABEL, "compaction");
-      try {
-        pi.appendEntry(EVENT_TYPE, event);
-      } catch (error) {
-        pi.logger.warn(`ViBoard: could not record context notice (${messageOf(error)}); row skipped.`);
-        continue;
-      }
-      applyEvent(board, event);
-      appended = true;
-    }
-    if (!appended) return;
+    if (!postNoticeToOpenThreads(text, CONTEXT_LABEL, "context notice")) return;
     afterBoardChange(ctx);
   };
 
@@ -3521,7 +4829,6 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     if (params.action === "restore") {
       const elides = contextMarks.filter((mark): mark is ElideMark => mark.kind === "elide");
-      const pins = contextMarks.length - elides.length;
       if (contextMarks.length === 0) {
         return { text: "ViBoard: no context marks to restore.", details: { action: "restore" }, trips: [] };
       }
@@ -3743,7 +5050,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   // The card activity shimmer animates on our own ticks: the board repaints only on host events otherwise.
   // 15 fps cap (host's loader runs 33 ms); every tick is a whole-board render.
   const SHIMMER_REPAINT_MS = 66;
-  let shimmerTimer: Timer | undefined;
+  let shimmerTimer: { timer: Timer; ctx: ExtensionContext } | undefined;
   let shimmerCtx: ExtensionContext | undefined;
   /** The board's shimmer style for this open board; undefined paints the rows statically. */
   let shimmerMode: ShimmerMode | undefined;
@@ -3753,6 +5060,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let compactStarting = false;
   /** The contained timer that clears a settled run after its hold. */
   let compactHold: { timer: Timer; ctx: ExtensionContext } | undefined;
+  /** One 1 s host timer while the board is open: refreshes the main and live-mirror meter entries. */
+  let meterTimer: { timer: Timer; ctx: ExtensionContext } | undefined;
   /**
    * Whether any card's live activity line is animating: the main session's streaming turn, or a
    * displayed mirror whose run still works — selected or not, since every mirror carries its own row.
@@ -3765,6 +5074,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (openView.composerShimmer()) return true;
     // A plan card still drafting shimmers its `drafting plan` row while the board is open.
     if (openView.draftingPlanVisible()) return true;
+    // The viewed agent's running speculative-compaction tick pulses on the same 66 ms clock.
+    if (viewedMeter()?.speculationState === "running") return true;
     // The compaction overlay's scan and delete sweep are time-derived: these ticks are their clock.
     if (compactRun?.phase === "running") return true;
     if (compactDeleteActive(compactRun, Date.now())) return true;
@@ -3785,20 +5096,47 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     });
   };
 
-  /** One timer while a displayed activity line animates and the board is open; cleared the moment neither holds. */
+  const clearShimmerTimer = (): void => {
+    if (shimmerTimer !== undefined) shimmerTimer.ctx.clearTimer(shimmerTimer.timer);
+    shimmerTimer = undefined;
+  };
+
+  /** One timer while a displayed activity line animates and the board is open; idempotent while it ticks. */
   const armShimmer = (ctx: ExtensionContext): void => {
     shimmerCtx = ctx;
-    if (shimmerTimer !== undefined) ctx.clearTimer(shimmerTimer);
-    shimmerTimer = undefined;
-    if (!shimmerWorking()) return;
+    if (!shimmerWorking()) {
+      clearShimmerTimer();
+      return;
+    }
+    if (shimmerTimer !== undefined) return;
+    const armCtx = ctx;
     const tick = (): void => {
       shimmerTimer = undefined;
       // Paint before deciding: a gate that went quiet mid-run (missed run-end, ended mirror)
       // still redraws once, so the idle frame replaces the last shimmer frame.
       openView?.invalidate();
-      if (shimmerWorking()) armShimmer(ctx);
+      if (shimmerWorking()) armShimmer(armCtx);
     };
-    shimmerTimer = ctx.setTimeout(tick, SHIMMER_REPAINT_MS);
+    shimmerTimer = { timer: armCtx.setTimeout(tick, SHIMMER_REPAINT_MS), ctx: armCtx };
+  };
+
+  const clearMeterTimer = (): void => {
+    if (meterTimer !== undefined) meterTimer.ctx.clearTimer(meterTimer.timer);
+    meterTimer = undefined;
+  };
+  /** Refresh meter extras every second while the board is open, so transitions with no hook land. */
+  const armMeterTimer = (ctx: ExtensionContext): void => {
+    clearMeterTimer();
+    if (openView === undefined) return;
+    const tick = (): void => {
+      meterTimer = undefined;
+      if (openView === undefined) return;
+      runUsageReads.clear();
+      bumpCardEpoch();
+      refreshMeterExtras(ctx);
+      armMeterTimer(ctx);
+    };
+    meterTimer = { timer: ctx.setTimeout(tick, 1_000), ctx };
   };
 
   /** Whether any mirror is parked, i.e. a card is counting down to its expiry. */
@@ -3863,6 +5201,15 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     compactHold = undefined;
   };
 
+  /** The `/context` snapshot for a compaction run; a missing or throwing loader reads as absent. */
+  const readCompactMap = async (): Promise<CompactMap | undefined> => {
+    try {
+      return await (options.compactMap?.() ?? readCompactionMap(MAIN_AGENT_ID));
+    } catch {
+      return undefined;
+    }
+  };
+
   /**
    * Start one board-initiated compaction run: the `/context` snapshot first (import and tokenization
    * cost must not read as compaction time), then the run slot, then the footer/overlay repaint. A
@@ -3872,14 +5219,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const startBoardCompaction = async (ctx: ExtensionContext): Promise<CompactRun | undefined> => {
     if (compactStarting || compactRun?.initiator === "board") return undefined;
     compactStarting = true;
-    let map: CompactMap | undefined;
-    try {
-      map = await (options.compactMap?.() ?? readCompactionMap(MAIN_AGENT_ID));
-    } catch {
-      map = undefined;
-    } finally {
-      compactStarting = false;
-    }
+    const map = await readCompactMap();
+    compactStarting = false;
     const active = compactRun;
     // Any run that appeared during the await wins: the host may have announced its own compaction.
     if (active !== undefined) return undefined;
@@ -3968,6 +5309,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     return compactRun;
   };
 
+  /** Worker tooling is available when the test seam is present or the local main session supports it. */
+  const workerCapability = (ctx: ExtensionContext): boolean => {
+    if (options.workerHost !== undefined) return true;
+    const session = localMainSession(ctx.agent.id);
+    return session !== undefined && workerHostAvailable(session, ctx);
+  };
+
   const syncTool = async (ctx: ExtensionContext): Promise<void> => {
     if (ctx.agent.kind !== "main") return;
     let vibe = false;
@@ -3978,16 +5326,32 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     // The viboard_context tool rides the same answer the handler and the skill read: knob on and not revoked.
     const knobs = await knobsFor(ctx);
-    const wanted = new Set<string>(
-      vibe ? [...VIBOARD_TOOLS, ...(knobs.contextTool && discipline.revokedAt === undefined ? [CONTEXT_TOOL_NAME] : [])] : [],
-    );
+    const capability = workerCapability(ctx);
+    const liveWorkers = workerRuntime !== undefined && workerRuntime.workers().some(worker => worker.state !== "dead");
+    const wantWorkers = capability && (vibe || liveWorkers);
+    const wantedList = vibe
+      ? [
+          ...VIBOARD_TOOLS,
+          ...(knobs.contextTool && discipline.revokedAt === undefined ? [CONTEXT_TOOL_NAME] : []),
+          ...(wantWorkers ? VIBOARD_WORKER_TOOLS : []),
+          ...(wantWorkers ? [WAIT_TOOL_NAME] : []),
+        ]
+      : wantWorkers
+        ? [...VIBOARD_WORKER_TOOLS.filter(name => name !== VIBOARD_WORKER_TOOL_NAMES.spawn), WAIT_TOOL_NAME]
+        : [];
+    const wanted = new Set<string>(wantedList);
     const active = pi.getActiveTools();
-    const owned = new Set<string>([...VIBOARD_TOOLS, CONTEXT_TOOL_NAME]);
-    const synced = [...owned].every(name => wanted.has(name) === active.includes(name));
+    const owned = new Set<string>([...VIBOARD_TOOLS, CONTEXT_TOOL_NAME, ...VIBOARD_WORKER_TOOLS]);
+    // Mask the host's vibe_* tools and bash task tool while vibe is active on a worker-capable host.
+    const masked = vibe && capability ? new Set<string>([...MASKED_VIBE_TOOLS, "task"]) : undefined;
+    const rest = active.filter(
+      name => !owned.has(name) && !wanted.has(name) && (masked === undefined || !masked.has(name)),
+    );
+    const next = [...rest, ...wantedList];
+    const synced = next.length === active.length && next.every(name => active.includes(name));
     if (!synced) {
-      const rest = active.filter(name => !owned.has(name));
       try {
-        await pi.setActiveTools([...rest, ...wanted]);
+        await pi.setActiveTools(next);
       } catch (error) {
         pi.logger.warn(`ViBoard: could not ${vibe ? "activate" : "deactivate"} tool: ${messageOf(error)}`);
         return;
@@ -4096,24 +5460,51 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     syncPlanGate(ctx);
   };
 
+  /**
+   * Send a plain user message without awaiting its promise: to an idle host that promise settles
+   * only when the started run ends, so awaiting it inside `serializeFlush` would hold the queue
+   * lock for a whole turn and starve every wait flush, follow-up handoff and later send behind it.
+   */
+  const sendPlain = (ctx: ExtensionContext, message: string, failure: string): void => {
+    void pi.sendUserMessage(message).catch((error: unknown) => {
+      ctx.ui.notify(`${failure} (${messageOf(error)}).`, "error");
+    });
+  };
+
   /** Deliver now when idle or already at a yield point; otherwise hold until the next one. */
   const enqueueInput = (ctx: ExtensionContext, item: QueuedInput, failure: string): void => {
-    // A deferred prompt is the point of the queue: it never ships at once, even when idle.
-    if (!item.deferred && (!inFlight(ctx) || waitInFlight)) {
-      commitQueuedRow(ctx, item);
-      bump();
-      void reloadDeadlines(ctx);
-      refreshWidget(ctx);
-      void pi.sendUserMessage(item.message).catch((error: unknown) => {
-        ctx.ui.notify(`${failure} (${messageOf(error)}).`, "error");
-      });
-      return;
-    }
+    // Every item is a queue member from submit: a serialized task that is still waiting on an
+    // earlier send must never hide the item from the pending band or from recall. A deferred
+    // prompt is the point of the queue: it never ships at once, even when idle.
     enqueueQueued(queued, item);
     item.queuedAt = Date.now();
     bump();
     // One shared clock repaints the pending band's ages while the board shows one.
     armClock(ctx);
+    if (item.deferred || (inFlight(ctx) && !waitInFlight)) return;
+    void serializeFlush(async () => {
+      // A recall or an earlier flush may already have taken the item out of the queue.
+      const at = queued.indexOf(item);
+      if (at < 0) return;
+      // An older sendable item still queued owns the send order: leave this one queued so the
+      // earlier item's task or the next batch flush ships the queue in order. A deferred prompt
+      // never immediate-ships, so it cannot own this immediate send and must not strand it.
+      if (queued.slice(0, at).some(entry => !formHolds(entry) && entry.deferred !== true)) return;
+      // A tracked host follow-up still waits ahead of newer sends: leave the item queued in
+      // place (visible and recallable) and retry until the handle clears rather than hiding it.
+      if (!trackedHostFollowUpsClear()) {
+        armQueueRetry(ctx);
+        return;
+      }
+      if (!takeQueued(queued, item)) return;
+      commitQueuedRow(ctx, item);
+      bump();
+      armClock(ctx);
+      void reloadDeadlines(ctx);
+      refreshWidget(ctx);
+      sendPlain(ctx, item.message, failure);
+      dropQueueRetryIfEmpty();
+    });
   };
 
   /** An open form on the item's own thread holds it until the operator answers or the thread closes. */
@@ -4122,14 +5513,109 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     return thread !== undefined && thread.status === "open" && activeFormMessage(thread) !== undefined;
   };
 
-  /** Send held input in order; a form-held item stays queued in place for a later flush. */
-  const flushQueued = async (ctx: ExtensionContext): Promise<void> => {
-    if (queued.length === 0) return;
+  /** Bounded poll cadence while a tracked host follow-up withholds an automatic flush. */
+  const QUEUE_RETRY_MS = 100;
+  /** The one contained retry timer while tracked host follow-ups withhold a queued flush. */
+  let queueRetryTimer: { timer: Timer; ctx: ExtensionContext } | undefined;
+  /** Bumped on reload/shutdown so a retry that outlived its session stays inert. */
+  let queueRetryEpoch = 0;
+  const clearQueueRetry = (): void => {
+    if (queueRetryTimer !== undefined) queueRetryTimer.ctx.clearTimer(queueRetryTimer.timer);
+    queueRetryTimer = undefined;
+  };
+  const queueHasSendable = (): boolean => queued.some(item => !formHolds(item));
+  const dropQueueRetryIfEmpty = (): void => {
+    if (!queueHasSendable()) clearQueueRetry();
+  };
+  const resetQueueRetry = (): void => {
+    clearQueueRetry();
+    queueRetryEpoch += 1;
+  };
+  /**
+   * A retried flush stands in for the automatic lifecycle flush, so it may only send at a yield
+   * point: an idle main agent or an active wait. Sending while a plain run is live would deliver
+   * the item mid-run as a steer.
+   */
+  const queueRetryAtYieldPoint = (ctx: ExtensionContext): boolean => {
+    if (ctx.agent.kind !== "main" || sideTurnScope.getStore() === true) return false;
+    return waitInFlight || !inFlight(ctx);
+  };
+  /**
+   * Retry an automatic flush withheld only by tracked host follow-ups. One bounded timer checks
+   * for the handle's clear and never busy-spins; the cleared case hands off to the plain batch
+   * flush inside `serializeFlush` so rows commit and queue order stays intact.
+   */
+  const armQueueRetry = (ctx: ExtensionContext): void => {
+    if (queueRetryTimer !== undefined) return;
+    if (!queueHasSendable() || (pendingHostFollowUps.length === 0 && !workerDeliveryPending())) return;
+    const epoch = queueRetryEpoch;
+    const armCtx = ctx;
+    const tick = (): void => {
+      if (epoch !== queueRetryEpoch) return;
+      queueRetryTimer = undefined;
+      if (!queueHasSendable()) {
+        clearQueueRetry();
+        return;
+      }
+      void serializeFlush(async () => {
+        if (epoch !== queueRetryEpoch) return;
+        if (!queueHasSendable()) {
+          clearQueueRetry();
+          return;
+        }
+        // A cleared handle does not turn a live run into a yield point: keep the item queued
+        // and poll again until the run ends or yields, pruning nothing yet.
+        if (!queueRetryAtYieldPoint(armCtx)) {
+          armQueueRetry(armCtx);
+          return;
+        }
+        if (!trackedHostFollowUpsClear()) {
+          armQueueRetry(armCtx);
+          return;
+        }
+        await flushQueued(armCtx);
+        dropQueueRetryIfEmpty();
+      });
+    };
+    queueRetryTimer = { timer: armCtx.setTimeout(tick, QUEUE_RETRY_MS), ctx: armCtx };
+  };
+
+  const followUpBridgeFor = (): MainFollowUpBridge | undefined => {
+    try {
+      return options.followUpBridge !== undefined ? options.followUpBridge() : localMainFollowUpBridge();
+    } catch {
+      return undefined;
+    }
+  };
+
+  /**
+   * Send held input in order; a form-held item stays queued in place for a later flush. In
+   * `followUp` mode the same rows commit first and each send goes through the host's explicit
+   * follow-up queue; only an exact snapshot-diff object is tracked for later wait promotion.
+   */
+  const flushQueued = async (ctx: ExtensionContext, mode: "plain" | "followUp" = "plain"): Promise<void> => {
+    if (queued.length === 0) {
+      clearQueueRetry();
+      return;
+    }
     const held: QueuedInput[] = [];
     const items: QueuedInput[] = [];
     for (const item of queued) (formHolds(item) ? held : items).push(item);
-    if (items.length === 0) return;
+    if (items.length === 0) {
+      clearQueueRetry();
+      return;
+    }
+    let bridge: MainFollowUpBridge | undefined;
+    if (mode === "followUp") {
+      if (ctx.agent.kind !== "main" || sideTurnScope.getStore() === true) return;
+      bridge = followUpBridgeFor();
+      if (bridge === undefined || !bridge.available() || !bridge.canPromote()) return;
+      const probe = bridge.snapshot();
+      if (probe === undefined || probe.unclaimed === false || probe.delivering.length !== 0) return;
+    }
     queued.splice(0, queued.length, ...held);
+    // Only form-held items remain: no sendable work needs a follow-up retry.
+    clearQueueRetry();
     const sendable: QueuedInput[] = [];
     // Every row exists before its own send, in queue order, so one repaint clears the whole band.
     for (const item of items) {
@@ -4148,12 +5634,141 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     void reloadDeadlines(ctx);
     refreshWidget(ctx);
     for (const item of sendable) {
+      if (mode === "followUp") {
+        const before = bridge?.snapshot();
+        try {
+          await pi.sendUserMessage(item.message, { deliverAs: "followUp" });
+        } catch (error) {
+          ctx.ui.notify(`ViBoard: reply saved locally but could not be delivered (${messageOf(error)}).`, "error");
+          continue;
+        }
+        if (bridge !== undefined && before !== undefined) {
+          const after = bridge.snapshot();
+          if (after !== undefined) {
+            const handle = bridge.claim(before, after);
+            if (handle !== undefined) pendingHostFollowUps.push(handle);
+          }
+        }
+        continue;
+      }
+      sendPlain(ctx, item.message, "ViBoard: reply saved locally but could not be delivered");
+    }
+  };
+
+  const scheduleQueuedFlush = (ctx: ExtensionContext): void => {
+    if (!queueHasSendable()) {
+      clearQueueRetry();
+      return;
+    }
+    void serializeFlush(async () => {
+      if (!trackedHostFollowUpsClear()) {
+        armQueueRetry(ctx);
+        return;
+      }
+      await flushQueued(ctx);
+      dropQueueRetryIfEmpty();
+    });
+  };
+
+  const advisorHandoff = async (ctx: ExtensionContext): Promise<void> => {
+    if (!advisorFollowUpArmed) return;
+    if (ctx.agent.kind !== "main" || sideTurnScope.getStore() === true) return;
+    if (!inFlight(ctx)) {
+      if (!trackedHostFollowUpsClear()) {
+        armQueueRetry(ctx);
+        return;
+      }
+      await flushQueued(ctx);
+      return;
+    }
+    await flushQueued(ctx, "followUp");
+  };
+
+  const scheduleAdvisorHandoff = (ctx: ExtensionContext): void => {
+    if (!advisorFollowUpArmed) return;
+    if (ctx.agent.kind !== "main" || sideTurnScope.getStore() === true) return;
+    if (!queued.some(item => !formHolds(item))) return;
+    void serializeFlush(() => advisorHandoff(ctx));
+  };
+
+  /** Promote tracked host follow-ups in order before a wait's plain flush. Promoted and absent
+   *  handles drop; unsafe or throwing promotions stay tracked. An unavailable bridge fails open:
+   *  tracking drops and plain flush proceeds. Returns true only when an unsafe handle remains. */
+  const promoteTrackedFollowUps = (): boolean => {
+    if (pendingHostFollowUps.length === 0) return false;
+    const handles = pendingHostFollowUps.splice(0, pendingHostFollowUps.length);
+    const bridge = followUpBridgeFor();
+    if (bridge === undefined) return false;
+    try {
+      if (!bridge.available()) return false;
+    } catch {
+      return false;
+    }
+    const retained: object[] = [];
+    for (const handle of handles) {
       try {
-        await pi.sendUserMessage(item.message);
+        if (bridge.promote(handle) === "unsafe") retained.push(handle);
       } catch (error) {
-        ctx.ui.notify(`ViBoard: reply saved locally but could not be delivered (${messageOf(error)}).`, "error");
+        retained.push(handle);
+        pi.logger.warn(`ViBoard: could not promote queued follow-up (${messageOf(error)}).`);
       }
     }
+    pendingHostFollowUps.push(...retained);
+    return retained.length > 0;
+  };
+
+  /** True when no tracked host follow-up still waits ahead of newer ViBoard sends. A handle
+   *  remains pending while present in the host follow-up queue or its follow-up delivering list;
+   *  absent handles are pruned by object identity. Unavailable host state fails open. */
+  const workerDeliveryPending = (): boolean => workerRuntime !== undefined && workerRuntime.pendingDelivery();
+
+  const trackedHostFollowUpsClear = (): boolean => {
+    if (workerDeliveryPending()) return false;
+    if (pendingHostFollowUps.length === 0) return true;
+    const bridge = followUpBridgeFor();
+    if (bridge === undefined) {
+      pendingHostFollowUps.length = 0;
+      return true;
+    }
+    try {
+      if (!bridge.available()) {
+        pendingHostFollowUps.length = 0;
+        return true;
+      }
+      const snapshot = bridge.snapshot();
+      if (snapshot === undefined || !Array.isArray(snapshot.followUp) || !Array.isArray(snapshot.delivering)) {
+        pendingHostFollowUps.length = 0;
+        return true;
+      }
+      const remaining = pendingHostFollowUps.filter(
+        handle => snapshot.followUp.includes(handle) || snapshot.delivering.includes(handle),
+      );
+      pendingHostFollowUps.length = 0;
+      pendingHostFollowUps.push(...remaining);
+      return remaining.length === 0;
+    } catch {
+      pendingHostFollowUps.length = 0;
+      return true;
+    }
+  };
+
+  const scheduleWaitFlush = (ctx: ExtensionContext): void => {
+    if (workerDeliveryPending()) {
+      armQueueRetry(ctx);
+      return;
+    }
+    if (pendingHostFollowUps.length === 0 && !queueHasSendable()) {
+      clearQueueRetry();
+      return;
+    }
+    void serializeFlush(async () => {
+      if (promoteTrackedFollowUps()) {
+        armQueueRetry(ctx);
+        return;
+      }
+      await flushQueued(ctx);
+      dropQueueRetryIfEmpty();
+    });
   };
 
   /** Take the thread's newest queued prompt back into the composer. */
@@ -4161,6 +5776,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     const item = queued.filter(item => item.threadId === threadId && item.text !== undefined).at(-1);
     if (item === undefined || item.text === undefined) return undefined;
     takeQueued(queued, item);
+    dropQueueRetryIfEmpty();
     bump();
     armClock(ctx);
     return item.text;
@@ -4171,27 +5787,40 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     ctx: ExtensionContext,
     threadId: string,
   ): Promise<{ ok: true } | { ok: false; error: string } | undefined> => {
-    const index = queued.findIndex(
-      item => item.threadId === threadId && item.text !== undefined && item.deferred !== true,
-    );
-    const item = queued[index];
-    if (item === undefined) return undefined;
-    // Take it out before the await: a second Enter must not pick the same item while it ships.
-    queued.splice(index, 1);
-    if (item.rowText !== undefined && board.threads.get(threadId)?.status !== "open") {
+    type Shipped = { ok: true; sent: Promise<void> } | { ok: false; error: string };
+    const started: Shipped | undefined = await serializeFlush(async (): Promise<Shipped | undefined> => {
+      const index = queued.findIndex(
+        item => item.threadId === threadId && item.text !== undefined && item.deferred !== true,
+      );
+      const item = queued[index];
+      if (item === undefined) return undefined;
+      // Take it out before the await: a second Enter must not pick the same item while it ships.
+      queued.splice(index, 1);
+      dropQueueRetryIfEmpty();
+      if (item.rowText !== undefined && board.threads.get(threadId)?.status !== "open") {
+        bump();
+        armClock(ctx);
+        refreshWidget(ctx);
+        return { ok: false, error: `ViBoard: thread ${threadId} is closed; the reply was not sent.` };
+      }
+      // The row is already recorded at this point, so a failed send drops the item, never re-queues it.
+      commitQueuedRow(ctx, item);
       bump();
       armClock(ctx);
+      void reloadDeadlines(ctx);
       refreshWidget(ctx);
-      return { ok: false, error: `ViBoard: thread ${threadId} is closed; the reply was not sent.` };
-    }
-    // The row is already recorded at this point, so a failed send drops the item, never re-queues it.
-    commitQueuedRow(ctx, item);
-    bump();
-    armClock(ctx);
-    void reloadDeadlines(ctx);
-    refreshWidget(ctx);
+      // Start the send inside the lock so it keeps queue order; await its settle outside it so a
+      // plain send's run lifetime never holds the queue lock.
+      try {
+        return { ok: true, sent: pi.sendUserMessage(item.message) };
+      } catch (error) {
+        return { ok: false, error: `ViBoard: queued prompt could not be delivered (${messageOf(error)}).` };
+      }
+    });
+    if (started === undefined) return undefined;
+    if (!started.ok) return started;
     try {
-      await pi.sendUserMessage(item.message);
+      await started.sent;
     } catch (error) {
       return { ok: false, error: `ViBoard: queued prompt could not be delivered (${messageOf(error)}).` };
     }
@@ -4376,15 +6005,25 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    * The thread the operator last wrote in: a post/read/close whose `thread` argument was dropped
    * lands there instead of failing. Gate rows speak for the plan, not the operator, so they are skipped.
    * A draft the operator has not written in yet is skipped too: its only row is the title echo.
+   * A title echo (the row a create event opens on) is not operator writing: a real operator message
+   * beats the seeded Oversight echo even when the seed is newer, and an echo is only the fallback.
    */
   const lastOperatorThread = (): string => {
-    let found: { id: string; at: number } | undefined;
+    let found: { id: string; at: number; real: boolean } | undefined;
     for (const thread of board.threads.values()) {
       if (thread.status !== "open") continue;
+      if (thread.kind === "todo") continue;
       if (awaitingOperator(thread)) continue;
-      for (const message of thread.messages) {
+      for (const [index, message] of thread.messages.entries()) {
         if (message.author !== "operator" || message.notice !== undefined) continue;
-        if (found === undefined || message.at > found.at) found = { id: thread.id, at: message.at };
+        const real = !(index === 0 && message.text === thread.title);
+        if (found === undefined) {
+          found = { id: thread.id, at: message.at, real };
+        } else if (real && !found.real) {
+          found = { id: thread.id, at: message.at, real };
+        } else if (real === found.real && message.at > found.at) {
+          found = { id: thread.id, at: message.at, real };
+        }
       }
     }
     return found?.id ?? "";
@@ -4423,6 +6062,19 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     cost: z.number().optional().describe("USD cost cap (0 clears it)"),
     seconds: z.number().optional().describe("Active wallclock cap in seconds (0 clears it)"),
   });
+  const spawnParameters = z.object({
+    task: z.string().describe("Worker task brief"),
+    agent: z.string().optional().describe("Agent definition (default: task)"),
+    name: z.string().optional().describe("Display name (max 48 characters)"),
+  });
+  const sendParameters = z.object({
+    worker: z.string().describe("Worker id"),
+    message: z.string().describe("Message to the worker"),
+  });
+  const killParameters = z.object({
+    worker: z.string().describe("Worker id"),
+  });
+  const workerListParameters = z.object({});
 
   type ViboardParams = {
     title?: string;
@@ -4475,6 +6127,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
             error: "closed thread",
             open: openThreads(board).length,
           });
+        }
+        if (thread.kind === "todo") {
+          return textResult(
+            "ViBoard: the TODO thread has no budget of its own; it shows the Oversight thread's session-wide budget. Budget the Oversight thread instead.",
+            { action: "budget", id: threadId, error: "todo budget", open: openThreads(board).length },
+          );
         }
         const fields: Array<{ field: "tokens" | "cost" | "seconds"; value: number | null | undefined; label: string }> = [
           { field: "tokens", value: params.tokens, label: "token" },
@@ -4574,6 +6232,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         applyEvent(board, event);
         if (board.threads.get(event.id)?.kind === "oversight") turnPostedOversight = true;
         afterBoardChange(ctx);
+        if (text.ok && text.text !== "") {
+          considerTelegraphic(ctx, { threadId: event.id, text: text.text, cap: MAX_MESSAGE });
+        }
         return textResult(
           withPlanStage(board.threads.get(event.id), formatOpenResult(event.id, openThreads(board).length, sizeHint())),
           {
@@ -4587,8 +6248,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       if (action === "post") {
         const requested = (params.thread ?? "").trim();
         const open = openThreads(board);
-        // The agent's board view: a draft the operator has not written in is not a candidate.
-        const visible = open.filter(thread => !awaitingOperator(thread));
+        // The agent's board view: a draft the operator has not written in is not a candidate,
+        // and the permanent TODO reference never becomes an implicit post target.
+        const visible = open.filter(thread => !awaitingOperator(thread) && thread.kind !== "todo");
         const threadId = requested || lastOperatorThread() || (visible.length === 1 ? visible[0]!.id : "");
         const thread = board.threads.get(threadId);
         if (!thread) {
@@ -4648,6 +6310,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         // Free prose belongs to the final assistant message; this turn's mirror must not repeat this row.
         if (thread.kind === "oversight") turnPostedOversight = true;
         afterBoardChange(ctx);
+        if (text.ok && text.text !== "") {
+          considerTelegraphic(ctx, { threadId, text: text.text, cap: MAX_MESSAGE });
+        }
         return textResult(withPlanStage(thread, formatPostResult(threadId, sizeHint())), {
           action: "post",
           id: threadId,
@@ -4705,7 +6370,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       if (action === "propose") {
         const requested = (params.thread ?? "").trim();
         const open = openThreads(board);
-        const threadId = requested || (open.length === 1 ? open[0]!.id : "");
+        const candidates = open.filter(thread => thread.kind !== "todo");
+        const threadId = requested || (candidates.length === 1 ? candidates[0]!.id : "");
         const thread = board.threads.get(threadId);
         if (!thread) {
           return textResult(
@@ -4885,6 +6551,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           planAckPrompt(thread.id, "refine"),
         ]);
         afterBoardChange(ctx);
+        considerTelegraphic(ctx, { threadId: thread.id, text: body, cap: SPLIT_INPUT_MAX });
         if (openView === undefined) {
           ctx.ui.notify(`ViBoard: plan review waiting on thread ${thread.id}; run /viboard to decide.`, "info");
         }
@@ -4896,10 +6563,15 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
 
       if (action === "list") {
-        return textResult(formatList(board, (await knobsFor(ctx)).threadSort), {
-          action: "list",
-          open: openThreads(board).length,
-        });
+        if (todoThreadId() !== undefined) refreshTodoState(ctx, { reconcile: true, ledger: "merge" });
+        const counts = todoThreadId() === undefined ? undefined : todoCounts(todoPhases);
+        return textResult(
+          formatList(board, (await knobsFor(ctx)).threadSort, counts === undefined ? undefined : { completed: counts.completed, total: counts.total }),
+          {
+            action: "list",
+            open: openThreads(board).length,
+          },
+        );
       }
 
       if (action === "read") {
@@ -4911,8 +6583,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
             { action: "read", error: "unknown thread", open: openThreads(board).length },
           );
         }
+        if (thread.kind === "todo") refreshTodoState(ctx, { reconcile: true, ledger: "merge" });
+        const todoNote = thread.kind === "todo" ? todoReadNote() : undefined;
         const limit = compactPromptLatched === true ? COMPACT_READ_CHARS : MAX_READ_CHARS;
-        const full = formatReadThread(thread, { limit: Infinity });
+        const full = formatReadThread(thread, { limit: Infinity, ...(todoNote === undefined ? {} : { todo: todoNote }) });
         if (full.length <= limit) {
           return textResult(full, {
             action: "read",
@@ -4933,11 +6607,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         } catch (error) {
           pi.logger.warn(`ViBoard: could not save the full transcript for thread ${thread.id}: ${messageOf(error)}`);
         }
-        return textResult(formatReadThread(thread, { limit, fullUrl }), {
-          action: "read",
-          id: thread.id,
-          open: openThreads(board).length,
-        });
+        return textResult(
+          formatReadThread(thread, { limit, fullUrl, ...(todoNote === undefined ? {} : { todo: todoNote }) }),
+          {
+            action: "read",
+            id: thread.id,
+            open: openThreads(board).length,
+          },
+        );
       }
 
       if (action === "close") {
@@ -4950,8 +6627,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
             { action: "close", error: "unknown thread", open: openThreads(board).length },
           );
         }
-        if (thread.kind === "oversight") {
-          return textResult("ViBoard: the Oversight thread is permanent; post to it instead.", {
+        if (thread.kind === "oversight" || thread.kind === "todo") {
+          const name = thread.kind === "oversight" ? "Oversight" : "TODO";
+          return textResult(`ViBoard: the ${name} thread is permanent; post to it instead.`, {
             action: "close",
             id: threadId,
             error: "permanent",
@@ -5091,6 +6769,91 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     return result;
   };
 
+  /** Lazily created worker runtime: one host per extension instance, resolved on first worker call. */
+  let workerRuntime: WorkerRuntime | undefined;
+  const workerRuntimeFor = (ctx: ExtensionContext): WorkerRuntime | undefined => {
+    if (workerRuntime !== undefined) return workerRuntime;
+    const host = options.workerHost?.(ctx) ?? createWorkerHost(pi, ctx);
+    if (host === undefined) return undefined;
+    workerRuntime = new WorkerRuntime(host);
+    workerRuntime.hydrate();
+    return workerRuntime;
+  };
+
+  const resetWorkerRuntime = (): void => {
+    if (workerRuntime === undefined) return;
+    workerRuntime.shutdown();
+    workerRuntime = undefined;
+  };
+
+  const runWorkerTool = async (
+    action: ViboardWorkerAction,
+    toolCallId: string,
+    params: unknown,
+    ctx: ExtensionContext,
+  ) => {
+    const normalized = normalizeViboardArgs(VIBOARD_WORKER_TOOL_NAMES[action], params);
+    if (!normalized.ok) return textResult(normalized.reason, { action, error: "invalid arguments" });
+    if (ctx.agent.kind !== "main") {
+      return textResult("ViBoard worker tools are available only to the top-level session.", {
+        action,
+        error: "subagent",
+      });
+    }
+    if (!ctx.hasUI || ctx.mode !== "tui") {
+      return textResult("ViBoard worker tools need the interactive TUI.", { action, error: "no ui" });
+    }
+    if (action === "spawn" && !vibeActive(ctx)) {
+      return textResult("ViBoard: viboard_spawn is available only in vibe mode.", { action, error: "not vibe" });
+    }
+    if (action !== "spawn" && !vibeActive(ctx) && !(workerRuntime !== undefined && workerRuntime.workers().length > 0)) {
+      return textResult("ViBoard: worker tools are available only in vibe mode.", { action, error: "not vibe" });
+    }
+    const runtime = workerRuntimeFor(ctx);
+    if (runtime === undefined) {
+      return textResult("ViBoard: worker tools are unavailable on this host.", { action, error: "unavailable" });
+    }
+    if (action === "spawn") {
+      const args = normalized.args as { task: string; agent?: string; name?: string };
+      const result = await runtime.spawn({
+        task: args.task,
+        ...(args.agent === undefined ? {} : { agent: args.agent }),
+        ...(args.name === undefined ? {} : { name: args.name }),
+        toolCallId,
+      });
+      if (!result.ok) return textResult("ViBoard: " + result.error, { action, error: result.error });
+      const worker = result.worker;
+      return textResult(`ViBoard: worker ${worker.id} (${worker.agent}) started; job ${worker.jobId}.`, {
+        action,
+        id: worker.id,
+        worker: { id: worker.id, agent: worker.agent, jobId: worker.jobId, state: worker.state },
+      });
+    }
+    if (action === "send") {
+      const args = normalized.args as { worker: string; message: string };
+      const result = await runtime.send(args.worker, args.message, toolCallId);
+      if (!result.ok) return textResult("ViBoard: " + result.error, { action, id: args.worker, error: result.error });
+      return textResult(`ViBoard: message ${result.mode} -> ${args.worker}.`, { action, id: args.worker });
+    }
+    if (action === "kill") {
+      const args = normalized.args as { worker: string };
+      const result = await runtime.kill(args.worker);
+      if (!result.ok) return textResult("ViBoard: " + result.error, { action, id: args.worker, error: result.error });
+      return textResult(`ViBoard: worker ${args.worker} killed.`, { action, id: args.worker });
+    }
+    const { workers, definitions } = runtime.list();
+    const lines = workers.map(worker =>
+      worker.name === undefined
+        ? `${worker.id} [${worker.agent}] ${worker.state}`
+        : `${worker.id} [${worker.agent}] ${worker.state} ${worker.name}`,
+    );
+    const body = [
+      ...(lines.length > 0 ? lines : ["no workers"]),
+      `definitions: ${definitions.map(definition => definition.name).join(", ")}`,
+    ];
+    return textResult(`ViBoard: ${body.join("\n")}`, { action });
+  };
+
   /** shortcut: host ToolDefinition omits lenientArgValidation; the adapter forwards arbitrary definition properties. */
   const lenientFlag = { lenientArgValidation: true as const };
   const toolFlags = {
@@ -5103,6 +6866,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const renderTool = (action: string) =>
     function renderCall(args: { title?: string; thread?: string; html?: string }, _options: unknown, theme: ExtensionTheme) {
       const line = `${theme.fg("toolTitle", theme.bold("ViBoard"))} ${theme.fg("muted", toolCallSummary(action, args))}`;
+      return { render: () => [line] };
+    };
+  const renderWorkerTool = (action: string) =>
+    function renderCall(args: { worker?: string; name?: string }, _options: unknown, theme: ExtensionTheme) {
+      const line = `${theme.fg("toolTitle", theme.bold("ViBoard"))} ${theme.fg("muted", toolCallSummary(action, { thread: args.worker, title: args.name }))}`;
       return { render: () => [line] };
     };
 
@@ -5254,6 +7022,46 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       judgeContextTurn(ctx, outcome.trips);
       return textResult(outcome.text, outcome.details);
     },
+  });
+
+  pi.registerTool<typeof spawnParameters, ViboardDetails>({
+    name: VIBOARD_WORKER_TOOL_NAMES.spawn,
+    label: "ViBoard spawn",
+    description: "Spawn a worker subagent for a task; returns its id and job immediately.",
+    ...toolFlags,
+    approval: "exec",
+    renderCall: renderWorkerTool("spawn"),
+    parameters: spawnParameters,
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runWorkerTool("spawn", toolCallId, params, ctx),
+  });
+  pi.registerTool<typeof sendParameters, ViboardDetails>({
+    name: VIBOARD_WORKER_TOOL_NAMES.send,
+    label: "ViBoard send",
+    description: "Send a message to a worker: steers a running worker, queues while settling, else starts a follow-up turn.",
+    ...toolFlags,
+    approval: "exec",
+    renderCall: renderWorkerTool("send"),
+    parameters: sendParameters,
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runWorkerTool("send", toolCallId, params, ctx),
+  });
+  pi.registerTool<typeof killParameters, ViboardDetails>({
+    name: VIBOARD_WORKER_TOOL_NAMES.kill,
+    label: "ViBoard kill",
+    description: "Kill a tracked worker by id.",
+    ...toolFlags,
+    approval: "exec",
+    renderCall: renderWorkerTool("kill"),
+    parameters: killParameters,
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runWorkerTool("kill", toolCallId, params, ctx),
+  });
+  pi.registerTool<typeof workerListParameters, ViboardDetails>({
+    name: VIBOARD_WORKER_TOOL_NAMES.list,
+    label: "ViBoard list",
+    description: "List tracked workers with state, and the available agent definitions.",
+    ...toolFlags,
+    renderCall: renderWorkerTool("list"),
+    parameters: workerListParameters,
+    execute: (toolCallId, params, _signal, _onUpdate, ctx) => runWorkerTool("list", toolCallId, params, ctx),
   });
 
   const vibeActive = (ctx: ExtensionContext): boolean => {
@@ -5457,10 +7265,21 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   };
 
   /** A ViBoard-owned command run from the composer; the set is the extension point for new ones. */
-  const openFromBoard = (ctx: ExtensionContext, args: string): boolean => {
+  const openFromBoard = async (ctx: ExtensionContext, args: string): Promise<boolean> => {
     const raw = args.trim();
     if (raw === "") {
       ctx.ui.notify("ViBoard: the board is already open.", "info");
+      return true;
+    }
+    if (/^todo$/i.test(raw)) {
+      const id = ensureTodoThread(ctx) ?? todoThreadId();
+      if (id === undefined) boardNotice(ctx, "ViBoard: the TODO thread is unavailable.");
+      else openView?.revealTodo(id, "editor");
+      return true;
+    }
+    const pruneRequest = /^prune(?:\s+([\s\S]*))?$/i.exec(raw);
+    if (pruneRequest) {
+      await pruneCommand(ctx, pruneRequest[1] ?? "", openView?.selectedThreadId);
       return true;
     }
     if (/^plan$/i.test(raw)) {
@@ -5488,6 +7307,161 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   const boardNotice = (ctx: ExtensionContext, text: string, threadId?: string): void => {
     if (openView !== undefined) openView.showNotice(text, threadId);
     else ctx.ui.notify(text, "warning");
+  };
+
+  type RetentionMode = "all" | "closed" | "messages";
+  interface RetentionOutcome {
+    pruned: number;
+    trimmedThreads: number;
+    trimmedRows: number;
+    failed: boolean;
+  }
+  /** One warn per failing streak, so a broken branch does not log on every open or turn end. */
+  let retentionFailureLogged = false;
+  const warnRetentionFailure = (detail: string): void => {
+    if (retentionFailureLogged) return;
+    retentionFailureLogged = true;
+    pi.logger.warn(`ViBoard: retention could not be saved (${detail}); board unchanged.`);
+  };
+  /** Append then apply one retention event; a failure leaves the live board untouched. */
+  const appendRetentionEvent = (event: BoardEvent): boolean => {
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      warnRetentionFailure(messageOf(error));
+      return false;
+    }
+    let applied = false;
+    try {
+      applied = applyEvent(board, event);
+    } catch (error) {
+      warnRetentionFailure(messageOf(error));
+      return false;
+    }
+    if (!applied) {
+      warnRetentionFailure("the event was refused");
+      return false;
+    }
+    retentionFailureLogged = false;
+    return true;
+  };
+  /** Drop every thread-keyed runtime binding for a pruned id; the board entry itself is gone. */
+  const forgetPrunedThread = (id: string): void => {
+    forgetClosedThread(id);
+    drafts.delete(id);
+    seen.delete(id);
+    planRevealed.delete(id);
+    turnTouched.delete(id);
+    turnSeed.delete(id);
+    localPlanBindings.delete(id);
+    const prefix = `${id}:`;
+    for (const key of [...contextNotices.keys()]) if (key.startsWith(prefix)) contextNotices.delete(key);
+    for (const [callId, threadId] of [...toolResolvedThreads]) {
+      if (threadId === id) toolResolvedThreads.delete(callId);
+    }
+    for (const slot of toolSlotById.values()) if (slot.threadId === id) slot.threadId = null;
+    for (const slot of orphanToolSlots) if (slot.threadId === id) slot.threadId = null;
+    for (const call of turnCalls) {
+      for (const slot of call.slots) if (slot.threadId === id) slot.threadId = null;
+    }
+    const boundRuns = runsByThread.get(id);
+    if (boundRuns !== undefined) for (const runId of [...boundRuns]) setRunThread(runId, null);
+    runsByThread.delete(id);
+    for (const [runId, threadId] of [...gateRuns]) {
+      if (threadId === id) dropGateRun(runId);
+    }
+  };
+  /**
+   * Apply bounded retention to the live board: prune aged/capped explicitly closed threads, then
+   * trim over-limit open threads. Main session only, never a side turn; idempotent, no timer.
+   */
+  const runRetention = async (
+    ctx: ExtensionContext,
+    knobs: ViboardKnobs,
+    mode: RetentionMode = "all",
+  ): Promise<RetentionOutcome> => {
+    const outcome: RetentionOutcome = { pruned: 0, trimmedThreads: 0, trimmedRows: 0, failed: false };
+    if (ctx.agent.kind !== "main" || sideTurnScope.getStore() === true) return outcome;
+    const now = Date.now();
+    const queuedThreads = new Set<string>();
+    for (const item of queued) if (item.threadId !== undefined) queuedThreads.add(item.threadId);
+    if (mode !== "messages") {
+      const plan = planClosedThreadPrune(board, {
+        now,
+        retentionSeconds: knobs.closedThreadRetentionSeconds,
+        retentionMax: knobs.closedThreadRetentionMax,
+        protectedIds: queuedThreads,
+      });
+      if (plan.event !== undefined) {
+        if (appendRetentionEvent(plan.event)) {
+          const removed = plan.ids.filter(id => !board.threads.has(id));
+          if (removed.length > 0) {
+            // Clear the outgoing composer's dirty buffer before its pruned draft is deleted.
+            const selected = openView?.selectedThreadId;
+            if (selected !== undefined && removed.includes(selected)) openView?.flushDraft();
+            for (const id of removed) forgetPrunedThread(id);
+            if (lastSelectedId !== undefined && removed.includes(lastSelectedId)) lastSelectedId = undefined;
+            syncPlanGate(ctx);
+            outcome.pruned = removed.length;
+          }
+        } else {
+          outcome.failed = true;
+        }
+      }
+    }
+    if (mode !== "closed") {
+      for (const thread of openThreads(board)) {
+        if (thread.kind === "irc") continue;
+        const event = planThreadTrim(thread, {
+          now,
+          limit: knobs.threadMessageRetention,
+          protected: queuedThreads.has(thread.id),
+        });
+        if (event === undefined) continue;
+        if (!appendRetentionEvent(event)) {
+          outcome.failed = true;
+          continue;
+        }
+        const total = thread.messages.length;
+        const seenCount = seen.get(thread.id);
+        if (seenCount !== undefined) seen.set(thread.id, Math.max(0, Math.min(total, seenCount - event.drop)));
+        const revealed = planRevealed.get(thread.id);
+        if (revealed !== undefined && revealed >= 0) {
+          planRevealed.set(thread.id, Math.max(0, revealed - event.drop));
+        }
+        outcome.trimmedThreads += 1;
+        outcome.trimmedRows += event.drop;
+      }
+    }
+    if (outcome.pruned > 0 || outcome.trimmedThreads > 0) afterBoardChange(ctx);
+    return outcome;
+  };
+
+  /** `/viboard prune [closed|messages|all]`: run retention now and report counts in-board. */
+  const pruneCommand = async (ctx: ExtensionContext, args: string, threadId?: string): Promise<boolean> => {
+    const raw = args.trim().toLowerCase();
+    let mode: RetentionMode;
+    if (raw === "" || raw === "all") mode = "all";
+    else if (raw === "closed") mode = "closed";
+    else if (raw === "messages") mode = "messages";
+    else {
+      boardNotice(ctx, "ViBoard: usage: /viboard prune [closed|messages|all].", threadId);
+      return true;
+    }
+    const outcome = await runRetention(ctx, await knobsFor(ctx), mode);
+    if (outcome.failed) {
+      boardNotice(ctx, "ViBoard: retention could not save every change; the board shows what applied.", threadId);
+      return true;
+    }
+    const prunedWord = outcome.pruned === 1 ? "thread" : "threads";
+    const rowWord = outcome.trimmedRows === 1 ? "row" : "rows";
+    const trimmedWord = outcome.trimmedThreads === 1 ? "thread" : "threads";
+    boardNotice(
+      ctx,
+      `ViBoard: pruned ${outcome.pruned} closed ${prunedWord}; trimmed ${outcome.trimmedRows} ${rowWord} (${outcome.trimmedThreads} ${trimmedWord}).`,
+      threadId,
+    );
+    return true;
   };
 
   /** `/plan <brief>`: the board's plan surface; the host's plan-mode toggle refuses in vibe mode. */
@@ -5843,28 +7817,40 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       boardNotice(ctx, `ViBoard: thread ${threadId} is closed; its budget is read-only.`, threadId);
       return true;
     }
+    // Editing on TODO writes the Oversight session-wide event; notices stay on Oversight.
+    const target = thread.kind === "todo" ? oversightThreadForBudget() : thread;
+    if (target === undefined) {
+      boardNotice(ctx, "ViBoard: the Oversight thread is unavailable.", threadId);
+      return true;
+    }
+    const targetId = target.id;
     const raw = args.trim();
     if (raw === "") {
-      boardNotice(ctx, budgetDescription(threadId, ctx), threadId);
+      boardNotice(ctx, budgetDescription(targetId, ctx), targetId);
       return true;
     }
     const parsed = parseBudgetArgs(raw);
     if (!parsed.ok) {
-      boardNotice(ctx, parsed.error, threadId);
+      boardNotice(ctx, parsed.error, targetId);
       return true;
     }
-    const applied = applyBudgetCaps(ctx, threadId, parsed.caps);
+    const applied = applyBudgetCaps(ctx, targetId, parsed.caps);
     if (!applied.ok) {
-      boardNotice(ctx, applied.error, threadId);
+      boardNotice(ctx, applied.error, targetId);
       return true;
     }
-    boardNotice(ctx, budgetDescription(threadId, ctx), threadId);
+    boardNotice(ctx, budgetDescription(targetId, ctx), targetId);
     return true;
   };
 
   const VIBOARD_COMMANDS: Readonly<
     Record<string, (ctx: ExtensionContext, args: string, threadId: string) => Promise<boolean> | boolean>
   > = {
+    context: (_ctx, args) => {
+      if (openView === undefined || args.trim() !== "") return false;
+      openView.openContextDetail();
+      return true;
+    },
     viboard: (ctx, args) => openFromBoard(ctx, args),
     goal: runGoalCommand,
     vibe: runVibeCommand,
@@ -5872,6 +7858,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     rename: runRenameCommand,
     btw: runBtwCommand,
     plan: (ctx, args, threadId) => planCommand(ctx, args, threadId),
+    todo: (ctx, args) => todoBoardCommand(ctx, args),
+    prune: (ctx, args, threadId) => pruneCommand(ctx, args, threadId),
     budget: (ctx, args, threadId) => budgetCommand(ctx, args, threadId),
     compact: (ctx, args, threadId) => compactCommand(ctx, args, threadId),
     shake: (ctx, args, threadId) => shakeCommand(ctx, args, threadId),
@@ -5910,6 +7898,16 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     if (open !== undefined) return;
     disarmHandoff();
     const knobs = await knobsFor(ctx);
+    todoCompletedRetentionMs = knobs.todoCompletedRetentionSeconds * 1_000;
+    if (ctx.agent.kind === "main") {
+      ensureTodoThread(ctx);
+      ensureOversightThread(ctx);
+      refreshTodoState(ctx, { reconcile: true, ledger: "replace" });
+      reconcileTodoCompletions(ctx, Date.now(), todoPhases, todoPhases);
+      armTodoRetention(ctx);
+      refreshWidget(ctx);
+    }
+    await runRetention(ctx, knobs);
       const composer = await composerFor(ctx);
       // Capture the host's own provider once per session; the board gets the live instance.
       let autocomplete: BoardViewDeps["autocomplete"];
@@ -5977,6 +7975,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
                 planRevealed.set(id, index);
               },
               threadCost: id => cardCost(id, ctx),
+              budgetEpoch: () => cardEpoch,
               budget: id => {
                 if (irc.has(id)) {
                   const spend = threadSpend(id, ctx);
@@ -5987,9 +7986,14 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
                     state: budgetState(null, spend, 0),
                   };
                 }
-                return budgetViewFor(id, ctx);
+                return boardBudgetViewFor(id, ctx);
               },
-              setBudget: (id, caps) => applyBudgetCaps(ctx, id, caps),
+              setBudget: (id, caps) => boardSetBudget(ctx, id, caps),
+              todoPhases: () => todoPhases,
+              todoLedger: () => todoLedgerView(),
+              commitTodo: (phases, actor, commitOptions) => commitTodoFromBoard(ctx, phases, actor, commitOptions),
+              todoTaskBudget: tag => todoTaskBudgetViewFor(tag),
+              setTodoTaskBudget: (tag, caps) => setTodoTaskBudget(ctx, tag, caps),
               onActivity: () => noteOperatorActivity(),
               requestUpdate,
               toggleDeadlines,
@@ -6006,13 +8010,42 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               },
               compactRun: () => compactRunNow(),
               updateCountdown,
+              countdownMap: countdownMapFor,
+              threadActivity: id => {
+                if (!irc.has(id)) return undefined;
+                const runId = irc.runId(id);
+                return runId === undefined ? undefined : runActivity(runId);
+              },
               factsForThread: id => mirrorFacts(id, ctx),
               ircThreads: () => irc.threads(),
               ircStream: id => irc.stream(id),
+              readContextDetail: threadId => {
+                try {
+                  if (irc.has(threadId)) return Promise.resolve(undefined);
+                  const thread = board.threads.get(threadId);
+                  if (thread?.kind === "irc") return Promise.resolve(undefined);
+                  const read = options.contextDetail ?? (() => readContextDetailSnapshot(MAIN_AGENT_ID));
+                  return Promise.resolve(read()).catch(() => undefined);
+                } catch {
+                  return Promise.resolve(undefined);
+                }
+              },
+              cancelPendingCompaction: threadId => cancelPendingCompactionFor(ctx, threadId),
+              onThreadSelect: () => {
+                refreshMeterExtras(ctx);
+                armShimmer(ctx);
+              },
               threadSort: knobs.threadSort,
               drafts: () => drafts,
-              stream: () => feed.snapshot(),
+              stream: () => feed.cachedSnapshot(),
               saveDraft: persistDraft,
+              copyText: async (text: string) => {
+                try {
+                  return await (options.copyClipboard ?? copyTextToClipboard)(text);
+                } catch (error) {
+                  return { ok: false as const, error: messageOf(error) };
+                }
+              },
               autocomplete,
               viBoardCommand: (text, threadId) => runViBoardCommand(ctx, text, threadId),
               inlineCommand: text => runHostInline(text),
@@ -6027,6 +8060,14 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               sendForm: (id, data) => sendFormToThread(ctx, id, data),
               queueCounts: () => queueCounts(queued),
               queuedReplies: id => queued.filter(item => item.threadId === id).length,
+              queuedRepliesByThread: () => {
+                const counts = new Map<string, number>();
+                for (const item of queued) {
+                  if (item.threadId === undefined) continue;
+                  counts.set(item.threadId, (counts.get(item.threadId) ?? 0) + 1);
+                }
+                return counts;
+              },
               pendingReplies,
               recallQueued: id => recallQueued(ctx, id),
               shipQueued: id => shipQueued(ctx, id),
@@ -6059,7 +8100,9 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               requestRender();
               ui.requestRender();
             });
+            refreshMeterExtras(ctx);
             armShimmer(ctx);
+            armMeterTimer(ctx);
             // A card's countdown needs a frame each second; the clock is board-gated for deadlines.
             armClock(ctx);
             return view.node;
@@ -6089,9 +8132,10 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
         openView = undefined;
         // A deadline no longer needs frames; the mirror sweep (if any) keeps its own cadence.
         armClock();
+        clearMeterTimer();
         shimmerMode = undefined;
-        if (shimmerTimer !== undefined && shimmerCtx !== undefined) shimmerCtx.clearTimer(shimmerTimer);
-        shimmerTimer = undefined;
+        clearShimmerTimer();
+        shimmerCtx = undefined;
       }
   };
 
@@ -6100,6 +8144,12 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     handler: async (args, ctx) => {
       if (ctx.agent.kind !== "main") {
         ctx.ui.notify("ViBoard: the board belongs to the top-level session.", "warning");
+        return;
+      }
+      const raw = args.trim();
+      const pruneRequest = /^prune(?:\s+([\s\S]*))?$/i.exec(raw);
+      if (pruneRequest) {
+        await pruneCommand(ctx, pruneRequest[1] ?? "");
         return;
       }
       if (!ctx.hasUI || ctx.mode !== "tui") {
@@ -6124,7 +8174,17 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
         }
       }
 
-      const raw = args.trim();
+      if (/^todo$/i.test(raw)) {
+        const todoId = ensureTodoThread(ctx);
+        if (todoId === undefined) {
+          ctx.ui.notify("ViBoard: the TODO thread is unavailable.", "warning");
+          return;
+        }
+        refreshTodoState(ctx, { reconcile: true, ledger: "replace" });
+        await showBoard(ctx, todoId, "conversation");
+        return;
+      }
+
       if (/^plan$/i.test(raw)) {
         ctx.ui.notify("ViBoard: give the plan a topic, e.g. /viboard plan auth token refresh.", "warning");
         return;
@@ -6146,7 +8206,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       let initialThreadId: string | undefined = topic === "" ? lastSelectedId : undefined;
       let initialFocus: PaneFocus = topic === "" ? lastFocus : "input";
       let openedId: string | undefined;
-      if (topic !== "" || orderedOpenThreads(board).length === 0) {
+      if (topic !== "" || orderedOpenThreads(board).filter(thread => thread.kind !== "todo").length === 0) {
         const created = createThread(ctx, topic === "" ? "General" : topic, kind);
         if (!created.ok) {
           ctx.ui.notify(created.error, "warning");
@@ -6249,6 +8309,10 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
 
   const reload = async (ctx: ExtensionContext): Promise<void> => {
     if (ctx.agent.kind !== "main") return;
+    resetTodoRetention();
+    telegraphicGuard.reset();
+    pendingTelegraphicNote = undefined;
+    telegraphicJudgeFailureLogged = false;
     planGateIsMain = true;
     planGateRootId = ctx.agent.id;
     planGateCwd = ctx.cwd;
@@ -6272,8 +8336,27 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     lastActivityAt = now;
     lastInteractionAt = now;
     lastBudgetFlushAt = now;
+    // Reload is a task-time checkpoint: flush the outgoing branch's active task anchors.
+    if (todoThreadId() !== undefined && todoTaskAnchors.size > 0) flushTodoTaskAnchors(now, todoPhases, false);
     const branch = ctx.sessionManager.getBranch();
     board = rebuildBoard(branch);
+    // The permanent TODO thread reseeds when an older build/session lacked it; the cache comes
+    // from the branch on reload, with active task anchors starting at the reload clock.
+    ensureTodoThread(ctx);
+    ensureOversightThread(ctx);
+    todoPhases = scanTodoPhases(branch);
+    todoLedgerEntries = buildTodoLedger(branch);
+    todoLedgerScan = { length: branch.length, last: branch[branch.length - 1] };
+    todoLedgerVersion += 1;
+    todoLedgerWarned = false;
+    todoTaskAnchors.clear();
+    todoTaskSpend.clear();
+    for (const tag of inProgressTags(todoPhases)) todoTaskAnchors.set(tag, now);
+    todoUndoState = undefined;
+    todoBatchWork = false;
+    todoBatchAccounted = false;
+    for (const runId of runTaskTag.keys()) todoTaskBindingMap().delete(runId);
+    runTaskTag.clear();
     for (const thread of board.threads.values()) {
       const budget = thread.budget;
       if (budget === undefined) continue;
@@ -6281,10 +8364,17 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       else delete budget.anchorAt;
     }
     drafts = rebuildDrafts(branch);
+    // A pruned thread is gone from the board; its draft must not outlive it on this branch.
+    for (const id of [...drafts.keys()]) if (!board.threads.has(id)) drafts.delete(id);
+    if (lastSelectedId !== undefined && !board.threads.has(lastSelectedId)) lastSelectedId = undefined;
     // Marks and the warning record live with the session transcript: a reload or resume keeps them.
     contextMarks = rebuildMarks(branch);
     discipline = rebuildDiscipline(branch);
-    contextKnob = (await knobsFor(ctx)).contextTool;
+    const reloadKnobs = await knobsFor(ctx);
+    contextKnob = reloadKnobs.contextTool;
+    todoCompletedRetentionMs = reloadKnobs.todoCompletedRetentionSeconds * 1_000;
+    reconcileTodoCompletions(ctx, now, [], todoPhases);
+    armTodoRetention(ctx);
     ledger = contextLedger(0);
     ledgerTurn = undefined;
     pendingContextWarning = undefined;
@@ -6303,7 +8393,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     irc.clear();
     // A branch switch renumbers threads and voids the old branch's sums, so a run still live on the
     // host keeps no thread here: it counts only toward Oversight, never into an unrelated card.
-    for (const runId of runThread.keys()) runThread.set(runId, null);
+    for (const runId of runThread.keys()) setRunThread(runId, null);
+    runsByThread.clear();
     foldedSpend.clear();
     spawnBriefs.clear();
     spawnNames.clear();
@@ -6329,8 +8420,12 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     compactPromptLatched = undefined;
     subagentCompact = undefined;
     // Held input belongs to the old session: it is never replayed into a branch.
+    resetWorkerRuntime();
     queued.length = 0;
+    resetQueueRetry();
     waitInFlight = false;
+    advisorFollowUpArmed = false;
+    pendingHostFollowUps.length = 0;
     turnTally.reset();
     turnStartedAt = undefined;
     turnOutputTokens = undefined;
@@ -6366,6 +8461,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
           } else if (data.includes("\x1b[I")) {
             focusAway = false;
             noteOperatorActivity();
+            refreshTodoState(ctx, { reconcile: true, ledger: "merge" });
           }
           return undefined;
         });
@@ -6379,6 +8475,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     await syncTool(ctx);
     void refreshGit(ctx);
     await reloadDeadlines(ctx);
+    refreshMeterExtras(ctx);
     armShimmer(ctx);
     publishPlanGate(ctx, true);
     evaluateBudgets(ctx, false);
@@ -6386,6 +8483,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     publishBudgetSnapshot(ctx, true);
     // The queue emptied above; no queued age needs frames on the new branch.
     armClock(ctx);
+    await runRetention(ctx, reloadKnobs);
   };
 
   const builtinHostFor = (agentId: string): BuiltinHostSession | undefined => {
@@ -6562,7 +8660,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // A wait is a yield point: the director is blocked, so held operator input goes in now.
     if (ctx.agent.kind === "main" && QUEUE_YIELD_TOOLS[event.toolName] === true) {
       waitInFlight = true;
-      void flushQueued(ctx);
+      scheduleWaitFlush(ctx);
     }
     // The brief is the only place a run says which board thread it serves, and it exists only
     // here and in the child's own first message; park the pairing until its result names the run.
@@ -6571,8 +8669,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       spawnBriefs.set(event.toolCallId, briefs);
       spawnNames.set(event.toolCallId, spawnNameList(event.toolName, event.args));
     }
-    if (ctx.agent.kind === "main" && event.toolName === "vibe_send") {
-      const target = textField(event.args, "session");
+    if (ctx.agent.kind === "main" && (event.toolName === "vibe_send" || event.toolName === "viboard_send")) {
+      const target = textField(event.args, "session") ?? textField(event.args, "worker");
       const message = textField(event.args, "message");
       if (target !== undefined) {
         sendTargets.set(event.toolCallId, target);
@@ -6592,10 +8690,17 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
+    refreshMeterExtras(ctx);
     if (ctx.agent.kind === "main") {
       activeToolCalls = Math.max(0, activeToolCalls - 1);
       noteActivity();
       noteToolEnd(event.toolCallId, event.toolName, event.result);
+      if (TODO_WORK_TOOLS[event.toolName] === true) todoBatchWork = true;
+      if (event.toolName === "todo") {
+        todoBatchAccounted = true;
+        refreshTodoState(ctx, { reconcile: true, ledger: "merge" });
+        if (!event.isError) applyTodoToolResult(ctx, event.result);
+      }
     }
     if (ctx.agent.kind === "main" && QUEUE_YIELD_TOOLS[event.toolName] === true) waitInFlight = false;
     const briefs = spawnBriefs.get(event.toolCallId);
@@ -6617,8 +8722,16 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
             generatedRuns.add(runId);
             if (irc.setSessionName(runId, undefined)) bump();
           }
-          runThread.set(runId, briefThread(brief));
+          setRunThread(runId, briefThread(brief));
           runSource.set(runId, source);
+          const taskTag = briefTaskTag(brief);
+          if (taskTag !== undefined) {
+            runTaskTag.set(runId, taskTag);
+            todoTaskBindingMap().set(runId, taskTag);
+          } else {
+            runTaskTag.delete(runId);
+            todoTaskBindingMap().delete(runId);
+          }
           // A task spawn settles before its own tool result lands, so its attribution only exists
           // now; folding here covers it, and covers the partial spend of a run still in flight.
           foldRun(runId);
@@ -6657,6 +8770,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     if (ctx.agent.kind === "main") {
       resetTurnLedger();
       for (const id of turnSeed) turnTouched.add(id);
+      if (turnTouched.size > 0) touchTurnLedger();
       turnSeed.clear();
       noteActivity(now);
       openView?.flushDraft();
@@ -6666,7 +8780,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       turnUsedBoard = false;
       turnPostedOversight = false;
       waitInFlight = false;
-      void flushQueued(ctx);
+      advisorFollowUpArmed = false;
+      scheduleQueuedFlush(ctx);
       evaluateBudgets(ctx);
       armBudgetTimer(ctx);
     }
@@ -6717,10 +8832,19 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   });
 
   pi.on("message_end", (event, ctx) => {
+    refreshMeterExtras(ctx);
     if (event.message.role !== "assistant") {
       if (ctx.agent.kind === "main" && event.message.role === "custom" && event.message.customType === "advisor") {
         noteActivity();
         mirrorAdvisorNotes(ctx, event.message);
+        if (
+          advisorNotesOf(event.message).length > 0 &&
+          sideTurnScope.getStore() !== true &&
+          inFlight(ctx)
+        ) {
+          advisorFollowUpArmed = true;
+          scheduleAdvisorHandoff(ctx);
+        }
         return;
       }
       // Operator replies and form answers land on the board through the next rebuild.
@@ -6733,8 +8857,14 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     turnOutputTokens = (turnOutputTokens ?? 0) + event.message.usage.output;
     if (ctx.agent.kind === "main") {
       noteActivity();
+      if (sideTurnScope.getStore() !== true) {
+        refreshTodoState(ctx, { reconcile: true, ledger: "merge" });
+        // Usage charges the task in_progress at generation, before this message's prose markers.
+        chargeDirectorTaskSpend(event.message.usage, todoPhases);
+      }
       recordAssistantCall(event.message, event.message.usage);
       const parts = assistantProse(event.message);
+      if (parts.length > 0) handleTodoProseMarkers(ctx, event.message, parts.join("\n"));
       turnProse.push(...parts);
       // A tool loop runs several assistant messages before `agent_end`; the operator reads each one
       // in Oversight as it lands. `agent_end` stays the backstop and its re-flush dedupes to nothing.
@@ -6755,10 +8885,13 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       duration !== undefined && timestamp !== undefined ? timestamp + duration : Date.now(),
       event.message.usage.output,
     );
+    runUsageReads.clear();
+    bumpCardEpoch();
     bump();
   });
 
   pi.on("turn_end", (event, ctx) => {
+    refreshMeterExtras(ctx);
     // A working session can run many turns before its loop ever ends, so the interval is also
     // checked here; `renameWhenDue` skips when the same turn's `agent_end` already claimed it.
     void renameWhenDue(ctx, event.message.role === "assistant" && event.message.usage.output > 0);
@@ -6767,6 +8900,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       flushAllBudgets();
       evaluateBudgets(ctx);
       armBudgetTimer(ctx);
+      if (advisorFollowUpArmed && sideTurnScope.getStore() !== true) scheduleAdvisorHandoff(ctx);
       returnAfterHandoff(ctx);
     }
   });
@@ -6783,10 +8917,12 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     armHandoffReturn();
     return undefined;
   });
-  pi.on("agent_end", (event, ctx) => {
+  pi.on("agent_end", async (event, ctx) => {
+    refreshMeterExtras(ctx);
     // Capture this turn's prose before the turn clock clears; the mirror appends after it, so
     // the new rows never read as the turn's own tool posts and arm no deadline.
     const main = ctx.agent.kind === "main";
+    const compactionPending = main && pendingContextCompact !== undefined;
     const turnStart = main ? turnStartedAt : undefined;
     const prose = main ? turnProse : [];
     if (main) turnProse = [];
@@ -6797,10 +8933,14 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     if (main) {
       resetTurnLedger();
       activeToolCalls = 0;
+      todoBatchWork = false;
+      todoBatchAccounted = false;
       noteActivity();
+      refreshTodoState(ctx, { reconcile: true, ledger: "merge" });
       openView?.flushDraft();
       waitInFlight = false;
-      void flushQueued(ctx);
+      advisorFollowUpArmed = false;
+      scheduleQueuedFlush(ctx);
       flushAllBudgets();
       evaluateBudgets(ctx);
       armBudgetTimer(ctx);
@@ -6839,7 +8979,18 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     if (main && event.willContinue !== true && pendingContextCompact !== undefined) {
       void drainContextCompact(ctx);
     }
-    if (main) returnAfterHandoff(ctx);
+    if (main) {
+      const idleForRetention =
+        event.willContinue !== true &&
+        sideTurnScope.getStore() !== true &&
+        idleHost(ctx) &&
+        !compactionPending &&
+        pendingHandoff === undefined &&
+        !compactStarting &&
+        compactRun?.phase !== "running";
+      if (idleForRetention) await runRetention(ctx, await knobsFor(ctx));
+      returnAfterHandoff(ctx);
+    }
   });
 
   pi.on("session_start", async (_event, ctx) => {
@@ -6863,6 +9014,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     if (ctx.agent.kind === "main") returnAfterHandoff(ctx);
   });
   pi.on("session_compact", (event, ctx) => {
+    refreshMeterExtras(ctx);
     // Subagent sessions appends nothing; no UI still writes the entry because the board is event-sourced.
     mirrorCompaction(ctx, event.compactionEntry.tokensBefore, event.compactionEntry.tokensAfter);
     if (ctx.agent.kind === "main") {
@@ -6894,6 +9046,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   // context. The `/context` map loads off the hook so the host's own compaction is not delayed,
   // and only for an open board: a closed board must not pay a whole-history tokenize it cannot paint.
   pi.on("auto_compaction_start", (_event, ctx) => {
+    refreshMeterExtras(ctx);
     // Never skipped while a board start awaits its map: creating the run is what makes that start
     // bail on any-run, because `ctx.compact()` does not consult the host's auto controller.
     if (ctx.agent.kind !== "main" || compactRun?.initiator === "board") return;
@@ -6905,12 +9058,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     armClock(ctx);
     if (openView === undefined) return;
     void (async () => {
-      let map: CompactMap | undefined;
-      try {
-        map = await (options.compactMap?.() ?? readCompactionMap(MAIN_AGENT_ID));
-      } catch {
-        map = undefined;
-      }
+      const map = await readCompactMap();
       // A closed board paints nothing; a commit that already landed owns the counts; a settled run
       // owns the pane. Drop the snapshot in any of those cases.
       if (openView === undefined) return;
@@ -6923,6 +9071,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     })();
   });
   pi.on("auto_compaction_end", (event, ctx) => {
+    refreshMeterExtras(ctx);
     if (ctx.agent.kind !== "main") return;
     flushAllBudgets();
     evaluateBudgets(ctx);
@@ -6951,6 +9100,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     finishCompaction(ctx, run, "done");
   });
   pi.on("mode_changed", async (_event, ctx) => {
+    refreshMeterExtras(ctx);
     await syncTool(ctx);
     // A flip changes what a new worker's turn-1 latch reads, so the snapshot must follow it.
     if (ctx.agent.kind === "main" && vibeActive(ctx) !== planGateVibe) publishPlanGate(ctx);
@@ -6958,10 +9108,13 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       turnCount = 0;
       pendingAckThreadId = undefined;
       pendingPlanAck = undefined;
+      pendingTelegraphicNote = undefined;
       endedTurn = undefined;
       turnUsedBoard = false;
       turnReminders = [];
       turnDeadlines = [];
+      todoBatchWork = false;
+      todoBatchAccounted = false;
       resetTurnLedger();
       turnSeed.clear();
     }
@@ -6993,7 +9146,16 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       if (gate !== undefined) blocks.push(gate);
       const budgetBlock = formatBudgetPrompt(budgetViews(ctx));
       if (budgetBlock !== "") blocks.push(budgetBlock);
+      blocks.push(...todoTaskContextBlock(Date.now()));
+      const todoNag = takeTodoBatchNag();
+      if (todoNag !== undefined) blocks.push(todoNag);
       blocks.push(...turnReminders);
+      if (pendingTelegraphicNote) {
+        const held = pendingTelegraphicNote;
+        pendingTelegraphicNote = undefined;
+        const heldThread = board.threads.get(held.threadId);
+        if (heldThread?.status === "open") blocks.push(held.note);
+      }
       if (blocks.length > 0) {
         const reminder = {
           role: "custom" as const,
@@ -7046,6 +9208,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     syncPlanGate(ctx);
     await syncTool(ctx);
     if (!vibeActive(ctx)) return;
+    telegraphicGuard.beginTurn();
     const turn = endedTurn;
     endedTurn = undefined;
     const knobs = await knobsFor(ctx);
@@ -7121,8 +9284,39 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     return { systemPrompt: [...event.systemPrompt, ...additions] };
   });
 
+  pi.on("todo_reminder", (_event, ctx) => {
+    if (ctx.agent.kind === "main") refreshTodoState(ctx, { reconcile: true, ledger: "merge" });
+  });
+
   pi.on("session_shutdown", () => {
+    resetWorkerRuntime();
+    advisorFollowUpArmed = false;
+    telegraphicGuard.reset();
+    pendingTelegraphicNote = undefined;
+    telegraphicJudgeFailureLogged = false;
+    pendingHostFollowUps.length = 0;
+    resetQueueRetry();
     disarmHandoff();
+    clearMeterTimer();
+    clearShimmerTimer();
+    shimmerCtx = undefined;
+    if (ircTimer !== undefined && ircCtx !== undefined) ircCtx.clearTimer(ircTimer);
+    ircTimer = undefined;
+    dropDeadlineTimer();
+    clearCompactHold();
+    meterByAgent.clear();
+    cancelCompactionWarned = false;
+    if (todoThreadId() !== undefined && todoTaskAnchors.size > 0) {
+      flushTodoTaskAnchors(Date.now(), todoPhases, false);
+    }
+    resetTodoRetention();
+    todoTaskAnchors.clear();
+    todoTaskSpend.clear();
+    todoUndoState = undefined;
+    todoBatchWork = false;
+    todoBatchAccounted = false;
+    for (const runId of runTaskTag.keys()) todoTaskBindingMap().delete(runId);
+    runTaskTag.clear();
     subagentVibeWorker = undefined;
     subagentCompact = undefined;
     compactPromptLatched = undefined;

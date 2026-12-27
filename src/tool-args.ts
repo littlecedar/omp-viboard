@@ -80,8 +80,8 @@ export const VIBOARD_ARG_SPECS: Readonly<Record<string, ToolArgSpec>> = {
       { name: "html", kind: "string", aliases: ["form"] },
     ],
   },
-  viboard_list: {
-    tool: "viboard_list",
+  viboard_threads: {
+    tool: "viboard_threads",
     fields: [],
   },
   viboard_read: {
@@ -133,6 +133,29 @@ export const VIBOARD_ARG_SPECS: Readonly<Record<string, ToolArgSpec>> = {
       { name: "mode", kind: "string" },
       { name: "focus", kind: "string" },
     ],
+  },
+  viboard_spawn: {
+    tool: "viboard_spawn",
+    fields: [
+      { name: "task", kind: "string", required: true, aliases: ["brief", "prompt"] },
+      { name: "agent", kind: "string", aliases: ["kind", "definition"] },
+      { name: "name", kind: "string", aliases: ["title"] },
+    ],
+  },
+  viboard_send: {
+    tool: "viboard_send",
+    fields: [
+      { name: "worker", kind: "string", required: true, aliases: ["id", "worker_id", "workerId"] },
+      { name: "message", kind: "string", required: true, aliases: ["text", "content", "body"] },
+    ],
+  },
+  viboard_kill: {
+    tool: "viboard_kill",
+    fields: [{ name: "worker", kind: "string", required: true, aliases: ["id", "worker_id", "workerId"] }],
+  },
+  viboard_list: {
+    tool: "viboard_list",
+    fields: [],
   },
 };
 
@@ -392,7 +415,7 @@ export function requireAndTypeCheck(
   return { ok: true, args: out };
 }
 
-/** Normalize one ViBoard tool call; the nine tools always have a complete spec. */
+/** Normalize one ViBoard tool call; every tool always has a complete spec. */
 export function normalizeViboardArgs(toolName: string, args: unknown): ToolArgsResult {
   const spec = Object.hasOwn(VIBOARD_ARG_SPECS, toolName) ? VIBOARD_ARG_SPECS[toolName] : undefined;
   if (spec === undefined) return { ok: false, block: true, reason: `ViBoard: no argument rules for ${toolName}.` };

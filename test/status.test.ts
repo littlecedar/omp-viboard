@@ -8,6 +8,7 @@ import type { ContextLineMode } from "@oh-my-pi/pi-coding-agent/config/status-li
 import { fakeTheme } from "./helpers/tui";
 import {
   DEFAULT_STATUS_SETTINGS,
+  inlineContextGauge,
   inlineContextText,
   statusSessionNameText,
   statusSettingsFrom,
@@ -631,5 +632,278 @@ expect(inline(80, "off")).toBe("");
       expect(statusStripLine("─".repeat(width - 1), width, style, "─", true)).toBe("─".repeat(width));
       expect(statusStripLine("", width, style, "─", true)).toBe("─".repeat(width));
     }
+  });
+
+  const sgrCode: Record<string, number> = {
+    dim: 244,
+    accent: 39,
+    muted: 240,
+    borderAccent: 33,
+    border: 245,
+    error: 196,
+    warning: 202,
+    statusLineContext: 111,
+  };
+  const tokenStyle = (color: string, text: string): string =>
+    `\x1b[38;5;${sgrCode[color] ?? 250}m${text}\x1b[39m`;
+  const cellOf = (line: string, col: number): string => {
+    let at = 0;
+    for (const char of plain(line)) {
+      const width = visibleWidth(char);
+      if (at === col) return char;
+      at += width;
+      if (at > col) return char;
+    }
+    return "";
+  };
+  const embeddedFacts = (overrides: Partial<BoardStatusFacts> = {}): BoardStatusFacts => ({
+    cwd: "/tmp/viboard",
+    contextPercent: 80,
+    contextTokens: 160_000,
+    contextWindow: 200_000,
+    compactionPercent: 85,
+    speculationPercent: 58,
+    ...overrides,
+  });
+
+  test("embedded gauge paints ×N after the window inside the 40-cell cap and counts it for min width", () => {
+    const facts = {
+      cwd: "/tmp/viboard",
+      contextPercent: 42,
+      contextTokens: 84_000,
+      contextWindow: 200_000,
+      compactionCount: 2,
+    };
+    const gauge = inlineContextGauge(
+      { facts, settings: DEFAULT_STATUS_SETTINGS, form: false, theme, style: tokenStyle },
+      80,
+    );
+    expect(gauge.gaugeWidth).toBe(40);
+    expect(gauge.shrinkCol).toBe(-1);
+    expect(visibleWidth(gauge.text)).toBe(40);
+    const text = plain(gauge.text);
+    expect(text).toContain("42%");
+    expect(text).toContain("200K ×2");
+    expect(text.indexOf("200K")).toBeGreaterThan(text.indexOf("42%"));
+    expect(sgrAt(gauge.text, text.indexOf("×"))).toBe(sgrAt(tokenStyle("dim", "x"), 0));
+
+    const embedded = (count: number | undefined, width = 16): string =>
+      inlineContextText(
+        {
+          facts: {
+            cwd: "/tmp/viboard",
+            contextPercent: 100,
+            contextTokens: 200_000,
+            contextWindow: 200_000,
+            ...(count === undefined ? {} : { compactionCount: count }),
+          },
+          settings: DEFAULT_STATUS_SETTINGS,
+          form: false,
+          theme,
+          style,
+        },
+        width,
+      );
+    // 100% + 200K + " ×N" + 2 padding: 0 fits, 2 digits exactly fit at 16, 3 digits push the label out.
+    expect(embedded(undefined, 15)).toContain("100%");
+    expect(embedded(0, 15)).toContain("100%");
+    expect(embedded(2, 16)).toContain("100%");
+    expect(embedded(12, 16)).toContain("100%");
+    expect(embedded(12, 16)).toContain("×12");
+    expect(embedded(123, 16)).not.toContain("100%");
+    expect(embedded(123, 16)).not.toContain("200K");
+  });
+
+  test("Stream context_total appends a dim ×N and stays byte-identical at zero", () => {
+    const total = (score: number | undefined, paint = style): string =>
+      streamStatusText({
+        facts: {
+          cwd: "/tmp/viboard",
+          contextPercent: 42,
+          contextTokens: 84_000,
+          contextWindow: 200_000,
+          ...(score === undefined ? {} : { compactionCount: score }),
+        },
+        settings: { ...DEFAULT_STATUS_SETTINGS, stream: ["context_total"] },
+        form: false,
+        theme: presetTheme("unicode"),
+        style: paint,
+      });
+    expect(plain(total(2))).toBe("🪣 200K ×2");
+    expect(total(0)).toBe(total(undefined));
+    const painted = total(2, tokenStyle);
+    expect(sgrAt(painted, plain(painted).indexOf("×"))).toBe(sgrAt(tokenStyle("dim", "x"), 0));
+  });
+
+  test("pending compaction paints a shrink mark, suppresses collisions, and replaces the used share with dots", () => {
+    const gauge = (pending: BoardStatusFacts["pendingCompaction"], overrides: Partial<BoardStatusFacts> = {}) =>
+      inlineContextGauge(
+        {
+          facts: embeddedFacts({ ...(pending === undefined ? {} : { pendingCompaction: pending }), ...overrides }),
+          settings: DEFAULT_STATUS_SETTINGS,
+          form: false,
+          theme: presetTheme("unicode"),
+          style,
+        },
+        80,
+      );
+    const dotted = UNICODE["boxDotted.horizontal"] || UNICODE["box.horizontal"];
+    const target = gauge({ method: "snapcompact", targetTokens: 120_000 });
+    expect(target.gaugeWidth).toBe(40);
+    expect(target.shrinkCol).toBe(21);
+    const targetText = plain(target.text);
+    expect(cellOf(targetText, 21)).toBe(UNICODE["context.shrink"]);
+    expect(cellOf(targetText, 20)).toBe(UNICODE["context.speculation"]);
+    expect(cellOf(targetText, 30)).toBe(UNICODE["context.compaction"]);
+    expect(cellOf(targetText, 0)).toBe(UNICODE["boxRound.horizontal"]);
+    expect(cellOf(targetText, 22)).toBe(dotted);
+    expect(cellOf(targetText, 26)).toBe(dotted);
+    expect(targetText).toContain("80%");
+    expect(targetText).toContain("200K");
+
+    // A target on the threshold cell suppresses the threshold; one on the speculation cell suppresses it.
+    const atThreshold = gauge({ method: "remote", targetTokens: 170_000 });
+    expect(atThreshold.shrinkCol).toBe(30);
+    expect(plain(atThreshold.text)).not.toContain(UNICODE["context.compaction"]);
+    expect(cellOf(plain(atThreshold.text), 30)).toBe(UNICODE["context.shrink"]);
+    expect(plain(atThreshold.text)).toContain(UNICODE["context.speculation"]);
+    const atSpeculation = gauge({ method: "remote", targetTokens: 116_000 });
+    expect(atSpeculation.shrinkCol).toBe(20);
+    expect(plain(atSpeculation.text)).not.toContain(UNICODE["context.speculation"]);
+    expect(cellOf(plain(atSpeculation.text), 20)).toBe(UNICODE["context.shrink"]);
+    expect(plain(atSpeculation.text)).toContain(UNICODE["context.compaction"]);
+
+    // Without a target token count the mark sits at the fill end and no dotted tail is painted.
+    const fillEnd = gauge({ method: "soft" });
+    expect(fillEnd.shrinkCol).toBe(27);
+    expect(cellOf(plain(fillEnd.text), 27)).toBe(UNICODE["context.shrink"]);
+    expect(plain(fillEnd.text)).not.toContain(dotted);
+
+    // The embedded percent label relocates rather than overwrite a mark at its preferred cell.
+    const relocated = gauge({ method: "handoff", targetTokens: 160_000 });
+    expect(relocated.shrinkCol).toBe(28);
+    const relocatedText = plain(relocated.text);
+    const percentCol = visibleWidth(relocatedText.slice(0, relocatedText.indexOf("80%")));
+    expect(percentCol).not.toBe(28);
+    expect(cellOf(relocatedText, 28)).toBe(UNICODE["context.shrink"]);
+
+    // Narrow fallback (and anything below the 8-cell marker floor) paints no mark and no hits.
+    for (const width of [14, 10]) {
+      const plainGauge = inlineContextGauge(
+        {
+          facts: embeddedFacts({ pendingCompaction: { method: "soft" }, compactionCount: 2 }),
+          settings: DEFAULT_STATUS_SETTINGS,
+          form: false,
+          theme: presetTheme("unicode"),
+          style,
+        },
+        width,
+      );
+      expect(plainGauge.gaugeWidth).toBe(0);
+      expect(plainGauge.shrinkCol).toBe(-1);
+      expect(plain(plainGauge.text)).not.toContain(UNICODE["context.shrink"]);
+    }
+  });
+
+  test("overflow keeps the error-coloured percent at the right edge beside ×N and the mark", () => {
+    const gauge = inlineContextGauge(
+      {
+        facts: embeddedFacts({
+          contextPercent: 120,
+          contextTokens: 240_000,
+          compactionCount: 2,
+          pendingCompaction: { method: "snapcompact", targetTokens: 120_000 },
+        }),
+        settings: DEFAULT_STATUS_SETTINGS,
+        form: false,
+        theme: presetTheme("unicode"),
+        style: tokenStyle,
+      },
+      80,
+    );
+    expect(visibleWidth(gauge.text)).toBe(40);
+    const text = plain(gauge.text);
+    expect(text).toContain("120%");
+    expect(text).toContain("200K ×2");
+    expect(visibleWidth(text.slice(0, text.indexOf("120%")))).toBe(36);
+    expect(sgrAt(gauge.text, 36)).toBe(sgrAt(tokenStyle("error", "x"), 0));
+    expect(gauge.shrinkCol).toBeGreaterThanOrEqual(0);
+  });
+
+  test("speculation tones, shimmer animation and the accent used share follow the state", () => {
+    const specFacts = (state: BoardStatusFacts["speculationState"], overrides: Partial<BoardStatusFacts> = {}) =>
+      embeddedFacts({
+        contextPercent: 50,
+        contextTokens: 100_000,
+        compactionPercent: 85,
+        speculationPercent: 20,
+        speculationState: state,
+        ...overrides,
+      });
+    const shimmerTheme = fakeTheme({
+      style: (tokens, text) => tokenStyle(tokens?.split(" ")[0] ?? "text", text),
+      symbols: new ThemeSymbols({ preset: "unicode" }),
+    });
+    const gauge = (
+      state: BoardStatusFacts["speculationState"],
+      animation?: { now: number; mode: "classic" | "kitt" },
+    ): string =>
+      inlineContextGauge(
+        {
+          facts: specFacts(state),
+          settings: DEFAULT_STATUS_SETTINGS,
+          form: false,
+          theme: shimmerTheme,
+          style: tokenStyle,
+          ...(animation === undefined ? {} : { animation }),
+        },
+        80,
+      ).text;
+    const specCol = 7;
+    const specGlyph = UNICODE["context.speculation"];
+    const idle = gauge("idle");
+    const armed = gauge("armed");
+    expect(cellOf(idle, specCol)).toBe(specGlyph);
+    expect(sgrAt(idle, specCol)).toBe(sgrAt(tokenStyle("muted", specGlyph), 0));
+    expect(sgrAt(armed, specCol)).toBe(sgrAt(tokenStyle("accent", specGlyph), 0));
+    // Armed and running paint the used share from the speculation tick bright accent.
+    expect(sgrAt(idle, specCol + 2)).toBe(sgrAt(tokenStyle("borderAccent", "x"), 0));
+    expect(sgrAt(armed, specCol + 2)).toBe(sgrAt(tokenStyle("accent", "x"), 0));
+    expect(sgrAt(armed, specCol)).toBe(sgrAt(tokenStyle("accent", specGlyph), 0));
+    expect(sgrAt(armed, 17)).toBe(sgrAt(tokenStyle("accent", "x"), 0));
+
+    const runningStatic = gauge("running");
+    expect(plain(runningStatic)).toBe(plain(armed));
+    expect(sgrAt(runningStatic, specCol)).toBe(sgrAt(tokenStyle("accent", specGlyph), 0));
+    expect(sgrAt(runningStatic, specCol + 2)).toBe(sgrAt(tokenStyle("accent", "x"), 0));
+
+    const animated = gauge("running", { now: 0, mode: "classic" });
+    expect(plain(animated)).toBe(plain(runningStatic));
+    expect(animated).not.toBe(runningStatic);
+    expect(gauge("running", { now: 300, mode: "classic" })).not.toBe(animated);
+
+    // With a session accent ramp, the armed/running share takes the bright accent stop.
+    const withAccent = (state: BoardStatusFacts["speculationState"]): string =>
+      inlineContextGauge(
+        {
+          facts: specFacts(state),
+          settings: DEFAULT_STATUS_SETTINGS,
+          form: false,
+          theme: accentTheme,
+          style: tokenStyle,
+          accent: ACCENT,
+        },
+        80,
+      ).text;
+    const bright = fgSgr(ACCENT.accent, "truecolor");
+    const accentedArmed = withAccent("armed");
+    // The tick glyph keeps the plain accent token; the used share after it takes the bright stop.
+    expect(sgrAt(accentedArmed, specCol)).toBe(sgrAt(tokenStyle("accent", "x"), 0));
+    expect(sgrAt(accentedArmed, specCol + 1)).toBe(bright);
+    expect(sgrAt(accentedArmed, specCol + 2)).toBe(bright);
+    expect(sgrAt(accentedArmed, 17)).toBe(bright);
+    expect(sgrAt(accentedArmed, 0)).not.toBe(bright);
+    const accentedIdle = withAccent("idle");
+    expect(sgrAt(accentedIdle, specCol + 2)).not.toBe(bright);
   });
 });

@@ -3,6 +3,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { shimmerText, type ShimmerMode } from "@oh-my-pi/pi-tui/text/shimmer";
 import { FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { staticEnvironment, type StaticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { adjustHsv } from "@oh-my-pi/pi-utils/color";
 import { parseHtmlForm } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 import type { HtmlFormData } from "@oh-my-pi/pi-coding-agent/tools/html-form/data";
 import { sessionAccentSgr, sessionAccentStops, type SessionAccentStops } from "./tui/accent";
@@ -19,6 +20,17 @@ import { billingSummary, formatTokenCount } from "./tui/format";
 import { type BoardMouseEvent, decodeInput, type MouseEvent, toBoardMouse } from "./tui/keys";
 import { ColumnSplit, type LayoutChild, RowStack } from "./tui/layout";
 import { markdownRows } from "./tui/markdown";
+import {
+  begin,
+  extend,
+  inverseRow,
+  ranges,
+  text as selectionText,
+  visibleText,
+  type Selection,
+  type SelectionPane,
+  type SelectionSource,
+} from "./tui/selection";
 import {
   Ellipsis,
   replaceCell,
@@ -91,8 +103,22 @@ import { DEFAULT_FRAME_FOCUS, DEFAULT_STYLE_SETTINGS, type StyleSettings } from 
 import { brandWord, gradientWord, scrollbarPaints } from "./brand";
 import { isPlanOfferForm } from "./plan";
 import {
+  stripTodoMarkers,
+  taskBudgetMeter,
+  todoHeaderText,
+  todoPhasesFingerprint,
+  todoStatusText,
+  todoSubject,
+  type TaskBudgetView,
+  type TodoActorSource,
+  type TodoLedgerEntry,
+  type TodoPhase,
+  type TodoStatus,
+} from "./todo";
+import { TodoEditor } from "./todo-editor";
+import {
   DEFAULT_STATUS_SETTINGS,
-  inlineContextText,
+  inlineContextGauge,
   statusGitText,
   statusPathText,
   statusSeparator,
@@ -104,6 +130,18 @@ import {
   type StatusSettings,
   type StyleFn,
 } from "./status";
+import {
+  ContextDetailModel,
+  categoryColor,
+  detailMeterCells,
+  entryBodyLines,
+  entryHeaderText,
+  entryMetaLines,
+  entryPreviewLines,
+  groupHeaderText,
+  type ContextDetailSnapshot,
+  type ContextOverviewRow,
+} from "./context-detail";
 import type { StreamSnapshot } from "./stream";
 
 export type { StyleFn };
@@ -126,11 +164,11 @@ const BUDGET_FIELDS = ["tokens", "cost", "seconds"] as const;
 type BudgetField = (typeof BUDGET_FIELDS)[number];
 const BUDGET_FIELD_LABEL: Record<BudgetField, string> = { tokens: "tokens", cost: "cost", seconds: "time" };
 
-const REVIEW_ACTION = "ctrl-r review & close";
-const COMPACT_ACTION = "ctrl-k compact";
-const NEW_ACTION = "ctrl-n new";
-const PLAN_ACTION = "ctrl-p plan";
-const UPDATE_ACTION = "ctrl-u request update";
+const REVIEW_ACTION = "C-r review & close";
+const COMPACT_ACTION = "C-k compact";
+const NEW_ACTION = "C-n new";
+const PLAN_ACTION = "C-p plan";
+const UPDATE_ACTION = "C-u request update";
 /** The notice row for a reply typed while an ask form is open; the instruction itself stays out of the body. */
 const FORM_OPEN_ROW = "typed while the form is open";
 /** Shown when a selected mirror has no live feed left; never the director's blocks. */
@@ -188,6 +226,11 @@ export interface BoardViewDeps {
   revision?: () => number;
   /** Markdown renderer; the default is the host's own. */
   markdown?: MarkdownFn;
+  /** Clipboard write for pane copy; partial results carry tmux-buffer guidance. */
+  copyText?: (text: string) => Promise<
+    | { ok: true; partial?: boolean; tmuxBuffer?: boolean; via?: string }
+    | { ok: false; partial?: boolean; tmuxBuffer?: boolean; via?: string; error: string }
+  >;
   /** The host's shimmer style; undefined paints activity rows statically. */
   shimmer?: () => ShimmerMode | undefined;
   board(): BoardState;
@@ -201,6 +244,14 @@ export interface BoardViewDeps {
   onActivity?: () => void;
   /** Milliseconds until a thread's next nudge, or a parked IRC mirror's expiry; the card draws `mm:ss`. */
   updateCountdown?: (threadId: string) => number | undefined;
+  /** One countdown map per frame (thread id → ms until its next nudge or mirror expiry). */
+  countdownMap?: () => ReadonlyMap<string, number | undefined>;
+  /** A mirror's live activity sentence, without reading its full status facts. */
+  threadActivity?: (threadId: string) => string | undefined;
+  /** Held-reply counts by thread, built once per frame instead of filtering the queue per card. */
+  queuedRepliesByThread?: () => ReadonlyMap<string, number>;
+  /** Bumped when budget caps, settled spend, or live mirror usage change. */
+  budgetEpoch?: () => number;
   /** Ask the selected thread for a status update; the extension owns the aside and ignores unknown ids. */
   requestUpdate?: (threadId: string) => void;
   /** Toggle a thread's automatic update countdown; returns its new muted state, undefined for no-op. */
@@ -211,6 +262,12 @@ export interface BoardViewDeps {
   compactRun?: () => CompactRun | undefined;
   /** A selected IRC mirror's own facts for the model and context segments; undefined keeps the session's. */
   factsForThread?: (threadId: string) => BoardStatusFacts | undefined;
+  /** A director thread's guarded `/context` snapshot for the Context detail overlay. */
+  readContextDetail?: (threadId: string) => Promise<ContextDetailSnapshot | undefined>;
+  /** Cancel the viewed handle's queued cold-resume/model-switch compaction. */
+  cancelPendingCompaction?: (threadId: string) => void;
+  /** The selected thread changed, so the extension refreshes its per-agent meter cache. */
+  onThreadSelect?: (threadId: string | undefined) => void;
   /** Runtime-only IRC threads mirroring running subagents (never session entries). */
   ircThreads?: () => readonly Thread[];
   /** A mirror's own worker stream for the Stream pane; undefined once the mirror is gone. */
@@ -267,6 +324,69 @@ export interface BoardViewDeps {
   initialThreadId?: string;
   initialFocus?: PaneFocus;
   onConversationSizeChange?: (size: ConversationSize) => void;
+  /** The TODO thread's authoritative list snapshot (branch / live host). */
+  todoPhases?: () => readonly TodoPhase[];
+  /** Ledger rows newest first; absent keeps an empty ledger until the host posts one. */
+  todoLedger?: () => readonly TodoLedgerEntry[];
+  /** Commit a checklist edit through the extension's host seam (undo snapshot, provenance, migrations). */
+  commitTodo?: (
+    phases: TodoPhase[],
+    actor: TodoActorSource,
+    options?: { undo?: boolean; action?: string; removed?: boolean },
+  ) => { ok: true } | { ok: false; error: string };
+  /** A task's tag-keyed budget view; absent disables task meters and prompts. */
+  todoTaskBudget?: (tag: string) => TaskBudgetView | undefined;
+  /** Write or clear a task budget via the extension; `null` removes the budget. */
+  setTodoTaskBudget?: (tag: string, caps: BudgetCaps | null) => { ok: true } | { ok: false; error: string };
+}
+
+/** Lexical completion triggers: plain prose typing makes no host provider call. */
+function couldComplete(lines: readonly string[], cursorLine: number, cursorCol: number): boolean {
+  const before = (lines[cursorLine] ?? "").slice(0, cursorCol);
+  for (const token of ["/", "@", "#", "^", ":", '"', "\\", "."]) {
+    if (before.includes(token)) return true;
+  }
+  return false;
+}
+
+/**
+ * Wrap the host provider so a plain prose keystroke never enters its async suggestion path.
+ * Mention sync, inline replacement, and forced Tab completions keep their own trigger paths.
+ */
+function gateAutocomplete(provider: ComposerAutocomplete | undefined): ComposerAutocomplete | undefined {
+  if (provider === undefined) return undefined;
+  const gated: ComposerAutocomplete = {
+    getSuggestions: (lines, cursorLine, cursorCol, signal, onPartial) =>
+      couldComplete(lines, cursorLine, cursorCol)
+        ? provider.getSuggestions(lines, cursorLine, cursorCol, signal, onPartial)
+        : Promise.resolve(null),
+  };
+  if (provider.applyCompletion !== undefined) gated.applyCompletion = provider.applyCompletion.bind(provider);
+  if (provider.getForceFileSuggestions !== undefined) {
+    gated.getForceFileSuggestions = provider.getForceFileSuggestions.bind(provider);
+  }
+  if (provider.shouldTriggerFileCompletion !== undefined) {
+    gated.shouldTriggerFileCompletion = provider.shouldTriggerFileCompletion.bind(provider);
+  }
+  if (provider.trySyncMentionCompletion !== undefined) {
+    gated.trySyncMentionCompletion = (lines, cursorLine, cursorCol, lock) =>
+      couldComplete(lines, cursorLine, cursorCol)
+        ? provider.trySyncMentionCompletion!(lines, cursorLine, cursorCol, lock)
+        : null;
+  }
+  if (provider.getMentionSuggestions !== undefined) {
+    gated.getMentionSuggestions = (lines, cursorLine, cursorCol, signal, onPartial, lock) =>
+      couldComplete(lines, cursorLine, cursorCol)
+        ? provider.getMentionSuggestions!(lines, cursorLine, cursorCol, signal, onPartial, lock)
+        : Promise.resolve(null);
+  }
+  if (provider.applyMentionCompletion !== undefined) {
+    gated.applyMentionCompletion = provider.applyMentionCompletion.bind(provider);
+  }
+  if (provider.trySyncInlineReplace !== undefined) {
+    gated.trySyncInlineReplace = provider.trySyncInlineReplace.bind(provider);
+  }
+  return gated;
 }
 
 function pad2(value: number): string {
@@ -327,7 +447,15 @@ function isNotice(message: Message): boolean {
   return message.notice !== undefined || message.label === COMPACTION_LABEL;
 }
 
-/** `───── ⓘ text ─────`, or the bare truncated label when the pane is too narrow to frame it. */
+/** A wrapped framed notice's fixed left rule, and the least text width worth framing. */
+const NOTICE_GUTTER = 2;
+const NOTICE_MIN_FRAME_TEXT = 4;
+
+/**
+ * `───── ⓘ text ─────`, or the bare label when the pane is too narrow to frame it. Long text
+ * wraps inside the same rule frame, continuation rows aligned under the first row's text; a
+ * pane too narrow for the frame hangs continuation rows under the glyph instead.
+ */
 function noticeRow(
   text: string,
   width: number,
@@ -335,14 +463,40 @@ function noticeRow(
   glyph: string,
   rule: string,
   tone: ThemeColor = "muted",
-): string {
+): string[] {
   const inner = Math.max(1, width - 2);
   const cell = visibleWidth(rule) === 1 ? rule : "-";
   const label = ` ${glyph} ${text} `;
   const remaining = inner - visibleWidth(label);
-  if (remaining < 4) return `  ${style(tone, truncateToWidth(`${glyph} ${text}`, inner, Ellipsis.Unicode))}`;
-  const left = Math.floor(remaining / 2);
-  return `  ${style("dim", cell.repeat(left))}${style(tone, label)}${style("dim", cell.repeat(remaining - left))}`;
+  if (remaining >= 4) {
+    const left = Math.floor(remaining / 2);
+    return [
+      `  ${style("dim", cell.repeat(left))}${style(tone, label)}${style("dim", cell.repeat(remaining - left))}`,
+    ];
+  }
+  const bare = `${glyph} ${text}`;
+  if (visibleWidth(bare) <= inner) return [`  ${style(tone, bare)}`];
+  const prefix = ` ${glyph} `;
+  const prefixWidth = visibleWidth(prefix);
+  // Reserve one space and at least one rule cell after every wrapped chunk.
+  const frameTextWidth = inner - NOTICE_GUTTER - prefixWidth - 2;
+  if (frameTextWidth >= NOTICE_MIN_FRAME_TEXT) {
+    return wrapTextWithAnsi(text, frameTextWidth).map((chunk, index) => {
+      const lead = index === 0 ? prefix : " ".repeat(prefixWidth);
+      const trail = Math.max(1, inner - NOTICE_GUTTER - prefixWidth - visibleWidth(chunk) - 1);
+      return `  ${style("dim", cell.repeat(NOTICE_GUTTER))}${style(tone, `${lead}${chunk} `)}${style("dim", cell.repeat(trail))}`;
+    });
+  }
+  const barePrefix = `${glyph} `;
+  const barePrefixWidth = visibleWidth(barePrefix);
+  const hangWidth = inner - barePrefixWidth;
+  if (hangWidth >= 1) {
+    return wrapTextWithAnsi(text, hangWidth).map((chunk, index) => {
+      const lead = index === 0 ? barePrefix : " ".repeat(barePrefixWidth);
+      return `  ${style(tone, `${lead}${chunk}`)}`;
+    });
+  }
+  return wrapTextWithAnsi(`${glyph} ${text}`, inner).map(chunk => `  ${style(tone, chunk)}`);
 }
 
 /**
@@ -380,7 +534,7 @@ export function summaryText(thread: Thread): string {
       .join(", ");
     return `${label}: answers: ${answers}`;
   }
-  const body = plainSummary(messageBody(message));
+  const body = plainSummary(stripTodoMarkers(messageBody(message)));
   const form = formHtml(message) ? " [form]" : "";
   return `${label}: ${body || "[form]"}${body ? form : ""}`;
 }
@@ -393,6 +547,7 @@ export function threadKindLabel(thread: Thread): string {
   if (thread.kind === "plan") return "PLAN";
   if (thread.kind === "irc") return "WORKER";
   if (thread.kind === "oversight") return "OVERSIGHT";
+  if (thread.kind === "todo") return "TODO";
   return "TOPIC";
 }
 
@@ -400,7 +555,7 @@ export function threadKindLabel(thread: Thread): string {
 export function threadKindColor(thread: Thread): ThemeColor {
   if (thread.kind === "plan") return "accent";
   if (thread.kind === "irc") return "success";
-  if (thread.kind === "oversight") return "warning";
+  if (thread.kind === "oversight" || thread.kind === "todo") return "warning";
   return "customMessageLabel";
 }
 
@@ -416,7 +571,12 @@ export interface ThreadTitleParts {
 }
 
 /** Card parts joined by single spaces; only the subject may shorten (IRC caps it at 32). */
-export function threadTitleParts(thread: Thread, cost = "", countdown = ""): ThreadTitleParts {
+export function threadTitleParts(
+  thread: Thread,
+  cost = "",
+  countdown = "",
+  todoSubjectOverride?: string,
+): ThreadTitleParts {
   let session = "";
   let flavor = "";
   if (thread.kind === "irc") {
@@ -426,7 +586,10 @@ export function threadTitleParts(thread: Thread, cost = "", countdown = ""): Thr
     // The definition label rides beside the session name; identical or absent draws once.
     if (name !== "" && label !== "" && label !== name) flavor = label;
   }
-  const title = collapse(sanitizeText(thread.title));
+  const title =
+    thread.kind === "todo"
+      ? collapse(sanitizeText(todoSubjectOverride ?? "no tasks"))
+      : collapse(sanitizeText(thread.title));
   return {
     id: `[${thread.id}]`,
     countdown,
@@ -439,11 +602,12 @@ export function threadTitleParts(thread: Thread, cost = "", countdown = ""): Thr
 }
 
 /** Plain first line: every segment whole except the IRC subject cap, joined by single spaces. */
-export function threadTitle(thread: Thread, cost = "", countdown = ""): string {
+export function threadTitle(thread: Thread, cost = "", countdown = "", todoSubjectOverride?: string): string {
   const { id, countdown: wait, cost: spend, type, session, flavor, subject } = threadTitleParts(
     thread,
     cost,
     countdown,
+    todoSubjectOverride,
   );
   return [id, wait, spend, type, session, flavor, subject].filter(segment => segment !== "").join(" ");
 }
@@ -501,7 +665,12 @@ export interface ThreadStatus {
  * mirror show their own owner's activity (or `idle`), a plan card its stage, and a topic card who it
  * waits on.
  */
-export function threadStatus(thread: Thread, activity: string | undefined, queued = 0): ThreadStatus {
+export function threadStatus(
+  thread: Thread,
+  activity: string | undefined,
+  queued = 0,
+  todoStatus?: string,
+): ThreadStatus {
   // The operator already answered, so their words outrank every waiting word; an IRC mirror
   // never queues (it is steered, not replied to).
   if (thread.kind !== "irc" && queued > 0)
@@ -516,6 +685,10 @@ export function threadStatus(thread: Thread, activity: string | undefined, queue
     if (stage === "approved") return { text: "approved", live: false };
     // Drafting is running activity: the director is still writing the plan.
     return { text: "drafting plan", live: true };
+  }
+  if (thread.kind === "todo") {
+    if (activeFormMessage(thread) !== undefined) return { text: "waiting for you", live: false, highlight: true };
+    return { text: todoStatus ?? "no tasks", live: false };
   }
   // The frame's await count reads the same predicate, so card and count cannot disagree.
   if (awaitsOperator(thread)) return { text: "waiting for you", live: false, highlight: true };
@@ -550,6 +723,12 @@ function statusRowLine(
  * survives, so the card never renders a partial segment or glyph. An unread card only repaints its
  * `[t#]` token with the accent; its glyphs and cells stay identical.
  */
+export interface TodoCardView {
+  subject: string;
+  summary: readonly string[];
+  ledgerLink?: boolean;
+}
+
 export function cardLines(
   thread: Thread,
   selected: boolean,
@@ -563,13 +742,14 @@ export function cardLines(
   theme?: Theme,
   focused = true,
   unread = false,
+  todo?: TodoCardView,
 ): string[] {
   const safeWidth = Math.max(1, width);
   const time = stamp(thread.messages.at(-1)?.at ?? thread.createdAt, now);
   const paint = selected && focused ? "accent" : "muted";
   const gutter = selected ? style(paint, "▌") : undefined;
   const markerText = selected ? "▌ " : "  ";
-  const parts = threadTitleParts(thread, cost, countdown);
+  const parts = threadTitleParts(thread, cost, countdown, todo?.subject);
   const timeWidth = visibleWidth(time);
   let idPart = parts.id;
   let waitPart = parts.countdown;
@@ -621,19 +801,57 @@ export function cardLines(
       : truncateToWidth(`${head} ${time}`, safeWidth);
   // The title's text sits at column 2; the body rows hang two cells deeper in both states.
   const bodyWidth = Math.max(1, safeWidth - 4);
-  const wrapped = wrapTextWithAnsi(summaryText(thread), bodyWidth);
-  const body = wrapped.slice(0, 2);
-  if (wrapped.length > 2 && body.length === 2) {
-    body[1] = truncateToWidth(`${body[1]}…`, bodyWidth);
+  const wrappedSummary = todo === undefined ? wrapTextWithAnsi(summaryText(thread), bodyWidth) : undefined;
+  const summaryLines =
+    wrappedSummary === undefined
+      ? todo!.summary.slice(0, 2).map(line => truncateToWidth(line, bodyWidth))
+      : wrappedSummary.slice(0, 2);
+  if (wrappedSummary !== undefined && wrappedSummary.length > 2 && summaryLines.length === 2) {
+    summaryLines[1] = truncateToWidth(`${summaryLines[1]}…`, bodyWidth);
   }
+  if (summaryLines.length === 0) summaryLines.push("");
+  const body = [summaryLines[0] ?? "", summaryLines[1] ?? ""];
   const rows = [
     first,
-    selected ? `${gutter}${style("text", `   ${body[0] ?? ""}`)}` : style("muted", `    ${body[0] ?? ""}`),
-    selected ? `${gutter}${style("text", `   ${body[1] ?? ""}`)}` : style("muted", `    ${body[1] ?? ""}`),
+    selected ? `${gutter}${style("text", `   ${body[0]}`)}` : style("muted", `    ${body[0]}`),
+    selected ? `${gutter}${style("text", `   ${body[1]}`)}` : style("muted", `    ${body[1]}`),
   ];
   if (status !== undefined)
-    rows.push(statusRowLine(status, safeWidth, style, paintLive, gutter, selected ? "text" : "muted"));
+    rows.push(
+      todo?.ledgerLink === true
+        ? todoStatusRowLine(status, safeWidth, style, paintLive, gutter, selected ? "text" : "muted")
+        : statusRowLine(status, safeWidth, style, paintLive, gutter, selected ? "text" : "muted"),
+    );
   return rows;
+}
+
+/** A TODO status row ends in the dim clickable ` · ledger` link when it fits. */
+function todoStatusRowLine(
+  status: ThreadStatus,
+  width: number,
+  style: StyleFn,
+  paintLive: ((text: string) => string) | undefined,
+  gutter: string | undefined,
+  staticPaint: ThemeColor,
+): string {
+  const suffix = " · ledger";
+  const lead = `${gutter ?? " "}   `;
+  const room = Math.max(1, width - visibleWidth(lead) - visibleWidth(suffix));
+  const text = truncateToWidth(collapse(status.text), room);
+  const painted =
+    status.live && paintLive !== undefined
+      ? paintLive(text)
+      : style(status.highlight === true ? "warning" : staticPaint, text);
+  const suffixPainted = visibleWidth(lead) + visibleWidth(text) + visibleWidth(suffix) <= width ? style("dim", suffix) : "";
+  return truncateToWidth(`${lead}${painted}${suffixPainted}`, Math.max(1, width));
+}
+
+/** Glyph for a TODO task's status in cards and checklist rows. */
+function todoStatusGlyph(status: TodoStatus): string {
+  if (status === "completed") return "✓";
+  if (status === "in_progress") return "▣";
+  if (status === "abandoned") return "⊘";
+  return "☐";
 }
 
 /** Cards occupy four content rows plus one blank row each. */
@@ -704,63 +922,31 @@ function speakerPaint(label: string, style: StyleFn, theme?: Theme): string {
   return accentLabel(label, style);
 }
 
-export function conversationLines(
-  thread: Thread,
+/** Per-message block cache for conversation rendering; a miss builds and stores the block. */
+interface ConversationBlockCache {
+  message(message: Message, key: string, build: () => string[]): string[];
+  stripped(message: Message, text: string): string;
+}
+
+/** The pending band: held rows that have no `Message` yet, in queue order below the conversation. */
+function conversationPendingLines(
+  pending: readonly PendingReply[],
   width: number,
   style: StyleFn,
   render: (text: string, textStyle?: string) => readonly string[],
   now: number,
   theme?: Theme,
-  pending: readonly PendingReply[] = [],
 ): string[] {
   const lines: string[] = [];
-  const start = turnStart(thread);
-  const messages = thread.messages.slice(start);
+  if (pending.length === 0) return lines;
   const glyph = theme?.symbols.symbol("status.info") || "·";
   const rule = theme?.symbols.box.horizontal || "─";
   // A held row reads dark and italic; outside the board a partial theme keeps the dim fallback.
   const quiet = (text: string): string => (theme ? theme.style("muted em", text) : style("dim", text));
-  messages.forEach((message, offset) => {
-    const index = start + offset;
-    if (isNotice(message)) {
-      const body = messageBody(message);
-      const note = hasFormNote(message);
-      const tone = message.notice === "error" ? "error" : "muted";
-      if (body) lines.push(noticeRow(body, width, style, glyph, rule, tone));
-      if (note) lines.push(noticeRow(FORM_OPEN_ROW, width, style, glyph, rule, tone));
-      if ((body || note) && index < thread.messages.length - 1) lines.push("");
-      return;
-    }
-    const answered = message.author === "operator" && message.data && Object.keys(message.data).length > 0;
-    const body = messageBody(message);
-    const form = message.author === "director" && formHtml(message) !== undefined;
-    const note = hasFormNote(message);
-    // A message left with nothing drawable (bare markup, a stripped form) draws no header at all.
-    if (!answered && !body && !form && !note) return;
-    const name = speakerLabel(message);
-    const label = truncateToWidth(name, 32);
-    lines.push(`${speakerPaint(label, style, theme)}${style("muted", ` · ${stamp(message.at, now)}`)}`);
-    if (answered) {
-      lines.push(style("muted", "  answers:"));
-      for (const [key, value] of Object.entries(message.data!)) {
-        const text = replaceTabs(`${collapse(sanitizeText(key))}: ${formatValue(value)}`);
-        // One cell short of the indent plus the bar's blank gap, like the markdown body above.
-        for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 5))) {
-          lines.push(`    ${wrapped}`);
-        }
-      }
-    } else if (body) {
-      for (const line of render(sanitizeText(body))) lines.push(`  ${line}`);
-    }
-    if (form) lines.push(style("muted", "  [form]"));
-    if (note) lines.push(noticeRow(FORM_OPEN_ROW, width, style, glyph, rule));
-    if (index < thread.messages.length - 1) lines.push("");
-  });
-  // The pending band: held rows that have no `Message` yet, in queue order below the conversation.
   for (const row of pending) {
     lines.push("");
     if (row.notice !== undefined) {
-      lines.push(noticeRow(`${row.text} · queued for: ${queuedAge(now - row.queuedAt)}`, width, style, glyph, rule));
+      lines.push(...noticeRow(`${row.text} · queued for: ${queuedAge(now - row.queuedAt)}`, width, style, glyph, rule));
       continue;
     }
     lines.push(quiet(`Operator · ${stamp(row.queuedAt, now)} · queued for: ${queuedAge(now - row.queuedAt)}`));
@@ -771,9 +957,87 @@ export function conversationLines(
         for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 5))) lines.push(quiet(`    ${wrapped}`));
       }
     } else {
-      for (const line of render(sanitizeText(row.text), "muted em")) lines.push(`  ${line}`);
+      for (const line of render(sanitizeText(stripTodoMarkers(row.text)), "muted em")) lines.push(`  ${line}`);
     }
   }
+  return lines;
+}
+
+/** The selected thread's delivered rows, each cached as a block keyed by width, stamp, and separator. */
+function conversationMessageLines(
+  thread: Thread,
+  width: number,
+  style: StyleFn,
+  render: (text: string, textStyle?: string) => readonly string[],
+  now: number,
+  theme: Theme | undefined,
+  cache: ConversationBlockCache | undefined,
+): string[] {
+  const lines: string[] = [];
+  const start = turnStart(thread);
+  const messages = thread.messages;
+  const glyph = theme?.symbols.symbol("status.info") || "·";
+  const rule = theme?.symbols.box.horizontal || "─";
+  for (let index = start; index < messages.length; index += 1) {
+    const message = messages[index]!;
+    const separator = index < messages.length - 1 ? 1 : 0;
+    const key = `${width}\u0000${stamp(message.at, now)}\u0000${separator}`;
+    const build = (): string[] => {
+      const block: string[] = [];
+      if (isNotice(message)) {
+        const body = messageBody(message);
+        const note = hasFormNote(message);
+        const tone = message.notice === "error" ? "error" : "muted";
+        if (body) block.push(...noticeRow(body, width, style, glyph, rule, tone));
+        if (note) block.push(...noticeRow(FORM_OPEN_ROW, width, style, glyph, rule, tone));
+        if ((body || note) && separator === 1) block.push("");
+        return block;
+      }
+      const answered = message.author === "operator" && message.data && Object.keys(message.data).length > 0;
+      const body = messageBody(message);
+      const form = message.author === "director" && formHtml(message) !== undefined;
+      const note = hasFormNote(message);
+      // A message left with nothing drawable (bare markup, a stripped form) draws no header at all.
+      if (!answered && !body && !form && !note) return block;
+      const name = speakerLabel(message);
+      const label = truncateToWidth(name, 32);
+      block.push(`${speakerPaint(label, style, theme)}${style("muted", ` · ${stamp(message.at, now)}`)}`);
+      if (answered) {
+        block.push(style("muted", "  answers:"));
+        for (const [key, value] of Object.entries(message.data!)) {
+          const text = replaceTabs(`${collapse(sanitizeText(key))}: ${formatValue(value)}`);
+          // One cell short of the indent plus the bar's blank gap, like the markdown body above.
+          for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 5))) {
+            block.push(`    ${wrapped}`);
+          }
+        }
+      } else if (body) {
+        const stripped = cache === undefined ? sanitizeText(stripTodoMarkers(body)) : cache.stripped(message, body);
+        for (const line of render(stripped)) block.push(`  ${line}`);
+      }
+      if (form) block.push(style("muted", "  [form]"));
+      if (note) block.push(...noticeRow(FORM_OPEN_ROW, width, style, glyph, rule));
+      if (separator === 1) block.push("");
+      return block;
+    };
+    const rows = cache === undefined ? build() : cache.message(message, key, build);
+    for (const row of rows) lines.push(row);
+  }
+  return lines;
+}
+
+export function conversationLines(
+  thread: Thread,
+  width: number,
+  style: StyleFn,
+  render: (text: string, textStyle?: string) => readonly string[],
+  now: number,
+  theme?: Theme,
+  pending: readonly PendingReply[] = [],
+  cache?: ConversationBlockCache,
+): string[] {
+  const lines = conversationMessageLines(thread, width, style, render, now, theme, cache);
+  for (const row of conversationPendingLines(pending, width, style, render, now, theme)) lines.push(row);
   return lines;
 }
 
@@ -781,7 +1045,7 @@ function streamLines(
   snapshot: StreamSnapshot,
   width: number,
   style: StyleFn,
-  render: (text: string, textStyle?: string) => readonly string[],
+  render: (text: string, textStyle?: string, block?: { id: number; kind: string; text: string }) => readonly string[],
   theme: Theme,
 ): string[] {
   const lines: string[] = [];
@@ -797,7 +1061,9 @@ function streamLines(
       continue;
     }
     if (block.kind === "thinking") lines.push(style("thinkingText", " · thinking"));
-    for (const line of render(block.text, block.kind === "thinking" ? "thinkingText em" : proseStyle)) lines.push(line);
+    for (const line of render(block.text, block.kind === "thinking" ? "thinkingText em" : proseStyle, block)) {
+      lines.push(line);
+    }
     lines.push("");
   }
   if (snapshot.turn) lines.push("", style("muted", snapshot.turn));
@@ -821,6 +1087,13 @@ interface PaneOptions {
 class Pane {
   #height = 1;
   #width = 1;
+  #bodyBox = { bodyTop: 0, inset: 0, bodyWidth: 1, bodyHeight: 1 };
+  /** The body array identity and geometry the last render wrapped; a reused body skips the wrap pass. */
+  #cachedBody: readonly string[] | undefined;
+  #cachedWidth = -1;
+  #cachedHeight = -1;
+  #cachedBlank = -1;
+  #cachedRows: readonly string[] | undefined;
 
   constructor(private readonly options: PaneOptions) {}
 
@@ -828,19 +1101,37 @@ class Pane {
     this.#height = Math.max(0, Math.floor(height));
   }
 
+  /** Body box from the last render, including the geometry skipped by the row cache. */
+  bodyBox(): { bodyTop: number; inset: number; bodyWidth: number; bodyHeight: number } {
+    return this.#bodyBox;
+  }
+
   render(width: number): readonly string[] {
     const safeWidth = Math.max(1, width);
     this.#width = safeWidth;
     const height = this.#height;
-    if (height <= 0) return [];
-    const lines: string[] = [];
+    if (height <= 0) {
+      this.#bodyBox = { bodyTop: 0, inset: Math.max(0, this.options.pad ?? 0), bodyWidth: this.#width, bodyHeight: 0 };
+      return [];
+    }
     // shortcut: panes under 2 content rows drop the bottom padding, their content row wins.
     const blank = height >= 2 && this.options.fill?.() !== true ? 1 : 0;
     const inset = Math.max(0, this.options.pad ?? 0);
     const right = Math.max(0, this.options.padRight ?? inset);
     const bodyWidth = Math.max(1, safeWidth - inset - right);
     const bodyHeight = Math.max(0, height - blank);
+    this.#bodyBox = { bodyTop: 0, inset, bodyWidth, bodyHeight };
     const body = bodyHeight > 0 ? this.options.body(bodyWidth, bodyHeight) : [];
+    if (
+      this.#cachedRows !== undefined &&
+      body === this.#cachedBody &&
+      safeWidth === this.#cachedWidth &&
+      height === this.#cachedHeight &&
+      blank === this.#cachedBlank
+    ) {
+      return this.#cachedRows;
+    }
+    const lines: string[] = [];
     // Soft-wrap body rows at the inset width, then clip to the fixed pane height so wrapping never resizes the board.
     const wrapped: string[] = [];
     for (const line of body) wrapped.push(...wrapTextWithAnsi(replaceTabs(line), bodyWidth));
@@ -852,6 +1143,11 @@ class Pane {
       lines.push(row.includes("\x1b[") ? `${row}\x1b[0m` : row);
     }
     if (blank > 0) lines.push("");
+    this.#cachedBody = body;
+    this.#cachedWidth = safeWidth;
+    this.#cachedHeight = height;
+    this.#cachedBlank = blank;
+    this.#cachedRows = lines;
     return lines;
   }
 
@@ -864,10 +1160,17 @@ class Pane {
 
 /** One-row labelled rule above pane. */
 class StatusStrip {
-  constructor(private readonly line: (width: number) => string) {}
+  constructor(
+    private readonly line: (width: number) => string,
+    private readonly onMouse?: (event: BoardMouseEvent, col: number) => void,
+  ) {}
 
   render(width: number): readonly string[] {
     return [this.line(Math.max(1, width))];
+  }
+
+  routeMouse(event: BoardMouseEvent, _line: number, col: number): void {
+    this.onMouse?.(event, col);
   }
 }
 
@@ -903,6 +1206,21 @@ interface PaneRect {
   bottom: number;
   left: number;
   right: number;
+}
+
+/** Per-render selection geometry for one text pane, in board coordinates. */
+interface SelectionFrame {
+  /** Pane rect inside the frame border (top row, left column, and its size). */
+  rect: { top: number; left: number; width: number; height: number };
+  /** First body row offset, left inset, and the body box computed by `Pane.render`. */
+  bodyTop: number;
+  inset: number;
+  bodyWidth: number;
+  bodyHeight: number;
+  /** Rows a pointer selection may address (TODO footer rows are excluded). */
+  selectableHeight: number;
+  /** The pane's viewport (lines, scroll, width). */
+  viewport: Viewport;
 }
 
 /** One-cell border around the fullscreen board; the top border carries status, the bottom row the footer. */
@@ -988,6 +1306,24 @@ class BoardFrame {
   }
 }
 
+type ContextDetailPhase = "idle" | "loading" | "ready" | "unavailable";
+
+interface ContextDetailOpenState {
+  model: ContextDetailModel;
+  phase: ContextDetailPhase;
+  returnFocus: PaneFocus;
+  threadId: string | undefined;
+}
+
+type ContextDetailHit =
+  | { line: number; kind: "overview"; rowKey: string; selectable: boolean }
+  | { line: number; kind: "entry"; entryId: string };
+
+interface ContextDetailBodyItem {
+  text: string;
+  hit?: { kind: "overview"; rowKey: string; selectable: boolean } | { kind: "entry"; entryId: string };
+}
+
 /** Fullscreen four-pane board: threads, stream, conversation, input. */
 export class BoardView {
   /** Set by the host mount; the board routes focus internally. */
@@ -1000,6 +1336,35 @@ export class BoardView {
   readonly #settings: ComposerSettings;
   readonly #editor: EditorModel;
   readonly #titleEditor: EditorModel;
+  readonly #todoEditor: TodoEditor;
+  readonly #todoPromptEditor: EditorModel;
+  readonly #todoBudgetEditor: EditorModel;
+  /** The prompt shape the one-line editor was last seeded from. */
+  #todoPromptKey: string | undefined;
+  /** The active budget field the budget editor was last seeded from. */
+  #todoBudgetKey: string | undefined;
+  /** A pointer drag on a task row, armed on press and committed on release. */
+  #todoDrag: { content: string } | undefined;
+  /** Render-time TODO pane hits in content-row coordinates (scrolled by the viewport offset). */
+  #todoRowHits: Array<{
+    line: number;
+    kind: "phase" | "task";
+    phase: string;
+    index: number;
+    content?: string;
+    glyphStart?: number;
+    glyphEnd?: number;
+    meterStart?: number;
+    meterEnd?: number;
+  }> = [];
+  /** Header ledger/list hit rect on the TODO pane's header line (content-column range). */
+  #todoHeaderHit: { line: number; start: number; end: number } | undefined;
+  /** TODO footer `l ledger`/`l list` hit rect, pane-body local row. */
+  #todoHintHit: { line: number; start: number; end: number } | undefined;
+  /** Visible TODO card ledger links from the last threads render. */
+  #todoCardLedgerHits: Array<{ threadId: string; card: number; start: number; end: number }> = [];
+  /** Last rendered TODO content viewport height, for page moves, pointer bounds and selection. */
+  #todoPaneHeight = 1;
   readonly #root: BoardFrame;
   readonly #threadsView: Viewport;
   readonly #conversationView: Viewport;
@@ -1026,6 +1391,14 @@ export class BoardView {
   #scrollDrag: { view: Viewport; width: number; grab: number; origin: number } | undefined;
   #lastWidth = 0;
   #lastHeight = 0;
+  /** Active pane text selection (absolute content lines) or undefined. */
+  #selection: Selection | undefined;
+  /** Whether the current left press-drag created or extended the selection. */
+  #selectionDragged = false;
+  /** A left press inside a text pane body waiting for the first drag motion. */
+  #selectionCandidate: { pane: SelectionPane; line: number; col: number } | undefined;
+  /** Per-render geometry of the three text panes (threads, stream, conversation). */
+  #paneFrames: Partial<Record<SelectionPane, SelectionFrame>> = {};
   /** Budget bar hit rectangles and body row from the last render. */
   #budgetHits: Array<{ field: "tokens" | "cost" | "seconds"; start: number; end: number }> = [];
   #budgetBarRow = -1;
@@ -1060,10 +1433,77 @@ export class BoardView {
   /** Rendered Markdown bodies by `width | epoch | textStyle | text`; content-keyed, so it never goes stale. */
   #markdownCache = new Map<string, readonly string[]>();
   /** The thread list, its counts and status facts for the frame being rendered: all die with it. */
-  #threadsCache: { list: Thread[]; board: number; awaiting: number } | undefined;
+  #threadsCache:
+    | { list: Thread[]; board: number; awaiting: number; selectedId?: string; selected?: Thread }
+    | undefined;
   #statusCache: BoardStatusFacts | undefined;
+  /** The board state read once for this frame; the signature and cards share it. */
+  #frameBoardState: BoardState | undefined;
   /** The Stream snapshot for this frame; the pane and the live focus gate read the same copy. */
   #streamCache: StreamSnapshot | undefined;
+  /** One countdown map, queued-count map, seen map, activity map and facts memo per frame. */
+  #countdownsFrame: ReadonlyMap<string, number | undefined> | undefined;
+  #queuedCountsFrame: ReadonlyMap<string, number> | undefined;
+  #activityFrame = new Map<string, string | undefined>();
+  /** Fallback mirror activity keyed by the mirror's content fields, so a stable frame re-reads nothing. */
+  #activityCache = new Map<string, { version: string; activity: string | undefined }>();
+  #factsFrame = new Map<string, BoardStatusFacts | undefined>();
+  #seenFrame: ReadonlyMap<string, number> | undefined;
+  #todoPhasesFrame: readonly TodoPhase[] | undefined;
+  #todoPhasesFingerprintFrame: string | undefined;
+  #budgetViewFrame = new Map<string, ThreadBudgetView | undefined>();
+  /** Pane rows keyed by explicit signatures; a hit skips the pane body entirely. */
+  #threadsPaneCache: { key: string; rows: readonly string[] } | undefined;
+  #streamPaneCache: { key: string; rows: readonly string[]; legendRows: number } | undefined;
+  /** The content key whose lines the stream viewport currently holds. */
+  #streamViewKey: string | undefined;
+  #conversationPaneCache: { key: string; rows: readonly string[] } | undefined;
+  #todoPaneCache:
+    | {
+        key: string;
+        rows: readonly string[];
+        rowHits: Array<{
+          line: number;
+          kind: "phase" | "task";
+          phase: string;
+          index: number;
+          content?: string;
+          glyphStart?: number;
+          glyphEnd?: number;
+          meterStart?: number;
+          meterEnd?: number;
+        }>;
+        headerHit: { line: number; start: number; end: number } | undefined;
+        hintHit: { line: number; start: number; end: number } | undefined;
+        paneHeight: number;
+      }
+    | undefined;
+  /** Per-card rendered rows keyed by their inputs; survives pane misses so unchanged cards skip work. */
+  #cardRowsCache = new Map<string, { key: string; rows: string[] }>();
+  /** Per-message conversation blocks and stripped bodies. */
+  #conversationMessageCache = new WeakMap<Message, { key: string; rows: string[] }>();
+  #conversationStrippedCache = new WeakMap<Message, { text: string; stripped: string }>();
+  #conversationMessageEpoch = -1;
+  /** The combined base + pending conversation rows for the last body key. */
+  #conversationBodyCache: { key: string; lines: string[] } | undefined;
+  #conversationPendingCache: { key: string; lines: string[] } | undefined;
+  /** Held replies read once per frame and filtered once per thread. */
+  #pendingRepliesFrame: readonly PendingReply[] | undefined;
+  #pendingByThreadFrame = new Map<string, readonly PendingReply[]>();
+  /** Stream block markdown rows keyed by the stable snapshot block object and its content. */
+  #streamBlockRows = new WeakMap<object, { text: string; textStyle: string | undefined; width: number; epoch: number; rows: readonly string[] }>();
+  /** The conversation viewport's current lines identity and the keys that produced them. */
+  #conversationViewKey: string | undefined;
+  /** TODO ledger lines keyed by the stable ledger array and width/theme. */
+  #todoLedgerLines: { entries: readonly TodoLedgerEntry[]; width: number; epoch: number; lines: string[] } | undefined;
+  /** Context detail wrapped rows keyed by width/paint/text. */
+  #contextWrapCache = new Map<string, readonly string[]>();
+  /** The first shown plan-review anchor is computed only when the conversation content changes. */
+  #planAnchorKey: string | undefined;
+  /** Whether the composer currently shows a deferred `->` marker. */
+  #composerMarker = false;
+  /** The TODO phases fingerprint the editor was last synced from. */
+  #todoPhasesSynced: string | undefined;
   /** Stream body rows the last frame gave a running compaction's category key; the mouse skips them. */
   #streamLegendRows = 0;
   /** The accent mask for the geometry it was built from: a key mismatch rebuilds it. */
@@ -1079,6 +1519,16 @@ export class BoardView {
   #formAnswered: Message | undefined;
   #formVisible = false;
   #autoFocusForm = false;
+  /** The open Context detail overlay: model, load phase, viewed thread, and focus to restore. */
+  #contextDetail: ContextDetailOpenState | undefined;
+  /** Per-render hit rows of the Context detail body, in pane body rows. */
+  #contextDetailHits: ContextDetailHit[] = [];
+  /** Last detail render's body row count, for page keys. */
+  #contextDetailBodyHeight = 1;
+  /** Whether the next detail render should reveal its selected row or entry block. */
+  #contextDetailReveal = true;
+  /** Input strip gauge hit columns from the last render; zero/negative when inert. */
+  #stripHits: { gaugeWidth: number; shrinkCol: number } = { gaugeWidth: 0, shrinkCol: -1 };
 
   constructor(deps: BoardViewDeps) {
     this.#deps = deps;
@@ -1097,12 +1547,17 @@ export class BoardView {
     this.#paint = staticEnvironment(deps.theme);
     this.#editor = new EditorModel({
       placeholder: "Reply to this thread",
-      autocomplete: deps.autocomplete,
+      autocomplete: gateAutocomplete(deps.autocomplete),
       maxSuggestions: deps.composer?.autocompleteMaxVisible ?? 5,
       onChange: () => {
         if (this.#loadingDraft) return;
-        this.#dirtyText = this.#editor.text();
-        this.#deps.onComposerChange?.();
+        const text = this.#editor.text();
+        this.#dirtyText = text;
+        const marker = text.split("\n").some(line => hasQueueMarker(line));
+        if (marker !== this.#composerMarker) {
+          this.#composerMarker = marker;
+          this.#deps.onComposerChange?.();
+        }
       },
       onSubmit: text => {
         this.#editor.clearDraft();
@@ -1113,6 +1568,48 @@ export class BoardView {
     this.#pendingScroll = "bottom";
 
     this.#titleEditor = new EditorModel({ placeholder: "Thread title", onSubmit: text => this.#submitTitle(text) });
+    this.#todoEditor = new TodoEditor({
+      phases: () => this.#deps.todoPhases?.() ?? [],
+      commit: (phases, actor, options) => {
+        if (this.#deps.commitTodo === undefined) return { ok: false, error: "ViBoard: todo editing is unavailable." };
+        const result = this.#deps.commitTodo(phases, actor, options);
+        if (result.ok) this.#deps.host.requestRender();
+        return result;
+      },
+      taskBudget: tag => this.#deps.todoTaskBudget?.(tag)?.budget ?? undefined,
+      setTaskBudget: (tag, caps) => {
+        if (this.#deps.setTodoTaskBudget === undefined)
+          return { ok: false, error: "ViBoard: task budgets are unavailable." };
+        const result = this.#deps.setTodoTaskBudget(tag, caps);
+        if (result.ok) this.#deps.host.requestRender();
+        return result;
+      },
+      notify: text => this.#showNotice(text, this.#selected),
+    });
+    this.#todoPromptEditor = new EditorModel({
+      placeholder: "",
+      onChange: () => {
+        const text = this.#todoPromptEditor.text();
+        if (this.#todoEditor.prompt !== undefined) this.#todoEditor.setPromptText(text);
+      },
+      onSubmit: () => {
+        this.#todoEditor.setPromptText(this.#todoPromptEditor.text());
+        this.#todoEditor.submitPrompt();
+      },
+    });
+    this.#todoBudgetEditor = new EditorModel({
+      placeholder: "",
+      onChange: () => {
+        const prompt = this.#todoEditor.budgetPrompt;
+        if (prompt !== undefined) this.#todoEditor.setBudgetDraft(prompt.field, this.#todoBudgetEditor.text());
+      },
+      onSubmit: () => {
+        const prompt = this.#todoEditor.budgetPrompt;
+        if (prompt === undefined) return;
+        this.#todoEditor.setBudgetDraft(prompt.field, this.#todoBudgetEditor.text());
+        this.#todoEditor.submitBudgetField();
+      },
+    });
 
     // Resolved per render from the live theme, so a theme swap repaints the scrollbars.
     const scrollbarTheme = {
@@ -1159,23 +1656,32 @@ export class BoardView {
       onMouse: (event, line, col, width) => this.#conversationMouse(event, line, col, width),
       pad: 1,
       padRight: 0,
+      fill: () => this.#todoEditorActive(),
     });
     this.#inputPane = new Pane({
       body: (width, height) => {
         this.#budgetHits = [];
         this.#budgetBarRow = -1;
+        if (this.#compactionRun() !== undefined) this.#closeContextDetail(false);
         const overlay = this.#renderCompactOverlay(width, height);
         if (overlay !== undefined) {
           this.#budgetEdit = undefined;
           return overlay;
         }
+        if (this.#contextDetail !== undefined) {
+          this.#budgetEdit = undefined;
+          return this.#renderContextDetail(width, height);
+        }
         if (this.#formVisible && this.#form) {
           this.#budgetEdit = undefined;
           return this.#form.render(width, height, this.#paint);
         }
+        if (this.#todoEditorActive() && this.#todoEditor.activePrompt !== undefined) {
+          return this.#renderTodoPrompt(width, height);
+        }
         if (this.#budgetEdit !== undefined && this.#budgetEdit.threadId !== this.#selected) this.#blurBudget();
-        const bar = this.#budgetRow(width, height);
-        const composerHeight = bar === undefined ? height : Math.max(1, height - 2);
+        const footer = this.#budgetFooter(width, height);
+        const { contentHeight: composerHeight } = this.#paneFooterLayout(height, footer?.length ?? 0);
         const popup =
           this.focused && this.#focus === "input" && this.#titlePrompt === false
             ? this.#editor.autocompleteView()
@@ -1200,19 +1706,16 @@ export class BoardView {
           content =
             popupRows === 0 ? composer : [...this.#renderSuggestions(popup, width, popupRows), ...composer];
         }
-        if (bar === undefined) return content;
-        const rows = content.slice(0, composerHeight);
-        while (rows.length < composerHeight) rows.push("");
-        if (height >= 3) rows.push("");
-        rows.push(bar);
-        return rows;
+        return this.#fitPaneRows(content, height, footer);
       },
       fill: () =>
         this.#compactionCovering() ||
+        this.#contextDetail !== undefined ||
         (this.#formVisible && this.#form !== undefined) ||
         this.#selectedBudget() !== undefined,
       onMouse: (event, line, col) => {
         if (this.#compactionCovering()) return true;
+        if (this.#contextDetail !== undefined) return this.#contextDetailMouse(event, line, col);
         if (event.wheel !== null && this.#formVisible && this.#form) {
           this.#form.wheel(event.wheel);
           this.#deps.host.requestRender();
@@ -1253,7 +1756,10 @@ export class BoardView {
     });
 
     this.#leftStrip = new StatusStrip(width => this.#streamStrip(width));
-    this.#rightStrip = new StatusStrip(width => this.#inputStrip(width));
+    this.#rightStrip = new StatusStrip(
+      width => this.#inputStrip(width),
+      (event, col) => this.#inputStripMouse(event, col),
+    );
     this.#left = new RowStack();
     this.#right = new RowStack();
     this.#split = new ColumnSplit(this.#left, this.#right, () =>
@@ -1627,6 +2133,8 @@ export class BoardView {
     this.#disposed = true;
     this.#flushDraft();
     this.#releaseForm();
+    this.#contextDetail = undefined;
+    this.#contextDetailHits = [];
     this.#titlePrompt = false;
     this.#titleError = undefined;
     this.#editor.dispose();
@@ -1666,7 +2174,7 @@ export class BoardView {
     if (this.#editor.text() === "") {
       const hint = this.#selected === undefined ? undefined : this.#deps.queueHint?.(this.#selected);
       if (hint === "ship") return "enter sends the next queued prompt";
-      if (hint === "recall") return "ctrl+up recalls the next queued prompt";
+      if (hint === "recall") return "C+up recalls the next queued prompt";
     }
     return this.#readOnly() ? "Steer this worker (via the director)" : "Reply to this thread";
   }
@@ -1703,32 +2211,71 @@ export class BoardView {
   render(width: number): readonly string[] {
     // A host repaint request is a reactive read: the mounted node repaints when it changes.
     this.#deps.revision?.();
-    // Both memos belong to one frame: a selection or board change inside a render refills them.
+    // Every per-frame read belongs to one render: a selection or board change refills them.
     this.#threadsCache = undefined;
     this.#statusCache = undefined;
     this.#streamCache = undefined;
+    this.#frameBoardState = undefined;
+    this.#countdownsFrame = undefined;
+    this.#queuedCountsFrame = undefined;
+    this.#activityFrame.clear();
+    this.#factsFrame.clear();
+    this.#seenFrame = undefined;
+    this.#todoPhasesFrame = undefined;
+    this.#todoPhasesFingerprintFrame = undefined;
+    this.#budgetViewFrame.clear();
+    this.#pendingRepliesFrame = undefined;
+    this.#pendingByThreadFrame.clear();
     this.#resolveSelection();
+    this.#syncTodoEditor();
     this.#syncRead(this.#threads());
     this.#syncForm();
     this.#applyLayout();
     this.#paint.setTheme(this.#deps.theme);
     this.#editor.setPlaceholder(this.#placeholder());
     // The Input pane draws the form while one is visible: its editor, not the hidden composer, holds the caret.
-    const formVisible = this.#formVisible && this.#form !== undefined;
+    const contextDetailOpen = this.#contextDetail !== undefined;
+    const formVisible = !contextDetailOpen && this.#formVisible && this.#form !== undefined;
     const formFocused =
+      !contextDetailOpen &&
       this.focused &&
       this.#titlePrompt === false &&
       (this.#focus === "form" || (formVisible && this.#focus === "input"));
     this.#form?.setCaret(formFocused);
-    this.#editor.setCaret(this.focused && this.#focus === "input" && !formVisible && this.#titlePrompt === false);
+    const todoEditorActive = !contextDetailOpen && this.#todoEditorActive();
+    const todoPromptActive = todoEditorActive && this.#todoEditor.activePrompt !== undefined;
+    const todoPrompt = todoPromptActive ? this.#todoEditor.prompt : undefined;
+    const todoBudgetPrompt = todoPromptActive ? this.#todoEditor.budgetPrompt : undefined;
+    const todoPromptFocused =
+      this.focused && this.#focus === "input" && !formVisible && !contextDetailOpen && this.#titlePrompt === false;
+    this.#todoPromptEditor.setCaret(todoPromptFocused && todoPrompt !== undefined && todoPrompt.kind !== "confirm-delete");
+    this.#todoBudgetEditor.setCaret(todoPromptFocused && todoBudgetPrompt !== undefined);
+    this.#editor.setCaret(
+      this.focused &&
+        this.#focus === "input" &&
+        !formVisible &&
+        this.#titlePrompt === false &&
+        !todoPromptActive &&
+        !contextDetailOpen,
+    );
     this.#titleEditor.setCaret(this.focused && this.#titlePrompt !== false);
     const formEditor = formFocused ? this.#form?.activeEditor() : undefined;
+    const todoInputEditor =
+      todoPromptFocused && todoPrompt !== undefined && todoPrompt.kind !== "confirm-delete"
+        ? this.#todoPromptEditor.node
+        : todoPromptFocused && todoBudgetPrompt !== undefined
+          ? this.#todoBudgetEditor.node
+          : undefined;
     const inputEditor =
       this.#titlePrompt !== false
         ? this.#titleEditor.node
-        : this.#focus === "input" && !formVisible
-          ? this.#editor.node
-          : undefined;
+        : contextDetailOpen
+          ? undefined
+          : todoInputEditor !== undefined
+            ? todoInputEditor
+            : this.#focus === "input" && !formVisible && !todoPromptActive
+              ? this.#editor.node
+              : undefined;
     this.#paint.setFocus(this.focused ? (formEditor ?? inputEditor ?? null) : null);
     this.#root.setHeight(Math.max(2, Math.floor(this.#deps.host.terminal.rows)));
     const safeWidth = Math.max(1, width);
@@ -1736,11 +2283,136 @@ export class BoardView {
     this.#lastHeight = Math.max(2, Math.floor(this.#deps.host.terminal.rows));
     this.#accent = this.#accentStops();
     const lines = [...this.#root.render(safeWidth)];
+    this.#captureSelectionFrames(safeWidth);
     const mask = this.#frameMask(safeWidth, lines.length);
     this.#paintFrame(lines, safeWidth, this.#accent, mask);
-    return this.#patchJunctions(lines, safeWidth, mask);
+    const painted = this.#patchJunctions(lines, safeWidth, mask);
+    return this.#paintSelection(painted);
   }
 
+  #captureSelectionFrames(width: number): void {
+    const frame = (pane: SelectionPane, stack: RowStack, index: number, left: boolean, paneView: Pane, viewport: Viewport): void => {
+      const rect = this.#paneRect(stack, index, left, width);
+      if (rect === undefined) return;
+      const box = paneView.bodyBox();
+      this.#paneFrames[pane] = {
+        rect: { top: rect.top, left: rect.left, width: rect.right - rect.left + 1, height: rect.bottom - rect.top + 1 },
+        ...box,
+        selectableHeight:
+          pane === "conversation" && this.#todoEditorActive() ? Math.max(1, this.#todoPaneHeight) : box.bodyHeight,
+        viewport,
+      };
+    };
+    this.#paneFrames = {};
+    frame("threads", this.#left, 0, true, this.#threadsPane, this.#threadsView);
+    frame("stream", this.#left, 2, true, this.#streamPane, this.#streamView);
+    frame("conversation", this.#right, 0, false, this.#conversationPane, this.#conversationView);
+  }
+
+  /** The selectable pane whose body content cell holds a board position, with its content coordinates. */
+  #selectionCellAt(col: number, row: number): { pane: SelectionPane; line: number; col: number } | undefined {
+    for (const pane of ["threads", "stream", "conversation"] as const) {
+      const frame = this.#paneFrames[pane];
+      const source = this.#selectionSource(pane);
+      if (frame === undefined || source === undefined || source.height <= 0) continue;
+      const top = frame.rect.top + frame.bodyTop;
+      const left = frame.rect.left + frame.inset;
+      if (row < top || row >= top + source.height) continue;
+      if (col < left || col >= left + source.width) continue;
+      return { pane, line: source.offset + row - top, col: col - left };
+    }
+    return undefined;
+  }
+
+  /** Clamp a board position into a pane's visible body cells (drag past an edge). */
+  #selectionPoint(pane: SelectionPane, col: number, row: number): { line: number; col: number } | undefined {
+    const frame = this.#paneFrames[pane];
+    const source = this.#selectionSource(pane);
+    if (frame === undefined || source === undefined || source.height <= 0) return undefined;
+    const top = frame.rect.top + frame.bodyTop;
+    const left = frame.rect.left + frame.inset;
+    const width = frame.viewport.contentWidth(frame.bodyWidth);
+    const localRow = Math.max(0, Math.min(source.height - 1, row - top));
+    const cellCol = Math.max(0, Math.min(width, col - left));
+    return { line: source.offset + localRow, col: cellCol };
+  }
+
+  /** Copy the active selection, else the focused text pane's visible rows, through the copyText seam. */
+  #copyPaneText(): void {
+    let text = "";
+    const selection = this.#selection;
+    if (selection !== undefined) {
+      const source = this.#selectionSource(selection.pane);
+      if (source !== undefined) text = selectionText(selection, source);
+    } else if (this.#focus === "threads" || this.#focus === "stream" || this.#focus === "conversation") {
+      const source = this.#selectionSource(this.#focus);
+      if (source !== undefined) text = visibleText(source);
+    }
+    const notice = (message: string): void => {
+      this.#showNotice(message, this.#selected);
+      this.#deps.host.requestRender();
+    };
+    if (text === "") {
+      notice("ViBoard: nothing to copy.");
+      return;
+    }
+    const copy = this.#deps.copyText;
+    if (copy === undefined) {
+      notice("ViBoard: copy failed: clipboard unavailable.");
+      return;
+    }
+    const count = text.split("\n").length;
+    void copy(text)
+      .then(result => {
+        if (this.#disposed) return;
+        if (result.ok) {
+          notice(`ViBoard: copied ${count} line${count === 1 ? "" : "s"}.`);
+          return;
+        }
+        if (result.partial) {
+          const text = result.error.startsWith("ViBoard:") ? result.error : `ViBoard: ${result.error}`;
+          notice(text);
+          return;
+        }
+        notice(`ViBoard: copy failed: ${result.error}`);
+      })
+      .catch((error: unknown) => {
+        if (this.#disposed) return;
+        notice(`ViBoard: copy failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+  }
+  #selectionSource(pane: SelectionPane): SelectionSource | undefined {
+    const frame = this.#paneFrames[pane];
+    if (frame === undefined) return undefined;
+    const width = frame.viewport.contentWidth(frame.bodyWidth);
+    return {
+      lines: frame.viewport.getLines().map(line => truncateToWidth(replaceTabs(line), width, Ellipsis.Omit)),
+      offset: frame.viewport.getScrollOffset(),
+      height: frame.selectableHeight,
+      width,
+    };
+  }
+
+  /** Invert the selected cells on the freshly painted rows; nothing outside the selected pane changes. */
+  #paintSelection(rows: readonly string[]): readonly string[] {
+    const selection = this.#selection;
+    if (selection === undefined) return rows;
+    const frame = this.#paneFrames[selection.pane];
+    const source = this.#selectionSource(selection.pane);
+    if (frame === undefined || source === undefined) return rows;
+    const found = ranges(selection, source);
+    if (found.length === 0) return rows;
+    const out = [...rows];
+    for (const range of found) {
+      const row = frame.rect.top + frame.bodyTop + range.row;
+      const line = out[row];
+      if (line === undefined) continue;
+      const start = frame.rect.left + frame.inset + range.start;
+      const end = frame.rect.left + frame.inset + range.end;
+      out[row] = inverseRow(line, start, end);
+    }
+    return out;
+  }
   /** Raw terminal input, as the rows contract and the tests feed it: every event decoded and dispatched. */
   handleInput(data: string): void {
     this.#deps.onActivity?.();
@@ -1755,6 +2427,14 @@ export class BoardView {
   #handleKey(key: KeyEvent): boolean {
     // The overlay covers the composer: typing waits for it; escape keeps its normal meaning.
     if (this.#compactionCovering() && key.id !== "escape") return true;
+    if (this.#contextDetail !== undefined && !this.#compactionCovering()) {
+      const passThrough = key.id === "tab" || key.id === "shift+tab" || key.id.startsWith("ctrl+");
+      if (!passThrough) {
+        this.#contextDetailKey(key);
+        this.#deps.host.requestRender();
+        return true;
+      }
+    }
     if (this.#titlePrompt) {
       if (key.id === "escape") {
         this.#closeTitlePrompt();
@@ -1771,6 +2451,7 @@ export class BoardView {
       this.#deps.host.requestRender();
       return true;
     }
+    if (this.#todoKeyScope() && this.#todoKey(key)) return true;
     if (key.id === "ctrl+p") {
       this.#openTitlePrompt("plan");
       return true;
@@ -1779,8 +2460,24 @@ export class BoardView {
       this.#openTitlePrompt("topic");
       return true;
     }
+    if (
+      (key.id === "alt+c" || key.id === "super+c" || key.id === "ctrl+shift+c") &&
+      (this.#focus === "threads" || this.#focus === "stream" || this.#focus === "conversation")
+    ) {
+      this.#copyPaneText();
+      return true;
+    }
     if (key.id === "ctrl+s" && this.#focus === "threads") {
       this.#toggleSort();
+      return true;
+    }
+    if (
+      key.id === "escape" &&
+      (this.#selection !== undefined || this.#selectionCandidate !== undefined)
+    ) {
+      this.#selection = undefined;
+      this.#selectionCandidate = undefined;
+      this.#deps.host.requestRender();
       return true;
     }
     if (key.id === "escape") {
@@ -1820,6 +2517,7 @@ export class BoardView {
       !this.#busy &&
       this.#deps.compactRun?.() === undefined
     ) {
+      this.#closeContextDetail(false);
       void this.#deps.compact();
       return true;
     }
@@ -1939,12 +2637,261 @@ export class BoardView {
     return true;
   }
 
+  /** Keys for the selected TODO thread: checklist navigation, prompts, reorder, conversation toggle. */
+  #todoKey(key: KeyEvent): boolean {
+    const rendered = (): true => {
+      this.#deps.host.requestRender();
+      return true;
+    };
+    if (this.#todoDrag !== undefined) {
+      if (key.id === "escape") {
+        this.#todoEditor.dragCancel();
+        this.#todoDrag = undefined;
+        return rendered();
+      }
+      return true;
+    }
+    const prompt = this.#todoEditor.prompt;
+    if (prompt !== undefined) {
+      if (prompt.kind === "confirm-delete") {
+        if (key.id === "escape") {
+          this.#todoEditor.cancelPrompt();
+          this.#todoPromptKey = undefined;
+          this.#focus = "conversation";
+          return rendered();
+        }
+        if (key.id === "enter") {
+          this.#todoEditor.confirmDelete();
+          if (this.#todoEditor.prompt === undefined) {
+            this.#todoPromptKey = undefined;
+            this.#focus = "conversation";
+          }
+          return rendered();
+        }
+        return true;
+      }
+      if (key.id === "escape") {
+        this.#todoEditor.cancelPrompt();
+        this.#todoPromptKey = undefined;
+        this.#focus = "conversation";
+        return rendered();
+      }
+      if (key.id === "enter") {
+        this.#todoEditor.setPromptText(this.#todoPromptEditor.text());
+        this.#todoEditor.submitPrompt();
+        if (this.#todoEditor.prompt === undefined) {
+          this.#todoPromptKey = undefined;
+          this.#focus = "conversation";
+        }
+        return rendered();
+      }
+      this.#todoPromptEditor.handleKey(key);
+      this.#todoEditor.setPromptText(this.#todoPromptEditor.text());
+      return rendered();
+    }
+    const budget = this.#todoEditor.budgetPrompt;
+    if (budget !== undefined) {
+      const resyncBudget = (): void => {
+        const next = this.#todoEditor.budgetPrompt;
+        if (next === undefined) {
+          this.#todoBudgetKey = undefined;
+          this.#focus = "conversation";
+          return;
+        }
+        this.#todoBudgetKey = `${next.tag}|${next.field}|${next.baseFingerprint}`;
+        this.#todoBudgetEditor.setText(next.values[next.field]);
+      };
+      if (key.id === "escape") {
+        this.#todoEditor.cancelPrompt();
+        this.#todoBudgetKey = undefined;
+        this.#focus = "conversation";
+        return rendered();
+      }
+      if (key.id === "tab" || key.id === "shift+tab" || key.id === "up" || key.id === "down") {
+        this.#todoEditor.setBudgetDraft(budget.field, this.#todoBudgetEditor.text());
+        this.#todoEditor.moveBudgetField(key.id === "shift+tab" || key.id === "up" ? -1 : 1);
+        resyncBudget();
+        return rendered();
+      }
+      if (key.id === "enter") {
+        this.#todoEditor.setBudgetDraft(budget.field, this.#todoBudgetEditor.text());
+        this.#todoEditor.submitBudgetField();
+        resyncBudget();
+        return rendered();
+      }
+      this.#todoBudgetEditor.handleKey(key);
+      this.#todoEditor.setBudgetDraft(budget.field, this.#todoBudgetEditor.text());
+      return rendered();
+    }
+    if (this.#todoEditor.mode === "conversation") {
+      if (key.id === "c") {
+        if (this.#focus === "conversation" || this.#editor.text() === "") {
+          this.#selection = undefined;
+          this.#selectionCandidate = undefined;
+          this.#todoEditor.setMode("editor");
+          this.#focus = "conversation";
+          return rendered();
+        }
+        return false;
+      }
+      if (key.id === "escape") {
+        if (this.#editor.text() === "" || this.#focus === "conversation") {
+          this.#selection = undefined;
+          this.#selectionCandidate = undefined;
+          this.#todoEditor.setMode("editor");
+          this.#focus = "conversation";
+          return rendered();
+        }
+        return false;
+      }
+      return false;
+    }
+    if (key.id === "tab" || key.id === "shift+tab" || key.id === "escape" || key.id === "enter") return false;
+    if (key.id.startsWith("ctrl+") || key.id.startsWith("meta+") || key.id.startsWith("alt+")) {
+      if (key.id === "ctrl+up" || key.id === "ctrl+shift+up") {
+        this.#todoEditor.reorder(-1);
+        return rendered();
+      }
+      if (key.id === "ctrl+down" || key.id === "ctrl+shift+down") {
+        this.#todoEditor.reorder(1);
+        return rendered();
+      }
+      return false;
+    }
+    if (key.id === "l") {
+      this.#todoEditor.toggleLedger();
+      return rendered();
+    }
+    if (key.id === "c") {
+      this.#selection = undefined;
+      this.#selectionCandidate = undefined;
+      this.#todoEditor.setMode("conversation");
+      this.#focus = "conversation";
+      return rendered();
+    }
+    const view = this.#todoEditor.view;
+    if (view === "ledger") {
+      if (key.id === "up" || key.id === "k") {
+        this.#conversationView.scroll(-1);
+        return rendered();
+      }
+      if (key.id === "down" || key.id === "j") {
+        this.#conversationView.scroll(1);
+        return rendered();
+      }
+      if (key.id === "pageUp") {
+        this.#conversationView.page(-1);
+        return rendered();
+      }
+      if (key.id === "pageDown") {
+        this.#conversationView.page(1);
+        return rendered();
+      }
+      if (key.id === "home") {
+        this.#conversationView.scrollToTop();
+        return rendered();
+      }
+      if (key.id === "end") {
+        this.#conversationView.scrollToBottom();
+        return rendered();
+      }
+      return true;
+    }
+    if (key.id === "up" || key.id === "k") {
+      this.#todoEditor.moveSelection(-1);
+      return rendered();
+    }
+    if (key.id === "down" || key.id === "j") {
+      this.#todoEditor.moveSelection(1);
+      return rendered();
+    }
+    if (key.id === "pageUp") {
+      this.#todoEditor.pageSelection(-1, Math.max(1, this.#todoPaneHeight - 1));
+      return rendered();
+    }
+    if (key.id === "pageDown") {
+      this.#todoEditor.pageSelection(1, Math.max(1, this.#todoPaneHeight - 1));
+      return rendered();
+    }
+    if (key.id === "home") {
+      this.#todoEditor.selectFirst();
+      return rendered();
+    }
+    if (key.id === "end") {
+      this.#todoEditor.selectLast();
+      return rendered();
+    }
+    if (key.id === "space" || key.id === "d") {
+      this.#todoEditor.toggleCompleted();
+      return rendered();
+    }
+    if (key.id === "s") {
+      this.#todoEditor.startSelected();
+      return rendered();
+    }
+    if (key.id === "x") {
+      this.#todoEditor.toggleAbandoned();
+      return rendered();
+    }
+    if (key.id === "a") {
+      this.#todoEditor.beginAdd();
+      this.#todoPromptKey = undefined;
+      this.#focus = "input";
+      return rendered();
+    }
+    if (key.id === "n") {
+      this.#todoEditor.beginNewPhase();
+      this.#todoPromptKey = undefined;
+      this.#focus = "input";
+      return rendered();
+    }
+    if (key.id === "r") {
+      this.#todoEditor.beginRename();
+      this.#todoPromptKey = undefined;
+      if (this.#todoEditor.prompt !== undefined) this.#focus = "input";
+      return rendered();
+    }
+    if (key.id === "b") {
+      this.#todoEditor.beginBudget();
+      this.#todoBudgetKey = undefined;
+      if (this.#todoEditor.budgetPrompt !== undefined) this.#focus = "input";
+      return rendered();
+    }
+    if (key.id === "delete" || key.id === "backspace") {
+      this.#todoEditor.beginDelete();
+      this.#todoPromptKey = undefined;
+      if (this.#todoEditor.prompt !== undefined) this.#focus = "input";
+      return rendered();
+    }
+    if (key.id === "u") {
+      this.#todoEditor.undo();
+      return rendered();
+    }
+    return true;
+  }
+
   /** A paste goes where the cursor is: the title prompt, the form's field, or the composer. */
   #handlePaste(paste: PasteEvent): boolean {
     if (this.#compactionCovering()) return true;
+    if (this.#contextDetail !== undefined) return true;
     if (this.#titlePrompt) return this.#titleEditor.handlePaste(paste);
     const form = this.#formVisible ? this.#form : undefined;
     if (form && (this.#focus === "form" || this.#focus === "input")) return form.handlePaste(paste);
+    if (this.#todoEditorActive()) {
+      const prompt = this.#todoEditor.prompt;
+      if (prompt !== undefined) {
+        if (prompt.kind === "confirm-delete") return true;
+        const handled = this.#todoPromptEditor.handlePaste(paste);
+        this.#todoEditor.setPromptText(this.#todoPromptEditor.text());
+        return handled;
+      }
+      if (this.#todoEditor.budgetPrompt !== undefined) {
+        const handled = this.#todoBudgetEditor.handlePaste(paste);
+        const active = this.#todoEditor.budgetPrompt;
+        if (active !== undefined) this.#todoEditor.setBudgetDraft(active.field, this.#todoBudgetEditor.text());
+        return handled;
+      }
+    }
     if (this.#focus === "input") return this.#editor.handlePaste(paste);
     if (!this.#selected) return false;
     this.#focus = form ? "form" : "input";
@@ -1954,23 +2901,37 @@ export class BoardView {
   /** A pointer report in board cells: a divider or thumb drag wins, then the frame's click targets. */
   #mouse(event: MouseEvent): void {
     const board = toBoardMouse(event);
-    // A bare hover report moves nothing the board draws: capture is borrowed for clicks and drags,
-    // so any-motion tracking would otherwise repaint the whole frame on every pointer move.
+    const selecting = this.#selection !== undefined || this.#selectionCandidate !== undefined;
+    const selectingMotion = selecting && event.button === "left" && board.motion;
+    // Bare hover and unowned button-held reports paint nothing. Selection starts from a press;
+    // owned divider, thumb and TODO drags keep their existing paths.
     if (
       board.motion &&
+      !selectingMotion &&
       !board.leftClick &&
       !board.release &&
       board.wheel === null &&
       this.#drag === undefined &&
-      this.#scrollDrag === undefined
-    )
+      this.#scrollDrag === undefined &&
+      this.#todoDrag === undefined
+    ) {
       return;
+    }
     this.#deps.onActivity?.();
+    const stripHit = this.#inputStripHit(board);
+    if (stripHit !== undefined) {
+      this.#inputStripMouse(board, stripHit);
+      return;
+    }
     if (this.#dragMouse(board)) {
       this.#deps.host.requestRender();
       return;
     }
     if (this.#scrollbarDragMouse(board)) {
+      this.#deps.host.requestRender();
+      return;
+    }
+    if (this.#todoMouse(board)) {
       this.#deps.host.requestRender();
       return;
     }
@@ -1986,8 +2947,161 @@ export class BoardView {
       return;
     }
     if (board.leftClick && this.#budgetEdit !== undefined) this.#blurBudget();
+    if (board.leftClick) {
+      const cell = this.#selectionCellAt(board.col, board.row);
+      this.#selectionCandidate = cell;
+      this.#selectionDragged = false;
+      if (this.#selection !== undefined && (cell === undefined || cell.pane !== this.#selection.pane)) {
+        this.#selection = undefined;
+      }
+    }
+    if (selectingMotion) {
+      const selection = this.#selection;
+      const candidate = this.#selectionCandidate;
+      const pane = selection?.pane ?? candidate?.pane;
+      if (pane !== undefined) {
+        const point = this.#selectionPoint(pane, board.col, board.row);
+        const source = this.#selectionSource(pane);
+        if (point !== undefined && source !== undefined) {
+          if (selection === undefined && candidate !== undefined) {
+            if (candidate.line !== point.line || candidate.col !== point.col) {
+              this.#selection = extend(begin(pane, source, candidate.line, candidate.col), source, point.line, point.col);
+              this.#selectionDragged = true;
+              this.#selectionCandidate = undefined;
+              this.#deps.host.requestRender();
+            }
+          } else if (selection !== undefined && (selection.focus.line !== point.line || selection.focus.col !== point.col)) {
+            this.#selection = extend(selection, source, point.line, point.col);
+            this.#selectionDragged = true;
+            this.#deps.host.requestRender();
+          }
+        }
+      }
+    }
+    if (event.action === "release" && event.button === "left") {
+      const changed = this.#selectionCandidate !== undefined || this.#selection !== undefined;
+      const copied = this.#selectionDragged && this.#selection !== undefined;
+      this.#selectionCandidate = undefined;
+      this.#selectionDragged = false;
+      if (copied) this.#copyPaneText();
+      if (changed || copied) this.#deps.host.requestRender();
+    }
     this.#root.routeMouse(board, board.row, board.col);
     this.#deps.host.requestRender();
+  }
+
+  /** Pointer handling on the TODO pane: row hits, header/hint hits, task drag with insertion bar. */
+  #todoMouse(event: BoardMouseEvent): boolean {
+    if (event.wheel !== null) return false;
+    const thread = this.#thread();
+    if (thread?.kind !== "todo" || !this.#todoEditorActive()) return false;
+    const rect = this.#paneRect(this.#right, 0, false, this.#lastWidth);
+    if (rect === undefined) return false;
+    const viewportHeight = Math.max(1, this.#todoPaneHeight);
+    const inside =
+      event.row >= rect.top && event.row <= rect.bottom && event.col >= rect.left && event.col <= rect.right;
+    const localLine = event.row - rect.top;
+    const contentLine =
+      localLine >= 0 && localLine < viewportHeight
+        ? localLine + this.#conversationView.getScrollOffset()
+        : undefined;
+    const bodyCol = event.col - (rect.left + 1);
+    const rowHitAt = (line: number | undefined) =>
+      line === undefined ? undefined : this.#todoRowHits.find(hit => hit.line === line);
+    const aimDrag = (hit: { kind: "phase" | "task"; phase: string; index: number }): void => {
+      if (hit.kind === "phase") {
+        const phase = this.#todoPhases().find(item => item.name === hit.phase);
+        this.#todoEditor.dragTarget(hit.phase, phase?.tasks.length ?? 0);
+      } else {
+        this.#todoEditor.dragTarget(hit.phase, hit.index);
+      }
+    };
+    if (this.#todoDrag !== undefined) {
+      if (event.leftClick) {
+        // A new press aborts any unpressed-but-unreleased drag and is handled as a fresh click.
+        this.#todoEditor.dragCancel();
+        this.#todoDrag = undefined;
+      } else if (event.release) {
+        if (inside) {
+          const hit = rowHitAt(contentLine);
+          if (hit !== undefined) {
+            aimDrag(hit);
+            this.#todoEditor.dragRelease();
+          } else {
+            this.#todoEditor.dragCancel();
+          }
+        } else {
+          this.#todoEditor.dragCancel();
+        }
+        this.#todoDrag = undefined;
+        return true;
+      } else if (event.motion) {
+        if (inside) {
+          const hit = rowHitAt(contentLine);
+          if (hit !== undefined) aimDrag(hit);
+          // Edge hover scrolls one row per report, matching the scrollbar's own step.
+          if (localLine <= 0) this.#conversationView.scroll(-1);
+          else if (localLine >= viewportHeight - 1) this.#conversationView.scroll(1);
+        }
+        return true;
+      }
+      return true;
+    }
+    if (!inside || !event.leftClick) return false;
+    const hintHit = this.#todoHintHit;
+    if (
+      hintHit !== undefined &&
+      localLine === hintHit.line &&
+      bodyCol >= hintHit.start &&
+      bodyCol < hintHit.end
+    ) {
+      this.#focus = "conversation";
+      this.#todoEditor.toggleLedger();
+      return true;
+    }
+    if (
+      this.#todoHeaderHit !== undefined &&
+      contentLine === this.#todoHeaderHit.line &&
+      bodyCol >= this.#todoHeaderHit.start &&
+      bodyCol < this.#todoHeaderHit.end
+    ) {
+      this.#focus = "conversation";
+      this.#todoEditor.toggleLedger();
+      return true;
+    }
+    const hit = rowHitAt(contentLine);
+    if (hit === undefined) return false;
+    this.#focus = "conversation";
+    if (hit.kind === "phase") {
+      this.#todoEditor.selectPhase(hit.phase);
+      return true;
+    }
+    if (hit.content !== undefined) {
+      if (hit.glyphStart !== undefined && hit.glyphEnd !== undefined && bodyCol >= hit.glyphStart && bodyCol < hit.glyphEnd) {
+        this.#todoEditor.selectTask(hit.content);
+        this.#todoEditor.toggleCompleted();
+        return true;
+      }
+      if (
+        hit.meterStart !== undefined &&
+        hit.meterEnd !== undefined &&
+        bodyCol >= hit.meterStart &&
+        bodyCol < hit.meterEnd
+      ) {
+        this.#todoEditor.selectTask(hit.content);
+        this.#todoEditor.beginBudget();
+        if (this.#todoEditor.budgetPrompt !== undefined) {
+          this.#focus = "input";
+          this.#todoBudgetKey = undefined;
+        }
+        return true;
+      }
+      this.#todoEditor.selectTask(hit.content);
+      this.#todoEditor.dragStart(hit.content);
+      this.#todoDrag = { content: hit.content };
+      return true;
+    }
+    return false;
   }
 
   /** The bar field under a board-cell click, from the rectangles recorded by the last render. */
@@ -2018,7 +3132,8 @@ export class BoardView {
   #frameThreads(): { list: Thread[]; board: number; awaiting: number } {
     const cached = this.#threadsCache;
     if (cached !== undefined) return cached;
-    const board = openThreads(this.#deps.board());
+    const state = this.#boardFrame();
+    const board = openThreads(state);
     const mirrors = this.#deps.ircThreads?.() ?? [];
     this.#threadsCache = {
       list: orderedThreads([...board, ...mirrors], this.#sort),
@@ -2026,6 +3141,11 @@ export class BoardView {
       awaiting: board.filter(awaitsOperator).length,
     };
     return this.#threadsCache;
+  }
+
+  /** The board state once per frame; the signature and the thread list share the read. */
+  #boardFrame(): BoardState {
+    return (this.#frameBoardState ??= this.#deps.board());
   }
 
   #threads(): Thread[] {
@@ -2039,7 +3159,86 @@ export class BoardView {
 
   #thread(): Thread | undefined {
     if (this.#selected === undefined) return undefined;
-    return this.#threads().find(thread => thread.id === this.#selected);
+    const cache = this.#threadsCache;
+    if (cache === undefined) return this.#threads().find(thread => thread.id === this.#selected);
+    if (cache.selectedId === this.#selected) return cache.selected;
+    cache.selectedId = this.#selected;
+    cache.selected = cache.list.find(thread => thread.id === this.#selected);
+    return cache.selected;
+  }
+
+  /** One countdown map per frame: a single deadline pass serves every card. */
+  #countdowns(): ReadonlyMap<string, number | undefined> {
+    if (this.#countdownsFrame !== undefined) return this.#countdownsFrame;
+    const map = new Map<string, number | undefined>();
+    if (this.#deps.countdownMap !== undefined) {
+      for (const [id, delay] of this.#deps.countdownMap()) map.set(id, delay);
+    } else if (this.#deps.updateCountdown !== undefined) {
+      for (const thread of this.#threads()) map.set(thread.id, this.#deps.updateCountdown(thread.id));
+    }
+    this.#countdownsFrame = map;
+    return map;
+  }
+
+  /** Held-reply counts once per frame: the queue is filtered once, not once per card. */
+  #queuedCounts(): ReadonlyMap<string, number> {
+    if (this.#queuedCountsFrame !== undefined) return this.#queuedCountsFrame;
+    const map = new Map<string, number>();
+    if (this.#deps.queuedRepliesByThread !== undefined) {
+      for (const [id, count] of this.#deps.queuedRepliesByThread()) map.set(id, count);
+    } else if (this.#deps.queuedReplies !== undefined) {
+      for (const thread of this.#threads()) map.set(thread.id, this.#deps.queuedReplies(thread.id));
+    }
+    this.#queuedCountsFrame = map;
+    return map;
+  }
+
+  #seenMap(): ReadonlyMap<string, number> | undefined {
+    return (this.#seenFrame ??= this.#deps.seenCounts?.());
+  }
+
+  #todoPhasesForFrame(): readonly TodoPhase[] {
+    return (this.#todoPhasesFrame ??= this.#todoPhases());
+  }
+
+  #todoPhasesFingerprint(): string {
+    return (this.#todoPhasesFingerprintFrame ??= todoPhasesFingerprint(this.#todoPhasesForFrame()));
+  }
+
+  /** Selected-mirror facts only, memoized per frame: unselected cards never read them. */
+  #factsForFrame(threadId: string): BoardStatusFacts | undefined {
+    if (this.#factsFrame.has(threadId)) return this.#factsFrame.get(threadId);
+    const facts = this.#deps.factsForThread?.(threadId);
+    this.#factsFrame.set(threadId, facts);
+    return facts;
+  }
+
+  /** A card's owner activity: Oversight the session's, a mirror its own cheap seam or cached facts. */
+  #threadActivityFor(thread: Thread, mirrorVersion?: string): string | undefined {
+    if (thread.kind === "oversight") return this.#status().working;
+    if (thread.kind !== "irc") return undefined;
+    if (this.#activityFrame.has(thread.id)) return this.#activityFrame.get(thread.id);
+    let activity: string | undefined;
+    if (this.#deps.threadActivity !== undefined) {
+      activity = this.#deps.threadActivity(thread.id);
+    } else if (mirrorVersion !== undefined) {
+      const cached = this.#activityCache.get(thread.id);
+      if (cached?.version === mirrorVersion) activity = cached.activity;
+      else {
+        activity = this.#factsForFrame(thread.id)?.working;
+        this.#activityCache.set(thread.id, { version: mirrorVersion, activity });
+      }
+    } else {
+      activity = this.#factsForFrame(thread.id)?.working;
+    }
+    this.#activityFrame.set(thread.id, activity);
+    return activity;
+  }
+
+  /** Mirror card fields that decide its activity row and card content. */
+  #mirrorVersion(thread: Thread): string {
+    const last = thread.messages.at(-1);
+    return `${thread.id}|${thread.title}|${thread.agentName ?? ""}|${thread.agentType ?? ""}|${thread.messages.length}|${last?.at ?? 0}|${last?.author ?? ""}|${last?.text.length ?? 0}`;
   }
 
   /**
@@ -2050,10 +3249,119 @@ export class BoardView {
     return this.#thread()?.kind === "irc";
   }
 
+  /** The authoritative TODO list snapshot, or an empty list when the extension supplied none. */
+  #todoPhases(): readonly TodoPhase[] {
+    return this.#deps.todoPhases?.() ?? [];
+  }
+
+  /** Whether the TODO checklist/ledger owns the selected thread's panes this frame. */
+  #todoEditorActive(): boolean {
+    const thread = this.#thread();
+    if (thread?.kind !== "todo") return false;
+    if (this.#formVisible && this.#form !== undefined) return false;
+    if (this.#compactionCovering()) return false;
+    return this.#todoEditor.mode === "editor";
+  }
+
+  /** Whether the TODO checklist/conversation or an open prompt owns keys instead of the composer. */
+  #todoKeyScope(): boolean {
+    const thread = this.#thread();
+    if (thread?.kind !== "todo") return false;
+    if (this.#formVisible && this.#form !== undefined) return false;
+    if (this.#compactionCovering()) return false;
+    if (this.#todoEditor.activePrompt !== undefined) return true;
+    if (this.#focus === "conversation") return true;
+    // Conversation mode keeps its empty-composer c/Escape shortcuts; typing and submission fall
+    // through #todoKey to the composer, while a non-empty draft owns every key itself.
+    return this.#focus === "input" && this.#todoEditor.mode === "conversation" && this.#editor.text() === "";
+  }
+
+  /** Pull the host list into the editor, cancel a vanished drag, and seed the prompt editors when shapes change. */
+  #syncTodoEditor(): void {
+    const phases = this.#todoPhasesForFrame();
+    const fingerprint = this.#todoPhasesFingerprint();
+    if (fingerprint !== this.#todoPhasesSynced) {
+      this.#todoPhasesSynced = fingerprint;
+      this.#todoEditor.sync(phases);
+    }
+    if (this.#todoDrag !== undefined) {
+      const exists = phases.some(phase => phase.tasks.some(task => task.content === this.#todoDrag!.content));
+      if (!exists) {
+        this.#todoDrag = undefined;
+        this.#todoEditor.dragCancel();
+      }
+    }
+    const prompt = this.#todoEditor.prompt;
+    if (prompt === undefined) {
+      this.#todoPromptKey = undefined;
+    } else if (prompt.kind !== "confirm-delete") {
+      const target = prompt.kind === "rename" ? ("content" in prompt.target ? `t:${prompt.target.content}` : `p:${prompt.target.name}`) : "";
+      const key = `${prompt.kind}|${target}|${prompt.baseFingerprint}`;
+      if (this.#todoPromptKey !== key) {
+        this.#todoPromptKey = key;
+        this.#todoPromptEditor.setText(prompt.text);
+      }
+    } else {
+      this.#todoPromptKey = undefined;
+    }
+    const budget = this.#todoEditor.budgetPrompt;
+    if (budget === undefined) {
+      this.#todoBudgetKey = undefined;
+      return;
+    }
+    const budgetKey = `${budget.tag}|${budget.field}|${budget.baseFingerprint}`;
+    if (this.#todoBudgetKey !== budgetKey) {
+      this.#todoBudgetKey = budgetKey;
+      this.#todoBudgetEditor.setText(budget.values[budget.field]);
+    }
+  }
+
+  /** Unread director prose past the last look; TODO keeps it while the checklist hides messages. */
+  #todoUnreadDirector(thread: Thread, seen: ReadonlyMap<string, number> | undefined): boolean {
+    const count = seen?.get(thread.id);
+    if (count === undefined || thread.messages.length <= count) return false;
+    return thread.messages.slice(count).some(message => message.author === "director");
+  }
+
+  /** Card summary rows for TODO: the first two pending tasks, else `no tasks` or blank when only active tasks remain. */
+  #todoCardSummary(phases: readonly TodoPhase[]): string[] {
+    const open = phases.flatMap(phase =>
+      phase.tasks.filter(task => task.status === "pending" || task.status === "in_progress"),
+    );
+    if (open.length === 0) return ["no tasks"];
+    return open
+      .filter(task => task.status === "pending")
+      .slice(0, 2)
+      .map(task => `${todoStatusGlyph(task.status)} ${task.content}`);
+  }
+
+  /** A task row's tag-keyed budget meter, right-aligned; undefined when the tag has no cap. */
+  #todoTaskMeter(tag: string): { text: string; level: "ok" | "warn" | "exhausted" } | undefined {
+    if (tag === "" || this.#deps.todoTaskBudget === undefined) return undefined;
+    const view = this.#deps.todoTaskBudget(tag);
+    if (view === undefined) return undefined;
+    return taskBudgetMeter(view.budget, view.spend, view.wallclockMs);
+  }
+
+  /** Select the TODO thread, focus its pane, and show the requested list/ledger view. */
+  revealTodo(id: string, view: "editor" | "ledger" = "editor"): void {
+    if (id !== this.#selected) this.#select(id, false);
+    const thread = this.#thread();
+    if (thread?.kind !== "todo") return;
+    this.#todoEditor.resetForSelection();
+    this.#todoEditor.sync(this.#todoPhases());
+    if (view === "ledger") this.#todoEditor.showLedger();
+    this.#focus = "conversation";
+    this.#pendingScroll = 0;
+    this.#deps.host.requestRender();
+  }
+
   #resolveSelection(): void {
     const threads = this.#threads();
     if (this.#selected !== undefined && threads.some(thread => thread.id === this.#selected)) return;
-    this.#select(threads[0]?.id, false);
+    // The permanent TODO reference sits above ordinary threads but never hijacks an untouched board.
+    const fallback = threads.find(thread => thread.kind !== "todo") ?? threads[0];
+    this.#select(fallback?.id, false);
   }
 
   #indexOfSelected(): number {
@@ -2072,17 +3380,25 @@ export class BoardView {
 
   #select(id: string | undefined, requestRender = true): void {
     this.#scrollDrag = undefined;
+    this.#todoDrag = undefined;
     if (id === this.#selected) {
       this.#revealSelection();
       if (requestRender) this.#deps.host.requestRender();
       return;
     }
+    this.#selection = undefined;
+    this.#selectionCandidate = undefined;
     if (this.#budgetEdit !== undefined && this.#budgetEdit.threadId !== id) this.#blurBudget();
     // A selection is a look: the card is read from here on; only rows arriving later can mark it.
+    // The TODO checklist hides messages, so its director prose stays unread until conversation opens.
     const target = id === undefined ? undefined : this.#threads().find(thread => thread.id === id);
-    if (target !== undefined) this.#deps.markSeen?.(target.id, target.messages.length);
+    if (target !== undefined && target.kind !== "todo") this.#deps.markSeen?.(target.id, target.messages.length);
     this.#flushDraft();
     this.#selected = id;
+    this.#todoEditor.resetForSelection();
+    this.#todoEditor.sync(this.#todoPhases());
+    this.#todoPromptKey = undefined;
+    this.#todoBudgetKey = undefined;
     this.#threadsCache = undefined;
     this.#conversationCache = undefined;
     this.#notice = undefined;
@@ -2093,6 +3409,11 @@ export class BoardView {
     // The feed resumes at its tail too; the next frame's lines re-arm followTail from this offset.
     this.#streamView.scrollToBottom();
     this.#revealSelection();
+    if (this.#contextDetail !== undefined) {
+      this.#contextDetailReveal = true;
+      this.#syncContextDetail(true);
+    }
+    this.#deps.onThreadSelect?.(id);
     if (requestRender) this.#deps.host.requestRender();
   }
 
@@ -2104,17 +3425,27 @@ export class BoardView {
   #syncRead(threads: readonly Thread[]): void {
     const mark = this.#deps.markSeen;
     if (mark === undefined) return;
-    const seen = this.#deps.seenCounts?.();
+    const seen = this.#seenMap();
     for (const thread of threads) {
-      if (thread.kind !== "irc" && seen?.get(thread.id) === undefined) mark(thread.id, thread.messages.length);
+      if (thread.kind === "irc") continue;
+      const count = seen?.get(thread.id);
+      if (count === undefined) {
+        mark(thread.id, thread.messages.length);
+        continue;
+      }
+      if (thread.id === this.#selected && count !== thread.messages.length && !(thread.kind === "todo" && this.#todoEditorActive())) {
+        mark(thread.id, thread.messages.length);
+      }
     }
-    const selected = threads.find(thread => thread.id === this.#selected);
-    if (selected !== undefined) mark(selected.id, selected.messages.length);
+    // The selected card with no record was just marked above; no second find over the list.
   }
 
   /** News from a side that speaks: a director or advisor row past the last look; operator rows wait. */
   #unread(thread: Thread, seen: ReadonlyMap<string, number> | undefined): boolean {
-    if (thread.kind === "irc" || thread.id === this.#selected) return false;
+    if (thread.kind === "irc") return false;
+    if (thread.id === this.#selected) {
+      return thread.kind === "todo" && this.#todoEditorActive() && this.#todoUnreadDirector(thread, seen);
+    }
     const count = seen?.get(thread.id);
     if (count === undefined || thread.messages.length <= count) return false;
     return thread.messages.slice(count).some(message => message.author !== "operator");
@@ -2137,6 +3468,7 @@ export class BoardView {
     this.#loadingDraft = true;
     this.#editor.clearDraft();
     this.#editor.setText(text);
+    this.#composerMarker = text.split("\n").some(line => hasQueueMarker(line));
     this.#loadingDraft = false;
     this.#dirtyText = undefined;
   }
@@ -2500,6 +3832,8 @@ export class BoardView {
     // The same predicate as the input gates: a host auto-compaction covers Input too, and a settled
     // run paints nothing past its landing.
     if (run === undefined || !compactRunPainted(run, now)) return undefined;
+    this.#selection = undefined;
+    this.#selectionCandidate = undefined;
     const safeWidth = Math.max(1, width);
     const rows = Math.max(0, Math.floor(height));
     if (rows === 0) return [];
@@ -2807,7 +4141,24 @@ export class BoardView {
     // A click anywhere in the pane focuses it; only a card under the pointer changes the selection.
     this.#focus = "threads";
     const threads = this.#threads();
-    const index = cardIndexAt(line, this.#threadsView.getScrollOffset());
+    const offset = this.#threadsView.getScrollOffset();
+    const index = cardIndexAt(line, offset);
+    const cardRow = (offset + Math.max(0, line)) % 5;
+    const ledgerHit =
+      cardRow === 3
+        ? this.#todoCardLedgerHits.find(
+            hit => hit.card === index && col >= hit.start && col < hit.end,
+          )
+        : undefined;
+    if (ledgerHit !== undefined) {
+      this.#select(ledgerHit.threadId, false);
+      this.#todoEditor.resetForSelection();
+      this.#todoEditor.sync(this.#todoPhases());
+      this.#todoEditor.showLedger();
+      this.#focus = "conversation";
+      this.#deps.host.requestRender();
+      return true;
+    }
     if (index >= 0 && index < threads.length) this.#select(threads[index]!.id);
     else this.#deps.host.requestRender();
     return true;
@@ -2864,11 +4215,36 @@ export class BoardView {
     return true;
   }
 
+  #oversightThread(): Thread | undefined {
+    return this.#threads().find(thread => thread.kind === "oversight");
+  }
+
+  /** A thread's budget view once per frame; a TODO mirrors the permanent Oversight thread's view. */
+  #budgetViewForId(id: string): ThreadBudgetView | undefined {
+    if (this.#budgetViewFrame.has(id)) return this.#budgetViewFrame.get(id);
+    let view = this.#deps.budget?.(id);
+    if (view === undefined) {
+      const thread = this.#threads().find(entry => entry.id === id);
+      if (thread?.kind === "todo") {
+        const oversight = this.#oversightThread();
+        if (oversight !== undefined) view = this.#deps.budget?.(oversight.id);
+      }
+    }
+    this.#budgetViewFrame.set(id, view);
+    return view;
+  }
+
+  /** The budget event owner for a bar edit: TODO edits write the Oversight event. */
+  #budgetTargetId(thread: Thread): string {
+    if (thread.kind === "todo") return this.#oversightThread()?.id ?? thread.id;
+    return thread.id;
+  }
+
   /** The selected thread's budget view; mirrors and unset budgets synthesize a blank read. */
   #selectedBudget(): { thread: Thread; view: ThreadBudgetView } | undefined {
     const thread = this.#thread();
     if (thread === undefined) return undefined;
-    const view = this.#deps.budget?.(thread.id);
+    const view = this.#budgetViewForId(thread.id);
     if (view !== undefined) return { thread, view };
     const spend = { tokens: 0, cost: 0 };
     return {
@@ -2894,18 +4270,18 @@ export class BoardView {
 
   #budgetFieldValue(view: ThreadBudgetView, field: BudgetField): string {
     if (field === "tokens") {
-      const cap = view.caps.tokens === null ? "" : formatBudgetTokens(view.caps.tokens);
+      const cap = view.caps.tokens === null ? "∞" : formatBudgetTokens(view.caps.tokens);
       return `tokens ${formatBudgetTokens(view.spend.tokens)}/${cap}`;
     }
     if (field === "cost") {
-      const cap = view.caps.cost === null ? "" : `$${view.caps.cost.toFixed(2)}`;
+      const cap = view.caps.cost === null ? "∞" : `$${view.caps.cost.toFixed(2)}`;
       return `cost $${view.spend.cost.toFixed(2)}/${cap}`;
     }
-    const cap = view.caps.seconds === null ? "" : formatBudgetClock(view.caps.seconds * 1_000);
+    const cap = view.caps.seconds === null ? "∞" : formatBudgetClock(view.caps.seconds * 1_000);
     return `time ${formatBudgetClock(view.wallclockMs)}/${cap}`;
   }
 
-  /** The one-row budget bar on the Input body's bottom row, recording hit rectangles. */
+  /** The budget bar renderer; `#budgetFooter` wraps it with the rule row above. Records hit rectangles. */
   #budgetRow(width: number, height: number): string | undefined {
     if (height < 2) return undefined;
     const selected = this.#selectedBudget();
@@ -2913,7 +4289,7 @@ export class BoardView {
     const { thread, view } = selected;
     const editable = this.#budgetEditable(thread);
     const editing = this.#budgetEdit?.threadId === thread.id ? this.#budgetEdit : undefined;
-    const prefixText = thread.kind === "oversight" ? "budget session-wide" : "budget";
+    const prefixText = thread.kind === "oversight" || thread.kind === "todo" ? "budget session-wide" : "budget";
     const prefix = this.#style("muted", prefixText);
     const parts: string[] = [];
     const hits: Array<{ field: BudgetField; start: number; end: number }> = [];
@@ -2944,27 +4320,54 @@ export class BoardView {
     return rendered;
   }
 
+  /**
+   * Shared Input footer arithmetic: full body height plus footer row count in, content height and
+   * optional blank spacer out. Height 1 has no footer; height 2 is composer + bar with no rule or
+   * spacer; height 3 is composer + rule + bar; height 4+ adds a blank spacer when room allows.
+   */
+  #paneFooterLayout(height: number, footerRows: number): { contentHeight: number; spacer: boolean } {
+    const spacer = footerRows > 0 && height - footerRows >= 2;
+    return { contentHeight: Math.max(1, height - footerRows - (spacer ? 1 : 0)), spacer };
+  }
+
+  /** An inert full-width horizontal chrome rule for pane footers. */
+  #chromeRule(width: number): string {
+    return this.#style("borderMuted", this.#frameGlyphs().horizontal.repeat(Math.max(1, width)));
+  }
+
+  /** The budget footer: an inert full-width rule above the bar when the body is tall enough. */
+  #budgetFooter(width: number, height: number): string[] | undefined {
+    const bar = this.#budgetRow(width, height);
+    if (bar === undefined) return undefined;
+    if (height < 3) return [bar];
+    return [this.#chromeRule(width), bar];
+  }
+
+  #budgetEditAt(
+    threadId: string,
+    caps: BudgetCaps,
+    field: BudgetField,
+    selectAll: boolean,
+    error: boolean,
+  ): { threadId: string; field: BudgetField; draft: string; selectAll: boolean; error: boolean } {
+    return { threadId, field, draft: this.#budgetDraftFor(caps, field), selectAll, error };
+  }
+
   #budgetClick(field: BudgetField): void {
     const selected = this.#selectedBudget();
     if (selected === undefined || !this.#budgetEditable(selected.thread)) return;
     if (this.#budgetEdit !== undefined && !this.#commitBudgetField()) return;
-    const view = this.#deps.budget?.(selected.thread.id);
+    const view = this.#budgetViewForId(selected.thread.id);
     if (view === undefined) return;
     this.#focus = "input";
-    this.#budgetEdit = {
-      threadId: selected.thread.id,
-      field,
-      draft: this.#budgetDraftFor(view.caps, field),
-      selectAll: true,
-      error: false,
-    };
+    this.#budgetEdit = this.#budgetEditAt(selected.thread.id, view.caps, field, true, false);
     this.#deps.host.requestRender();
   }
 
   #commitBudgetField(): boolean {
     const edit = this.#budgetEdit;
     if (edit === undefined) return true;
-    const view = this.#deps.budget?.(edit.threadId);
+    const view = this.#budgetViewForId(edit.threadId);
     const thread = this.#threads().find(entry => entry.id === edit.threadId);
     if (view === undefined || thread === undefined) {
       this.#budgetEdit = undefined;
@@ -2973,12 +4376,7 @@ export class BoardView {
     const parsed = parseBudgetField(edit.field, edit.draft);
     if (!parsed.ok) {
       this.#showNotice(parsed.error, edit.threadId);
-      this.#budgetEdit = {
-        ...edit,
-        draft: this.#budgetDraftFor(view.caps, edit.field),
-        selectAll: false,
-        error: true,
-      };
+      this.#budgetEdit = this.#budgetEditAt(edit.threadId, view.caps, edit.field, false, true);
       this.#deps.host.requestRender();
       return false;
     }
@@ -2988,45 +4386,29 @@ export class BoardView {
     if (changed) {
       if (this.#deps.setBudget === undefined) return false;
       const result = this.#deps.setBudget(
-        edit.threadId,
+        this.#budgetTargetId(thread),
         caps.tokens === null && caps.cost === null && caps.seconds === null ? null : caps,
       );
       if (!result.ok) {
         this.#showNotice(result.error, edit.threadId);
-        this.#budgetEdit = {
-          ...edit,
-          draft: this.#budgetDraftFor(view.caps, edit.field),
-          selectAll: false,
-          error: true,
-        };
+        this.#budgetEdit = this.#budgetEditAt(edit.threadId, view.caps, edit.field, false, true);
         this.#deps.host.requestRender();
         return false;
       }
     }
-    this.#budgetEdit = {
-      ...edit,
-      draft: this.#budgetDraftFor(caps, edit.field),
-      selectAll: false,
-      error: false,
-    };
+    this.#budgetEdit = this.#budgetEditAt(edit.threadId, caps, edit.field, false, false);
     return true;
   }
 
   #moveBudgetField(field: BudgetField): void {
     const edit = this.#budgetEdit;
     if (edit === undefined) return;
-    const view = this.#deps.budget?.(edit.threadId);
+    const view = this.#budgetViewForId(edit.threadId);
     if (view === undefined) {
       this.#budgetEdit = undefined;
       return;
     }
-    this.#budgetEdit = {
-      threadId: edit.threadId,
-      field,
-      draft: this.#budgetDraftFor(view.caps, field),
-      selectAll: true,
-      error: false,
-    };
+    this.#budgetEdit = this.#budgetEditAt(edit.threadId, view.caps, field, true, false);
     this.#deps.host.requestRender();
   }
 
@@ -3090,10 +4472,9 @@ export class BoardView {
     return true;
   }
 
-  /** A card's tightest-measure meter when the thread carries a budget; the cost slot keeps it. */
-  #cardBudgetMeter(thread: Thread): string | undefined {
-    const view = this.#deps.budget?.(thread.id);
-    if (view === undefined || view.state.tightest === null) return undefined;
+  /** A card's tightest-measure meter from a shared budget/spend view; the cost slot keeps it. */
+  #cardBudgetMeterFromView(view: ThreadBudgetView): string | undefined {
+    if (view.state.tightest === null) return undefined;
     const measure = view.state.tightest;
     if (measure === "tokens") {
       const limit = view.caps.tokens === null ? 0 : view.caps.tokens;
@@ -3107,48 +4488,206 @@ export class BoardView {
     return `${formatBudgetClock(view.wallclockMs)}/${formatBudgetClock(limit)}`;
   }
 
+  /** Explicit threads-pane signature: every input the cards paint from, plus the 1s countdown bucket. */
+  #threadsSignature(width: number, height: number, threads: readonly Thread[]): string {
+    const now = Date.now();
+    const seen = this.#seenMap();
+    const countdowns = this.#countdowns();
+    const queued = this.#queuedCounts();
+    const board = this.#boardFrame();
+    const shimmerMode = this.#deps.shimmer?.();
+    let liveCard = false;
+    const parts: string[] = [
+      `${width}x${height}`,
+      this.focused ? "f" : "u",
+      this.#focus,
+      this.#selected ?? "",
+      this.#sort,
+      String(this.#deps.themeEpoch?.() ?? 0),
+      String(Math.floor(now / 1_000)),
+      String(this.#threadsView.getScrollOffset()),
+      String(this.#deps.budgetEpoch?.() ?? 0),
+      this.#todoPhasesFingerprint(),
+      `${this.#todoEditor.mode}|${this.#todoEditor.view}`,
+      this.#formVisible && this.#form !== undefined ? "form" : "",
+    ];
+    for (const thread of threads) {
+      const last = thread.messages.at(-1);
+      const budget = thread.budget;
+      const spend = board.spend.get(thread.id);
+      const mirrorVersion = thread.kind === "irc" ? this.#mirrorVersion(thread) : undefined;
+      const activity = this.#threadActivityFor(thread, mirrorVersion);
+      const delay = countdowns.get(thread.id);
+      const wait = typeof delay === "number" && Number.isFinite(delay) ? nextUpdateLabel(delay) : "";
+      if (
+        !liveCard &&
+        ((thread.kind === "oversight" || thread.kind === "irc") && (activity ?? "").trim() !== "" ||
+          (thread.kind === "plan" && (thread.planStage ?? "drafting") === "drafting"))
+      ) {
+        liveCard = true;
+      }
+      parts.push(
+        [
+          thread.id,
+          thread.kind,
+          thread.status,
+          thread.title,
+          thread.createdAt,
+          thread.planStage ?? "",
+          thread.deadlineMuted === true ? "m" : "",
+          thread.agentName ?? "",
+          thread.agentType ?? "",
+          thread.messages.length,
+          last?.at ?? 0,
+          last?.author ?? "",
+          last?.text.length ?? 0,
+          last !== undefined && last.text.length > 0 ? last.text.charCodeAt(0) : 0,
+          last !== undefined && last.text.length > 0 ? last.text.charCodeAt(last.text.length - 1) : 0,
+          last?.html?.length ?? 0,
+          last?.choice ?? "",
+          last?.label ?? "",
+          last?.notice ?? "",
+          last?.closeRequest === true ? "c" : "",
+          last?.answered === true ? "a" : "",
+          activeFormMessage(thread) === undefined ? "" : "form",
+          budget === undefined ? "" : `${budget.tokens},${budget.cost},${budget.seconds}`,
+          spend === undefined ? "" : `${spend.tokens},${spend.cost}`,
+          queued.get(thread.id) ?? 0,
+          this.#unread(thread, seen) ? "u" : "",
+          activity ?? "",
+          wait,
+        ].join(","),
+      );
+    }
+    // A live card animates on the 66 ms shimmer cadence; quantize the key so typing inside one
+    // tick still reuses the pane while each shimmer frame repaints.
+    if (liveCard && shimmerMode !== undefined) parts.push(String(Math.floor(now / 66)));
+    return parts.join("|");
+  }
+
   #renderThreads(width: number, height: number): readonly string[] {
     // Reserve auto-scrollbar column so content never hits the viewport's truncation.
     const contentWidth = Math.max(1, width - 1);
+    const threads = this.#threads();
+    const key = this.#threadsSignature(width, height, threads);
+    const cachedPane = this.#threadsPaneCache;
+    if (cachedPane?.key === key) return cachedPane.rows;
     this.#threadsWidth = contentWidth;
+    this.#todoCardLedgerHits = [];
     const lines: string[] = [];
     const now = Date.now();
     const threadsFocus = this.focused && this.#focus === "threads";
-    const seen = this.#deps.seenCounts?.();
-    for (const thread of this.#threads()) {
-      const delay = this.#deps.updateCountdown?.(thread.id);
+    const seen = this.#seenMap();
+    const countdowns = this.#countdowns();
+    const queued = this.#queuedCounts();
+    const phases = this.#todoPhasesForFrame();
+    const phasesKey = this.#todoPhasesFingerprint();
+    const hasTodo = threads.some(thread => thread.kind === "todo");
+    const todoSubjectText = hasTodo ? todoSubject(phases) : "";
+    const todoSummary = hasTodo ? this.#todoCardSummary(phases) : [];
+    const todoCard: TodoCardView | undefined = hasTodo
+      ? { subject: todoSubjectText, summary: todoSummary, ledgerLink: true }
+      : undefined;
+    const todoStatus = hasTodo ? todoStatusText(phases) : undefined;
+    const epoch = this.#deps.themeEpoch?.() ?? 0;
+    const shimmerMode = this.#deps.shimmer?.();
+    const shimmerBucket = shimmerMode === undefined ? "" : String(Math.floor(now / 66));
+    const nextCardCache = new Map<string, { key: string; rows: string[] }>();
+    threads.forEach((thread, card) => {
+      const delay = countdowns.get(thread.id);
       const countdown = typeof delay === "number" && Number.isFinite(delay) ? nextUpdateLabel(delay) : "";
-      // Only the owner's own card carries activity: the Oversight card the session's, a mirror its worker's.
-      const activity =
-        thread.kind === "oversight"
-          ? this.#status().working
-          : thread.kind === "irc"
-            ? this.#deps.factsForThread?.(thread.id)?.working
-            : undefined;
-      const budgetMeter = this.#cardBudgetMeter(thread);
-      lines.push(
-        ...cardLines(
-          thread,
-          thread.id === this.#selected,
-          contentWidth,
-          this.#style,
-          now,
-          budgetMeter === undefined
-            ? threadCostText(this.#deps.threadCost?.(thread.id), this.#deps.theme)
-            : `${budgetMeter} `,
-          countdown,
-          threadStatus(thread, activity, this.#deps.queuedReplies?.(thread.id) ?? 0),
-          text => this.#workingText(text),
-          this.#deps.theme,
-          threadsFocus,
-          this.#unread(thread, seen),
-        ),
+      const mirrorVersion = thread.kind === "irc" ? this.#mirrorVersion(thread) : undefined;
+      const activity = this.#threadActivityFor(thread, mirrorVersion);
+      // One budget/spend read per card: the meter and the cost slot share the same view.
+      const budgetView = this.#budgetViewForId(thread.id);
+      const budgetMeter = budgetView === undefined ? undefined : this.#cardBudgetMeterFromView(budgetView);
+      const costText =
+        budgetMeter !== undefined
+          ? `${budgetMeter} `
+          : threadCostText(
+              budgetView === undefined
+                ? this.#deps.threadCost?.(thread.id)
+                : budgetView.spend.cost > 0
+                  ? budgetView.spend.cost
+                  : undefined,
+              this.#deps.theme,
+            );
+      const threadTodo = thread.kind === "todo" ? todoCard : undefined;
+      const status = threadStatus(
+        thread,
+        activity,
+        queued.get(thread.id) ?? 0,
+        thread.kind === "todo" ? todoStatus : undefined,
       );
+      const unread = this.#unread(thread, seen);
+      const last = thread.messages.at(-1);
+      const cardKey = [
+        contentWidth,
+        thread.id === this.#selected ? "s" : "",
+        threadsFocus ? "f" : "",
+        epoch,
+        stamp(last?.at ?? thread.createdAt, now),
+        last === undefined
+          ? ""
+          : `${last.at}|${last.author}|${last.text.length}|${last.text.length > 0 ? last.text.charCodeAt(0) : 0}|${last.text.length > 0 ? last.text.charCodeAt(last.text.length - 1) : 0}|${last.html?.length ?? 0}|${last.choice ?? ""}|${last.label ?? ""}|${last.notice ?? ""}|${last.closeRequest === true ? 1 : 0}|${last.answered === true ? 1 : 0}`,
+        thread.title,
+        thread.status,
+        thread.createdAt,
+        thread.planStage ?? "",
+        thread.agentName ?? "",
+        thread.agentType ?? "",
+        thread.messages.length,
+        activeFormMessage(thread) === undefined ? "" : "af",
+        costText,
+        countdown,
+        `${status.text}|${status.live ? 1 : 0}|${status.highlight === true ? 1 : 0}`,
+        status.live ? shimmerBucket : "",
+        unread ? "u" : "",
+        activity ?? "",
+        thread.kind === "todo" ? `${phasesKey}|${todoSubjectText}` : "",
+      ].join("\0");
+      const cachedCard = this.#cardRowsCache.get(thread.id);
+      const cardRows =
+        cachedCard?.key === cardKey
+          ? cachedCard.rows
+          : cardLines(
+              thread,
+              thread.id === this.#selected,
+              contentWidth,
+              this.#style,
+              now,
+              costText,
+              countdown,
+              status,
+              text => this.#workingText(text),
+              this.#deps.theme,
+              threadsFocus,
+              unread,
+              threadTodo,
+            );
+      nextCardCache.set(thread.id, { key: cardKey, rows: cardRows });
+      lines.push(...cardRows);
+      if (threadTodo !== undefined) {
+        const lastPlain = plainText(cardRows.at(-1) ?? "");
+        const suffixAt = lastPlain.lastIndexOf(" · ledger");
+        if (suffixAt >= 0) {
+          const start = visibleWidth(lastPlain.slice(0, suffixAt));
+          this.#todoCardLedgerHits.push({
+            threadId: thread.id,
+            card,
+            start,
+            end: start + visibleWidth(" · ledger"),
+          });
+        }
+      }
       lines.push("");
-    }
+    });
+    this.#cardRowsCache = nextCardCache;
     this.#threadsView.setHeight(height);
     this.#threadsView.setLines(lines);
-    return this.#threadsView.render(width);
+    const rows = this.#threadsView.render(width);
+    this.#threadsPaneCache = { key, rows };
+    return rows;
   }
 
   /** The stream the pane shows: a selected IRC mirror's own worker feed, else the director's; one copy per frame. */
@@ -3171,18 +4710,74 @@ export class BoardView {
       this.#streamLegendRows = rows;
       return Array.from({ length: rows }, (_, row) => legend[row] ?? "");
     }
+    const thread = this.#thread();
+    const snapshot = this.#streamSnapshot();
+    const blocks = snapshot.blocks;
+    const streamVersion =
+      snapshot.version ??
+      `${blocks.length}|${blocks.map(block => `${block.id}:${block.text.length}`).join(",")}|${snapshot.turn ?? ""}`;
+    const run = this.#compactionRun();
+    const contentKey = [
+      width,
+      height,
+      thread?.kind === "irc" ? thread.id : "",
+      String(this.#deps.themeEpoch?.() ?? 0),
+      String(this.#deps.shimmer?.() ?? ""),
+      String(streamVersion),
+      snapshot.active ? "a" : "i",
+      run === undefined ? "" : `${run.phase}|${run.startedAt}`,
+    ].join("|");
+    if (this.#streamViewKey !== contentKey) {
+      this.#streamViewKey = contentKey;
+      this.#streamView.setHeight(height);
+      this.#streamView.setLines(
+        streamLines(
+          snapshot,
+          textWidth,
+          this.#style,
+          (text, textStyle, block) =>
+            block === undefined
+              ? this.#markdownRows(text, textStyle, textWidth)
+              : this.#streamBlockMarkdownRows(block, text, textStyle, textWidth),
+          this.#deps.theme,
+        ),
+      );
+    } else {
+      this.#streamView.setHeight(height);
+    }
     this.#streamLegendRows = 0;
-    this.#streamView.setHeight(height);
-    this.#streamView.setLines(
-      streamLines(
-        this.#streamSnapshot(),
-        textWidth,
-        this.#style,
-        (text, textStyle) => this.#markdownRows(text, textStyle, textWidth),
-        this.#deps.theme,
-      ),
-    );
-    return this.#streamView.render(width);
+    const key = `${contentKey}|${this.#streamView.getScrollOffset()}`;
+    const cachedPane = this.#streamPaneCache;
+    if (cachedPane?.key === key) {
+      this.#streamLegendRows = cachedPane.legendRows;
+      return cachedPane.rows;
+    }
+    const rows = this.#streamView.render(width);
+    this.#streamPaneCache = { key, rows, legendRows: 0 };
+    return rows;
+  }
+
+  /** Markdown rows for one stream block, keyed by the stable block object and its text. */
+  #streamBlockMarkdownRows(
+    block: { id: number; kind: string; text: string },
+    text: string,
+    textStyle: string | undefined,
+    width: number,
+  ): readonly string[] {
+    const epoch = this.#deps.themeEpoch?.() ?? 0;
+    const cached = this.#streamBlockRows.get(block);
+    if (
+      cached !== undefined &&
+      cached.text === text &&
+      cached.textStyle === textStyle &&
+      cached.width === width &&
+      cached.epoch === epoch
+    ) {
+      return cached.rows;
+    }
+    const rows = this.#markdown(text, Math.max(1, width), this.#deps.theme, textStyle);
+    this.#streamBlockRows.set(block, { text, textStyle, width, epoch, rows });
+    return rows;
   }
 
   /**
@@ -3217,28 +4812,93 @@ export class BoardView {
     return rows;
   }
 
-  #conversationContent(width: number, thread: Thread): string[] {
-    const bodyWidth = Math.max(1, width - 3);
-    // A band age is the only thing in the body that moves without a message: bucket it to the
-    // second, so the cache survives the frames in between and the age still lands on time.
-    const mine = (this.#deps.pendingReplies?.() ?? []).filter(row => row.threadId === thread.id);
-    const live = mine.length > 0;
-    const now = Date.now();
-    const key = `${thread.id}|${turnStart(thread)}|${thread.messages.length}|${thread.messages.at(-1)?.at ?? thread.createdAt}|${width}|${live ? Math.floor(now / 1_000) : ""}|${mine.map(row => `${row.queuedAt}:${row.text.length}:${row.data ? 1 : 0}:${row.notice ?? ""}`).join("|")}`;
+  /** Held replies for one thread, filtered from the frame's queue snapshot once. */
+  #pendingFor(threadId: string): readonly PendingReply[] {
+    const cached = this.#pendingByThreadFrame.get(threadId);
+    if (cached !== undefined) return cached;
+    const all = (this.#pendingRepliesFrame ??= this.#deps.pendingReplies?.() ?? []);
+    const mine = all.filter(row => row.threadId === threadId);
+    this.#pendingByThreadFrame.set(threadId, mine);
+    return mine;
+  }
+
+  #conversationBlocks(): ConversationBlockCache {
     const epoch = this.#deps.themeEpoch?.() ?? 0;
+    if (epoch !== this.#conversationMessageEpoch) {
+      this.#conversationMessageEpoch = epoch;
+      this.#conversationMessageCache = new WeakMap();
+    }
+    return {
+      message: (message, key, build) => {
+        const cached = this.#conversationMessageCache.get(message);
+        if (cached?.key === key) return cached.rows;
+        const rows = build();
+        this.#conversationMessageCache.set(message, { key, rows });
+        return rows;
+      },
+      stripped: (message, text) => {
+        const cached = this.#conversationStrippedCache.get(message);
+        if (cached?.text === text) return cached.stripped;
+        const stripped = sanitizeText(stripTodoMarkers(text));
+        this.#conversationStrippedCache.set(message, { text, stripped });
+        return stripped;
+      },
+    };
+  }
+
+  /** The selected thread's delivered rows, cached without the pending band on message/width/theme changes. */
+  #conversationBase(width: number, thread: Thread): { key: string; lines: string[] } {
+    const bodyWidth = Math.max(1, width - 3);
+    const epoch = this.#deps.themeEpoch?.() ?? 0;
+    const key = `${thread.id}|${turnStart(thread)}|${thread.messages.length}|${thread.messages.at(-1)?.at ?? thread.createdAt}|${width}|${epoch}`;
     const cache = this.#conversationCache;
-    if (cache?.key === key && cache.epoch === epoch) return cache.lines;
-    const lines = conversationLines(
+    if (cache?.key === key && cache.epoch === epoch) return cache;
+    const lines = conversationMessageLines(
       thread,
+      width,
+      this.#style,
+      (text, textStyle) => this.#markdownRows(text, textStyle, bodyWidth),
+      Date.now(),
+      this.#deps.theme,
+      this.#conversationBlocks(),
+    );
+    this.#conversationCache = { key, epoch, lines };
+    return this.#conversationCache;
+  }
+
+  /** The pending band rows, rebuilt only when its rows or one-second age bucket change. */
+  #conversationPending(width: number, mine: readonly PendingReply[]): { key: string; lines: string[] } {
+    if (mine.length === 0) return { key: "", lines: [] };
+    const now = Date.now();
+    const key = `${width}|${Math.floor(now / 1_000)}|${mine.map(row => `${row.queuedAt}:${row.text.length}:${row.data ? 1 : 0}:${row.notice ?? ""}:${row.text}`).join("|")}`;
+    const cache = this.#conversationPendingCache;
+    if (cache?.key === key) return cache;
+    const bodyWidth = Math.max(1, width - 3);
+    const lines = conversationPendingLines(
+      mine,
       width,
       this.#style,
       (text, textStyle) => this.#markdownRows(text, textStyle, bodyWidth),
       now,
       this.#deps.theme,
-      mine,
     );
-    this.#conversationCache = { key, epoch, lines };
-    return lines;
+    this.#conversationPendingCache = { key, lines };
+    return this.#conversationPendingCache;
+  }
+
+  /** Combined conversation rows, reusing the cached array when neither the base nor the pending band moved. */
+  #conversationBody(
+    width: number,
+    thread: Thread,
+  ): { key: string; lines: string[] } {
+    const base = this.#conversationBase(width, thread);
+    const pending = this.#conversationPending(width, this.#pendingFor(thread.id));
+    const key = `${base.key}||${pending.key}`;
+    const cache = this.#conversationBodyCache;
+    if (cache?.key === key) return cache;
+    const lines = pending.lines.length === 0 ? base.lines : [...base.lines, ...pending.lines];
+    this.#conversationBodyCache = { key, lines };
+    return this.#conversationBodyCache;
   }
 
   /** Show a runtime notice at its thread's conversation tail; it is never persisted. */
@@ -3260,7 +4920,7 @@ export class BoardView {
     const theme = this.#deps.theme;
     const glyph = theme.symbols.symbol("status.info");
     const rule = theme.symbols.box.horizontal;
-    return ["", noticeRow(notice.text, width, this.#style, glyph, rule, "error")];
+    return ["", ...noticeRow(notice.text, width, this.#style, glyph, rule, "error")];
   }
 
   #markPlanRevealed(threadId: string, index: number): void {
@@ -3302,9 +4962,357 @@ export class BoardView {
       (text, textStyle) => this.#markdownRows(text, textStyle, Math.max(1, width - 3)),
       Date.now(),
       this.#deps.theme,
-      (this.#deps.pendingReplies?.() ?? []).filter(row => row.threadId === thread.id),
+      this.#pendingFor(thread.id),
     );
     return Math.max(0, bodyRows - rows.length);
+  }
+
+  /** Format one ledger row: `12:04 ✓ Fix parser · Director (todo start)` or an operator task budget. */
+  #todoLedgerLine(entry: TodoLedgerEntry, width: number): string {
+    const date = new Date(entry.at);
+    const clock = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+    const budgetText = (): string => {
+      if (entry.budget === null || entry.budget === undefined) return "cleared";
+      const parts: string[] = [];
+      if (entry.budget.tokens !== null) parts.push(`${formatBudgetTokens(entry.budget.tokens)} tok`);
+      if (entry.budget.cost !== null) parts.push(`$${entry.budget.cost.toFixed(2)}`);
+      if (entry.budget.seconds !== null) parts.push(formatBudgetClock(entry.budget.seconds * 1_000));
+      return parts.join(" / ");
+    };
+    let glyph = "·";
+    let glyphColor: ThemeColor = "muted";
+    let text = "";
+    switch (entry.kind) {
+      case "created":
+        glyph = "+";
+        glyphColor = "success";
+        text = entry.task ?? entry.phase ?? "";
+        break;
+      case "started":
+        glyph = "▣";
+        glyphColor = "accent";
+        text = entry.task ?? entry.phase ?? "";
+        break;
+      case "completed":
+        glyph = "✓";
+        glyphColor = "success";
+        text = entry.task ?? entry.phase ?? "";
+        break;
+      case "dropped":
+        glyph = "⊘";
+        glyphColor = "dim";
+        text = entry.task ?? entry.phase ?? "";
+        break;
+      case "reopened":
+        glyph = "↺";
+        glyphColor = "warning";
+        text = entry.task ?? entry.phase ?? "";
+        break;
+      case "removed":
+        glyph = "−";
+        glyphColor = "error";
+        text = entry.task ?? entry.phase ?? "";
+        break;
+      case "renamed":
+        glyph = "✎";
+        text = `${entry.previous ?? ""} → ${entry.task ?? entry.phase ?? ""}`;
+        break;
+      case "moved":
+      case "reordered":
+        glyph = "↕";
+        text = `${entry.task ?? ""}${entry.phase !== undefined && entry.fromPhase !== undefined && entry.phase !== entry.fromPhase ? ` → ${entry.phase}` : ""}`;
+        break;
+      case "phase-added":
+        glyph = "+";
+        glyphColor = "success";
+        text = `Phase ${entry.phase ?? ""}`;
+        break;
+      case "phase-renamed":
+        glyph = "✎";
+        text = `Phase ${entry.previous ?? ""} → ${entry.phase ?? ""}`;
+        break;
+      case "phase-removed":
+        glyph = "−";
+        glyphColor = "error";
+        text = `Phase ${entry.phase ?? ""}`;
+        break;
+      case "task-budget":
+        glyph = "▤";
+        glyphColor = "warning";
+        text = `${entry.tag ?? ""}: ${budgetText()}`;
+        break;
+    }
+    const actor =
+      entry.kind === "task-budget"
+        ? "Operator (task budget)"
+        : entry.actor === "director-tool"
+          ? `Director (todo ${entry.op ?? entry.kind})`
+          : entry.actor === "operator-editor"
+            ? "Operator"
+            : entry.actor === "operator-command"
+              ? "Operator"
+              : entry.actor === "operator-retention"
+                ? "Operator (retention)"
+                : entry.actor === "prose"
+                  ? "Director (prose)"
+                  : "Operator";
+    const line = `${this.#style("dim", clock)} ${this.#style(glyphColor, glyph)} ${text} ${this.#style("dim", `· ${actor}`)}`;
+    return truncateToWidth(line, Math.max(1, width));
+  }
+
+  /** Ledger rows in display order, cached by the stable ledger array, width, and theme epoch. */
+  #todoLedgerLinesFor(
+    entries: readonly TodoLedgerEntry[],
+    width: number,
+    epoch: number,
+  ): string[] {
+    const cached = this.#todoLedgerLines;
+    if (cached !== undefined && cached.entries === entries && cached.width === width && cached.epoch === epoch) {
+      return cached.lines;
+    }
+    const sorted = [...entries].sort((a, b) => b.at - a.at);
+    const lines = sorted.map(entry => this.#todoLedgerLine(entry, width));
+    this.#todoLedgerLines = { entries, width, epoch, lines };
+    return lines;
+  }
+
+  /** TODO checklist/ledger pane: header, rows with status glyphs and meters, viewport scrolling. */
+  #renderTodoPane(width: number, height: number): readonly string[] {
+    const contentWidth = Math.max(1, width - 1);
+    const phases = this.#todoPhasesForFrame();
+    const editor = this.#todoEditor;
+    const view = editor.view;
+    const epoch = this.#deps.themeEpoch?.() ?? 0;
+    const rawLedger = this.#deps.todoLedger?.();
+    const notice = this.#notice !== undefined && this.#notice.threadId === this.#selected ? this.#notice.text : "";
+    const thread = this.#thread();
+    const seen = this.#deps.seenCounts?.();
+    const seenCount = thread === undefined ? "" : String(seen?.get(thread.id) ?? "");
+    const unreadDirector = thread !== undefined && this.#todoUnreadDirector(thread, seen);
+    const viewLabel = view === "ledger" ? "list" : "ledger";
+    const viewAction = view === "ledger" ? "l list" : "l ledger";
+    const hint = `${viewAction} · c messages · ↑↓ move · space done · s start · x drop · a add · n phase · r rename · del delete · b budget · u undo · C+↑/↓ reorder · C+shift+↑/↓ · drag task`;
+    const wrappedHints = wrapTextWithAnsi(hint, Math.max(1, width));
+    const footerRows = 1 + wrappedHints.length;
+    const { contentHeight: viewportHeight, spacer } = this.#paneFooterLayout(height, footerRows);
+    const footerSignature = `${footerRows}:${spacer ? 1 : 0}:${wrappedHints.join("\n")}`;
+    const baseKey = [
+      width,
+      height,
+      epoch,
+      this.#todoPhasesFingerprint(),
+      view,
+      footerSignature,
+      unreadDirector ? "unread" : "",
+      seenCount,
+      editor.rowIndex(),
+      editor.drag === undefined
+        ? ""
+        : `${editor.drag.content}|${editor.drag.target?.phase ?? ""}|${editor.drag.target?.index ?? -1}`,
+      rawLedger === undefined ? "" : `${rawLedger.length}:${rawLedger.at(-1)?.at ?? 0}:${rawLedger.at(-1)?.kind ?? ""}`,
+      String(this.#deps.budgetEpoch?.() ?? 0),
+      notice,
+    ].join("|");
+    const pendingBefore = this.#pendingScroll === undefined ? "" : String(this.#pendingScroll);
+    const cacheKey = `${baseKey}|${this.#conversationView.getScrollOffset()}|${pendingBefore}`;
+    const cachedPane = this.#todoPaneCache;
+    if (cachedPane?.key === cacheKey) {
+      this.#todoPaneHeight = cachedPane.paneHeight;
+      this.#todoRowHits = cachedPane.rowHits.map(hit => ({ ...hit }));
+      this.#todoHeaderHit = cachedPane.headerHit === undefined ? undefined : { ...cachedPane.headerHit };
+      this.#todoHintHit = cachedPane.hintHit === undefined ? undefined : { ...cachedPane.hintHit };
+      this.#conversationView.setHeight(cachedPane.paneHeight);
+      return cachedPane.rows;
+    }
+    this.#todoPaneHeight = Math.max(1, viewportHeight);
+    this.#todoRowHits = [];
+    this.#todoHeaderHit = undefined;
+    this.#todoHintHit = undefined;
+    const headerText = todoHeaderText(phases);
+    const leftPlain = `TODO · ${headerText}`;
+    const leftPainted = `${this.#style("accent", "TODO")}${this.#style("muted", ` · ${headerText}`)}`;
+    const rightPainted = this.#style("dim", viewLabel);
+    const room = contentWidth - visibleWidth(leftPlain) - visibleWidth(viewLabel);
+    const lines: string[] = [];
+    if (room >= 1) {
+      lines.push(`${leftPainted}${" ".repeat(room)}${rightPainted}`);
+      this.#todoHeaderHit = {
+        line: 0,
+        start: contentWidth - visibleWidth(viewLabel),
+        end: contentWidth,
+      };
+    } else {
+      lines.push(truncateToWidth(leftPainted, contentWidth));
+    }
+    if (unreadDirector) {
+      lines.push(truncateToWidth(this.#style("warning", "new message from Director · c to read"), contentWidth));
+    }
+    if (view === "ledger") {
+      const entries = rawLedger ?? [];
+      if (entries.length === 0) lines.push(this.#style("muted", "No changes recorded yet."));
+      else lines.push(...this.#todoLedgerLinesFor(entries, contentWidth, epoch));
+    } else {
+      const rows = editor.rows();
+      if (rows.length === 0) {
+        lines.push(this.#style("muted", "No tasks yet; press a to add one."));
+      }
+      const drag = editor.drag;
+      for (const row of rows) {
+        const line = lines.length;
+        if (row.kind === "phase") {
+          const phase = phases.find(item => item.name === row.name);
+          const taskCount = phase?.tasks.length ?? 0;
+          const bar = drag?.target !== undefined && drag.target.phase === row.name && drag.target.index >= taskCount;
+          const prefix = bar ? this.#style("accent", "┃ ") : row.selected ? this.#style("accent", "▌ ") : "  ";
+          const glyph = this.#style(row.selected ? "accent" : "muted", "▸");
+          const text = this.#style(row.selected ? "text" : "muted", `${row.name} (${row.done}/${row.total})`);
+          lines.push(truncateToWidth(`${prefix}${glyph} ${text}`, contentWidth));
+          this.#todoRowHits.push({
+            line,
+            kind: "phase",
+            phase: row.name,
+            index: row.index,
+          });
+          continue;
+        }
+        const bar = drag?.target !== undefined && drag.target.phase === row.phase && drag.target.index === row.index;
+        const prefix = bar ? this.#style("accent", "┃ ") : row.selected ? this.#style("accent", "▌ ") : "  ";
+        const glyph = todoStatusGlyph(row.status);
+        const glyphColor: ThemeColor =
+          row.status === "completed"
+            ? "success"
+            : row.status === "in_progress"
+              ? "accent"
+              : row.status === "abandoned"
+                ? "dim"
+                : "muted";
+        const meter = this.#todoTaskMeter(row.tag);
+        const meterText = meter?.text ?? "";
+        const meterWidth = meter === undefined ? 0 : visibleWidth(meterText) + 1;
+        const contentRoom = Math.max(1, contentWidth - 6 - meterWidth);
+        const content = truncateToWidth(row.content, contentRoom);
+        const contentPainted = row.selected ? this.#style("text", content) : content;
+        let rendered = `${prefix}  ${this.#style(glyphColor, glyph)} ${contentPainted}`;
+        let meterStart: number | undefined;
+        let meterEnd: number | undefined;
+        if (meter !== undefined) {
+          const gap = Math.max(1, contentWidth - visibleWidth(rendered) - visibleWidth(meterText));
+          const target = contentWidth - visibleWidth(meterText);
+          rendered += " ".repeat(gap);
+          meterStart = target;
+          meterEnd = target + visibleWidth(meterText);
+          rendered += this.#style(meter.level === "exhausted" ? "error" : meter.level === "warn" ? "warning" : "muted", meterText);
+        }
+        lines.push(truncateToWidth(rendered, contentWidth));
+        this.#todoRowHits.push({
+          line,
+          kind: "task",
+          phase: row.phase,
+          index: row.index,
+          content: row.content,
+          glyphStart: 4,
+          glyphEnd: 5,
+          ...(meterStart === undefined ? {} : { meterStart, meterEnd }),
+        });
+      }
+    }
+    if (this.#notice !== undefined && this.#notice.threadId === this.#selected) {
+      lines.push(...this.#noticeLines(contentWidth));
+    }
+    this.#conversationView.setHeight(viewportHeight);
+    this.#conversationView.setLines(lines);
+    const pending = this.#pendingScroll;
+    this.#pendingScroll = undefined;
+    if (view === "list") {
+      const selectedRow = editor.rowIndex();
+      if (selectedRow >= 0) {
+        const target = 1 + (unreadDirector ? 1 : 0) + selectedRow;
+        const offset = this.#conversationView.getScrollOffset();
+        if (target < offset) this.#conversationView.setScrollOffset(target);
+        else if (target >= offset + viewportHeight) {
+          this.#conversationView.setScrollOffset(target - viewportHeight + 1);
+        }
+      }
+      if (pending === "bottom") this.#conversationView.scrollToBottom();
+      else if (typeof pending === "number") this.#conversationView.setScrollOffset(pending);
+    } else if (pending === "bottom") {
+      this.#conversationView.scrollToBottom();
+    } else if (typeof pending === "number") {
+      this.#conversationView.setScrollOffset(pending);
+    }
+    const footerLines: string[] = [this.#chromeRule(width)];
+    let footerHit: { index: number; start: number; end: number } | undefined;
+    for (const [index, line] of wrappedHints.entries()) {
+      if (footerHit === undefined) {
+        const plain = plainText(line);
+        const at = plain.indexOf(viewAction);
+        if (at >= 0) {
+          const start = visibleWidth(plain.slice(0, at));
+          footerHit = { index, start, end: start + visibleWidth(viewAction) };
+        }
+      }
+      footerLines.push(this.#style("muted", line));
+    }
+    const rows = this.#fitPaneRows(this.#conversationView.render(width), height, footerLines).slice(0, height);
+    if (footerHit !== undefined) {
+      const line = viewportHeight + (spacer ? 1 : 0) + 1 + footerHit.index;
+      if (line < rows.length) {
+        this.#todoHintHit = { line, start: footerHit.start, end: footerHit.end };
+      }
+    }
+    this.#todoPaneCache = {
+      key: `${baseKey}|${this.#conversationView.getScrollOffset()}|`,
+      rows,
+      rowHits: this.#todoRowHits.map(hit => ({ ...hit })),
+      headerHit: this.#todoHeaderHit === undefined ? undefined : { ...this.#todoHeaderHit },
+      hintHit: this.#todoHintHit === undefined ? undefined : { ...this.#todoHintHit },
+      paneHeight: this.#todoPaneHeight,
+    };
+    return rows;
+  }
+
+  /**
+   * Fit content into the full body height: clip and pad to `contentHeight`, push the optional blank
+   * spacer, then append the footer rows (rule and bar) in order. Returns exactly `height` rows.
+   */
+  #fitPaneRows(rows: readonly string[], height: number, footer: readonly string[] | undefined): readonly string[] {
+    const { contentHeight, spacer } = this.#paneFooterLayout(height, footer?.length ?? 0);
+    const fitted = rows.slice(0, contentHeight);
+    while (fitted.length < contentHeight) fitted.push("");
+    if (spacer) fitted.push("");
+    if (footer !== undefined) fitted.push(...footer);
+    return fitted;
+  }
+
+  /** TODO prompt Input body: labeled prompts and the budget three-field form. */
+  #renderTodoPrompt(width: number, height: number): readonly string[] {
+    const footer = this.#budgetFooter(width, height);
+    const rows: string[] = [];
+    const prompt = this.#todoEditor.prompt;
+    const budget = this.#todoEditor.budgetPrompt;
+    if (prompt !== undefined) {
+      if (prompt.kind === "confirm-delete") {
+        rows.push(truncateToWidth(this.#style("warning", prompt.label), width));
+        rows.push(this.#style("muted", "Enter to confirm · Esc to cancel"));
+      } else {
+        rows.push(truncateToWidth(this.#style("muted", prompt.label), width));
+        const painted = this.#todoPromptEditor.render(width, this.#paint);
+        for (const row of painted) rows.push(row);
+        rows.push(this.#style("muted", prompt.kind === "add" ? "Enter to add · Esc to cancel" : "Enter to save · Esc to cancel"));
+      }
+    } else if (budget !== undefined) {
+      rows.push(truncateToWidth(this.#style("accent", `Task budget: ${budget.task}`), width));
+      const summary = `tokens ${budget.values.tokens || "—"}  cost ${budget.values.cost || "—"}  time ${budget.values.seconds || "—"}`;
+      rows.push(truncateToWidth(this.#style("dim", summary), width));
+      const fieldLabel = budget.field === "seconds" ? "time" : budget.field;
+      const label = `${fieldLabel}:`;
+      const editorWidth = Math.max(1, width - visibleWidth(label) - 1);
+      const editorRow = this.#todoBudgetEditor.render(editorWidth, this.#paint)[0] ?? "";
+      rows.push(truncateToWidth(`${this.#style("accent", label)} ${editorRow}`, width));
+      if (budget.error !== undefined) rows.push(truncateToWidth(this.#style("error", budget.error), width));
+      rows.push(this.#style("muted", "tab next · enter save · esc cancel"));
+    }
+    return this.#fitPaneRows(rows, height, footer);
   }
 
   #renderConversation(width: number, height: number): readonly string[] {
@@ -3314,21 +5322,53 @@ export class BoardView {
     this.#conversationHeight = Math.max(1, height);
     this.#setConversationSize(Math.max(1, contentWidth - 3), Math.max(1, height));
     const thread = this.#thread();
+    if (thread !== undefined && this.#todoEditorActive()) {
+      // The TODO pane reuses this viewport, so its lines no longer match the cached conversation key.
+      this.#conversationViewKey = undefined;
+      return this.#renderTodoPane(width, height);
+    }
+    this.#todoHintHit = undefined;
     this.#conversationView.setHeight(height);
+    const epoch = this.#deps.themeEpoch?.() ?? 0;
+    const notice = this.#notice;
+    const noticeActive = notice !== undefined && notice.threadId === this.#selected;
+    const noticeKey = noticeActive ? notice.text : "";
     let anchor: number | undefined;
-    if (!thread) {
-      const empty = this.#style("muted", " no open threads");
-      this.#conversationView.setLines([empty, ...this.#noticeLines(contentWidth)]);
+    let viewKey: string;
+    let bodyLines: readonly string[] | undefined;
+    if (thread === undefined) {
+      viewKey = `none|${noticeKey}`;
     } else {
-      const body = this.#conversationContent(contentWidth, thread);
-      anchor = this.#planAnchor(thread, contentWidth, body.length);
-      this.#conversationView.setLines([...body, ...this.#noticeLines(contentWidth)]);
+      const base = this.#conversationBase(contentWidth, thread);
+      const body = this.#conversationBody(contentWidth, thread);
+      bodyLines = body.lines;
+      viewKey = `${body.key}|${noticeKey}`;
+      if (thread.kind === "plan" && this.#planAnchorKey !== base.key) {
+        this.#planAnchorKey = base.key;
+        anchor = this.#planAnchor(thread, contentWidth, body.lines.length);
+      }
+    }
+    if (this.#conversationViewKey !== viewKey) {
+      this.#conversationViewKey = viewKey;
+      const noticeLines = this.#noticeLines(contentWidth);
+      if (thread === undefined) {
+        const empty = this.#style("muted", " no open threads");
+        this.#conversationView.setLines([empty, ...noticeLines]);
+      } else {
+        const lines = bodyLines!;
+        this.#conversationView.setLines(noticeLines.length === 0 ? [...lines] : [...lines, ...noticeLines]);
+      }
     }
     const pending = anchor ?? this.#pendingScroll;
     this.#pendingScroll = undefined;
     if (pending === "bottom") this.#conversationView.scrollToBottom();
     else if (pending !== undefined) this.#conversationView.setScrollOffset(pending);
-    return this.#conversationView.render(width);
+    const paneKey = `${viewKey}|${width}|${height}|${epoch}|${this.#conversationView.getScrollOffset()}`;
+    const cachedPane = this.#conversationPaneCache;
+    if (cachedPane?.key === paneKey) return cachedPane.rows;
+    const rows = this.#conversationView.render(width);
+    this.#conversationPaneCache = { key: paneKey, rows };
+    return rows;
   }
 
   #setConversationSize(width: number, height: number): void {
@@ -3342,7 +5382,7 @@ export class BoardView {
     const session = this.#status();
     const thread = this.#thread();
     if (thread?.kind !== "irc") return session;
-    const own = this.#deps.factsForThread?.(thread.id);
+    const own = this.#factsForFrame(thread.id);
     // A worker whose handle is gone must not impersonate the director: identity facts stay, the
     // model and everything derived from its context read as unknown.
     if (!own) {
@@ -3355,6 +5395,9 @@ export class BoardView {
         contextWindow: undefined,
         compactionPercent: undefined,
         speculationPercent: undefined,
+        compactionCount: undefined,
+        pendingCompaction: undefined,
+        speculationState: undefined,
       };
     }
     return {
@@ -3367,6 +5410,9 @@ export class BoardView {
       contextWindow: own.contextWindow,
       compactionPercent: own.compactionPercent,
       speculationPercent: own.speculationPercent,
+      compactionCount: own.compactionCount,
+      pendingCompaction: own.pendingCompaction,
+      speculationState: own.speculationState,
     };
   }
 
@@ -3392,6 +5438,8 @@ export class BoardView {
   }
 
   #inputStrip(width: number): string {
+    const mode = this.#deps.shimmer?.();
+    const animation = mode === undefined ? undefined : { now: Date.now(), mode };
     const input = {
       facts: this.#stripFacts(),
       settings: this.#statusSettings,
@@ -3399,6 +5447,7 @@ export class BoardView {
       accent: this.#accent,
       theme: this.#deps.theme,
       style: this.#style,
+      ...(animation === undefined ? {} : { animation }),
     };
     const glyphs = this.#frameGlyphs();
     const right = this.#queueSegment(glyphs);
@@ -3410,14 +5459,457 @@ export class BoardView {
       // Skip the phase when the strip is too narrow to keep the context reading beside it.
       if (visibleWidth(candidate) < bodyRoom) phase = candidate;
     }
-    const hasContext = inlineContextText(input, bodyRoom) !== "";
-    let context = inlineContextText(input, Math.max(0, bodyRoom - visibleWidth(phase)));
-    if (context === "" && hasContext && phase !== "") {
-      phase = "";
-      context = inlineContextText(input, bodyRoom);
+    let gauge = inlineContextGauge(input, Math.max(0, bodyRoom - visibleWidth(phase)));
+    if (gauge.text === "" && phase !== "") {
+      const fullGauge = inlineContextGauge(input, bodyRoom);
+      if (fullGauge.text !== "") {
+        phase = "";
+        gauge = fullGauge;
+      } else {
+        phase = stage;
+      }
     }
-    if (context === "" && phase !== "") phase = stage;
-    return statusStripLine(`${context}${phase}`, width, this.#style, glyphs.horizontal, true, right);
+    this.#stripHits = { gaugeWidth: gauge.gaugeWidth, shrinkCol: gauge.shrinkCol };
+    return statusStripLine(`${gauge.text}${phase}`, width, this.#style, glyphs.horizontal, true, right);
+  }
+
+  /**
+   * Input strip interactive cell for a left click, or undefined to leave the rest of the strip
+   * row to the pane-resize drag handles. The real gauge span and painted shrink mark only.
+   */
+  #inputStripHit(event: BoardMouseEvent): number | undefined {
+    if (!event.leftClick) return undefined;
+    const rightRow = this.#right.childRect(1)?.row;
+    if (rightRow === undefined || event.row !== rightRow + 1) return undefined;
+    const divider = this.#split.measure(Math.max(1, this.#lastWidth - 2)).dividerCol + 1;
+    const local = event.col - divider - 1;
+    if (local < 0) return undefined;
+    const hits = this.#stripHits;
+    if (hits.shrinkCol >= 0 && local === hits.shrinkCol) return local;
+    if (hits.gaugeWidth > 0 && local < hits.gaugeWidth) return local;
+    return undefined;
+  }
+
+  /** Input strip clicks: the pending-compaction mark cancels; the gauge toggles Context detail. */
+  #inputStripMouse(event: BoardMouseEvent, col: number): void {
+    if (!event.leftClick) return;
+    const hits = this.#stripHits;
+    if (hits.shrinkCol >= 0 && col === hits.shrinkCol) {
+      if (this.#selected !== undefined) this.#deps.cancelPendingCompaction?.(this.#selected);
+      this.#deps.host.requestRender();
+      return;
+    }
+    if (hits.gaugeWidth > 0 && col >= 0 && col < hits.gaugeWidth) {
+      if (this.#compactionRun() !== undefined) return;
+      if (this.#contextDetail !== undefined) this.#closeContextDetail(false);
+      else this.openContextDetail();
+      this.#deps.host.requestRender();
+    }
+  }
+
+  /** Open the Context detail overlay for the viewed thread; gauge clicks toggle it. */
+  openContextDetail(): void {
+    if (this.#disposed) return;
+    if (this.#contextDetail !== undefined) {
+      this.#focus = "input";
+      this.#deps.host.requestRender();
+      return;
+    }
+    if (this.#compactionCovering()) return;
+    this.#selection = undefined;
+    this.#selectionCandidate = undefined;
+    const returnFocus: PaneFocus = this.#focus === "form" ? "form" : "input";
+    this.#contextDetail = {
+      model: new ContextDetailModel({ facts: this.#stripFacts() }),
+      phase: "idle",
+      returnFocus,
+      threadId: this.#selected,
+    };
+    this.#focus = "input";
+    this.#contextDetailReveal = true;
+    this.#syncContextDetail(true);
+    this.#deps.host.requestRender();
+  }
+
+  #closeContextDetail(requestRender = true): void {
+    const state = this.#contextDetail;
+    if (state === undefined) return;
+    this.#contextDetail = undefined;
+    this.#contextDetailHits = [];
+    this.#contextDetailReveal = true;
+    this.#focus = state.returnFocus === "form" && this.#formVisible && this.#form !== undefined ? "form" : "input";
+    if (requestRender) this.#deps.host.requestRender();
+  }
+
+  /** Refresh the detail model's live facts/flags; `startLoad` may launch the one snapshot read. */
+  #syncContextDetail(startLoad: boolean): void {
+    const state = this.#contextDetail;
+    if (state === undefined) return;
+    const thread = this.#thread();
+    const worker = thread?.kind === "irc";
+    const model = state.model;
+    model.facts = this.#stripFacts();
+    model.worker = worker;
+    model.gone = worker && thread !== undefined && this.#factsForFrame(thread.id) === undefined;
+    if (worker) {
+      model.loading = false;
+      model.unavailable = false;
+      return;
+    }
+    if (state.phase === "idle" && startLoad) {
+      state.phase = "loading";
+      model.loading = true;
+      model.unavailable = false;
+      void this.#loadContextDetail(state);
+      return;
+    }
+    model.loading = state.phase === "loading";
+    model.unavailable = state.phase === "unavailable";
+  }
+
+  async #loadContextDetail(state: ContextDetailOpenState): Promise<void> {
+    const reader = this.#deps.readContextDetail;
+    if (reader === undefined) {
+      state.phase = "unavailable";
+      state.model.loading = false;
+      state.model.unavailable = true;
+      this.#deps.host.requestRender();
+      return;
+    }
+    let snapshot: ContextDetailSnapshot | undefined;
+    try {
+      snapshot = await reader(this.#selected ?? state.threadId ?? "");
+    } catch {
+      snapshot = undefined;
+    }
+    if (this.#disposed || this.#contextDetail !== state) return;
+    if (snapshot === undefined) {
+      state.phase = "unavailable";
+      state.model.loading = false;
+      state.model.unavailable = true;
+    } else {
+      state.phase = "ready";
+      state.model.loading = false;
+      state.model.unavailable = false;
+      state.model.setData({
+        breakdown: snapshot.breakdown,
+        categories: snapshot.view.categories,
+        ...(snapshot.view.notices === undefined ? {} : { notices: snapshot.view.notices }),
+      });
+    }
+    this.#deps.host.requestRender();
+  }
+
+  #contextDetailKey(key: KeyEvent): void {
+    const state = this.#contextDetail;
+    if (state === undefined) return;
+    const model = state.model;
+    switch (key.id) {
+      case "escape":
+      case "left":
+        if (model.back()) this.#closeContextDetail(false);
+        else this.#contextDetailReveal = true;
+        return;
+      case "right":
+      case "enter":
+        model.activate();
+        this.#contextDetailReveal = true;
+        return;
+      case "up":
+        model.move(-1);
+        this.#contextDetailReveal = true;
+        return;
+      case "down":
+        model.move(1);
+        this.#contextDetailReveal = true;
+        return;
+      case "pageUp":
+        model.page(-1, Math.max(1, this.#contextDetailBodyHeight - 1));
+        this.#contextDetailReveal = false;
+        return;
+      case "pageDown":
+        model.page(1, Math.max(1, this.#contextDetailBodyHeight - 1));
+        this.#contextDetailReveal = false;
+        return;
+      case "home":
+        model.home();
+        this.#contextDetailReveal = false;
+        return;
+      case "end":
+        model.end();
+        this.#contextDetailReveal = false;
+        return;
+      default:
+        return;
+    }
+  }
+
+  #contextDetailMouse(event: BoardMouseEvent, line: number, _col: number): boolean {
+    const state = this.#contextDetail;
+    if (state === undefined) return true;
+    const model = state.model;
+    if (event.wheel !== null) {
+      model.scroll(event.wheel * 3);
+      this.#contextDetailReveal = false;
+      this.#deps.host.requestRender();
+      return true;
+    }
+    if (!event.leftClick) return true;
+    this.#focus = "input";
+    const hit = this.#contextDetailHits.find(candidate => candidate.line === line);
+    if (hit?.kind === "overview") {
+      if (!hit.selectable) return true;
+      if (model.overviewKey === hit.rowKey) model.activate();
+      else model.selectOverviewRow(hit.rowKey);
+      this.#contextDetailReveal = true;
+      this.#deps.host.requestRender();
+      return true;
+    }
+    if (hit?.kind === "entry") {
+      if (model.entryId === hit.entryId) model.activate();
+      else model.selectEntry(hit.entryId);
+      this.#contextDetailReveal = true;
+      this.#deps.host.requestRender();
+      return true;
+    }
+    return true;
+  }
+
+  #paintContextDetailTitle(model: ContextDetailModel): string {
+    const plain = model.title();
+    const cut = plain.indexOf(" · ");
+    if (cut < 0) return this.#style("accent", plain);
+    return `${this.#style("accent", plain.slice(0, cut))}${this.#style("dim", plain.slice(cut))}`;
+  }
+
+  #paintStrong(color: string, text: string): string {
+    try {
+      return this.#deps.theme.style(`${color} strong`, text);
+    } catch {
+      return this.#style(color, text);
+    }
+  }
+
+  #dimmedColorPaint(color: string, text: string): string {
+    const theme = this.#deps.theme;
+    try {
+      if (theme.has(color)) {
+        const hex = theme.hex(color);
+        if (hex !== undefined) return `${fgSgr(adjustHsv(hex, { s: 0.7, v: 0.75 }), theme.depth)}${text}\x1b[39m`;
+      }
+    } catch {
+      // A theme without hex/ANSI helpers still draws the mark in its token.
+    }
+    return this.#style(color, text);
+  }
+
+  #paintOverviewRow(row: ContextOverviewRow, selected: boolean, width: number): string {
+    const glyph = this.#deps.theme.symbols.symbol(row.symbol) || "·";
+    const lead = selected ? "▌ " : "  ";
+    const indent = row.child ? "  " : "";
+    const prefixPlain = `${lead}${indent}${glyph} `;
+    const suffixPlain = ` ${row.tokenColumn}${row.shareColumn}`;
+    const labelRoom = Math.max(0, width - visibleWidth(prefixPlain) - visibleWidth(suffixPlain));
+    const label = truncateToWidth(row.label.replace(/\n/g, " "), labelRoom, Ellipsis.Omit);
+    const pad = " ".repeat(Math.max(0, labelRoom - visibleWidth(label)));
+    const prefixStyled = `${selected ? this.#style("accent", lead) : lead}${indent}${this.#style(row.color, glyph)} `;
+    const labelStyled = selected ? this.#paintStrong(row.color, label) : label;
+    const suffixStyled = ` ${
+      selected ? this.#style(row.color, row.tokenColumn) : row.tokenColumn
+    }${selected ? this.#style(row.color, row.shareColumn) : this.#style("dim", row.shareColumn)}`;
+    return truncateToWidth(`${prefixStyled}${labelStyled}${pad}${suffixStyled}`, width, Ellipsis.Omit);
+  }
+
+  #renderContextDetail(width: number, height: number): readonly string[] {
+    const state = this.#contextDetail;
+    if (state === undefined) return [];
+    this.#contextDetailHits = [];
+    this.#todoHintHit = undefined;
+    this.#syncContextDetail(false);
+    const model = state.model;
+    const widthSafe = Math.max(1, Math.floor(width));
+    const rows = Math.max(0, Math.floor(height));
+    if (rows === 0) return [];
+    const title = truncateToWidth(this.#paintContextDetailTitle(model), widthSafe, Ellipsis.Omit);
+    const hint = truncateToWidth(this.#style("dim", model.hint()), widthSafe, Ellipsis.Omit);
+    if (rows === 1) {
+      this.#contextDetailBodyHeight = 1;
+      return [title];
+    }
+    if (rows === 2) {
+      this.#contextDetailBodyHeight = 1;
+      return [title, hint];
+    }
+    const bodyHeight = Math.max(1, rows - 2);
+    this.#contextDetailBodyHeight = bodyHeight;
+    const items: ContextDetailBodyItem[] = [];
+    const dim = (text: string): string => this.#style("dim", text);
+    const pushWrapped = (
+      text: string,
+      paint?: (line: string) => string,
+      hit?: ContextDetailBodyItem["hit"],
+    ): void => {
+      const key = `${widthSafe}\u0000${paint === undefined ? 0 : 1}\u0000${text}`;
+      let rendered = this.#contextWrapCache.get(key);
+      if (rendered === undefined) {
+        const wrapped = text === "" ? [""] : wrapTextWithAnsi(text, widthSafe);
+        rendered = wrapped.map(line =>
+          truncateToWidth(paint === undefined ? line : paint(line), widthSafe, Ellipsis.Omit),
+        );
+        if (this.#contextWrapCache.size >= 500) this.#contextWrapCache.clear();
+        this.#contextWrapCache.set(key, rendered);
+      }
+      for (const line of rendered) {
+        items.push({ text: line, ...(hit === undefined ? {} : { hit }) });
+      }
+    };
+    const finish = (offset: number): readonly string[] => {
+      const visible = items.slice(offset, offset + bodyHeight);
+      const rendered: string[] = [];
+      for (let index = 0; index < visible.length; index += 1) {
+        const item = visible[index]!;
+        rendered.push(item.text);
+        if (item.hit?.kind === "overview") {
+          this.#contextDetailHits.push({
+            line: 1 + index,
+            kind: "overview",
+            rowKey: item.hit.rowKey,
+            selectable: item.hit.selectable,
+          });
+        } else if (item.hit?.kind === "entry") {
+          this.#contextDetailHits.push({ line: 1 + index, kind: "entry", entryId: item.hit.entryId });
+        }
+      }
+      while (rendered.length < bodyHeight) rendered.push("");
+      return [title, ...rendered, hint];
+    };
+    if (model.state === "overview") {
+      for (const line of model.factLines()) pushWrapped(line);
+      for (const line of model.noticeLines()) pushWrapped(line, dim);
+      let selectedIndex = -1;
+      if (model.hasFull() && model.data !== undefined) {
+        const data = model.data;
+        const meterRows = rows >= 18 ? 2 : 1;
+        const geometry = compactMapGeometry(widthSafe, meterRows);
+        const columns = geometry?.columns ?? Math.max(1, widthSafe);
+        const gap = geometry?.gap ?? "";
+        const gridRows = geometry?.rows ?? meterRows;
+        const cells = detailMeterCells(data.breakdown, data.categories, columns, gridRows);
+        for (let row = 0; row < gridRows; row += 1) {
+          const slice = cells.slice(row * columns, (row + 1) * columns);
+          if (slice.length === 0) continue;
+          const painted = slice
+            .map(cell => {
+              const glyph = this.#deps.theme.symbols.symbol(cell.symbol) || "·";
+              return cell.id === "threshold"
+                ? this.#dimmedColorPaint("warning", glyph)
+                : this.#style(cell.color, glyph);
+            })
+            .join(gap);
+          items.push({ text: truncateToWidth(painted, widthSafe, Ellipsis.Omit) });
+        }
+        for (const row of model.rows) {
+          const selected = row.key === model.overviewKey;
+          items.push({
+            text: this.#paintOverviewRow(row, selected, widthSafe),
+            hit: { kind: "overview", rowKey: row.key, selectable: row.category !== undefined },
+          });
+          if (selected) selectedIndex = items.length - 1;
+        }
+        for (const line of model.tailLines()) pushWrapped(line, dim);
+      }
+      const max = Math.max(0, items.length - bodyHeight);
+      model.overviewMax = max;
+      let offset = Math.min(max, Math.max(0, model.overviewOffset));
+      if (this.#contextDetailReveal && selectedIndex >= 0) {
+        if (selectedIndex < offset) offset = selectedIndex;
+        else if (selectedIndex >= offset + bodyHeight) offset = selectedIndex - bodyHeight + 1;
+        offset = Math.min(max, Math.max(0, offset));
+        this.#contextDetailReveal = false;
+      }
+      model.overviewOffset = offset;
+      return finish(offset);
+    }
+    if (model.state === "category" && model.category !== undefined) {
+      const category = model.category;
+      const color = categoryColor(category.id);
+      const groups = new Set<string>();
+      const previewBudget = Math.max(1, Math.min(10, bodyHeight - 2));
+      let selectedRange: { start: number; end: number } | undefined;
+      for (const entry of category.entries) {
+        const selected = entry.id === model.entryId;
+        const group = entry.thinkingGroup;
+        const indent = group === undefined ? "" : "  ";
+        const gutter = selected ? this.#style("accent", "▌ ") : "  ";
+        const hit = { kind: "entry" as const, entryId: entry.id };
+        if (selected) selectedRange = { start: items.length, end: items.length };
+        if (group !== undefined && !groups.has(group.id)) {
+          groups.add(group.id);
+          for (const line of wrapTextWithAnsi(groupHeaderText(group), Math.max(1, widthSafe - 2))) {
+            items.push({ text: truncateToWidth(`  ${dim(line)}`, widthSafe, Ellipsis.Omit), hit });
+            if (selected && selectedRange !== undefined) selectedRange.end = items.length;
+          }
+        }
+        items.push({
+          text: truncateToWidth(`${gutter}${indent}${this.#style(color, entryHeaderText(entry))}`, widthSafe, Ellipsis.Omit),
+          hit,
+        });
+        if (selected && selectedRange !== undefined) selectedRange.end = items.length;
+        if (!selected) continue;
+        const previewWidth = Math.max(1, widthSafe - 2 - indent.length);
+        const preview = entryPreviewLines(entry, {
+          width: previewWidth,
+          rows: Math.max(1, previewBudget - (group === undefined ? 0 : 1)),
+        });
+        for (const meta of preview.meta) {
+          for (const line of wrapTextWithAnsi(meta, previewWidth)) {
+            items.push({
+              text: truncateToWidth(`${gutter}${indent}${dim(line)}`, widthSafe, Ellipsis.Omit),
+              hit,
+            });
+          }
+        }
+        for (const line of preview.body) {
+          items.push({ text: truncateToWidth(`${gutter}${indent}${line}`, widthSafe, Ellipsis.Omit), hit });
+        }
+        if (!preview.complete) {
+          items.push({
+            text: truncateToWidth(`${gutter}${indent}${dim(" … more · enter view")}`, widthSafe, Ellipsis.Omit),
+            hit,
+          });
+        }
+        if (selectedRange !== undefined) selectedRange.end = items.length;
+      }
+      const max = Math.max(0, items.length - bodyHeight);
+      model.categoryMax = max;
+      let offset = Math.min(max, Math.max(0, model.categoryOffset));
+      if (this.#contextDetailReveal && selectedRange !== undefined) {
+        const range = selectedRange;
+        if (range.end - range.start >= bodyHeight) offset = range.start;
+        else if (range.start < offset) offset = range.start;
+        else if (range.end > offset + bodyHeight) offset = range.end - bodyHeight;
+        offset = Math.min(max, Math.max(0, offset));
+        this.#contextDetailReveal = false;
+      }
+      model.categoryOffset = offset;
+      return finish(offset);
+    }
+    if (model.entry !== undefined) {
+      for (const meta of entryMetaLines(model.entry, { withGroup: true })) {
+        for (const line of wrapTextWithAnsi(meta, widthSafe)) {
+          items.push({ text: truncateToWidth(dim(line), widthSafe, Ellipsis.Omit) });
+        }
+      }
+      for (const line of entryBodyLines(model.entry, widthSafe)) {
+        items.push({ text: truncateToWidth(line, widthSafe, Ellipsis.Omit) });
+      }
+    }
+    const max = Math.max(0, items.length - bodyHeight);
+    model.entryMax = max;
+    const offset = Math.min(max, Math.max(0, model.entryOffset));
+    model.entryOffset = offset;
+    if (this.#contextDetailReveal) this.#contextDetailReveal = false;
+    return finish(offset);
   }
 
   /** The live compaction stage for the Input strip, shimmered left-to-right; empty without a run. */
@@ -3897,7 +6389,6 @@ export class BoardView {
     if (mode === undefined) return this.#style("muted", text);
     return shimmerText(text, Date.now(), mode, shimmerTiers(this.#deps.theme));
   }
-
   /** Key hints, highest priority first: the fitter keeps the head and drops the whole tail. */
   #footerHints(): string[] {
     const actions: string[] = [];
@@ -3913,17 +6404,18 @@ export class BoardView {
     const parts =
       this.#focus === "threads"
         ? this.#readOnly()
-          ? ["↑/↓ select", "tab pane", update, "enter or type to steer", ...actions, "esc exit", "ctrl-s sort"]
-          : ["↑/↓ select", "tab pane", update, "enter or type to reply", ...actions, "esc exit", "ctrl-s sort"]
+          ? ["↑/↓ select", "tab pane", update, "enter or type to steer", ...actions, "esc exit", "C-s sort"]
+          : ["↑/↓ select", "tab pane", update, "enter or type to reply", ...actions, "esc exit", "C-s sort"]
         : this.#focus === "conversation" || this.#focus === "stream"
-          ? ["↑/↓ pgup pgdn home end scroll", "tab pane", update, ...actions, "esc exit"]
+          ? ["↑/↓/pg/home/end scroll", "tab pane", update, ...actions, "esc exit"]
           : this.#focus === "form"
             ? ["↑/↓ move", "tab fields", update, "enter submit", ...actions, "esc back", "space pick"]
             : ["tab pane", update, ...actions, "esc exit"];
     const kept = parts.filter(part => part !== "");
+    if (this.#selection !== undefined) kept.unshift("alt+c copy", "esc clear");
     if (this.#focus !== "form" && this.#threads().some(thread => activeFormMessage(thread) !== undefined)) {
       const planChoice = this.#threads().some(thread => activeFormMessage(thread)?.choice === "plan");
-      kept.push(planChoice ? "ctrl-f plan review" : "ctrl-f ask form");
+      kept.push(planChoice ? "C-f plan review" : "C-f ask form");
     }
     return kept;
   }
@@ -3938,7 +6430,7 @@ export class BoardView {
   #deadlineAction(): string {
     const thread = this.#thread();
     if (thread === undefined || thread.kind === "irc" || this.#deps.toggleDeadlines === undefined) return "";
-    return thread.deadlineMuted === true ? "ctrl-t unmute timer" : "ctrl-t mute timer";
+    return thread.deadlineMuted === true ? "C-t unmute timer" : "C-t mute timer";
   }
 
   /** Clicking the `sort <mode>` run flips the mode exactly like ctrl-s. */

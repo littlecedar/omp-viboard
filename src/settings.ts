@@ -25,6 +25,14 @@ export interface ViboardKnobs extends PaneLayout {
   promptNudgeGap: number;
   sessionRenameSeconds: number;
   ircMirrorIdleSeconds: number;
+  /** Seconds after an explicit close before its thread prunes; `0` disables the age trigger. */
+  closedThreadRetentionSeconds: number;
+  /** Newest closed threads to keep; `0` disables the count cap. */
+  closedThreadRetentionMax: number;
+  /** Messages kept per open thread; over it, the oldest rows trim to 80%; `0` disables. */
+  threadMessageRetention: number;
+  /** Seconds a completed TODO task stays before ViBoard removes it; `0` disables. */
+  todoCompletedRetentionSeconds: number;
   initialReplyDeadlineSeconds: number;
   successiveReplyDeadlineSeconds: number;
   hardUpdateDeadlineSeconds: number;
@@ -33,6 +41,8 @@ export interface ViboardKnobs extends PaneLayout {
   threadSort: ThreadSort;
   /** One-shot reminder when the last turn asked the operator in prose without a board call. */
   awaitNudge: boolean;
+  /** Telegraphic nudge: after a long message or plan near the length cap reads as compressed notes, prompt once to explain it in plain prose. */
+  telegraphicNudge: boolean;
   /** JUDGE-role hunger score (0-100) at or above which the await note fires. */
   awaitJudgeThreshold: number;
   /** The `viboard_context` tool, its skill and its marks; off registers the tool but refuses every action. */
@@ -47,6 +57,10 @@ export const DEFAULT_KNOBS: ViboardKnobs = {
   promptNudgeGap: 0,
   sessionRenameSeconds: 300,
   ircMirrorIdleSeconds: 300,
+  closedThreadRetentionSeconds: 900,
+  closedThreadRetentionMax: 100,
+  threadMessageRetention: 100,
+  todoCompletedRetentionSeconds: 600,
   initialReplyDeadlineSeconds: 30,
   successiveReplyDeadlineSeconds: 300,
   hardUpdateDeadlineSeconds: 600,
@@ -54,6 +68,7 @@ export const DEFAULT_KNOBS: ViboardKnobs = {
   successiveReplyDeadlineMode: "turn",
   threadSort: "activity",
   awaitNudge: true,
+  telegraphicNudge: true,
   awaitJudgeThreshold: 70,
   contextTool: true,
   compactPrompt: "auto",
@@ -72,7 +87,7 @@ function numeric(value: unknown): number | undefined {
 
 export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   const knobs = { ...DEFAULT_KNOBS };
-  /** A whole-seconds knob: floored, clamped to `0..max`, absent when the stored value is not a number. */
+  /** A bounded whole-number knob (seconds or a count): floored, clamped to `0..max`, absent when not a number. */
   const secondsOf = (value: unknown, max: number): number | undefined => {
     const parsed = numeric(value);
     return parsed === undefined ? undefined : Math.max(0, Math.min(max, Math.floor(parsed)));
@@ -92,6 +107,14 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   if (renameSeconds !== undefined) knobs.sessionRenameSeconds = renameSeconds;
   const mirrorIdle = secondsOf(raw.ircMirrorIdleSeconds, 86_400);
   if (mirrorIdle !== undefined) knobs.ircMirrorIdleSeconds = mirrorIdle;
+  const closedRetention = secondsOf(raw.closedThreadRetentionSeconds, 31_536_000);
+  if (closedRetention !== undefined) knobs.closedThreadRetentionSeconds = closedRetention;
+  const closedMax = secondsOf(raw.closedThreadRetentionMax, 10_000);
+  if (closedMax !== undefined) knobs.closedThreadRetentionMax = closedMax;
+  const messageRetention = secondsOf(raw.threadMessageRetention, 5_000);
+  if (messageRetention !== undefined) knobs.threadMessageRetention = messageRetention;
+  const todoRetention = secondsOf(raw.todoCompletedRetentionSeconds, 31_536_000);
+  if (todoRetention !== undefined) knobs.todoCompletedRetentionSeconds = todoRetention;
   const initialSeconds = secondsOf(raw.initialReplyDeadlineSeconds, 3_600);
   if (initialSeconds !== undefined) knobs.initialReplyDeadlineSeconds = initialSeconds;
   // Settings stored before the minutes-to-seconds rename still time the same way: their value was minutes.
@@ -111,6 +134,8 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
     raw.threadSort === "created" || raw.threadSort === "activity" ? raw.threadSort : knobs.threadSort;
   if (typeof raw.awaitNudge === "boolean") knobs.awaitNudge = raw.awaitNudge;
   else if (raw.awaitNudge === "true" || raw.awaitNudge === "false") knobs.awaitNudge = raw.awaitNudge === "true";
+  if (typeof raw.telegraphicNudge === "boolean") knobs.telegraphicNudge = raw.telegraphicNudge;
+  else if (raw.telegraphicNudge === "true" || raw.telegraphicNudge === "false") knobs.telegraphicNudge = raw.telegraphicNudge === "true";
   if (typeof raw.contextTool === "boolean") knobs.contextTool = raw.contextTool;
   else if (raw.contextTool === "true" || raw.contextTool === "false") knobs.contextTool = raw.contextTool === "true";
   if (raw.compactPrompt === "auto" || raw.compactPrompt === "on" || raw.compactPrompt === "off") {

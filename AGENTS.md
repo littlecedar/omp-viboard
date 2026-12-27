@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1418 pass / 0
-fail / 13,681 expect() calls across 20 files, Bun 1.4.5; measured 2026-12-20).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1761 pass / 0
+fail / 20,987 expect() calls across 28 files, Bun 1.4.5; measured 2026-12-27).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -10,15 +10,16 @@ changing the code.
 ViBoard is a public omp extension that adds a threaded, non-blocking question board to omp's vibe mode:
 the director asks questions in threads, the operator answers asynchronously, and each answer reaches
 the director as a plain user message at a safe handoff point. The board is a fullscreen four-pane TUI
-(Threads, Stream, Conversation, Input) with topic, plan, Worker-mirror, and permanent oversight threads,
-HTML forms, reply deadlines, per-thread spend and budgets, plan review, and a compaction overlay.
+(Threads, Stream, Conversation, Input) with topic, plan, Worker-mirror, permanent oversight and TODO
+threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, plan review, and a
+compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.66.7`.
+  repository), AGPL-3.0-only, version `0.67.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
-- 30 source files (18 in `src/`, 12 in `src/tui/`), about 23.1k lines; 20 `bun:test` files plus one
-  helper, about 32.1k lines.
+- 36 source files (23 in `src/`, 13 in `src/tui/`), about 34.7k lines; 28 `bun:test` files plus one
+  helper, about 45.0k lines.
 - User-visible branding is always `ViBoard`; identifiers stay lowercase (`viboard_*` tools, `/viboard`
   command, `omp-viboard` package).
 - `README.md` is the operator manual (quickstart, board, tasks, keys, other install routes,
@@ -44,7 +45,14 @@ flowchart LR
 ### Layering and host seams
 
 - `src/state.ts` imports nothing: pure domain (events, validation, replay, ordering, form/queue/await
-  helpers).
+  helpers). `src/todo.ts` imports only `state`: checklist normalization, tags, marker parsing/stripping,
+  markdown round-trip, ledger diffs, task budgets, `/todo` verbs, and prose-marker application.
+  `src/todo-editor.ts` imports `{state, todo}`: the pure checklist/ledger editor machine (selection,
+  prompts, budget fields, undo, reorder/drag); `board-view.ts` mounts it and renders both modes.
+  `src/worker-runtime.ts` imports nothing: host-free `WorkerRuntime` over an injected `WorkerHost`
+  (spawn validation, agent alias resolution, steer/settle-queue/follow-up send routing, kill,
+  definitions, persisted hydration, job-event usage folding, pending delivery, shutdown) returning
+  result unions and never throwing across the boundary.
 - `src/tool-args.ts` imports nothing: pure argument specs, operator-approved alias tables, coercion,
   type/enum checks, mode-aware edit rules, and derived-key stripping for ViBoard and built-ins.
   `src/builtin-proxy.ts` imports only `./tool-args`: same-name read/bash/write/edit proxies and their
@@ -52,7 +60,16 @@ flowchart LR
   through `ctx.invokeTool`.
 - `src/host.ts` exposes the guarded `localBuiltinHost(agentId)` shortcut seam over the local
   `AgentSession` (`getToolByName`, `setToolBuiltIn`, `proposeHeadRefresh`), feature-detected by
-  callers so a missing host degrades to ViBoard-only normalization.
+  callers so a missing host degrades to ViBoard-only normalization, and the guarded
+  `MainFollowUpBridge` (`mainFollowUpBridge`/`localMainFollowUpBridge`) over the same session's
+  follow-up queue: copied-queue snapshots, identity claims, and gated `moveFollowUpsToSteering`
+  promotion, and the JUDGE-role probes including `askTelegraphicJudge`. It also holds the guarded
+  worker seams: `createWorkerToolSession` (minimal `ToolSession` adapter over the live main
+  session, undefined on drift), `workerHostAvailable` (sessionManager `getCwd`/`getSessionFile`,
+  settings, boolean `hasUI`, and a registered `wait` tool), and `createWorkerHost` (real
+  `WorkerHost` over `AsyncJobManager`, structured subagent runs/follow-up turns, steer, lifecycle
+  keep-alive/release, agent-definition discovery through `discoverAgents` plus session agents,
+  and persisted parked/aborted subagents).
 - `src/tui/*` never imports a top-level module: `tui/form.ts` -> `{text, editor, theme}`,
   `tui/layout.ts` -> `{text, keys}`, `tui/viewport.ts` -> `text`.
 - `src/board-view.ts` is the composition root for pi-tui nodes/painters/widgets. It imports `tui/*` plus
@@ -61,8 +78,9 @@ flowchart LR
 - `src/extension.ts` is the only module that receives `ExtensionAPI` and registers the tool, the
   command, and every lifecycle hook. `src/host.ts` is the only other module that takes an
   `ExtensionContext` (as a parameter) and the single place for host-private reads (registry handles,
-  `resolveJudge`, the `tui.mouse` override, `/context` modules), each guarded and marked with a
-  `shortcut:` note.
+  `resolveJudge`, the `tui.mouse` override, `/context` modules, and the live todo tracker seams
+  `readTodoPhases`/`commitTodoPhases` with their branch-scan/append fallbacks and clipboard copy), each
+  guarded and marked with a `shortcut:` note.
 - `src/tui/board-node.ts` is the one host-private mount: the `viboard` canvas role, its painter and
   pointer widget, pinned by a comment and a test.
 - Host imports are deep, unversioned subpaths (`@oh-my-pi/pi-tui/text/width`,
@@ -74,33 +92,69 @@ flowchart LR
 
 ### Tools
 
-Eight small tools, one per action, all `strict: true`, `approval: "read"`, `loadMode: "essential"`,
-`defaultInactive: true`, registered only in vibe mode next to `viboard_context`:
+Eight small board tools, one per action, all `strict: true`, `approval: "read"`,
+`loadMode: "essential"`, `defaultInactive: true`, registered only in vibe mode next to
+`viboard_context`:
 
 |Tool|Parameters|
 |---|---|
 |`viboard_open`|`title`, `text`, optional `html`|
 |`viboard_post`|`text`, optional `thread`, optional `html`|
-|`viboard_list`|none|
+|`viboard_threads`|none|
 |`viboard_read`|optional `thread`|
 |`viboard_close`|`thread` (required; closes directly after a ctrl-r request, else posts a close request the operator must agree to)|
 |`viboard_plan`|`title`, `text`, optional `slug`|
 |`viboard_propose`|`thread`, optional `query`, optional `text`|
 |`viboard_budget`|`thread` (required), optional numeric `tokens`, `cost`, `seconds`|
 
-The handlers share one `runTool(action, params, ctx)` body; `VIBOARD_TOOL_NAMES` is the single source
-of the wire names, the active-set sync, and the tool-call feed's skip rule. Descriptions stay one
+Four worker tools share the same strict / essential / inactive / lenient flags and one-action shape:
+
+|Tool|Parameters|Approval|
+|---|---|---|
+|`viboard_spawn`|`task`, optional `agent` (default `task`; `fast` -> `sonic`, `good` -> `task`; any discovered agent definition), optional `name` (at most 48 characters)|`exec`|
+|`viboard_send`|`worker`, `message` (steers a running worker, queues while settling, else starts a follow-up turn)|`exec`|
+|`viboard_kill`|`worker`|`exec`|
+|`viboard_list`|none (tracked worker roster plus available definitions)|`read`|
+
+The host's native `wait` tool is offered alongside the worker tools as the waiter (pending worker
+results also self-deliver as `async-result` messages); there is no `viboard_wait` tool.
+
+The board handlers share one `runTool(action, params, ctx)` body; the worker handlers share
+`runWorkerTool(action, toolCallId, params, ctx)`, re-normalizing through `normalizeViboardArgs` and
+returning text plus details (`action`, `id`, `worker`, `error`). `VIBOARD_TOOL_NAMES` is the single
+source of the board wire names, the active-set sync, and the tool-call feed's skip rule;
+`VIBOARD_WORKER_TOOL_NAMES` is the same source for the four worker names. Descriptions stay one
 line; deeper guidance lives in `VIBOARD_RULES` and `skills/viboard/SKILL.md`. `bun test` pins the
-o200k token budgets (`VIBOARD_RULES` <= 450, the eight tools <= 900 strict,
-`viboard_context` <= 530 strict, `VIBE_WORKER_NOTE` <= 170, the four static prompt blocks <= 700,
-`VIBOARD_COMPACT_RULES` <= 180, `VIBE_WORKER_COMPACT_NOTE` <= 115, the compact static prompt <= 235),
-so a description cannot quietly re-inflate the prompt. Measured at this content: rules 448, toolset
-38, delegation 147, availability 51, static 684, compact rules 169, worker 164, compact worker 102,
-compact static 220.
+o200k token budgets (`VIBOARD_RULES` <= 540, the twelve board+worker tools <= 1171 strict,
+`viboard_context` <= 530 strict, `VIBE_WORKER_NOTE` <= 170, the static prompt <= 780,
+`VIBOARD_COMPACT_RULES` <= 180, `VIBE_WORKER_COMPACT_NOTE` <= 115, the compact static prompt
+<= 235), so a description cannot quietly re-inflate the prompt. Measured at this content: rules 538,
+toolset 38, delegation 149, availability 51, static 776, compact rules 171, worker 164, compact
+worker 102, compact static 222; thirteen tools 1643 strict — board 889, workers 282
+(`viboard_spawn` 114, `viboard_send` 80, `viboard_kill` 48, `viboard_list` 40) — `viboard_context`
+472; host `wait` is ~358 host-side, bringing the active surface to ~2001.
+
+Activation and masking (`syncTool`, main sessions only): `workerCapability(ctx)` is true when the
+`workerHost` test seam is supplied or `localMainSession(ctx.agent.id)` passes
+`workerHostAvailable`. On a worker-capable host, vibe mode activates the 8 board tools,
+`viboard_context` (when `contextTool` is on and not revoked), the 4 worker tools, and host `wait`,
+and masks the host `vibe_spawn`/`vibe_send`/`vibe_wait`/`vibe_kill`/`vibe_list` tools and `task`;
+`read`/`todo` stay as the host left them. With vibe off but live tracked workers (a runtime record
+whose state is not `dead`), it offers `viboard_send`, `viboard_kill`, `viboard_list`, and `wait`
+(no `viboard_spawn`) and leaves host tools alone; with no workers it restores the pre-vibe set.
+Without the capability probe, worker tools stay inactive, no host tool is masked, and the host's own
+tools remain usable. `workerRuntimeFor` lazily builds the runtime from
+`options.workerHost?.(ctx) ?? createWorkerHost(pi, ctx)` and calls `hydrate()`;
+`resetWorkerRuntime` shuts it down and clears it on session reload/shutdown. `runWorkerTool`
+refuses subagents (`error: "subagent"`), non-TUI hosts (`no ui`), spawn outside vibe (`not vibe`),
+non-spawn calls outside vibe with no tracked workers (`not vibe`), and a missing host seam
+(`unavailable`).
 
 Argument tolerance (validation-before-hook): omp validates raw arguments before it emits `tool_call`,
-so all nine ViBoard tools and the same-name `read`/`bash`/`write`/`edit` proxies opt into
-`lenientArgValidation: true`. `normalizeViboardArgs` and `normalizeBuiltinArgs(toolName, args,
+so all thirteen ViBoard tools and the same-name `read`/`bash`/`write`/`edit` proxies opt into
+`lenientArgValidation: true`. Worker tools add `brief`/`prompt` for `task`, `kind`/`definition` for
+`agent`, `title` for `name`, `id`/`worker_id`/`workerId` for `worker`, and `text`/`content`/`body`
+for `message`. `normalizeViboardArgs` and `normalizeBuiltinArgs(toolName, args,
 declaredKeys?)` in `src/tool-args.ts` apply the operator-approved synonyms: canonical wins (present
 means a non-null own value; aliases are deleted), unknown keys stay and are named only in
 missing-required errors, optional nulls drop, required nulls are missing, numeric strings coerce for
@@ -132,7 +186,34 @@ from the newest end, oversized boundary messages are clipped inline, and one exp
 the omitted message range and character total. The handler builds the complete transcript with
 `{ limit: Infinity }`, saves it through `ctx.sessionManager.saveArtifact`, and passes `spillUrl(id)`
 (`local://<id>.log`) to the marker; save failures or a missing id log one `pi.logger.warn` and fall
-back to the no-link marker. `formatList` still lists every open thread id with its 160-char snippet.
+fall back to the no-link marker. `formatList` still lists every open thread id with its 160-char snippet.
+
+### Worker runtime
+
+- `WorkerRuntime` (`src/worker-runtime.ts`) tracks workers by host run id with state
+  `running`/`settling`/`idle`/`dead`, resolved `agent`, optional display `name` (<= 48 chars),
+  `jobId`, settling message queue, and folded `{tokens, cost}` usage; every call returns a result
+  union and host exceptions are caught.
+- `spawn` rejects an empty task and oversized names; `WorkerRuntime.resolveAgent` defaults empty to
+  `task` and maps `fast` -> `sonic`, `good` -> `task`, passing unknown names through to
+  `createWorkerHost` for definition validation. `createWorkerHost.spawn` resolves the agent through
+  `discoverAgents` plus session agents (bundled `task`/`sonic`/`reviewer`/`scout`/`security-reviewer`,
+  user `~/.omp/agent/agents/*.md`, project `.omp/agents/*.md`, plugin agents), reserves a
+  structured subagent id, and registers a keep-alive detached run on `AsyncJobManager`.
+- `send` routes by worker state: `running` steers through the host (`mode: "steer"`); `settling`
+  queues the message (`mode: "queued"`) and the job-event drain sends it as a follow-up turn once
+  the worker settles; `idle` checks liveness (`ensureLive`) and starts a follow-up turn
+  (`mode: "followUp"`, refreshing the job id); `dead` refuses.
+- `kill` cancels/releases the host run (best effort cancel then tombstone release), marks the worker
+  `dead`, and clears its queue. `list` returns the tracked roster plus the host's cached agent
+  definitions (refreshed at construction, on spawn, and when empty). `hydrate` loads persisted
+  parked/aborted subagents as `idle` records without replacing tracked ones. Job events fold usage
+  deltas; `shutdown` unsubscribes and clears queues.
+- `pendingDelivery()` asks the host (`isDeliveryPending` per tracked job id and
+  `pendingDeliveryJobIds`) whether any tracked worker result is still undelivered; probe failures
+  warn and fail open. The extension's `workerDeliveryPending()` wraps it to gate
+  `trackedHostFollowUpsClear`, `scheduleWaitFlush` (arming the 100 ms retry), and `armQueueRetry`,
+  so queued operator replies cannot ship ahead of a pending worker result.
 
 ### Event-sourced board
 
@@ -141,8 +222,22 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   `promote`, `split`, `recall` (legacy; a recall now leaves no row and writes nothing — the replay
   branch stays for old sessions), `cost` (optional `tokens` and `source: director|task|spawn`; absent
   `legacy`), `deadline` (per-thread countdown/reminder mute), `budget` (nullable token/cost/seconds
-  caps plus `elapsedMs`), `budget-time` (monotonic wallclock checkpoint); older builds skip the
-  unknown kinds and drop the `budget` notice kind. Drafts are a second family (`omp-viboard-draft`). Context
+  caps plus `elapsedMs`), `budget-time` (monotonic wallclock checkpoint), `todo` (the permanent TODO
+  thread, title `TODO`), `todo-actor` (`source: operator-editor|prose|operator-command`), `todo-task-budget`
+  (tag-keyed nullable token/cost/seconds caps plus `elapsedMs`; null caps clear the budget), and
+  `todo-task-time` (monotonic tag-keyed active wallclock checkpoint clamped by the seconds cap),
+  `prune` (batch of explicitly closed non-permanent thread ids plus the recorded `seq`), and `trim`
+  (one open thread's `drop` oldest rows). Older builds skip the unknown kinds, drop unknown notice
+  kinds, and replay a promoted thread as a topic;
+  a session from an older build lacks the `todo` event and reseeds it on load without consuming the
+  next operator thread id (`ensureTodoThread` reserves `t0`). The permanent Oversight thread is seeded
+  the same way: `reload()` and `showBoard` call `ensureOversightThread(ctx)` right after
+  `ensureTodoThread(ctx)`, and when the rebuilt board has no thread of kind `oversight`,
+  `buildOversightThreadEvent(state, now)` yields one flagged `create` event (`oversight: true`, title
+  `General`, id `t${state.seq + 1}`, the next free thread id) that is appended and applied; a failed
+  append logs a warning and leaves the board unchanged. TODO is seeded first so ids are `t0` then the
+  next free id, and `rebuildBoard`'s legacy `Oversight`-title promotion and retitling to `General` run
+  first so no duplicate is seeded. Drafts are a second family (`omp-viboard-draft`). Context
   control adds two more: `omp-viboard-context` (the full marks list, last entry wins) and
   `omp-viboard-context-discipline` (strikes and revocation, written only when they change).
 - `applyEvent` is the only mutator, used both live and on replay. `rebuildBoard(entries)` replays
@@ -151,9 +246,24 @@ back to the no-link marker. `formatList` still lists every open thread id with i
 - Rebuild runs in `reload()` from `sessionManager.getBranch()`, called by `session_start`,
   `session_switch`, `session_branch`, and `session_tree` only. Tool and message events mutate the
   in-memory board in place; the board is not re-replayed on every event.
-- Thread ordering groups oversight -> plan -> topic -> irc (topic is the catch-all rank), then sorts
-  within a group oldest-created or newest-activity first, with an id tiebreak. The board's list
-  merges board threads with live Worker mirrors through `orderedThreads([...board, ...mirrors], sort)`.
+- Bounded retention (`runRetention`): `planClosedThreadPrune` prunes explicitly closed non-`oversight`/
+  non-`todo`/non-IRC threads past `closedThreadRetentionSeconds` (default 900), then caps the newest
+  closed threads at `closedThreadRetentionMax` (default 100); protected queued-input thread ids stay.
+  `planThreadTrim` trims an over-limit open thread (default `threadMessageRetention` 100) to 80% of the
+  limit, never while an active form, undecided plan review, pending close request, or queued input
+  holds it, and preserves the newest row, latest director proposal/form, and newest operator row.
+  Append-then-apply failures leave live state untouched and log once per streak. A successful prune
+  cleans every thread-keyed runtime map (drafts, seen, plan-reveal, deadlines, budget notices,
+  ack/prompt, turn sets, run bindings, plan-gate bindings) and clears pruned threads from reloaded
+  drafts. Triggers: `reload()` after rebuild, `showBoard`, main `agent_end` when terminal, host-idle,
+  and not compacting or handing off, and `/viboard prune [closed|messages|all]`; never side turns or
+  subagents, no timer. `rebuildBoard` applies both kinds in order and pre-scans prune ids to skip
+  their replay while keeping `seq`, splits, cost, and trim cutoffs exact. Old builds skip unknown kinds.
+- Thread ordering (`KIND_RANK`) groups oversight -> todo -> topic -> plan -> irc (topic is the
+  catch-all rank), then sorts within a group oldest-created or newest-activity first, with an id
+  tiebreak. The board's list merges board threads with live Worker mirrors through
+  `orderedThreads([...board, ...mirrors], sort)`. `awaitingOperator` is false for oversight and TODO
+  threads, so they never count as waiting for the operator.
 - Drafts are a second entry family (`omp-viboard-draft`): per-thread composer text is saved when
   the composer closes, the thread switches, or a turn boundary arrives, and is replayed with the
   board; a send or recall clears it. The old `draftSaveDelaySeconds` key is accepted but ignored.
@@ -162,7 +272,8 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   them; a replacement form keeps only names it still asks with the same kind, matched by option
   value. A successful submit clears the thread's entry, and the answered message is not re-stashed.
 - Invariants: ids match `t\d+`; create/open raise `seq`; duplicate ids are refused; at most one
-  oversight thread; oversight never closes (`error: "permanent"`); a plan closes only at `approved`
+  oversight thread and at most one TODO thread (both permanent and never close, `error: "permanent"`);
+  TODO has no operator budget of its own (its bar mirrors Oversight's); a plan closes only at `approved`
   (a replayed close on an undecided plan is ignored; the tool returns `error: "undecided"`); split
   requires a plan parent, unique child ids, and 2..6 parts; a review-form reply moves the stage
   (`refine` -> drafting, otherwise approved); `promote` requires an open topic with no plan path and
@@ -211,10 +322,49 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   (reply apply -> close); until then the stage stays `review` and the card and gate truthfully keep
   saying so. The agreeing reply row reaches the director as a normal user message even though the
   thread it names is now closed.
-- A held queue flushes in order through plain `sendUserMessage` at a `vibe_wait`/`wait`
-  `tool_execution_start`, and at `agent_start`/`agent_end` as turn-boundary backstops, skipping items
-  whose thread still shows an active form. Input sent while a wait is already running goes at once; a
-  deferred (`->`) prompt always queues.
+- One serialized `flushTail` orders all queue sends and promotions. A held queue flushes in order
+  through plain `sendUserMessage` at a `vibe_wait`/`wait` `tool_execution_start`, and at
+  `agent_start`/`agent_end` as turn-boundary backstops, skipping items whose thread still shows an
+  active form. Automatic plain flushes (turn boundaries and idle advisor handoff) prune tracked host
+  follow-ups by object identity and are withheld while an older one remains in the host follow-up
+  queue or delivering list, or while `workerDeliveryPending()` reports a tracked worker job with a
+  pending host result delivery. Every submitted item is a visible `queued` member from submit (pending
+  band, recall and clock included); an immediate send (idle or at a running wait) still runs its
+  check, row commit and send inside a serialized task, so earlier handoffs/flushes complete first
+  and a withheld reply keeps no row. Input sent while a wait is already running goes at once unless
+  a tracked follow-up or pending worker delivery still waits, in which case it stays queued in place
+  for a later flush.
+  Manual `Enter` shipping stays deliberate. A deferred (`->`) prompt always queues.
+- Advisor handoff: a live main-session advisor note (`message_end` with notes, not a side turn) arms
+  `advisorFollowUpArmed`. On arm and on each main `turn_end` while armed, the same held batch
+  commits its rows first and sends each item through `sendUserMessage(text, { deliverAs: "followUp" })`
+  only: no `prompt()`, command execution, magic-keyword notices, or `#noteUserTurn` plan/advisor
+  resets. Ownership is object identity through `MainFollowUpBridge`: copies of the host
+  follow-up/delivering/steering/live-steered queues plus `state.messages.length` are snapshotted
+  around each send, and only an exact prefix-plus-one trailing object with unchanged sibling queues
+  and no active follow-up claim or delivery is tracked. If the job sees an idle host it uses the
+  guarded plain flush path; if the bridge or safe follow-up state is unavailable, items stay in
+  ViBoard for the existing flush. Only claimed handles are tracked; unowned sends remain host-owned
+  follow-ups.
+- Wait promotion: at a `vibe_wait`/`wait` start, serialized ahead of the plain flush, each tracked
+  handle is promoted in order through gated `moveFollowUpsToSteering` (only while no follow-up
+  delivery or preparation claim is active). `promoted` and `absent` handles are dropped from
+  tracking and the plain flush runs. An `unsafe` or throwing promotion changes nothing and leaves
+  the host object for normal stop delivery, but keeps the handle tracked while it appears in either
+  the host follow-up queue or its follow-up delivering list; that wait tick withholds the plain
+  flush, and automatic `agent_start`/`agent_end`/idle advisor-handoff plain flushes, plus immediate
+  sends during a wait, are withheld while a tracked handle remains pending or `workerDeliveryPending()`
+  is true. A bounded 100 ms retry at idle/wait yield points rechecks tracking and worker delivery
+  and flushes the queued plain replies once both clear, with no further turn or end event needed; a
+  live non-wait run still waits for the next wait/yield or turn end. Newer ViBoard queued
+  input stays in `queued` for a later flush/stop and cannot steer ahead of the older host follow-up.
+  Once promotion is safe or tracking is pruned by confirmed absence from both lists, promotion runs
+  before newer steering sends reach the host, so promoted objects sit ahead in order. An unavailable
+  bridge at wait start, or an unavailable/throwing snapshot during the clear check, fails open:
+  tracking drops and normal plain flushing resumes. The arm clears on `agent_start`/`agent_end`/
+  reload/shutdown; tracked handles clear on reload/shutdown. A late advisor note may share the stop
+  boundary or steer the resulting operator turn; no advisor work is preempted, cancelled, or
+  suppressed.
 - Deferred prompts: a composer line whose first two characters are `->` is split off and queued after
   the ordinary reply; a bare marker refuses the whole buffer. `Enter` on an empty composer ships the
   selected thread's oldest non-deferred queued prompt as a nudge/steer through plain
@@ -225,8 +375,12 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   removes only the queue item and writes no event: nothing was ever a row.
 - Slash commands: a single-line buffer starting with `/` resolves before the queue. `VIBOARD_COMMANDS`
   runs in ViBoard's own handler: `viboard`, the session-mode `goal`, `vibe`, `loop`, `rename` and
-  `btw`, plus the board-native `plan`, `budget`, `compact`, `shake`, `handoff` and `plan-review`,
-  which shadow the host names only while the board is open. `/plan <brief>` opens a plan thread and selects it
+  `btw`, plus the board-native `plan`, `todo`, `prune`, `budget`, `compact`, `shake`, `handoff` and
+  `plan-review`, which shadow the host names only while the board is open. The command
+  `/viboard prune [closed|messages|all]` (and the `/prune` alias) runs retention immediately and
+  reports pruned thread and trimmed row/thread counts in-board; the host `/viboard prune ...`
+  handler runs the same command and notifies through `ctx.ui.notify` when the board is closed.
+  `/plan <brief>` opens a plan thread and selects it
   (the host's plan-mode toggle refuses in vibe mode): the title is the brief's first sentence and the
   full text is its opening message, exactly as `viboard_plan` opens one. Its plan file name is
   derived from the title — sanitized, cut to a 64-character slug at a hyphen, and number-suffixed
@@ -247,7 +401,7 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   queue order, never a `Message`. Pending input never reaches `read`/`list`, the widget,
   unread/deadline counts, the card summary, or replay.
 - The composer placeholder names what the selected thread's queue offers: `enter sends the next
-  queued prompt` while it holds a non-deferred prompt, `ctrl+up recalls the next queued prompt` when
+  queued prompt` while it holds a non-deferred prompt, `C+up recalls the next queued prompt` when
   only deferred ones remain.
 - The queue is runtime-only: `reload` clears it, nothing persists it, and pending text is lost,
   including a queued plan decision (its form replays active and the stage is still `review`, so the
@@ -279,15 +433,21 @@ back to the no-link marker. `formatList` still lists every open thread id with i
 
 - No host payload carries spend: a run's `getUsageStatistics()` gives `cost` and billable tokens
   (`input + cacheWrite + output`), read through the registry and guarded; missing reads are 0.
-  `threadSpend(id, ctx)` is the sole accounting surface and `cardCost` delegates to it.
+  `threadSpend(id, ctx)` is the sole accounting surface and `cardCost` delegates to it. The TODO card
+  maps to Oversight's session-wide spend by the same rule as its budget bar (`cardCost`/`threadSpend`
+  include `kind === "todo"`).
 - Attribution is a prompt convention: a brief opens `[ViBoard thread <id>]` (plan research may use
-  `[ViBoard plan <id> <slug>]`), parsed by pairing spawn/task args with their results. Unmarked
-  detached `spawn` runs persist an Oversight-only settled event so replay can count them; `task`
-  children are already in the host session total and never add again.
+  `[ViBoard plan <id> <slug>]`), parsed by pairing spawn/task args with their results.
+  `spawnBriefList`/`spawnNameList` cover `viboard_spawn` (`task`/`name`), `task`, and legacy
+  `vibe_spawn`; `spawnRunIds` reads `details.worker.id` (`viboard_spawn`), legacy
+  `details.spawned.id`, or `task` result ids. Unmarked detached `spawn` runs persist an
+  Oversight-only settled event so replay can count them; `task` children are already in the host
+  session total and never add again.
 - Workers fold deltas as one `cost` event per settle/removal with tokens and source (`task`/`spawn`);
   in-flight tails stay memory-only. Director turns record per-assistant-call usage at `message_end`
   and split each call across ordered tool-call slots: precedence is `viboard_*` target (created,
-  named or default), spawn/task brief marker, `vibe_send` served thread, then plan adjacency
+  named or default), spawn/task brief marker (`viboard_spawn`/`task`, legacy `vibe_spawn`),
+  `viboard_send` served thread (target from `worker` or legacy `session`), then plan adjacency
   (path/slug/title for generic tools); unresolved slots and no-tool calls fall back to
   `turnTouched`, split by `splitThreadSpend` (0 bills nothing). Queued reply/form delivery seeds the
   turn. At `agent_end` each touched thread gets one `cost` event (`director:<turnStartedAt>:<id>`,
@@ -331,9 +491,62 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   all go through `applyBudgetCaps`: one event replaces caps, edits keep `elapsedMs`, clear+set starts
   at zero, and zero/blank clears a cap. Worker mirrors refuse; Oversight is allowed. The bar exists
   on every selected thread (Oversight labelled session-wide, mirrors muted), hides over forms and
-  the compaction overlay, reserves one Input body row, records hit rectangles tested before pane
-  body hits, and paints `text`/`muted` ok, `warning` warn, `error` exhausted, `accent` focused.
-  Card spend slot shows the tightest-measure meter when a budget is set.
+  the compaction overlay, draws a two-row footer (bar plus a dim horizontal rule, blank spacer when
+  room allows, rule dropped on two-row bodies, `∞` for unset caps), records hit rectangles tested
+  before pane body hits, and paints `text`/`muted` ok, `warning` warn, `error` exhausted, `accent` focused.
+  Card spend slot shows the tightest-measure meter when a budget is set. The TODO card's bar mirrors
+  Oversight's session-wide caps/spend; edits from TODO (`/budget`, bar, `viboard_budget`) write the
+  Oversight `budget` event with notices on Oversight, while cardCost and bar reads both map through
+  the same session-wide spend.
+
+### TODO thread and task budgets
+
+- `ensureTodoThread` seeds the permanent `todo` thread (`t0`, title `TODO`) on load/branch switch
+  when the branch lacks one; the host todo list stays authoritative. `ensureOversightThread` runs
+  right after and seeds the permanent Oversight thread the same way (`buildOversightThreadEvent`,
+  title `General`, next free id) when the branch lacks a thread of kind `oversight`; see
+  Event-sourced board. `readTodoPhases` reads the local
+  main `AgentSession.getTodoPhases()` when available and falls back to the newest canonical branch
+  snapshot (`user_todo_edit` or non-error `todo` tool result, ignoring view/error); `commitTodoPhases`
+  commits through the live `AgentSession.commitTodoPhases()` else appends raw
+  `user_todo_edit {phases}`, then records a `todo-actor` provenance event. `board-view.ts` imports
+  pure `todo.ts` helpers and mounts `todo-editor.ts`; extension -> board-view -> {todo,todo-editor}.
+- Normalization/limits: phases/tasks trim and collapse whitespace, statuses pending/in_progress/
+  completed/abandoned (legacy `blocked` -> pending), at most one in_progress (new start demotes the
+  previous), caps 20 phases / 200 tasks / 80-char phase / 500-char task, tags `[A-Za-z0-9_-]`
+  normalized to `task-<slug>` <= 32 chars with collision suffixes; `todoSubject`/`todoHeaderText`/
+  `todoCounts` drive the card, read header, and context note. Diffing emits created/started/completed/
+  dropped/reopened/removed/renamed/moved/reordered/phase-* rows with task/previous/phase/tag fields;
+  `buildTodoLedger` rebuilds from branch entries newest-last, while `todoLedgerView` slices the newest
+  500 and reverses; live commits merge transitions and `task-budget` rows. Ledger row labels:
+  `Director (todo <op|kind>)`, `Operator`, `Operator (todo ...)`, `Operator (task budget)`.
+- Prose markers: on each main-session assistant `message_end` (not side turns), scan prose text
+  outside code fences/inline code for `{{todo:start|done|drop <tag>}}` plus relaxed `{% ... %}`,
+  `[[...]]`, and bracket `[todo ...]` forms; only tags naming existing tasks survive, capped at 8
+  written order, applied once per message object. Markers run at `message_end` before the same
+  message's tool calls land, commit through the host seam with actor `prose`, action `marker`; no-op
+  markers write nothing and unknown tags are ignored. `stripTodoMarkers` removes markers from
+  Oversight-mirrored prose; `handleTodoProseMarkers` fails open (warn only).
+- Advisory work-batch nags: `TODO_WORK_TOOLS` = edit/write/ast_edit/bash/eval/python/vibe_spawn/viboard_spawn/task;
+  one batch flags work, a `todo` tool call or successful commit accounts for it, and the next
+  `context` hook tail adds one reminder only when work is unaccounted (empty list / all done / no
+  in-progress task), never blocks tools, and clears at `agent_end` or a vibe-mode flip. The tail also
+  carries open task tags (`todoToolNote`) and task-budget alert lines.
+- Task budgets: tag-keyed caps (`todo-task-budget`, nullable tokens/cost/seconds) plus wallclock
+  (`todo-task-time`, runtime anchors); rename/reorder migrate caps/times/spend to the new tag,
+  removal drops them, and editor undo restores the pre-commit budget/time/spend/anchor snapshot.
+  Director assistant usage charges the in_progress task at `message_end` before that message's
+  markers; bound worker runs (`[ViBoard thread tN task <tag>]` -> `runTaskTag`/global binding map)
+  charge their settled delta to the tag. The task row shows `taskBudgetMeter`; budget prompts/prompts
+  are editor-native (`b`); alerts ride the tail.
+- Board `/todo` verbs (`runTodoVerb`): `list`/`edit`/`expand`, `ledger`, `collapse`, `help`/`?`,
+  `copy` (clipboard seam), `export`/`import` (Markdown round-trip, default `TODO.md`), `append`
+  (fuzzy phase or auto-create), `start`, `done`, `drop`, and immediate `rm`; mutations validate and
+  commit with actor `operator-command`, errors show a notice, and every verb stays in the board (no
+  host handoff). Board keys on the TODO card: `l` ledger/list toggle, `c` conversation mode, arrows/
+  j/k/PageUp/PageDown/Home/End select, space/d done, s start, x drop, a add, n phase, r rename,
+  delete/backspace remove (confirm), b budget, u undo, ctrl+↑/↓ and ctrl+shift+↑/↓ reorder, drag task
+  to insert in editor/ledger; composer recall (`ctrl+up`) is not shadowed.
 
 ### Worker mirrors
 
@@ -359,16 +572,18 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   successful `yield` payload is the mirror's only conversation row (a string as-is, else pretty JSON
   in a fenced `json` block), deduped against the last row.
 - Mirrors are read-only: no forms, no reply events, no persisted drafts. Operator steers append an
-  `Operator` row and reach the director (relayed with `vibe_send`), never the worker directly.
+  `Operator` row and reach the director (relayed with `viboard_send`; `ircSteerPrompt` names it),
+  never the worker directly.
 
 ### Plan protocol
 
 - `viboard_plan` opens a plan thread; `/plan` and `/viboard plan` open one the same way, the brief as
   the opening message and its first sentence as the title, but derive a free file name instead of
-  refusing a duplicate slug. A `good` vibe worker drafts the plan, briefed with
-  `[ViBoard plan <id> <slug>]`. The worker is read-only toward the repo but writes the plan file
-  (`local://<slug>-plan.md`) and nothing else; the director verifies it, then posts it with
-  `viboard_propose`.
+  refusing a duplicate slug. A `good` vibe worker drafted through `viboard_spawn` (`agent` `"good"`
+  or `"task"`) writes the plan, briefed with `[ViBoard plan <id> <slug>]`. The worker is read-only
+  toward the repo but writes the plan file (`local://<slug>-plan.md`) and nothing else; the director
+  verifies it, then posts it with `viboard_propose`. Plan prompts in `src/plan.ts` (decomposition
+  and the plan-thread contract) name `viboard_spawn` the same way.
 - The board offers a plan card itself when a topic outgrows a topic: at `agent_end`, with the board
   open, a topic with >= 10 conversational rows, >= 4 operator rows (notices and the opening title
   excluded), no active form, and never offered or grown 6 messages since its last `plan_offer` form
@@ -412,8 +627,10 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   `planGateWrites` extracts every target (edit paths, `paths`, `move`/`rename` destinations, deletes,
   hashline/apply_patch headers, `ast_edit.paths`); a call with no explicit target is refused, and
   `pathInsideLocalRoot` rejects `..` and symlink escapes via the nearest existing ancestor's real
-  path. Binding comes from the spawn/task brief paired by result index, `vibe_send` text or target
-  transcript, a worker's opening prompt or plan-file `read`, and ancestor runs; main publishes
+  path. Binding comes from the spawn/task brief paired by result index (`viboard_spawn` included),
+  `viboard_send` text or target transcript (legacy `vibe_send` included), a worker's opening prompt
+  or plan-file `read`, and ancestor runs; `exhaustedPlanRefusal` refuses both
+  `viboard_spawn`/`viboard_send` calls on exhausted plan threads; main publishes
   `{plans, localRoot, runs}` on `globalThis[Symbol.for("omp-viboard.plan-gate")]` and the
   `omp-viboard:plan-gate` event bus (`-query`, `bind`, `gate-block`). Approval or close drops the
   bindings; Layer 1 and the session watcher share one `gateFlagged` row per run; `local://` writes
@@ -423,9 +640,9 @@ back to the no-link marker. `formatList` still lists every open thread id with i
 
 - Registered hooks: `session_start`, `session_switch`, `session_branch`, `session_tree`,
   `agent_start`, `agent_end`, `message_start`, `message_update`, `message_end`, `tool_call`,
-  `tool_result`, `tool_execution_start`, `tool_execution_end`, `turn_end`, `session_compact`,
-  `session.compacting`, `auto_compaction_start`, `auto_compaction_end`, `mode_changed`, `context`,
-  `before_agent_start`, `session_shutdown`.
+  `tool_result`, `tool_execution_start`, `tool_execution_end`, `turn_end`, `todo_reminder`,
+  `session_compact`, `session.compacting`, `auto_compaction_start`, `auto_compaction_end`,
+  `mode_changed`, `context`, `before_agent_start`, `session_shutdown`.
 - `tool_result` rewrites model-visible results for every session, main and subagent alike: a
   successful `edit` result gets its unified diff appended as a new text block (capped at 3,000
   characters with `[… diff cut; read the file to see the rest]`); an image `read` text block
@@ -457,10 +674,15 @@ back to the no-link marker. `formatList` still lists every open thread id with i
 - Advisor notes (`customType:"advisor"`) append one `Advisor` row per note to Oversight. They never
   speak for a side (`lastReplyMessage` skips them), and a `<form>` inside a note is inert.
 - Prompt-cache split: `before_agent_start` returns only byte-stable blocks — on the full path,
-  `VIBOARD_RULES` (thread discipline, form grammar, General/free-prose rule, spend markers, table
-  guidance; never terminal dimensions), `VIBE_TOOLSET_NOTE` (a short authority pointer; the
-  `context` handler still rewrites the host's `Toolset:` line to the fixed `VIBE_TOOLSET_TOOLS`
-  list), `VIBE_DELEGATE_NOTE`, and the `Context control note` whose only variable is availability
+  `VIBOARD_RULES` (thread discipline, form grammar, General/free-prose rule, spend markers, TODO
+  marker guidance — one active task, `{{todo:start <tag>}}`/`done`/`drop`, create tasks with the
+  todo tool — a Workers paragraph naming `viboard_spawn` (optional `agent`), `viboard_send`,
+  `viboard_kill`, `viboard_list`, host `wait` and the brief markers, table guidance; never terminal
+  dimensions), `VIBE_TOOLSET_NOTE` (a short authority pointer; the `context` handler still rewrites
+  the host's `Toolset:` line to the fixed 15-name `VIBE_TOOLSET_TOOLS` list — 8 board tools, `read`,
+  `todo`, 4 worker tools, `wait` — with no host `vibe_*` or `vb_*`/`viboard_wait` names),
+  `VIBE_DELEGATE_NOTE` (delegate to `viboard_spawn`, answer with `viboard_send`), and the
+  `Context control note` whose only variable is availability
   (on, off, revoked). In compact mode (`compactPrompt: "auto" | "on" | "off"`, default `"auto"`),
   `compactPromptFor` checks `ctx.model?.contextWindow ?? ctx.getContextUsage()?.contextWindow`; a
   known finite window `<= COMPACT_CONTEXT_WINDOW` (64_000) turns it on, `on` forces it and `off`
@@ -468,14 +690,20 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   first vibe turn (`compactPromptLatched` for main, `subagentCompact` for workers), reset on
   session reload and `session_shutdown`, so switching models mid-session keeps the cached bytes
   identical. Compact mode replaces the four director blocks with `VIBOARD_COMPACT_RULES` plus the
-  same `Context control note`, and suppresses only the periodic `VIBOARD_NUDGE`. Every volatile
+  same `Context control note` (the compact rules also name `viboard_spawn`/`viboard_send` and
+  forbid wait/poll), and suppresses only the periodic `VIBOARD_NUDGE`. Every volatile
   block rides ONE ephemeral `custom` message appended at the tail of `event.messages` in the
   `context` hook (type `viboard-reminder`, `display:false`; the runner marks it per-call): the plan
   protocol while drafting/reviewing, the per-stage plan gate, the budget warning/exhaustion prompt,
-  the full-path nudge, the peer note only while a worker runs, the one-shot acknowledgment/plan ack, the one-shot
-  `VIBOARD_AWAIT_NOTE` (JUDGE hunger score at `awaitJudgeThreshold`, phrase heuristic when no judge
-  role is configured), the one-shot context warning, and turn-mode deadline blocks. One-shots latch
-  for the whole turn (every tool-loop request) and clear at `agent_end`; closing a thread drops its
+  the TODO open-task note and task-budget alerts, the advisory unaccounted-work batch nag, the
+  full-path nudge, `VIBE_PEER_NOTE` only while a worker runs (peer id from the spawn result or
+  `viboard_list`), the one-shot acknowledgment/plan ack,
+  the one-shot telegraphic note set by `viboard_open`/`viboard_post`/`viboard_propose` when the
+  detector and `askTelegraphicJudge` agree, subject to one per turn, the thread cooldown and the
+  session cap, the one-shot `VIBOARD_AWAIT_NOTE` (JUDGE hunger score at `awaitJudgeThreshold`,
+  phrase heuristic when no judge role is configured), the one-shot context warning, and turn-mode
+  deadline blocks. One-shots latch for the whole turn (every tool-loop request) and clear at
+  `agent_end`; closing a thread drops its
   ack and rebuilds the deadline block without it, so the rest of the turn never names a closed
   thread. The tail is skipped for subagents and for the plugin's own side turns (an
   `AsyncLocalStorage` scope around `runEphemeralTurn`), so a judge in flight never blanks the main
@@ -504,18 +732,33 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   a click on its body focuses it. Every pane reserves one blank row above its bottom edge; the Input
   pane drops it while a form or the compaction overlay fills the body, and while the budget bar
   draws, so those run to the last body row. In normal composer states the Input body's bottom-most
-  row carries the selected thread's budget bar with a blank spacer row above it (two-row bodies
-  keep the composer above the bar; one-row bodies show the composer alone; `tokens`, `cost`,
-  `time` as used/limit, empty cap when unset; Oversight labelled
-  session-wide; mirrors muted and non-editable): render-recorded field rectangles are hit-tested
-  before pane body hits; click focuses a field, Left/Right/Tab switch, Enter/blur commits through
+  row carries the selected thread's budget bar with a dim horizontal rule directly above it and a
+  blank spacer above the rule when room allows (two-row bodies keep the composer above the bar with
+  no rule; one-row bodies show the composer alone; `tokens`, `cost`, `time` as used/limit with `∞`
+  for unset caps; Oversight labelled session-wide; mirrors muted and non-editable): render-recorded
+  field rectangles are hit-tested before pane body hits; click focuses a field, Left/Right/Tab switch,
+  Enter/blur commits through
   `parseBudgetField` (one event only on change), Esc cancels and refocuses the composer, and invalid
   text reverts with a notice and brief error paint. A budgeted card's spend slot shows the tightest
   measure instead of cost; no strip segment is added.
+- The TODO card sits directly below OVERSIGHT (`KIND_RANK`) with the same `warning` token. Its
+  subject is derived (`todoSubject`, e.g. `Fix build, Write notes`) and includes active tasks; its
+  two summary rows show the first two pending tasks with `☐` glyphs, `no tasks` when no open tasks
+  exist, or stay blank when only active (`in_progress`) tasks remain (`✓`/`⊘`/`▣` in the pane); its
+  status row shows counts (`1/3 done · 1 active`) plus a dim clickable ` · ledger`
+  link when it fits. Selecting it swaps Conversation for the checklist/ledger pane—whose key hints
+  (`l ledger/list`, `c messages`, arrows, space, s, x, a, n, r, del, b, u, reorder, drag) sit
+  directly above the Input strip below a muted rule with a blank spacer above it—and Input for
+  labeled prompts and the three-field task-budget editor. Checklist task rows are indented two cells
+  under their phase rows (status glyph column 4, content column 6; gutter/selection/drag stays in
+  columns 0-1). The ledger mode paints newest-first rows
+  (`12:04 ✓ Fix parser · Director (todo start)`, task-budget rows `▤ tag: 1k tok / $0.50 / 60s`,
+  `Operator (task budget)`). `c` enters conversation mode; `c`/Esc returns to the checklist. Its
+  budget bar mirrors Oversight's session-wide caps/spend and edits write Oversight.
 - Cards are exactly four content rows plus a blank row (stride 5). Title:
   `[t#] mm:ss $spend TYPE [WORKER session flavor] subject ... stamp` (the spend slot shows the
   budget's tightest-measure meter when the thread has a budget). TYPE tokens: `TOPIC`
-  (`customMessageLabel`), `PLAN` (`accent`), `WORKER` (`success`), `OVERSIGHT` (`warning`). Only the
+  (`customMessageLabel`), `PLAN` (`accent`), `WORKER` (`success`), `OVERSIGHT`/`TODO` (`warning`). Only the
   subject shortens; the drop ladder is countdown -> spend -> flavor -> session name -> type -> id,
   and the stamp always survives. The selected card gets an accent `▌` gutter on its four content
   rows and a lifted subject. An unselected card with a director or advisor row past the operator's
@@ -532,9 +775,13 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   steered, never queued, and keeps its activity row.
 - Stream strip: form marker (`● ask form` / `● plan review`), model with the compact effort glyph,
   advisor icon when configured, thinking-level word, preset extras, and the live `t/s` segment at
-  the right edge. Cost is never drawn. Input strip: the context reading (host gauge ladder), the
-  shimmering compaction phase to its right while a run paints, and the held-input indicator
-  (`─┤ 1 oversight  3 queued ├─`).
+  the right edge. Cost is never drawn. Input strip: the context reading (host gauge ladder, with
+  `×N` compactions, the queued-compaction shrink mark and dotted cut share, and armed/running
+  speculation tones), the shimmering compaction phase to its right while a run paints, and the
+  held-input indicator (`─┤ 1 oversight  3 queued ├─`). Clicking the shrink mark cancels the
+  viewed agent's queued compaction; clicking the gauge toggles the Context detail overlay. Both
+  strips and the overlay follow the viewed agent — main for director threads, the worker handle
+  for Worker mirrors, never borrowing the other's facts; a gone worker clears its reading.
 - Top border: left `ViBoard · N open · K await · sort <mode> · subagent badge`; right path, git
   branch, session name. Git drops first, then path, then the name. `ctrl-s` flips the sort mode on a
   Threads-focused board, and the drawn `sort <mode>` segment is clickable. Bottom chrome from 7 rows:
@@ -582,6 +829,12 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   history, autocomplete). Pointer reports arrive through the `viboard` canvas node; the board borrows
   `tui.mouse` (any-motion tracking) for its lifetime and clears it on close. A bare hover report —
   motion with no button, wheel or open drag — repaints nothing; drags, wheels and clicks still do.
+  A left drag inside Threads, Stream or Conversation selects that pane's text only and paints
+  inverse SGR on the selected cells; release copies through `copyText` and keeps the selection.
+  `Alt+C` (plus `Super+C` / `Ctrl+Shift+C`) copies the selection or the focused pane's visible rows;
+  the first `Esc` clears a selection before the second closes the board. A plain click copies
+  nothing. The selection clears on thread switch, TODO/conversation mode change, context detail
+  open, compaction cover, and a press outside the selected pane.
 - `StreamFeed` is an in-memory tail (24 blocks, 8,000 chars per block, 24,000 total) of text,
   thinking, and tool blocks. A tool call is one dim row (`▸ name detail`) with a ` · 3 lines` or
   ` · ✗ exit 1` result tail. The pane keeps earlier turns; only the live rate and turn summary
@@ -590,10 +843,12 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   where it is, and End or scrolling back to the tail re-arms the follow. A covering compaction
   clears the Stream body and centers the category key horizontally and vertically in the pane body;
   the feed returns when the run ends.
-- Timers: one contained 66 ms shimmer tick while any activity row, a drafting plan card, or a
-  running compaction's phase/sweep is live; one 1 s countdown tick while a deadline or parked
-  mirror counts down; the Worker expiry clock; compaction holds; the contained budget tick/expiry
-  clock (1 s while running, paused with the budget, cleared on shutdown).
+- Timers: one contained 66 ms shimmer tick while any activity row, a drafting plan card, a viewed
+  running speculation tick, or a running compaction's phase/sweep is live; one 1 s countdown tick
+  while a deadline or parked mirror counts down; one 1 s meter refresh while the board is open
+  (main and live mirrors, cleared on close/shutdown); the Worker expiry clock; compaction holds;
+  the contained budget tick/expiry clock (1 s while running, paused with the budget, cleared on
+  shutdown).
 - Compaction overlay: while a compaction covers Input (past a 150 ms reveal), the host `/context`
   map is painted on the terminal background — no panel tint, foreground colors only — with ten
   categories, largest-remainder allocation, and a grid
@@ -631,6 +886,21 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   auto-compaction starts with no map and paints the bar until the snapshot load lands. Keys,
   paste, and Input clicks are swallowed except `escape`. A failed host-module load degrades to
   status bands.
+- Context detail overlay: `src/context-detail.ts` is the host-free model; `BoardView` paints it in
+  Input below the compaction overlay and above forms/TODO/budget/composer. It opens from a gauge
+  click, bare `/context` while the board is open (arguments still hand off to the host), or
+  `BoardView.openContextDetail()`. Director threads load one `readContextDetail` snapshot per open
+  and paint the `/context` overview: usage/room/count/speculation/pending lines, stacked meter,
+  category legend, snapcompact savings and notices; categories open entry lists with selected
+  previews, and entries open the full sanitized body with Up/Down/Page/Home/End/wheel scroll.
+  Seam absent/undefined/throw shows meter lines plus `Full breakdown unavailable on this host.`
+  Worker mirrors skip loading (meter-only facts + `Category breakdown unavailable for worker
+  sessions on this host.`; a gone handle paints `Context unavailable for this worker session.`).
+  Modal keys except tab/shift+tab/ctrl chords; Esc closes only the panel, restoring composer/form
+  focus, and compaction start dismisses it. Per-agent meter extras live in `meterByAgent` (main and
+  live mirrors), refreshed on board open, reloads, compaction/mode/message/turn/tool/agent hooks,
+  thread selection, and the board-open 1 s timer; cancel calls the viewed handle's
+  `cancelPendingColdCompaction` feature-detected through `src/host.ts`.
 
 ### Settings and style
 
@@ -644,7 +914,9 @@ back to the no-link marker. `formatList` still lists every open thread id with i
 |`initialReplyDeadlineMode`|`nudge`|`conversationPercent`|70|
 |`successiveReplyDeadlineSeconds`|300|`successiveReplyDeadlineMode`|`turn`|
 |`hardUpdateDeadlineSeconds`|600|`contextTool`|true|
-|`compactPrompt`|`auto`| | |
+|`compactPrompt`|`auto`|`closedThreadRetentionSeconds`|900|
+|`closedThreadRetentionMax`|100|`threadMessageRetention`|100|
+|`telegraphicNudge`|true| | |
 
 - Defaults live in three places: `package.json` `omp.settings`, `DEFAULT_KNOBS`/
   `DEFAULT_PANE_LAYOUT` in `src/settings.ts`, and the `docs/MORE.md` table.
@@ -658,10 +930,10 @@ back to the no-link marker. `formatList` still lists every open thread id with i
   `~/.omp/agent/omp-viboard/style.yaml`. Two-level YAML subset; `brand.capBoost` 0-1, `glow.cells`
   0-12, `frame.focus` `off|always|live`; junk falls back to `DEFAULT_STYLE_SETTINGS`.
 - Settings timing: layout and most knobs apply on the next board open; nudge/await/rename/Worker/deadline
-  knobs apply from the next turn. `compactPrompt` is latched on the session's first vibe turn and
-  clears when the session reloads or shuts down, so changing it or the model takes effect in a new
-  session or after a restart. The board snapshots status settings at open because the host emits no
-  settings-change event.
+  and retention knobs apply from the next turn or board open. `compactPrompt` is latched on the
+  session's first vibe turn and clears when the session reloads or shuts down, so changing it or
+  the model takes effect in a new session or after a restart. The board snapshots status settings
+  at open because the host emits no settings-change event.
 
 ### Guards
 
@@ -669,14 +941,22 @@ Board mount and tool activation, in order: subagent (`ctx.agent.kind !== "main"`
 mode, vibe not active. The board belongs to the top-level session only. The `viboard_context` tool
 rides the same activation set as the `viboard_*` tools, and is removed from the active set when
 `contextTool` is off or the discipline is revoked; its own gate repeats that check inside `execute`.
+Worker tools are main-only and TUI-only (`error: "subagent"` / `"no ui"`); `viboard_spawn`
+additionally requires vibe mode (`error: "not vibe"`), while `viboard_send`/`viboard_kill`/
+`viboard_list` serve tracked workers outside vibe and refuse when no worker exists. `syncTool`
+offers the worker tools plus host `wait` only on a worker-capable host (`workerHost` seam or
+`workerHostAvailable`), and in vibe mode that host masks `vibe_spawn`/`vibe_send`/`vibe_wait`/
+`vibe_kill`/`vibe_list` and `task`; without the probe, worker tools stay inactive, no host tool is
+masked, and host tools remain usable. A missing runtime seam returns `error: "unavailable"`. Both
+the handler guard and `syncTool` follow this split.
 
 ## Key Directories
 
 |Path|Purpose|
 |---|---|
-|`src/`|Extension source loaded directly by omp; 18 modules, no build step|
-|`src/tui/`|Board rendering primitives over the host's reactive TUI: `text`, `theme`, `keys`, `entities`, `format` (vendored), `accent` (vendored), `markdown`, `layout`, `viewport`, `editor`, `form`, `board-node`|
-|`test/`|`bun:test` suite: one file per top-level module, plus `markdown` (tui), `skill`, and `helpers/tui.ts`|
+|`src/`|Extension source loaded directly by omp; 23 modules, no build step|
+|`src/tui/`|Board rendering primitives over the host's reactive TUI: `text`, `theme`, `keys`, `entities`, `format` (vendored), `accent` (vendored), `markdown`, `layout`, `viewport`, `selection`, `editor`, `form`, `board-node`|
+|`test/`|`bun:test` suite (28 files): one file per top-level module (including `worker-runtime`, `host-worker`, `host-contract`, `todo`, `todo-editor`, and `telegraphic`), plus `context` (control and snapshot), `selection`/`markdown` (tui), `skill`, `marketplace`, and `helpers/tui.ts`|
 |`test/helpers/`|`fakeTheme`, `plainMarkdown`, `hostMarkdown` shared board-test fakes|
 |`skills/viboard/`, `skills/context-control/`|Agent-facing skills shipped with the plugin; discovered from the package's `skills/` children|
 |`assets/`|README captures: `board.png`, `form.png`, `compact.png`; also tracked but unreferenced `frame-focus.png`|
@@ -705,7 +985,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.66.7  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.67.0  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -745,7 +1025,8 @@ These are the rules that keep an async, multi-threaded agent harness honest; a c
 is a regression even when the suite is green.
 
 - **Enforce at the capability boundary, not the handoff.** Workflow rules belong on the mutating tools
-  (`edit`, `write`, `ast_edit`), never on `vibe_spawn`/`vibe_send`/`task`: blocking a spawn breaks
+  (`edit`, `write`, `ast_edit`), never on `viboard_spawn`/`viboard_send`/`task` (or legacy
+  `vibe_spawn`/`vibe_send`): blocking a spawn breaks
   async multi-thread work and turns attribution markers into permission checks. Check moves, deletes,
   missing targets, and dangling or live symlinks, and exempt the sandbox (`local://`) by resolving it,
   not by trusting the string. Every `tool_call` hook fails open (`try/catch` → `undefined`), because
@@ -816,13 +1097,17 @@ is a regression even when the suite is green.
 
 |File|Role|
 |---|---|
-|`src/extension.ts`|Entry point (`export default viboardExtension(pi, options)`), the eight `viboard_*` tools (`viboard_open`/`viboard_post`/`viboard_list`/`viboard_read`/`viboard_close`/`viboard_plan`/`viboard_propose`/`viboard_budget`), `viboard_context` tool (`status`/`elide`/`pin`/`restore`/`compact`), `/viboard` and `/budget` commands, lifecycle hooks, queue, deadlines, rename, spend, budgets and budget bar, Worker-mirror orchestration, plan protocol, prompt injections, context marks/discipline. Test seams: `ViboardExtensionOptions` (settings, composer, statusSettings, style, subagents, advisor, activity, agents, awaitJudge, planJudge, ircSession, boardDeps, boardView, shimmer, compact, compactMap, contextView)|
-|`src/state.ts`|Pure domain: event types/builders/validation, `applyEvent`, `rebuildBoard`, drafts, thread ordering, form detection, queue/composer helpers, await heuristics, limits. Imports nothing|
-|`src/board-view.ts`|Fullscreen board: frame, panes, strips, layout, focus/key/mouse model, cards, conversation, composer (`EditorModel`), `BoardForm`, scrollbars, compaction overlay, render caches. `BoardViewDeps` starts at `:130`; `BoardView` at `:898`|
+|`src/extension.ts`|Entry point (`export default viboardExtension(pi, options)`), the eight board `viboard_*` tools (`viboard_open`/`viboard_post`/`viboard_threads`/`viboard_read`/`viboard_close`/`viboard_plan`/`viboard_propose`/`viboard_budget`), the four worker tools (`viboard_spawn`/`viboard_send`/`viboard_kill`/`viboard_list`), `viboard_context` tool (`status`/`elide`/`pin`/`restore`/`compact`), `/viboard`, `/todo`, `/prune` and `/budget` commands, lifecycle hooks, queue, deadlines, retention runner and `/viboard prune`, rename, spend, budgets and budget bar, TODO thread/markers/advisory nags/task budgets/ledger, Oversight seeding (`ensureOversightThread`), Worker-mirror orchestration, worker runtime lifecycle (`workerRuntimeFor`/`resetWorkerRuntime`/`workerCapability`/`syncTool` masking and `wait`), plan protocol, prompt injections, context marks/discipline, and `considerTelegraphic`. Board pane copy passes `copyText` through the `copyClipboard` seam. Test seams: `ViboardExtensionOptions` (settings, composer, statusSettings, style, subagents, advisor, activity, agents, awaitJudge, planJudge, telegraphicJudge, ircSession, boardDeps, boardView, shimmer, compact, compactMap, contextView, copyClipboard, workerHost)|
+|`src/telegraphic.ts`|Host-free telegraphic detector and guard: `detectTelegraphic`, `TelegraphicGuard`, `bodyHash`, `telegraphicExcerpt`, `telegraphicNote`, `VIBOARD_TELEGRAPHIC_NOTE_MARKER`|
+|`src/state.ts`|Pure domain: event types/builders/validation (`todo*` events, `buildOversightThreadEvent`, task budgets, `prune`/`trim` retention planning), `applyEvent`, `rebuildBoard`, drafts, `KIND_RANK` ordering, `awaitingOperator`, form detection, queue/composer helpers, await heuristics, limits. Imports nothing|
+|`src/todo.ts`|Host-free TODO model: normalization, task tags, prose markers/strip, markdown round-trip, ledger diffs/rebuild, tag-keyed task budgets, `/todo` verbs, read/context notes. Imports only `state`|
+|`src/todo-editor.ts`|Host-free TODO editor machine: selection identity, editor/conversation + list/ledger modes, prompts/confirm, add/rename/delete/start/done/drop, reorder/drag, task-budget fields, undo/commit. Imports `{state, todo}`|
+|`src/board-view.ts`|Fullscreen board: frame, panes, strips, layout, focus/key/mouse model, cards, TODO checklist/ledger/editor pane, conversation, composer (`EditorModel`), `BoardForm`, scrollbars, compaction overlay, render caches, pane selection frames/highlight, mouse drag, `Alt+C` copy, `copyText` seam. `BoardViewDeps` starts at `:208`; `BoardView` at `:1096`|
 |`src/irc.ts`|`IrcThreads`: runtime-only mirror of subagent sessions; lifecycle, labels, caps, streams, unsubscribe, prune|
-|`src/plan.ts`|Plan copy: review form HTML, decision replies, plan prompt/gate/markers, split prompt/parser/result|
+|`src/plan.ts`|Plan copy: review form HTML, decision replies, plan prompt/gate/markers (prompts brief through `viboard_spawn`), split prompt/parser/result|
 |`src/stream.ts`|`StreamFeed` (text/thinking/tool blocks, budgets) + `TokenRateMeter` delegation + shared tool-row helpers (`toolDetail`, `resultText`, `toolSummary`)|
 |`src/compaction.ts`|Host-free compaction-overlay model: categories, map geometry/allocation, scan/delete timing, result text, `formatContextMove`|
+|`src/context-detail.ts`|Host-free Context detail overlay model: overview rows/meter allocation, snapcompact/facts/room lines, entry previews/bodies, `ContextDetailModel` navigation and worker/gone modes|
 |`src/context-control.ts`|Host-free context-control model: mark types/parse, `applyMarks` request rewrite, turn ledger and misuse trips, prompt/notice text, discipline state|
 |`src/context-snapshot.ts`|Host-free `status` body: anchors, top entries, category totals, marks line, move details|
 |`src/status.ts`|Status-strip settings and segment formatters; inline context gauge; path/git formatters reused by the top border|
@@ -830,7 +1115,8 @@ is a regression even when the suite is green.
 |`src/style.ts`|`style.yaml` two-level parser, clamps, `frame.focus`, project-then-user file resolution|
 |`src/settings.ts`|`PLUGIN_NAME`, pane layout, `DEFAULT_KNOBS`, `readKnobs` (seconds -> ms, legacy keys, clamps)|
 |`src/composer.ts`|Composer settings + the host-provider wrapper: magic-keyword Tab completion over the captured autocomplete provider|
-|`src/host.ts`|Guarded host reads: agent roster, JUDGE-role probes, `tui.mouse` borrow, `/context` compaction map and `readContextView` snapshot|
+|`src/worker-runtime.ts`|Host-free `WorkerRuntime`: worker records/states, agent alias resolution, spawn validation, send routing (steer/queue/follow-up), kill, list (roster + definitions), persisted hydration, job-event usage folding, `pendingDelivery`, shutdown. Imports nothing|
+|`src/host.ts`|Guarded host reads and seams: `createWorkerToolSession`/`workerHostAvailable`/`createWorkerHost` worker-tool seams over `AsyncJobManager`, structured subagent runs, steering/follow-up turns, lifecycle keep-alive/release and `discoverAgents`, `readAgentNames`, agent roster, JUDGE-role probes including `askTelegraphicJudge`, `tui.mouse` borrow, `/context` compaction map and `readContextView` snapshot, `readTodoPhases`/`commitTodoPhases` live tracker seams with branch fallbacks, guarded clipboard copy (host OSC 52 plus tmux passthrough options)|
 |`src/tool-results.ts`|Pure `tool_result` rewrites: append a successful edit's unified diff (3,000-character cap with cut marker), name the file on image reads (`Read image file`/`Read SVG file` -> `Image <path>`), collapse adjacent bash progress frames to a marker plus the last frame, and annotate byte-matched write results with `(<N> line[s])` |
 |`src/tui/text.ts`|Cell-model helpers over the host width engine (`truncateToWidth`, `replaceCells`, `Ellipsis`)|
 |`src/tui/theme.ts`|`BoardTheme`/`StyleFn` aliases, `themeHex`, `blendHex`/`parseHex`/`toHex` hex helpers, `shimmerTiers`|
@@ -840,13 +1126,18 @@ is a regression even when the suite is green.
 |`src/tui/accent.ts`|Vendored host session accent (OKLCH arc, contrast clamp), session-accent stops for the frame ramp, caches|
 |`src/tui/markdown.ts`|`renderMarkdown` rows through the host renderer|
 |`src/tui/layout.ts`|`RowStack` (fixed/grow row budgets) and `ColumnSplit` (divider, measure)|
-|`src/tui/viewport.ts`|`Viewport`: clip, scrollbar geometry, reveal ranges|
+|`src/tui/viewport.ts`|`Viewport`: clip, scrollbar geometry, reveal ranges, `getLines`/`contentWidth` read-only accessors|
+|`src/tui/selection.ts`|Host-free pane selection model (`begin`/`extend`/`resolve`/`ranges`/`text`/`visibleText`/`inverseRow`); the one named seam over `@oh-my-pi/pi-tui/term/transcript-cells`|
 |`src/tui/editor.ts`|`EditorModel`: host `<editor>` node + field widget, undo, history, chip, autocomplete (mention palette, scope walk, inline emoji)|
 |`src/tui/form.ts`|`BoardForm`: host `parseHtmlForm` AST drawn as rows, cursor, per-field editors, submit|
 |`src/tui/board-node.ts`|`viboard`-role canvas node: painter, one whole-board hit, pointer sink|
-|`package.json`|Manifest: `omp.extensions`, 16 settings knobs, scripts, exact dev pins, `files`|
+|`test/worker-runtime.test.ts`|Host-free `WorkerRuntime` contract: alias resolution, spawn validation, send routing/drain, job events, kill, list, hydration, spend, `pendingDelivery`, shutdown|
+|`test/host-worker.test.ts`|`createWorkerHost` guarded branches: unavailable session/seams return undefined; spawn/steer/follow-up/kill/list/persisted/delivery/subscribe pure branches|
+|`test/host-contract.test.ts`|`createWorkerToolSession` and `workerHostAvailable` host-shape contract probes|
+|`test/telegraphic.test.ts`|Telegraphic detector fixtures, units, `TelegraphicGuard`, `bodyHash`/note helpers|
+|`package.json`|Manifest: `omp.extensions`, 22 settings knobs, scripts, exact dev pins, `files`|
 |`tsconfig.json`|Typecheck only: ES2022, `module: "Preserve"`, `moduleResolution: "bundler"`, `noEmit`, `strict`, `isolatedModules`, `types: ["bun"]`, `include: ["src","test"]`|
-|`skills/viboard/SKILL.md`|Shipped director skill: one thread per topic, operator-only decisions, forms, plan protocol, Worker relay, resume, close discipline|
+|`skills/viboard/SKILL.md`|Shipped director skill: one thread per topic, operator-only decisions, forms, plan protocol, worker tools and host `wait`, Worker relay, resume, close discipline|
 |`skills/context-control/SKILL.md`|Shipped context skill: workflow, thrash failure modes, decision table, three stopping rules|
 |`README.md`|Operator manual: install, why, board moves, keys, other install routes, uninstall; its bare-install example is a non-tag placeholder the release script leaves alone; points to `docs/MORE.md`|
 |`docs/MORE.md`|Operator detail moved verbatim from the README: settings, appearance, troubleshooting, internals, development|
@@ -903,16 +1194,18 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-20 with Bun 1.4.5: **1418 pass / 0 fail / 13,681 expect() calls across 20
-  files** (3.25 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-27 with Bun 1.4.5: **1761 pass / 0 fail / 20,987 expect() calls across 28
+  files** (6.94 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
-- Layout: 20 test files cover the 18 top-level `src` modules. `test/<module>.test.ts` mirrors
-  `src/<module>.ts` for 16 of them, including `tool-args`, `builtin-proxy`, `host`, and
-  `tool-results`; `context.test.ts` covers `src/context-control.ts` and `src/context-snapshot.ts`;
-  `markdown.test.ts` covers `src/tui/markdown.ts`; `skill.test.ts` covers the shipped skill;
-  `marketplace.test.ts` covers the marketplace catalog and package pins; `helpers/tui.ts` holds
-  shared fakes. Most `src/tui/*` modules have no direct test and are covered indirectly through
-  `board-view.test.ts`.
+- Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
+  `src/<module>.ts` for 21 of them, including `worker-runtime`, `host-worker`, `host-contract`,
+  `tool-args`, `builtin-proxy`, `host`, `tool-results`, `telegraphic`, `todo`, `todo-editor`, and
+  `context-detail`; `host-worker.test.ts` and `host-contract.test.ts` cover `src/host.ts` worker
+  seams; `context.test.ts` covers `src/context-control.ts` and `src/context-snapshot.ts`;
+  `selection.test.ts` and `markdown.test.ts` cover `src/tui/selection.ts` and `src/tui/markdown.ts`;
+  `skill.test.ts` covers the shipped skill; `marketplace.test.ts` covers the marketplace catalog and
+  package pins; `helpers/tui.ts` holds shared fakes. Most `src/tui/*` modules have no direct test
+  and are covered indirectly through `board-view.test.ts`.
 - Board tests drive the real `BoardView` headlessly: fake `BoardViewDeps` with a mutable terminal
   (40x120 default), `fakeTheme()`/`hostMarkdown`, `view.render(width)`, and `view.handleInput()`.
   Frame scrapers assume row 0 is the border and read the divider from the `┬` on row 0, falling back
@@ -934,7 +1227,21 @@ is a regression even when the suite is green.
   title template and drop ladder, strip segments and budget drop order, notice rows, form semantics
   (`Other` row, select wrap, paging, field blocks, no background, counters, placeholders, the
   overflow marker, Enter-advances and Tab wrap), deadline gates, Worker titles/steering, plan split,
-  frame chrome/junctions/footer hints, prompt markers, `questionFormError` naming the matched
+  frame chrome/junctions/footer hints, prompt markers and token pins (`VIBOARD_RULES` <= 540,
+  twelve board+worker tools <= 1171 strict and the 13-tool total 1643, `viboard_context` <= 530,
+  static prompt <= 780, compact static <= 235, worker note <= 170, compact worker note <= 115),
+  worker tool names/approvals/guards and unavailable-host fallback, masking and active sets (host
+  `vibe_*` and `task` masked only on a worker-capable host in vibe mode; non-vibe live-worker set
+  is send/kill/list/wait; no-worker restore), `createWorkerToolSession`/`workerHostAvailable`/
+  `createWorkerHost` host seams, `WorkerRuntime` spawn/send/kill/list/hydrate/pendingDelivery/
+  shutdown, queue delivery gating while a tracked worker result is pending (`workerDeliveryPending`
+  in wait flush and retry), spawn/send pairing (`spawnBriefList`/`spawnNameList`/`spawnRunIds`/
+  `resolveToolSlot`/`exhaustedPlanRefusal`/`tool_execution_*`), director prompt negative assertions
+  (no `vibe_*`, `viboard_wait`, or `vb_*`; `VIBE_TOOLSET_TOOLS` carries the 4 worker tools and
+  `wait`), `ircSteerPrompt` naming `viboard_send`, TODO card/pane/ledger strings and keys,
+  `todo`/`todo-actor`/`todo-task-budget`/`todo-task-time` event validation, task tags/migration,
+  and `/todo` verbs,
+  `questionFormError` naming the matched
   `ASK_PHRASES` entry, `error: "form required"`, `error: "undecided"`, the two-step close agreement
   (`error: "pending"` / `"form open"`, durable `closeRequest` marker, operator row before the close
   event), the `ctrl-r` review-row close predicate and direct close, manifest parity, and skill
@@ -967,7 +1274,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.66.7`; newest tag `v0.66.7` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.67.0`; newest tag `v0.67.0` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -981,7 +1288,7 @@ Facts an operator or support reader relies on; they have no better home.
 - A `post` or `read` whose `thread` argument is missing lands on the thread the operator wrote in
   last — notice rows (gate, review, update) do not count — and a `post` falls back to the only open
   thread. A thread the operator opened but has not written in yet (its only row is the title echo)
-  is invisible to `viboard_list`, to both defaults, and in the open-id guidance; the operator still
+  is invisible to `viboard_threads`, to both defaults, and in the open-id guidance; the operator still
   sees it on the board and `formatWidgetLines` still counts it. `close` never defaults: asking to
   close is a data-sensitive request, so a missing id is refused with the open ids. An explicit id
   always wins.
@@ -1024,7 +1331,9 @@ Facts an operator or support reader relies on; they have no better home.
   bare `/rename` and `/btw`, and every other known host command, hand off. A refused command shows
   the notice row and sends nothing.
 - A notice row draws as a labelled rule (`───── ⓘ text ─────`), never as a speaker: compaction,
-  `ctrl-u` update, `ctrl-r` review, and the form-open note. Runtime notices (failed send/steer/form,
+  `ctrl-u` update, `ctrl-r` review, and the form-open note. Long notice text wraps on word
+  boundaries inside the same rule frame, with continuation rows aligned under the first row's text;
+  a pane too narrow to frame wraps under the glyph instead. Runtime notices (failed send/steer/form,
   unreadable form, no active form, sort toggle) draw the same rule in the `error` token at the
   thread tail, one at a time, cleared by the next action or a thread switch, never persisted.
   `sending…`/`compacting…` are bottom-row progress markers, not messages.
@@ -1053,7 +1362,7 @@ Facts an operator or support reader relies on; they have no better home.
   older build replays a promoted thread as a topic.
 - Plan-mode read-only behavior and the pre-propose gate are prompt-enforced, not host-enforced, and
   scoped to the worker drafting the plan.
-- While a plan review is open the hints read `ctrl-f plan review` and hide `ctrl-r review & close`.
+- While a plan review is open the hints read `C-f plan review` and hide `C-r review & close`.
 - `promptNudgeGap` counts quiet turns: 0 reminds on every turn, 2 on turns 1, 4, 7, ...
 - Settings timing: layout and most knobs apply on the next board open; nudge/await/rename/Worker/deadline
   knobs apply from the next turn; `compactPrompt` latches on the first vibe turn and clears when the
@@ -1064,7 +1373,10 @@ Facts an operator or support reader relies on; they have no better home.
 - `style.yaml` is read when a session loads, so edits land on a new session or an omp restart.
   Out-of-range values clamp; unknown keys are ignored.
 - The permanent thread is created as `Oversight`, displayed as `General`, and pinned above every
-  other card. Closing refuses with `error: "permanent"`; opening a second one is refused too.
+  other card. `reload()` and `showBoard` seed it through `ensureOversightThread` (one flagged `create`
+  event, title `General`, next free id) when the branch lacks a thread of kind `oversight`, after
+  `rebuildBoard`'s legacy `Oversight` promotion/retitle. Closing refuses with `error: "permanent"`;
+  opening a second one is refused too.
 - Free prose's one home is the final assistant message, which is mirrored to General. The `viboard_*`
   tools are for forms and mid-turn status; a turn that posts to General (form or text) is not mirrored,
   so its prose is not repeated there.
