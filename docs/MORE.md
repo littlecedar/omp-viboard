@@ -119,8 +119,9 @@ and active-session wallclock seconds. The tightest remaining ratio governs the l
 from 80%, `exhausted` at or over a cap. Zero, blank or omitted caps unset that cap; all three unset
 removes the budget. There is no settings knob.
 
-Set caps from the bar at the bottom of Input: click a field, type (digits, `.`, `k`/`m` for
-tokens; `$` for cost; `s`/`m`/`h` or `mm:ss` for time), then Enter or blur to commit, Tab or the
+Set caps from the bar at the bottom of Input, which sits below a dim horizontal rule. Unset caps
+show `∞` as the denominator. Click a field, type (digits, `.`, `k`/`m` for tokens; `$` for cost;
+`s`/`m`/`h` or `mm:ss` for time), then Enter or blur to commit, Tab or the
 arrow keys to move between fields, Esc to cancel. Blank or `0` clears one cap; clearing all three
 removes the budget. Invalid text reverts with a notice and writes nothing. The director can set the
 same caps with `viboard_budget`, and `/budget` on the selected thread accepts `off`, `200k`, `$5`,
@@ -457,7 +458,7 @@ it back.
 - `Enter` on an empty composer sends the oldest non-deferred queued prompt now; its row lands and
   the band entry clears. `Ctrl+Up` recalls the newest into Input as plain text; the next `Enter`
   sends it as an ordinary reply, and a recall leaves no row behind. The placeholder reads
-  `enter sends the next queued prompt`, or `ctrl+up recalls the next queued prompt` when only
+  `enter sends the next queued prompt`, or `C+up recalls the next queued prompt` when only
   deferred remain.
 - A queued reply on a thread with an unanswered form waits until the form is answered or the thread
   closes. A queued form answer goes to the front.
@@ -501,8 +502,10 @@ numbers for a worker.
 The director's prose appears in `Oversight` as each assistant message finishes; advisor notes appear
 there or in the relevant `WORKER` card. Advisor and system notices do not count as a speaker or change
 the waiting side. Compaction, status, review, and form notices appear as labelled rules in
-Conversation; a failed request is one `Error` rule in `General`, never the director's words; a
-failed send or submit appears as a temporary notice.
+Conversation; a notice longer than its pane wraps inside the rule frame, aligning its continuation
+rows under the text, and a narrow pane too small to frame wraps under the glyph. A failed request is
+one `Error` rule in `General`, never the director's words; a failed send or submit appears as a
+temporary notice.
 
 Context actions add one labelled `Context` row per action per turn to every open thread
 (`context 62% → 41% · elided 3 results (~24.1k tokens)`); discipline warnings and the revocation land

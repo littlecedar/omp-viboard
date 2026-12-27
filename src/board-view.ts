@@ -164,11 +164,11 @@ const BUDGET_FIELDS = ["tokens", "cost", "seconds"] as const;
 type BudgetField = (typeof BUDGET_FIELDS)[number];
 const BUDGET_FIELD_LABEL: Record<BudgetField, string> = { tokens: "tokens", cost: "cost", seconds: "time" };
 
-const REVIEW_ACTION = "ctrl-r review & close";
-const COMPACT_ACTION = "ctrl-k compact";
-const NEW_ACTION = "ctrl-n new";
-const PLAN_ACTION = "ctrl-p plan";
-const UPDATE_ACTION = "ctrl-u request update";
+const REVIEW_ACTION = "C-r review & close";
+const COMPACT_ACTION = "C-k compact";
+const NEW_ACTION = "C-n new";
+const PLAN_ACTION = "C-p plan";
+const UPDATE_ACTION = "C-u request update";
 /** The notice row for a reply typed while an ask form is open; the instruction itself stays out of the body. */
 const FORM_OPEN_ROW = "typed while the form is open";
 /** Shown when a selected mirror has no live feed left; never the director's blocks. */
@@ -447,7 +447,15 @@ function isNotice(message: Message): boolean {
   return message.notice !== undefined || message.label === COMPACTION_LABEL;
 }
 
-/** `───── ⓘ text ─────`, or the bare truncated label when the pane is too narrow to frame it. */
+/** A wrapped framed notice's fixed left rule, and the least text width worth framing. */
+const NOTICE_GUTTER = 2;
+const NOTICE_MIN_FRAME_TEXT = 4;
+
+/**
+ * `───── ⓘ text ─────`, or the bare label when the pane is too narrow to frame it. Long text
+ * wraps inside the same rule frame, continuation rows aligned under the first row's text; a
+ * pane too narrow for the frame hangs continuation rows under the glyph instead.
+ */
 function noticeRow(
   text: string,
   width: number,
@@ -455,14 +463,40 @@ function noticeRow(
   glyph: string,
   rule: string,
   tone: ThemeColor = "muted",
-): string {
+): string[] {
   const inner = Math.max(1, width - 2);
   const cell = visibleWidth(rule) === 1 ? rule : "-";
   const label = ` ${glyph} ${text} `;
   const remaining = inner - visibleWidth(label);
-  if (remaining < 4) return `  ${style(tone, truncateToWidth(`${glyph} ${text}`, inner, Ellipsis.Unicode))}`;
-  const left = Math.floor(remaining / 2);
-  return `  ${style("dim", cell.repeat(left))}${style(tone, label)}${style("dim", cell.repeat(remaining - left))}`;
+  if (remaining >= 4) {
+    const left = Math.floor(remaining / 2);
+    return [
+      `  ${style("dim", cell.repeat(left))}${style(tone, label)}${style("dim", cell.repeat(remaining - left))}`,
+    ];
+  }
+  const bare = `${glyph} ${text}`;
+  if (visibleWidth(bare) <= inner) return [`  ${style(tone, bare)}`];
+  const prefix = ` ${glyph} `;
+  const prefixWidth = visibleWidth(prefix);
+  // Reserve one space and at least one rule cell after every wrapped chunk.
+  const frameTextWidth = inner - NOTICE_GUTTER - prefixWidth - 2;
+  if (frameTextWidth >= NOTICE_MIN_FRAME_TEXT) {
+    return wrapTextWithAnsi(text, frameTextWidth).map((chunk, index) => {
+      const lead = index === 0 ? prefix : " ".repeat(prefixWidth);
+      const trail = Math.max(1, inner - NOTICE_GUTTER - prefixWidth - visibleWidth(chunk) - 1);
+      return `  ${style("dim", cell.repeat(NOTICE_GUTTER))}${style(tone, `${lead}${chunk} `)}${style("dim", cell.repeat(trail))}`;
+    });
+  }
+  const barePrefix = `${glyph} `;
+  const barePrefixWidth = visibleWidth(barePrefix);
+  const hangWidth = inner - barePrefixWidth;
+  if (hangWidth >= 1) {
+    return wrapTextWithAnsi(text, hangWidth).map((chunk, index) => {
+      const lead = index === 0 ? barePrefix : " ".repeat(barePrefixWidth);
+      return `  ${style(tone, `${lead}${chunk}`)}`;
+    });
+  }
+  return wrapTextWithAnsi(`${glyph} ${text}`, inner).map(chunk => `  ${style(tone, chunk)}`);
 }
 
 /**
@@ -912,7 +946,7 @@ function conversationPendingLines(
   for (const row of pending) {
     lines.push("");
     if (row.notice !== undefined) {
-      lines.push(noticeRow(`${row.text} · queued for: ${queuedAge(now - row.queuedAt)}`, width, style, glyph, rule));
+      lines.push(...noticeRow(`${row.text} · queued for: ${queuedAge(now - row.queuedAt)}`, width, style, glyph, rule));
       continue;
     }
     lines.push(quiet(`Operator · ${stamp(row.queuedAt, now)} · queued for: ${queuedAge(now - row.queuedAt)}`));
@@ -1646,8 +1680,8 @@ export class BoardView {
           return this.#renderTodoPrompt(width, height);
         }
         if (this.#budgetEdit !== undefined && this.#budgetEdit.threadId !== this.#selected) this.#blurBudget();
-        const bar = this.#budgetRow(width, height);
-        const composerHeight = bar === undefined ? height : Math.max(1, height - 2);
+        const footer = this.#budgetFooter(width, height);
+        const { contentHeight: composerHeight } = this.#paneFooterLayout(height, footer?.length ?? 0);
         const popup =
           this.focused && this.#focus === "input" && this.#titlePrompt === false
             ? this.#editor.autocompleteView()
@@ -1672,12 +1706,7 @@ export class BoardView {
           content =
             popupRows === 0 ? composer : [...this.#renderSuggestions(popup, width, popupRows), ...composer];
         }
-        if (bar === undefined) return content;
-        const rows = content.slice(0, composerHeight);
-        while (rows.length < composerHeight) rows.push("");
-        if (height >= 3) rows.push("");
-        rows.push(bar);
-        return rows;
+        return this.#fitPaneRows(content, height, footer);
       },
       fill: () =>
         this.#compactionCovering() ||
@@ -2145,7 +2174,7 @@ export class BoardView {
     if (this.#editor.text() === "") {
       const hint = this.#selected === undefined ? undefined : this.#deps.queueHint?.(this.#selected);
       if (hint === "ship") return "enter sends the next queued prompt";
-      if (hint === "recall") return "ctrl+up recalls the next queued prompt";
+      if (hint === "recall") return "C+up recalls the next queued prompt";
     }
     return this.#readOnly() ? "Steer this worker (via the director)" : "Reply to this thread";
   }
@@ -4241,18 +4270,18 @@ export class BoardView {
 
   #budgetFieldValue(view: ThreadBudgetView, field: BudgetField): string {
     if (field === "tokens") {
-      const cap = view.caps.tokens === null ? "" : formatBudgetTokens(view.caps.tokens);
+      const cap = view.caps.tokens === null ? "∞" : formatBudgetTokens(view.caps.tokens);
       return `tokens ${formatBudgetTokens(view.spend.tokens)}/${cap}`;
     }
     if (field === "cost") {
-      const cap = view.caps.cost === null ? "" : `$${view.caps.cost.toFixed(2)}`;
+      const cap = view.caps.cost === null ? "∞" : `$${view.caps.cost.toFixed(2)}`;
       return `cost $${view.spend.cost.toFixed(2)}/${cap}`;
     }
-    const cap = view.caps.seconds === null ? "" : formatBudgetClock(view.caps.seconds * 1_000);
+    const cap = view.caps.seconds === null ? "∞" : formatBudgetClock(view.caps.seconds * 1_000);
     return `time ${formatBudgetClock(view.wallclockMs)}/${cap}`;
   }
 
-  /** The one-row budget bar on the Input body's bottom row, recording hit rectangles. */
+  /** The budget bar renderer; `#budgetFooter` wraps it with the rule row above. Records hit rectangles. */
   #budgetRow(width: number, height: number): string | undefined {
     if (height < 2) return undefined;
     const selected = this.#selectedBudget();
@@ -4289,6 +4318,29 @@ export class BoardView {
     this.#budgetHits = hits;
     this.#budgetBarRow = height - 1;
     return rendered;
+  }
+
+  /**
+   * Shared Input footer arithmetic: full body height plus footer row count in, content height and
+   * optional blank spacer out. Height 1 has no footer; height 2 is composer + bar with no rule or
+   * spacer; height 3 is composer + rule + bar; height 4+ adds a blank spacer when room allows.
+   */
+  #paneFooterLayout(height: number, footerRows: number): { contentHeight: number; spacer: boolean } {
+    const spacer = footerRows > 0 && height - footerRows >= 2;
+    return { contentHeight: Math.max(1, height - footerRows - (spacer ? 1 : 0)), spacer };
+  }
+
+  /** An inert full-width horizontal chrome rule for pane footers. */
+  #chromeRule(width: number): string {
+    return this.#style("borderMuted", this.#frameGlyphs().horizontal.repeat(Math.max(1, width)));
+  }
+
+  /** The budget footer: an inert full-width rule above the bar when the body is tall enough. */
+  #budgetFooter(width: number, height: number): string[] | undefined {
+    const bar = this.#budgetRow(width, height);
+    if (bar === undefined) return undefined;
+    if (height < 3) return [bar];
+    return [this.#chromeRule(width), bar];
   }
 
   #budgetClick(field: BudgetField): void {
@@ -4885,7 +4937,7 @@ export class BoardView {
     const theme = this.#deps.theme;
     const glyph = theme.symbols.symbol("status.info");
     const rule = theme.symbols.box.horizontal;
-    return ["", noticeRow(notice.text, width, this.#style, glyph, rule, "error")];
+    return ["", ...noticeRow(notice.text, width, this.#style, glyph, rule, "error")];
   }
 
   #markPlanRevealed(threadId: string, index: number): void {
@@ -5234,6 +5286,19 @@ export class BoardView {
       paneHeight: this.#todoPaneHeight,
     };
     return rows;
+  }
+
+  /**
+   * Fit content into the full body height: clip and pad to `contentHeight`, push the optional blank
+   * spacer, then append the footer rows (rule and bar) in order. Returns exactly `height` rows.
+   */
+  #fitPaneRows(rows: readonly string[], height: number, footer: readonly string[] | undefined): readonly string[] {
+    const { contentHeight, spacer } = this.#paneFooterLayout(height, footer?.length ?? 0);
+    const fitted = rows.slice(0, contentHeight);
+    while (fitted.length < contentHeight) fitted.push("");
+    if (spacer) fitted.push("");
+    if (footer !== undefined) fitted.push(...footer);
+    return fitted;
   }
 
   /** TODO prompt Input body: labeled prompts and the budget three-field form. */
@@ -6341,7 +6406,6 @@ export class BoardView {
     if (mode === undefined) return this.#style("muted", text);
     return shimmerText(text, Date.now(), mode, shimmerTiers(this.#deps.theme));
   }
-
   /** Key hints, highest priority first: the fitter keeps the head and drops the whole tail. */
   #footerHints(): string[] {
     const actions: string[] = [];
@@ -6357,10 +6421,10 @@ export class BoardView {
     const parts =
       this.#focus === "threads"
         ? this.#readOnly()
-          ? ["↑/↓ select", "tab pane", update, "enter or type to steer", ...actions, "esc exit", "ctrl-s sort"]
-          : ["↑/↓ select", "tab pane", update, "enter or type to reply", ...actions, "esc exit", "ctrl-s sort"]
+          ? ["↑/↓ select", "tab pane", update, "enter or type to steer", ...actions, "esc exit", "C-s sort"]
+          : ["↑/↓ select", "tab pane", update, "enter or type to reply", ...actions, "esc exit", "C-s sort"]
         : this.#focus === "conversation" || this.#focus === "stream"
-          ? ["↑/↓ pgup pgdn home end scroll", "tab pane", update, ...actions, "esc exit"]
+          ? ["↑/↓/pg/home/end scroll", "tab pane", update, ...actions, "esc exit"]
           : this.#focus === "form"
             ? ["↑/↓ move", "tab fields", update, "enter submit", ...actions, "esc back", "space pick"]
             : ["tab pane", update, ...actions, "esc exit"];
@@ -6368,7 +6432,7 @@ export class BoardView {
     if (this.#selection !== undefined) kept.unshift("alt+c copy", "esc clear");
     if (this.#focus !== "form" && this.#threads().some(thread => activeFormMessage(thread) !== undefined)) {
       const planChoice = this.#threads().some(thread => activeFormMessage(thread)?.choice === "plan");
-      kept.push(planChoice ? "ctrl-f plan review" : "ctrl-f ask form");
+      kept.push(planChoice ? "C-f plan review" : "C-f ask form");
     }
     return kept;
   }
@@ -6383,7 +6447,7 @@ export class BoardView {
   #deadlineAction(): string {
     const thread = this.#thread();
     if (thread === undefined || thread.kind === "irc" || this.#deps.toggleDeadlines === undefined) return "";
-    return thread.deadlineMuted === true ? "ctrl-t unmute timer" : "ctrl-t mute timer";
+    return thread.deadlineMuted === true ? "C-t unmute timer" : "C-t mute timer";
   }
 
   /** Clicking the `sort <mode>` run flips the mode exactly like ctrl-s. */

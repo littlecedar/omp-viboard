@@ -923,13 +923,17 @@ describe("board view", () => {
       expect(side(body[strip - 1]!).trim()).toBe("");
       expect(side(body[strip - 2]!).trim()).not.toBe("");
     }
-    // Lower panes: Stream ends blank above the separator; Input ends on the budget bar with its spacer above.
+    // Lower panes: Stream ends blank above the separator; Input ends on the budget bar with a rule above it
+    // and a blank spacer above the rule.
     const last = body.length - 1;
     expect(sides[0]!(body[last]!).trim()).toBe("");
     expect(sides[0]!(body[last - 1]!).trim()).not.toBe("");
     expect(sides[1]!(body[last]!)).toContain("budget  tokens");
-    expect(sides[1]!(body[last - 1]!).trim()).toBe("");
-    expect(sides[1]!(body[last - 2]!).trim()).not.toBe("");
+    const ruleRow = sides[1]!(body[last - 1]!);
+    expect(ruleRow.trim()).toMatch(/^─+$/);
+    expect(ruleRow.length).toBe(sides[1]!(body[last]!).length);
+    expect(sides[1]!(body[last - 2]!).trim()).toBe("");
+    expect(sides[1]!(body[last - 3]!).trim()).not.toBe("");
     expect(plain(lines[body.length + 1]!).startsWith("├")).toBe(true);
     expect(plain(lines[body.length + 2]!).startsWith("│")).toBe(true);
     // A short terminal keeps the Stream row and, at two Input rows, both composer and bar (no spacer).
@@ -1248,9 +1252,9 @@ describe("board view", () => {
     expect(raw).toContain("\x1b[38;5;244m>\x1b[39m");
     expect(raw).toContain("\x1b[38;5;141m👥 3\x1b[39m");
     // The review action moved to the bottom row; the top carries no action run.
-    expect(raw).not.toContain("ctrl-r");
+    expect(raw).not.toContain("C-r");
     const lines = h.view.render(200);
-    expect(lines[footerTop(lines)]!).toContain("\x1b[38;5;244mctrl-r review & close\x1b[39m");
+    expect(lines[footerTop(lines)]!).toContain("\x1b[38;5;244mC-r review & close\x1b[39m");
     expect(plain(raw).endsWith("╮")).toBe(true);
   });
 
@@ -2498,7 +2502,7 @@ describe("board view", () => {
     h.view.render(120);
     h.view.handleInput("\x0e");
     expect(leftText(h.view.render(120))).not.toContain("New thread");
-    expect(plain(h.view.render(120).at(-1)!)).not.toContain("ctrl-n");
+    expect(plain(h.view.render(120).at(-1)!)).not.toContain("C-n");
   });
 
   test("ctrl-p opens the title prompt in plan mode", () => {
@@ -2585,13 +2589,13 @@ describe("board view", () => {
       createPlanThread: () => ({ ok: true, id: "t3" }),
     });
     const lines = h.view.render(200);
-    expect(plain(lines[0]!)).not.toContain("ctrl-");
+    expect(plain(lines[0]!)).not.toContain("C-");
     const bottom = footerText(lines);
     // Review first, then the create actions, across the wrapped rows.
-    expect(bottom.indexOf("ctrl-r review & close")).toBeLessThan(bottom.indexOf("ctrl-p plan"));
-    expect(bottom.indexOf("ctrl-p plan")).toBeLessThan(bottom.indexOf("ctrl-n new"));
+    expect(bottom.indexOf("C-r review & close")).toBeLessThan(bottom.indexOf("C-p plan"));
+    expect(bottom.indexOf("C-p plan")).toBeLessThan(bottom.indexOf("C-n new"));
     const topicOnly = harness({ board, initialThreadId: t1, createThread: () => ({ ok: true, id: "t2" }) });
-    expect(footerText(topicOnly.view.render(200))).not.toContain("ctrl-p");
+    expect(footerText(topicOnly.view.render(200))).not.toContain("C-p");
   });
 
   test("bottom hints advertise ctrl-n only when the board can create threads", () => {
@@ -2599,13 +2603,13 @@ describe("board view", () => {
     const t1 = open(board, "One", "first", 10);
     const h = harness({ board, initialThreadId: t1, createThread: () => ({ ok: true, id: "t2" }) });
     const lines = h.view.render(200);
-    expect(plain(lines[0]!)).not.toContain("ctrl-");
-    expect(footerText(lines)).toContain("ctrl-n new");
-    expect(footerText(lines)).toContain("ctrl-r review & close");
+    expect(plain(lines[0]!)).not.toContain("C-");
+    expect(footerText(lines)).toContain("C-n new");
+    expect(footerText(lines)).toContain("C-r review & close");
     // The top border is brand, counts and the right path segment.
     const narrow = plain(h.view.render(50)[0]!);
     expect(narrow).toContain("📁");
-    expect(narrow).not.toContain("ctrl-");
+    expect(narrow).not.toContain("C-");
   });
 
   test("an oversight thread offers no review & close", async () => {
@@ -2620,9 +2624,9 @@ describe("board view", () => {
     });
     expect(h.view.selectedThreadId).toBe("t1");
     const bottom = footerText(h.view.render(200));
-    expect(bottom).not.toContain("ctrl-r review & close");
-    expect(bottom).toContain("ctrl-p plan");
-    expect(bottom).toContain("ctrl-n new");
+    expect(bottom).not.toContain("C-r review & close");
+    expect(bottom).toContain("C-p plan");
+    expect(bottom).toContain("C-n new");
     expect(plain(h.view.render(200)[0]!)).not.toContain("OVERSIGHT");
     // No review hint, so a click on that stretch cannot request a review.
     h.view.handleInput("\x1b[<0;40;40M");
@@ -2639,9 +2643,9 @@ describe("board view", () => {
         createPlanThread: () => ({ ok: true, id: "t3" }),
       }).view.render(200),
     );
-    expect(topicBottom).toContain("ctrl-r review & close");
-    expect(topicBottom).toContain("ctrl-p plan");
-    expect(topicBottom).toContain("ctrl-n new");
+    expect(topicBottom).toContain("C-r review & close");
+    expect(topicBottom).toContain("C-p plan");
+    expect(topicBottom).toContain("C-n new");
   });
 
   test("bottom actions share the hint style instead of accent", () => {
@@ -2656,14 +2660,14 @@ describe("board view", () => {
     });
     const lines = h.view.render(200);
     const dim = `\x1b[38;5;${FRAME_COLORS.dim}m`;
-    const reviewLine = lines.find(line => plain(line).includes("ctrl-r review & close"))!;
-    const newLine = lines.find(line => plain(line).includes("ctrl-n new"))!;
-    expect(reviewLine).toContain(`${dim}ctrl-r review & close\x1b[39m`);
-    expect(newLine).toContain(`${dim}ctrl-n new\x1b[39m`);
-    expect(lines.join("")).not.toContain(`\x1b[38;5;${FRAME_COLORS.accent}mctrl-r review & close`);
+    const reviewLine = lines.find(line => plain(line).includes("C-r review & close"))!;
+    const newLine = lines.find(line => plain(line).includes("C-n new"))!;
+    expect(reviewLine).toContain(`${dim}C-r review & close\x1b[39m`);
+    expect(newLine).toContain(`${dim}C-n new\x1b[39m`);
+    expect(lines.join("")).not.toContain(`\x1b[38;5;${FRAME_COLORS.accent}mC-r review & close`);
     // The top border carries no hints at all.
     expect(lines[0]!).not.toContain("↑/↓ select");
-    expect(lines[0]!).not.toContain("ctrl-r");
+    expect(lines[0]!).not.toContain("C-r");
   });
 
   test("ctrl-r records and sends the review request", async () => {
@@ -2684,22 +2688,22 @@ describe("board view", () => {
     expect(o.sent).toEqual([]);
   });
 
-  test("bottom hints advertise ctrl-k compact only when the seam exists", () => {
+  test("bottom hints advertise C-k compact only when the seam exists", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);
     const withSeam = harness({ board, initialThreadId: t1, initialFocus: "input", compact: () => {} });
     const wide = footerText(withSeam.view.render(200));
     // Review first (the click target never moves), then compact before the create actions.
-    expect(wide.indexOf("ctrl-r review & close")).toBeLessThan(wide.indexOf("ctrl-k compact"));
-    expect(wide.indexOf("ctrl-k compact")).toBeLessThan(wide.indexOf("esc exit"));
+    expect(wide.indexOf("C-r review & close")).toBeLessThan(wide.indexOf("C-k compact"));
+    expect(wide.indexOf("C-k compact")).toBeLessThan(wide.indexOf("esc exit"));
     const inputRun = (width: number): string => footerText(withSeam.view.render(width));
-    expect(inputRun(120)).toContain("ctrl-k compact");
+    expect(inputRun(120)).toContain("C-k compact");
     // The narrow frame keeps its invariants: review survives, nothing is cut mid-word.
-    expect(inputRun(85)).toContain("ctrl-r review & close");
-    expect(inputRun(85)).toContain("ctrl-k compact");
+    expect(inputRun(85)).toContain("C-r review & close");
+    expect(inputRun(85)).toContain("C-k compact");
     expect(inputRun(85)).not.toContain("…");
     const without = harness({ board, initialThreadId: t1, initialFocus: "input" });
-    expect(footerText(without.view.render(200))).not.toContain("ctrl-k");
+    expect(footerText(without.view.render(200))).not.toContain("C-k");
   });
 
   test("ctrl-k compacts once while the injected run holds the marker", () => {
@@ -2747,7 +2751,7 @@ describe("board view", () => {
     // The repeating marquee fills the footer row and keeps every hint out.
     expect(row).toContain(" · Compacting... · Compacting...");
     expect(footerText(lines)).not.toContain("tab pane");
-    expect(row).not.toMatch(/ctrl-/);
+    expect(row).not.toMatch(/C-/);
     expect(visibleWidth(lines[footerTop(lines)]!)).toBe(120);
     expect(bottomBorderText(lines)).toMatch(/^╰─+╯$/u);
     run = undefined;
@@ -2856,9 +2860,9 @@ describe("board view", () => {
     const t1 = open(board, "One", "first", 10);
     const h = harness({ board, initialThreadId: t1, initialFocus: "threads", rows: 40 });
     const lines = h.view.render(160);
-    const hintRow = lines.findIndex(line => plain(line).includes("ctrl-r review & close"));
+    const hintRow = lines.findIndex(line => plain(line).includes("C-r review & close"));
     expect(hintRow).toBeGreaterThan(0);
-    const col = plain(lines[hintRow]!).indexOf("ctrl-r review & close");
+    const col = plain(lines[hintRow]!).indexOf("C-r review & close");
     expect(col).toBeGreaterThan(0);
     // Mouse rows and columns are 1-based.
     h.view.handleInput(`\x1b[<0;${col + 1};${hintRow + 1}M`);
@@ -2875,7 +2879,7 @@ describe("board view", () => {
     // At 120 the review sits inside the single run: the rect follows its drawn offset.
     const narrow = h.view.render(120);
     const narrowRow = footerTop(narrow);
-    const narrowCol = plain(narrow[narrowRow]!).indexOf("ctrl-r review & close");
+    const narrowCol = plain(narrow[narrowRow]!).indexOf("C-r review & close");
     expect(narrowCol).toBeGreaterThan(0);
     h.view.handleInput(`\x1b[<0;${narrowCol + 1};${narrowRow + 1}M`);
     for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -2898,23 +2902,29 @@ describe("board view", () => {
     const cases = [
       {
         width: 120,
-        start: 6,
+        start: 21,
         visible: [
           "tab pane",
-          "ctrl-u request update",
-          "ctrl-r review & close",
-          "ctrl-k compact",
-          "ctrl-p plan",
-          "ctrl-n new",
+          "C-u request update",
+          "C-r review & close",
+          "C-k compact",
+          "C-p plan",
+          "C-n new",
           "esc exit",
         ],
         dropped: [] as string[],
       },
       {
         width: 85,
-        start: 9,
-        visible: ["tab pane", "ctrl-u request update", "ctrl-r review & close", "ctrl-k compact"],
-        dropped: ["ctrl-p plan", "ctrl-n new", "esc exit"],
+        start: 7,
+        visible: [
+          "tab pane",
+          "C-u request update",
+          "C-r review & close",
+          "C-k compact",
+          "C-p plan",
+        ],
+        dropped: ["C-n new", "esc exit"],
       },
     ];
     for (const { width, start, visible, dropped } of cases) {
@@ -3245,14 +3255,14 @@ test("row 0 puts path in the right segment after muted counts", () => {
       }).view.render(width);
       return footerText(lines);
     };
-    expect(run("input", 120)).toContain("tab pane > ctrl-u request update");
-    expect(run("input", 120)).toContain("ctrl-r review & close");
-    expect(run("input", 85)).toContain("ctrl-u request update");
+    expect(run("input", 120)).toContain("tab pane > C-u request update");
+    expect(run("input", 120)).toContain("C-r review & close");
+    expect(run("input", 85)).toContain("C-u request update");
     expect(run("input", 85)).not.toContain("…");
     expect(run("threads", 120)).toContain("↑/↓ select > tab pane");
-    expect(run("threads", 120)).toContain("ctrl-u request update");
+    expect(run("threads", 120)).toContain("C-u request update");
     expect(run("threads", 85)).toContain("↑/↓ select");
-    expect(run("threads", 85)).toContain("ctrl-u request update");
+    expect(run("threads", 85)).toContain("C-u request update");
   });
 
   test("the tab hint survives the full action set at 120 columns", () => {
@@ -3268,14 +3278,14 @@ test("row 0 puts path in the right segment after muted counts", () => {
     };
     const input = footerText(harness({ ...deps, initialFocus: "input" }).view.render(120));
     const threads = footerText(harness({ ...deps, initialFocus: "threads" }).view.render(120));
-    expect(input).toContain("tab pane > ctrl-u request update");
-    expect(threads).toContain("↑/↓ select > tab pane > ctrl-u request update");
+    expect(input).toContain("tab pane > C-u request update");
+    expect(threads).toContain("↑/↓ select > tab pane > C-u request update");
     // The action run starts whole; the tail drops as whole indicators, never cut.
-    for (const hint of ["ctrl-r review & close", "ctrl-k compact"]) {
+    for (const hint of ["C-r review & close", "C-k compact"]) {
       expect(input).toContain(hint);
       expect(threads).toContain(hint);
     }
-    for (const hint of ["ctrl-p plan", "ctrl-n new", "esc exit"]) {
+    for (const hint of ["C-p plan", "C-n new", "esc exit"]) {
       for (const block of [input, threads]) {
         if (!block.includes(hint)) expect(block).not.toContain(hint.slice(0, 6));
       }
@@ -3321,17 +3331,18 @@ test("row 0 puts path in the right segment after muted counts", () => {
         visible: [
           "↑/↓ select",
           "tab pane",
-          "ctrl-u request update",
+          "C-u request update",
           "enter or type to reply",
-          "ctrl-r review & close",
-          "ctrl-k compact",
+          "C-r review & close",
+          "C-k compact",
+          "C-p plan",
         ],
-        dropped: ["ctrl-p plan", "ctrl-n new", "esc exit", "ctrl-s sort"],
+        dropped: ["C-n new", "esc exit", "C-s sort"],
       },
       {
         width: 85,
-        visible: ["↑/↓ select", "tab pane", "ctrl-u request update", "enter or type to reply"],
-        dropped: ["ctrl-r review & close", "ctrl-k compact", "ctrl-p plan", "ctrl-n new", "esc exit", "ctrl-s sort"],
+        visible: ["↑/↓ select", "tab pane", "C-u request update", "enter or type to reply"],
+        dropped: ["C-r review & close", "C-k compact", "C-p plan", "C-n new", "esc exit", "C-s sort"],
       },
     ];
     for (const { width, visible, dropped } of cases) {
@@ -4272,9 +4283,9 @@ test("row 0 puts path in the right segment after muted counts", () => {
       "↑/↓ select",
       "tab pane",
       "enter or type to reply",
-      "ctrl-r review & close",
+      "C-r review & close",
       "esc exit",
-      "ctrl-s sort",
+      "C-s sort",
     ];
     for (const hint of order) expect(threads).toContain(hint);
     for (let index = 1; index < order.length; index += 1) {
@@ -4284,18 +4295,18 @@ test("row 0 puts path in the right segment after muted counts", () => {
     const conversation = footerText(
       harness({ board, initialThreadId: t1, initialFocus: "conversation" }).view.render(120),
     );
-    for (const hint of ["↑/↓ pgup pgdn home end scroll", "tab pane", "ctrl-r review & close", "esc exit"]) {
+    for (const hint of ["↑/↓/pg/home/end scroll", "tab pane", "C-r review & close", "esc exit"]) {
       expect(conversation).toContain(hint);
     }
     expect(conversation).not.toContain("pgup/pgdn page");
-    expect(conversation).not.toContain("home/end");
+    expect(conversation).not.toMatch(/home\/end(?! scroll)/);
     expect(conversation).not.toContain("…");
     const formBoard = createBoard();
     const formId = open(formBoard, "One", "Which?", 10, FORM_HTML);
     const form = footerText(
       harness({ board: formBoard, initialThreadId: formId, initialFocus: "threads" }).view.render(120),
     );
-    for (const hint of ["↑/↓ move", "tab fields", "enter submit", "ctrl-r review & close", "esc back", "space pick"]) {
+    for (const hint of ["↑/↓ move", "tab fields", "enter submit", "C-r review & close", "esc back", "space pick"]) {
       expect(form).toContain(hint);
     }
     expect(form).not.toContain("…");
@@ -4647,7 +4658,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     const rendered = (queueHint: (thread: string) => "ship" | "recall" | undefined): string =>
       rightText(harness({ board, initialThreadId: id, initialFocus: "input", queueHint }).view.render(120));
     expect(rendered(() => "ship")).toContain("enter sends the next queued prompt");
-    expect(rendered(() => "recall")).toContain("ctrl+up recalls the next queued prompt");
+    expect(rendered(() => "recall")).toContain("C+up recalls the next queued prompt");
     expect(rendered(() => undefined)).toContain("Reply to this thread");
     const h = harness({ board, initialThreadId: id, initialFocus: "input", queueHint: () => "ship" });
     h.view.handleInput("x");
@@ -6060,9 +6071,9 @@ test("the input pane leads with context then the large prompt pip; the stream st
     for (let step = 0; step < 3; step += 1) h.view.handleInput("\t");
     expect(h.view.focus).toBe("stream");
     const footer = footerText(h.view.render(120));
-    for (const hint of ["↑/↓ pgup pgdn home end scroll", "tab pane"]) expect(footer).toContain(hint);
+    for (const hint of ["↑/↓/pg/home/end scroll", "tab pane"]) expect(footer).toContain(hint);
     expect(footer).not.toContain("pgup/pgdn page");
-    expect(footer).not.toContain("home/end");
+    expect(footer).not.toMatch(/home\/end(?! scroll)/);
     h.view.handleInput("\t");
     expect(h.view.focus).toBe("threads");
     // Shift+Tab from the head reaches the appended tail.
@@ -6344,7 +6355,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     }
   });
 
-  test("a long error notice truncates with an ellipsis inside the pane", async () => {
+  test("a long error notice wraps inside the pane without losing text", async () => {
     const board = createBoard();
     const id = open(board, "One", "first", 10);
     const { promise: pending, resolve: finish } = Promise.withResolvers<{ ok: false; error: string }>();
@@ -6362,12 +6373,20 @@ test("the input pane leads with context then the large prompt pip; the stream st
     await pending;
     await Promise.resolve();
     const lines = h.view.render(120);
-    const row = lines.find(line => plain(line).includes("ⓘ ViBoard: xxx"))!;
-    expect(row).toBeDefined();
-    expect(plain(row)).toContain("…");
-    expect(plain(row)).not.toContain("end.");
-    expect(visibleWidth(row)).toBe(120);
-    expect(sgrAt(row, plain(row).indexOf("ViBoard"))).toBe(`\x1b[38;5;${FRAME_COLORS.error}m`);
+    const text = rightText(lines);
+    const first = lines.find(line => plain(line).includes("ⓘ ViBoard:"))!;
+    expect(first).toBeDefined();
+    expect(visibleWidth(first)).toBe(120);
+    expect(sgrAt(first, plain(first).indexOf("ViBoard"))).toBe(`\x1b[38;5;${FRAME_COLORS.error}m`);
+    const noticeRows = text.split("\n").filter(row => row.includes("ViBoard:") || /x{2,}|end\./.test(row));
+    expect(noticeRows.length).toBeGreaterThan(1);
+    const last = noticeRows.at(-1)!;
+    expect(last).toContain("end.");
+    expect(last).not.toContain("ⓘ");
+    expect(text).not.toContain("…");
+    for (const row of noticeRows) expect(row).toContain("──");
+    const lastLine = lines.find(line => plain(line).includes("end."))!;
+    expect(sgrAt(lastLine, plain(lastLine).indexOf("end."))).toBe(`\x1b[38;5;${FRAME_COLORS.error}m`);
   });
 
   test("a notice belongs to its thread and a switch clears it", async () => {
@@ -6981,7 +7000,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
       requestUpdate: id => updates.push(id),
     });
     const hintLines = h.view.render(200);
-    expect(plain(hintLines[footerTop(hintLines)]!)).toContain("ctrl-u request update");
+    expect(plain(hintLines[footerTop(hintLines)]!)).toContain("C-u request update");
     h.view.handleInput("\x15");
     expect(updates).toEqual([t1]);
   });
@@ -7009,7 +7028,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
       initialFocus: "input",
       requestUpdate: id => updates.push(id),
     });
-    expect(plain(h.view.render(120).at(-1)!)).not.toContain("ctrl-u request update");
+    expect(plain(h.view.render(120).at(-1)!)).not.toContain("C-u request update");
     const ircCard = leftText(h.view.render(120))
       .split("\n")
       .find(line => line.includes("0-Explore"))!;
@@ -7038,18 +7057,18 @@ test("the input pane leads with context then the large prompt pip; the stream st
     });
     const before = h.view.render(200);
     expect(leftText(before)).toContain("[t1] 01:30 ");
-    expect(plain(before[footerTop(before)]!)).toContain("ctrl-t mute timer");
+    expect(plain(before[footerTop(before)]!)).toContain("C-t mute timer");
     h.view.handleInput("\x14");
     expect(toggles).toEqual([t1]);
     const muted = h.view.render(200);
     expect(leftText(muted)).not.toContain("01:30");
     expect(rightText(muted)).toContain("ViBoard: update countdown off for t1.");
-    expect(plain(muted[footerTop(muted)]!)).toContain("ctrl-t unmute timer");
+    expect(plain(muted[footerTop(muted)]!)).toContain("C-t unmute timer");
     h.view.handleInput("\x14");
     const unmuted = h.view.render(200);
     expect(leftText(unmuted)).toContain("[t1] 01:30 ");
     expect(rightText(unmuted)).toContain("ViBoard: update countdown on for t1.");
-    expect(plain(unmuted[footerTop(unmuted)]!)).toContain("ctrl-t mute timer");
+    expect(plain(unmuted[footerTop(unmuted)]!)).toContain("C-t mute timer");
   });
 
   test("ctrl-t stays inert on a Worker mirror and its hint is absent", () => {
@@ -7078,7 +7097,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
         return true;
       },
     });
-    expect(plain(h.view.render(120).at(-1)!)).not.toContain("ctrl-t");
+    expect(plain(h.view.render(120).at(-1)!)).not.toContain("C-t");
     h.view.handleInput("\x14");
     const after = h.view.render(120);
     expect(toggles).toEqual([]);
@@ -7100,7 +7119,7 @@ test("the input pane leads with context then the large prompt pip; the stream st
     for (const id of ["t1", "t2"]) {
       const h = harness({ board, initialThreadId: id, initialFocus: "input", toggleDeadlines });
       const lines = h.view.render(200);
-      expect(plain(lines[footerTop(lines)]!)).toContain("ctrl-t mute timer");
+      expect(plain(lines[footerTop(lines)]!)).toContain("C-t mute timer");
       h.view.handleInput("\x14");
       expect(toggles.at(-1)).toBe(id);
     }
@@ -8358,12 +8377,12 @@ test("the input pane leads with context then the large prompt pip; the stream st
     expect(plain(initial[0]!)).toContain("sort created");
     expect(leftText(initial).indexOf("Old")).toBeLessThan(leftText(initial).indexOf("New"));
     // Wide footer carries the sort toggle; the notice never takes it over.
-    expect(plain(initial[footerTop(initial)]!)).toContain("ctrl-s sort");
+    expect(plain(initial[footerTop(initial)]!)).toContain("C-s sort");
     h.view.handleInput("\x13");
     const toggled = h.view.render(200);
     // The notice lands at the conversation tail and the hints stay on the bottom row.
     expect(rightText(toggled)).toContain("ViBoard: thread order: activity");
-    expect(plain(toggled[footerTop(toggled)]!)).toContain("ctrl-s sort");
+    expect(plain(toggled[footerTop(toggled)]!)).toContain("C-s sort");
     expect(plain(toggled[footerTop(toggled)]!)).not.toContain("ViBoard: thread order");
     expect(plain(toggled[0]!)).toContain("sort activity");
     expect(leftText(toggled).indexOf("New")).toBeLessThan(leftText(toggled).indexOf("Old"));
@@ -9788,22 +9807,83 @@ describe("irc threads", () => {
     expect(rightText(after).match(/Director · /g) ?? []).toHaveLength(1);
   });
 
-  test("a narrow pane degrades the notice to a bare truncated label", () => {
+  test("a long persisted notice wraps inside the rule frame with aligned continuation rows", () => {
     const board = createBoard();
     open(board, "One", "first", 1_000);
-    applyEvent(board, buildPostEvent("t1", "compacted · 182.4k → 40k tokens", undefined, 2_000, COMPACTION_LABEL, "compaction"));
+    const text = `compacted · ${"context detail words ".repeat(16)}final context line.`;
+    applyEvent(board, buildPostEvent("t1", text, undefined, 2_000, COMPACTION_LABEL, "compaction"));
     const rows = conversationLines(
       board.threads.get("t1")!,
-      24,
+      60,
       identityTheme.fg,
-      (text, textStyle) => plainMarkdown(text, 22),
+      (body, textStyle) => plainMarkdown(body, 58),
       2_000,
       identityTheme,
     );
-    const notice = rows.find(row => plain(row).includes("ⓘ"))!;
-    expect(notice.startsWith("  ⓘ compacted")).toBe(true);
-    expect(plain(notice)).not.toContain("──");
-    expect(visibleWidth(notice)).toBeLessThanOrEqual(24);
+    const noticeRows = rows.filter(row => plain(row).startsWith("  ──"));
+    expect(noticeRows.length).toBeGreaterThan(1);
+    expect(plain(noticeRows[0]!)).toContain("  ── ⓘ compacted");
+    expect(plain(noticeRows[0]!)).not.toContain("final context line.");
+    expect(plain(noticeRows[1]!)).toMatch(/^  ──   \S/);
+    const joined = noticeRows.map(row => plain(row)).join(" ");
+    expect(joined).toContain("final context line.");
+    expect(joined).not.toContain("…");
+    for (const row of noticeRows) expect(visibleWidth(row)).toBe(60);
+  });
+
+  test("a narrow pane wraps a notice instead of truncating it", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    applyEvent(board, buildPostEvent("t1", "compacted · 182.4k → 40k tokens", undefined, 2_000, COMPACTION_LABEL, "compaction"));
+    for (const width of [24, 12]) {
+      const rows = conversationLines(
+        board.threads.get("t1")!,
+        width,
+        identityTheme.fg,
+        (text, textStyle) => plainMarkdown(text, width - 2),
+        2_000,
+        identityTheme,
+      );
+      const start = rows.findIndex(row => plain(row).includes("ⓘ"));
+      expect(start).toBeGreaterThanOrEqual(0);
+      const noticeRows = rows.slice(start);
+      const joined = noticeRows.map(row => plain(row)).join(" ");
+      const compact = joined.replace(/[─\s]/g, "");
+      expect(compact).toBe("ⓘcompacted·182.4k→40ktokens");
+      expect(joined).toContain("tokens");
+      expect(joined).not.toContain("…");
+      for (const row of noticeRows) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+      if (width === 24) {
+        expect(plain(noticeRows[0]!)).toMatch(/^  ── ⓘ compacted/);
+        expect(plain(noticeRows[1]!)).toMatch(/^  ──   /);
+        expect(noticeRows.length).toBeGreaterThan(1);
+      } else {
+        expect(plain(noticeRows[0]!)).toMatch(/^  ⓘ /);
+        expect(plain(noticeRows[1]!)).toMatch(/^    \S/);
+        expect(noticeRows.length).toBeGreaterThan(1);
+      }
+    }
+  });
+
+  test("a wide-glyph notice wraps by display cells without losing text", () => {
+    const board = createBoard();
+    open(board, "One", "first", 1_000);
+    const text = "通知：上下文已压缩😀😀这是一条很长的中文通知用于检查宽字符换行。";
+    applyEvent(board, buildPostEvent("t1", text, undefined, 2_000, "Context", "compaction"));
+    const rows = conversationLines(
+      board.threads.get("t1")!,
+      30,
+      identityTheme.fg,
+      (body, textStyle) => plainMarkdown(body, 28),
+      2_000,
+      identityTheme,
+    );
+    const noticeRows = rows.filter(row => plain(row).startsWith("  ──"));
+    expect(noticeRows.length).toBeGreaterThan(1);
+    expect(plain(noticeRows[0]!)).toContain("ⓘ 通知：");
+    expect(noticeRows.map(row => plain(row)).join("")).not.toContain("…");
+    expect(noticeRows.map(row => plain(row).replace(/[─\s]/g, "")).join("")).toBe(`ⓘ${text}`);
+    for (const row of noticeRows) expect(visibleWidth(row)).toBe(30);
   });
 
   test("speaker gradient falls back to single-color labels when the theme cannot resolve hexes", () => {
@@ -9899,10 +9979,10 @@ describe("irc threads", () => {
     h.view.render(120);
     expect(h.view.selectedThreadId).toBe("0-Explore");
     const lines = h.view.render(120);
-    expect(plain(lines[0]!)).not.toContain("ctrl-");
+    expect(plain(lines[0]!)).not.toContain("C-");
     const footer = footerText(lines);
-    expect(footer).not.toContain("ctrl-r review & close");
-    expect(footer).toContain("ctrl-n new");
+    expect(footer).not.toContain("C-r review & close");
+    expect(footer).toContain("C-n new");
     expect(footer).not.toContain("enter or type reply");
     expect(footer).toContain("enter or type to steer");
     expect(footer).toContain("↑/↓ select > tab pane");
@@ -10081,9 +10161,9 @@ describe("plan threads", () => {
     const h = harness({ board: reviewBoard(), createThread: () => ({ ok: true, id: "t9" }) });
     const lines = h.view.render(200);
     expect(leftText(lines)).toContain("● plan review");
-    expect(plain(lines[0]!)).not.toContain("ctrl-");
-    expect(plain(lines[footerTop(lines)]!)).toContain("ctrl-n new");
-    expect(plain(lines[footerTop(lines)]!)).not.toContain("ctrl-r review & close");
+    expect(plain(lines[0]!)).not.toContain("C-");
+    expect(plain(lines[footerTop(lines)]!)).toContain("C-n new");
+    expect(plain(lines[footerTop(lines)]!)).not.toContain("C-r review & close");
   });
 
   test("the footer hint names the plan review", () => {
@@ -10091,7 +10171,7 @@ describe("plan threads", () => {
     h.view.render(120);
     h.view.handleInput("\x1b");
     const lines = h.view.render(120);
-    expect(plain(lines[footerTop(lines)]!)).toContain("ctrl-f plan review");
+    expect(plain(lines[footerTop(lines)]!)).toContain("C-f plan review");
   });
 
 test("an ask form still uses the topic title and the review action", () => {
@@ -10100,8 +10180,8 @@ test("an ask form still uses the topic title and the review action", () => {
     const h = harness({ board });
     const lines = h.view.render(200);
     expect(leftText(lines)).toContain("● ask form");
-    expect(plain(lines[0]!)).not.toContain("ctrl-");
-    expect(plain(lines[footerTop(lines)]!)).toContain("ctrl-r review & close");
+    expect(plain(lines[0]!)).not.toContain("C-");
+    expect(plain(lines[footerTop(lines)]!)).toContain("C-r review & close");
   });
 });
 
@@ -10542,14 +10622,15 @@ describe("form pane", () => {
     expect(body.at(-1)).toContain("esc cancel");
   });
 
-  test("the composer keeps its blank row above the budget bar", () => {
+  test("the composer keeps its blank spacer above the budget footer rule and bar", () => {
     const board = createBoard();
     const t1 = open(board, "One", "no form here", 10);
     const lines = harness({ board, initialThreadId: t1, initialFocus: "input" }).view.render(120);
     const body = inputRows(lines);
     expect(body[0]).toContain("❯");
     expect(body.at(-1)).toContain("budget  tokens");
-    expect(body.at(-2)!.trim()).toBe("");
+    expect(body.at(-2)!.trim()).toMatch(/^─+$/);
+    expect(body.at(-3)!.trim()).toBe("");
   });
 
   test("the form's title and its active block keep their own chrome paints", () => {
@@ -11057,7 +11138,7 @@ describe("frame paint cache", () => {
       hash ^= char.codePointAt(0)!;
       hash = Math.imul(hash, 0x01000193) >>> 0;
     }
-    expect(hash.toString(16)).toBe("b63e0e35");
+    expect(hash.toString(16)).toBe("db169227");
     expect(lines.every(line => visibleWidth(line) === 64)).toBe(true);
     expect(lines.map(line => plain(line))).toEqual([
       "\u256d\u2500 ViBoard > 1 open \u2500\u2500\u2500\u2500\u2500\u252c\u2500 Fix context rows \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e",
@@ -11068,7 +11149,7 @@ describe("frame paint cache", () => {
       "\u2502                        \u2502                                     \u2502",
       "\u251c\u2500 \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524",
       "\u2502  no output yet         \u2502 \u276f              Reply to this thread \u2502",
-      "\u2502                        \u2502 budget  tokens 0/  cost $0.00/  tim \u2502",
+      "\u2502                        \u2502 budget  tokens 0/∞  cost $0.00/∞  t \u2502",
       "\u251c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524",
       "\u2502              \u2191/\u2193 select > tab pane > enter or type to reply  \u2502",
       "\u2570\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256f",
@@ -11237,10 +11318,18 @@ describe("budget bar", () => {
       },
     });
     const rows = inputRows(h.view.render(120));
-    expect(plain(rows.at(-1)!)).toContain("budget  tokens 25/");
-    expect(plain(rows.at(-1)!)).toContain("cost $0.50/");
-    expect(plain(rows.at(-1)!)).toContain("time 15s/");
-    expect(plain(rows.at(-2)!).trim()).toBe("");
+    expect(plain(rows.at(-1)!)).toContain("budget  tokens 25/∞");
+    expect(plain(rows.at(-1)!)).toContain("cost $0.50/∞");
+    expect(plain(rows.at(-1)!)).toContain("time 15s/∞");
+    expect(plain(rows.at(-2)!).trim()).toMatch(/^─+$/);
+    expect(plain(rows.at(-3)!).trim()).toBe("");
+    // Edited unset field shows its draft with no slash or infinity, restoring /∞ on Esc.
+    clickField(h.view, "tokens");
+    const editing = inputRows(h.view.render(120));
+    expect(plain(editing.at(-1)!)).toContain("tokens ");
+    expect(plain(editing.at(-1)!)).not.toContain("tokens 25/∞");
+    h.view.handleInput("\x1b");
+    expect(plain(inputRows(h.view.render(120)).at(-1)!)).toContain("tokens 25/∞");
     // Composer text survives the bar edit round-trip.
     h.view.handleInput("draft text");
     clickField(h.view, "tokens");

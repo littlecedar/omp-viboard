@@ -401,7 +401,7 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   queue order, never a `Message`. Pending input never reaches `read`/`list`, the widget,
   unread/deadline counts, the card summary, or replay.
 - The composer placeholder names what the selected thread's queue offers: `enter sends the next
-  queued prompt` while it holds a non-deferred prompt, `ctrl+up recalls the next queued prompt` when
+  queued prompt` while it holds a non-deferred prompt, `C+up recalls the next queued prompt` when
   only deferred ones remain.
 - The queue is runtime-only: `reload` clears it, nothing persists it, and pending text is lost,
   including a queued plan decision (its form replays active and the stage is still `review`, so the
@@ -491,6 +491,9 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   all go through `applyBudgetCaps`: one event replaces caps, edits keep `elapsedMs`, clear+set starts
   at zero, and zero/blank clears a cap. Worker mirrors refuse; Oversight is allowed. The bar exists
   on every selected thread (Oversight labelled session-wide, mirrors muted), hides over forms and
+  the compaction overlay, draws a two-row footer (bar plus a dim horizontal rule, blank spacer when
+  room allows, rule dropped on two-row bodies, `∞` for unset caps), records hit rectangles tested
+  before pane body hits, and paints `text`/`muted` ok, `warning` warn, `error` exhausted, `accent` focused.
   Card spend slot shows the tightest-measure meter when a budget is set. The TODO card's bar mirrors
   Oversight's session-wide caps/spend; edits from TODO (`/budget`, bar, `viboard_budget`) write the
   Oversight `budget` event with notices on Oversight, while cardCost and bar reads both map through
@@ -729,11 +732,12 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   a click on its body focuses it. Every pane reserves one blank row above its bottom edge; the Input
   pane drops it while a form or the compaction overlay fills the body, and while the budget bar
   draws, so those run to the last body row. In normal composer states the Input body's bottom-most
-  row carries the selected thread's budget bar with a blank spacer row above it (two-row bodies
-  keep the composer above the bar; one-row bodies show the composer alone; `tokens`, `cost`,
-  `time` as used/limit, empty cap when unset; Oversight labelled
-  session-wide; mirrors muted and non-editable): render-recorded field rectangles are hit-tested
-  before pane body hits; click focuses a field, Left/Right/Tab switch, Enter/blur commits through
+  row carries the selected thread's budget bar with a dim horizontal rule directly above it and a
+  blank spacer above the rule when room allows (two-row bodies keep the composer above the bar with
+  no rule; one-row bodies show the composer alone; `tokens`, `cost`, `time` as used/limit with `∞`
+  for unset caps; Oversight labelled session-wide; mirrors muted and non-editable): render-recorded
+  field rectangles are hit-tested before pane body hits; click focuses a field, Left/Right/Tab switch,
+  Enter/blur commits through
   `parseBudgetField` (one event only on change), Esc cancels and refocuses the composer, and invalid
   text reverts with a notice and brief error paint. A budgeted card's spend slot shows the tightest
   measure instead of cost; no strip segment is added.
@@ -1306,7 +1310,9 @@ Facts an operator or support reader relies on; they have no better home.
   bare `/rename` and `/btw`, and every other known host command, hand off. A refused command shows
   the notice row and sends nothing.
 - A notice row draws as a labelled rule (`───── ⓘ text ─────`), never as a speaker: compaction,
-  `ctrl-u` update, `ctrl-r` review, and the form-open note. Runtime notices (failed send/steer/form,
+  `ctrl-u` update, `ctrl-r` review, and the form-open note. Long notice text wraps on word
+  boundaries inside the same rule frame, with continuation rows aligned under the first row's text;
+  a pane too narrow to frame wraps under the glyph instead. Runtime notices (failed send/steer/form,
   unreadable form, no active form, sort toggle) draw the same rule in the `error` token at the
   thread tail, one at a time, cleared by the next action or a thread switch, never persisted.
   `sending…`/`compacting…` are bottom-row progress markers, not messages.
@@ -1335,7 +1341,7 @@ Facts an operator or support reader relies on; they have no better home.
   older build replays a promoted thread as a topic.
 - Plan-mode read-only behavior and the pre-propose gate are prompt-enforced, not host-enforced, and
   scoped to the worker drafting the plan.
-- While a plan review is open the hints read `ctrl-f plan review` and hide `ctrl-r review & close`.
+- While a plan review is open the hints read `C-f plan review` and hide `C-r review & close`.
 - `promptNudgeGap` counts quiet turns: 0 reminds on every turn, 2 on turns 1, 4, 7, ...
 - Settings timing: layout and most knobs apply on the next board open; nudge/await/rename/Worker/deadline
   knobs apply from the next turn; `compactPrompt` latches on the first vibe turn and clears when the

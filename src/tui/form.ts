@@ -953,7 +953,7 @@ export class BoardForm {
       submit: true,
       field: Math.max(0, this.#field),
     });
-    content.push({ text: secondaryText("enter choose/advance · tab next · ctrl+enter submit · esc cancel") });
+    content.push({ text: secondaryText("enter choose/advance · tab next · C+enter submit · esc cancel") });
     return content;
   }
 
