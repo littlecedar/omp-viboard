@@ -1422,6 +1422,11 @@ export function buildCreateEvent(
   };
 }
 
+/** The permanent Oversight thread: a flagged create under the next free thread id. */
+export function buildOversightThreadEvent(state: BoardState, now: number): CreateEvent {
+  return buildCreateEvent(state, "General", now, undefined, true);
+}
+
 export function buildOpenEvent(
   state: BoardState,
   title: string,

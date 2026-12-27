@@ -1442,7 +1442,7 @@ describe("session reload", () => {
     await pi.handlers.get("session_start")!({}, fake.ctx);
     const content = fake.widget.at(-1)!.content as string[];
     expect(content[0]).toContain("\x1b[38;");
-    expect(widgetLines(fake)).toEqual(["ViBoard · 1 thread · 0 plans · 0 waiting · /viboard to open"]);
+    expect(widgetLines(fake)).toEqual(["ViBoard · 3 threads · 0 plans · 0 waiting · /viboard to open"]);
     expect(fake.widget.at(-1)!.options).toEqual({ placement: "aboveEditor" });
   });
 
@@ -1451,7 +1451,7 @@ describe("session reload", () => {
     pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "Fresh", at: 10 } });
     const fake = fakeCtx(pi);
     await pi.handlers.get("session_start")!({}, fake.ctx);
-    expect(widgetLines(fake)).toEqual(["ViBoard · 1 thread · 0 plans · 0 waiting · /viboard to open"]);
+    expect(widgetLines(fake)).toEqual(["ViBoard · 3 threads · 0 plans · 0 waiting · /viboard to open"]);
   });
 
   test("session_start in a subagent does nothing", async () => {
@@ -1489,7 +1489,7 @@ describe("session reload", () => {
     const broken = fakeCtx(failing.pi);
     await failing.pi.handlers.get("session_start")!({}, broken.ctx);
     expect(failing.pi.logger.warn.some(line => line.includes("could not read style settings"))).toBe(true);
-    expect(widgetLines(broken)?.[0]).toBe("ViBoard · 1 thread · 0 plans · 0 waiting · /viboard to open");
+    expect(widgetLines(broken)?.[0]).toBe("ViBoard · 3 threads · 0 plans · 0 waiting · /viboard to open");
   });
 });
 
@@ -1719,15 +1719,16 @@ describe("tool actions", () => {
 
     const draftList = await tool.execute("1", { action: "list" }, undefined, undefined, fake.ctx);
     expect(draftList.content[0].text).toBe(
-      "No open ViBoard threads you can answer yet (1 thread awaiting the operator's first message).",
+      'Open ViBoard threads (2; 1 thread awaiting the operator\'s first message):\n- t2 [oversight] "General" · 1 message · last: Operator · "General"\n- t0 [todo 0/0] "TODO" · 1 message · last: Operator · "TODO"',
     );
-    // Neither implicit default may land on the draft.
+    // Neither implicit default may land on the draft; they fall to the seeded Oversight thread.
     const draftRead = await tool.execute("2", { action: "read" }, undefined, undefined, fake.ctx);
-    expect(draftRead.details).toMatchObject({ action: "read", error: "unknown thread" });
+    expect(draftRead.details).toMatchObject({ action: "read", id: "t2" });
     expect(draftRead.content[0].text).not.toContain("Fresh topic");
     const draftPost = await tool.execute("3", { action: "post", text: "third" }, undefined, undefined, fake.ctx);
-    expect(draftPost.details).toMatchObject({ action: "post", error: "unknown thread" });
-    expect(pi.entries).toHaveLength(1);
+    expect(draftPost.details).toMatchObject({ action: "post", id: "t2" });
+    expect(pi.entries).toHaveLength(4);
+    expect(stored(pi, 3)).toMatchObject({ kind: "post", id: "t2", text: "third" });
 
     // The operator's first message publishes it to the agent.
     pi.entries.push({
@@ -1748,16 +1749,17 @@ describe("tool actions", () => {
     await command.handler("Draft", fake.ctx);
     expect(stored(pi, 0)).toMatchObject({ kind: "create", id: "t1", title: "Draft" });
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
-    // Two open threads, but only one the agent can see: the single-thread fallback takes it, not the draft.
+    // The draft stays invisible: the implicit post lands on the Oversight thread t2, not the draft or One.
     const result = await tool.execute("2", { action: "post", text: "third" }, undefined, undefined, fake.ctx);
     expect(result.details).toMatchObject({ action: "post", id: "t2" });
-    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t2", text: "third" });
+    expect(stored(pi, 4)).toMatchObject({ kind: "post", id: "t2", text: "third" });
   });
 
   test("a notice row does not move the default thread", async () => {
     const { pi, tool, fake } = setup();
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
     await tool.execute("2", { action: "open", title: "Two", text: "second" }, undefined, undefined, fake.ctx);
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t3", title: "General", oversight: true, at: 1 } });
     pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "answer", at: 10 } });
     pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t2", text: "gate", at: 20, notice: "gate" } });
     await pi.handlers.get("session_start")!({}, fake.ctx);
@@ -1796,7 +1798,7 @@ describe("tool actions", () => {
       expect(deps.board().threads.get("t1")!.status).toBe("open");
       expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
       expect(deps.board().threads.get("t1")!.status).toBe("closed");
-      expect(fake.widget.at(-1)!.content).toBeUndefined();
+      expect(widgetLines(fake)).toEqual(["ViBoard · 2 threads · 0 plans · 0 waiting · /viboard to open"]);
       const readClosed = await tool.execute("8", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
       expect(readClosed.content[0].text).toContain("(closed,");
     } finally {
@@ -1982,7 +1984,7 @@ describe("tool actions", () => {
       expect(closed.details.error).toBe("closed thread");
       const again = await tool.execute("4", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
       expect(again.details.error).toBe("already closed");
-      expect(pi.entries).toHaveLength(4);
+      expect(pi.entries).toHaveLength(6);
     } finally {
       await close();
     }
@@ -2089,10 +2091,10 @@ describe("command", () => {
     });
     await tool.execute("1", { action: "open", title: "One", text: "first" }, undefined, undefined, fake.ctx);
     await command.handler("", fake.ctx);
-    expect(pi.entries).toHaveLength(1);
+    expect(pi.entries).toHaveLength(3);
     expect(fake.customCalls).toBe(1);
     expect(fake.modeSetCalls).toEqual([]);
-    expect(selected).toBe("t1");
+    expect(selected).toBe("t2");
     expect(focus).toBe("threads");
   });
 
@@ -2118,7 +2120,7 @@ describe("command", () => {
         },
         async ({ view }) => {
           reopened = view.render(120).join("\n");
-          view.handleInput("\x1b[B");
+          for (let step = 0; step < 4 && view.selectedThreadId !== "t2"; step += 1) view.handleInput("\x1b[B");
           selected = view.render(120).join("\n");
           return { kind: "close" };
         },
@@ -2154,7 +2156,7 @@ describe("command", () => {
     expect(selected).toBe("t1");
     expect(text).toContain("OVERSIGHT General");
     expect(text).toContain("Operator: General");
-    expect(widgetLines(fake)).toEqual(["ViBoard · 1 thread · 0 plans · 0 waiting · /viboard to open"]);
+    expect(widgetLines(fake)).toEqual(["ViBoard · 2 threads · 0 plans · 0 waiting · /viboard to open"]);
   });
 
   test("the Oversight thread cannot be closed and survives a resume", async () => {
@@ -2192,7 +2194,7 @@ describe("command", () => {
       ],
     });
     await command.handler("", fake.ctx);
-    expect(pi.entries).toHaveLength(1);
+    expect(pi.entries).toHaveLength(2);
     expect(stored(pi, 0)).toMatchObject({ title: "General", oversight: true });
     expect(shown).toContain("already exists");
   });
@@ -2216,10 +2218,10 @@ describe("command", () => {
       ],
     });
     await command.handler("First", fake.ctx);
-    expect(stored(pi, 1)).toMatchObject({ kind: "create", id: "t2", title: "From key" });
-    expect(selected).toBe("t2");
+    expect(stored(pi, 3)).toMatchObject({ kind: "create", id: "t3", title: "From key" });
+    expect(selected).toBe("t3");
     expect(text).toContain("Operator: From key");
-    expect(widgetLines(fake)).toEqual(["ViBoard · 2 threads · 0 plans · 0 waiting · /viboard to open"]);
+    expect(widgetLines(fake)).toEqual(["ViBoard · 4 threads · 0 plans · 0 waiting · /viboard to open"]);
   });
 
   test("a cancelled new-thread prompt opens nothing", async () => {
@@ -2236,7 +2238,7 @@ describe("command", () => {
       ],
     });
     await command.handler("First", fake.ctx);
-    expect(pi.entries).toHaveLength(1);
+    expect(pi.entries).toHaveLength(3);
   });
 
   test("an invalid topic and a failed mode entry leave state untouched", async () => {
@@ -2272,7 +2274,7 @@ describe("command", () => {
     });
     await command.handler("Fresh topic", fake.ctx);
     expect(pi.sent).toEqual([{ text: "[ViBoard thread t1] Fresh topic\n\nhello" }]);
-    expect(stored(pi, 1)).toMatchObject({ kind: "reply", id: "t1", text: "hello" });
+    expect(stored(pi, 3)).toMatchObject({ kind: "reply", id: "t1", text: "hello" });
   });
 
   describe("operator input delivery", () => {
@@ -2891,8 +2893,8 @@ describe("command", () => {
       );
       expect(modes).toEqual(["images"]);
       const posts = contextPosts(pi);
-      expect(posts).toHaveLength(1);
-      expect(posts[0]!.text).toContain("1 image");
+      expect(posts).toHaveLength(3);
+      expect(posts.every(post => post.text?.includes("1 image"))).toBe(true);
     });
 
     test("/shake bogus keeps the host sentence and does nothing", async () => {
@@ -2940,7 +2942,7 @@ describe("command", () => {
       expect(fake.savedArtifacts).toHaveLength(2);
       expect(new Set(fake.savedArtifacts.map(artifact => artifact.id)).size).toBe(2);
       const posts = contextPosts(pi);
-      expect(posts).toHaveLength(2);
+      expect(posts).toHaveLength(6);
       const text = posts.map(post => post.text ?? "").join("\n");
       expect(text).toContain("/tmp/viboard/artifact-1.md");
       expect(text).toContain("/tmp/viboard/artifact-2.md");
@@ -3035,8 +3037,13 @@ describe("command", () => {
       });
       expect(frame).toContain("give the plan a topic");
       const threads = pi.entries
-        .map(entry => entry.data as { kind?: string; title?: string })
-        .filter(data => (data.kind === "create" || data.kind === "open") && data.title !== "Fresh topic");
+        .map(entry => entry.data as { kind?: string; title?: string; oversight?: boolean })
+        .filter(
+          data =>
+            (data.kind === "create" || data.kind === "open") &&
+            data.title !== "Fresh topic" &&
+            data.oversight !== true,
+        );
       expect(threads).toEqual([]);
     });
 
@@ -3048,7 +3055,7 @@ describe("command", () => {
           async ({ view }) => {
             view.render(120);
             for (let step = 0; step < 6 && view.focus !== "input"; step += 1) view.handleInput("\t");
-            expect(view.selectedThreadId).toBe("t3");
+            expect(view.selectedThreadId).toBe("t4");
             typeThenEnter(view, "/plan-review");
             await settle();
             selected = view.selectedThreadId;
@@ -3104,7 +3111,7 @@ describe("command", () => {
       await pi.handlers.get("session_start")!({}, fake.ctx);
       await command.handler("", fake.ctx);
       await settle();
-      expect(selected).toBe("t1");
+      expect(selected).toBe("t2");
       expect(frame).toContain("no plan review");
     });
 
@@ -3181,11 +3188,11 @@ describe("command", () => {
       expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE)).toHaveLength(0);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE)).toHaveLength(1);
-      expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE)[0]!.data).toMatchObject({ id: "t1", text: "half" });
+      expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE)[0]!.data).toMatchObject({ id: "t2", text: "half" });
       view.handleInput("!");
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE)).toHaveLength(2);
-      expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE)[1]!.data).toMatchObject({ id: "t1", text: "half!" });
+      expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE)[1]!.data).toMatchObject({ id: "t2", text: "half!" });
       await close();
     });
 
@@ -3263,7 +3270,7 @@ describe("command", () => {
         fake.ctx,
       );
       await pi.handlers.get("agent_start")!({}, fake.ctx);
-      expect(await deps.sendForm("t2", { store: "redis" })).toEqual({ ok: true });
+      expect(await deps.sendForm("t3", { store: "redis" })).toEqual({ ok: true });
       expect(pi.sent).toHaveLength(0);
       startWait(pi, fake);
       await drain();
@@ -3277,7 +3284,7 @@ describe("command", () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await openFormThread(pi, fake);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
-      await deps.sendReply("t2", "note");
+      await deps.sendReply("t3", "note");
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
       startWait(pi, fake);
       await drain();
@@ -3291,13 +3298,13 @@ describe("command", () => {
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await drain();
       expect(pi.sent).toHaveLength(0);
-      expect(await deps.sendForm("t2", { store: "redis" })).toEqual({ ok: true });
+      expect(await deps.sendForm("t3", { store: "redis" })).toEqual({ ok: true });
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 2 });
       startWait(pi, fake);
       await drain();
       expect(pi.sent).toHaveLength(2);
       expect(pi.sent[0]!.text).toContain("User answers:");
-      expect(pi.sent[1]!.text).toBe("[ViBoard thread t2] Migration\n\nnote");
+      expect(pi.sent[1]!.text).toBe("[ViBoard thread t3] Migration\n\nnote");
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
       await close();
     });
@@ -3307,7 +3314,7 @@ describe("command", () => {
       await openFormThread(pi, fake);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       startWait(pi, fake);
-      expect(await deps.sendForm("t2", { store: "redis" })).toEqual({ ok: true });
+      expect(await deps.sendForm("t3", { store: "redis" })).toEqual({ ok: true });
       expect(pi.sent).toHaveLength(1);
       expect(pi.sent[0]!.text).toContain("User answers:");
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
@@ -3319,7 +3326,7 @@ describe("command", () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await openFormThread(pi, fake);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
-      await deps.sendReply("t2", "held");
+      await deps.sendReply("t3", "held");
       await deps.sendReply("t1", "free");
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 2 });
       startWait(pi, fake);
@@ -3408,6 +3415,8 @@ describe("command", () => {
       expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual(["Storage choice"]);
       expect(deps.pendingReplies!().map(row => row.text)).toEqual(["later"]);
       view.render(120);
+      view.reveal("t1", "threads");
+      view.render(120);
       // Enter focuses Input, the next Enter ships the queue head.
       view.handleInput("\r");
       view.handleInput("\r");
@@ -3449,6 +3458,8 @@ describe("command", () => {
       await deps.sendReply("t1", "hold", true);
       await deps.sendReply("t1", "second");
       expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 3 });
+      view.render(120);
+      view.reveal("t1", "threads");
       view.render(120);
       view.handleInput("\r");
       view.handleInput("\r");
@@ -3550,6 +3561,8 @@ describe("command", () => {
       await deps.sendReply("t1", "keep me");
       pi.sendError = new Error("boom");
       view.render(120);
+      view.reveal("t1", "threads");
+      view.render(120);
       view.handleInput("\r");
       view.handleInput("\r");
       await drain();
@@ -3573,25 +3586,25 @@ describe("command", () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await viboardTool(pi).execute("o", { action: "open", title: "Second", text: "second" }, undefined, undefined, fake.ctx);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
-      await viboardTool(pi).execute("c", { action: "close", thread: "t2" }, undefined, undefined, fake.ctx);
-      await deps.sendReply("t2", "late");
+      await viboardTool(pi).execute("c", { action: "close", thread: "t3" }, undefined, undefined, fake.ctx);
+      await deps.sendReply("t3", "late");
       startWait(pi, fake);
       await drain();
       expect(pi.sent).toHaveLength(0);
       endWait(pi, fake);
       // Answering the close request moves the agreement ahead of the held reply and closes the
       // thread at delivery; the held reply can no longer be stored, so it is refused.
-      expect(await deps.sendForm("t2", { close_request: "close" })).toEqual({ ok: true });
+      expect(await deps.sendForm("t3", { close_request: "close" })).toEqual({ ok: true });
       startWait(pi, fake);
       await drain();
       expect(pi.sent).toHaveLength(1);
       expect(pi.sent[0]!.text).toContain('"close_request": "close"');
       expect(pi.sent.some(entry => entry.text.includes("late"))).toBe(false);
       expect(fake.notes).toContainEqual({
-        message: "ViBoard: thread t2 is closed; the reply was not sent.",
+        message: "ViBoard: thread t3 is closed; the reply was not sent.",
         type: "error",
       });
-      const thread = deps.board().threads.get("t2")!;
+      const thread = deps.board().threads.get("t3")!;
       expect(thread.status).toBe("closed");
       expect(thread.messages.map(message => message.text)).not.toContain("late");
       await close();
@@ -3604,7 +3617,7 @@ describe("command", () => {
       });
       pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "0-Explore", agent: "Explore", agentSource: "user", status: "started", index: 0 });
       await pi.handlers.get("agent_start")!({}, fake.ctx);
-      expect(deps.sendIrcSteer!("t2", "tighten")).toEqual({ ok: true });
+      expect(deps.sendIrcSteer!("t3", "tighten")).toEqual({ ok: true });
       expect(pi.sent).toHaveLength(0);
       // A steer has no Conversation row, so nothing is painted and the band stays empty.
       expect(deps.pendingReplies!()).toHaveLength(0);
@@ -3884,7 +3897,7 @@ describe("command", () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await openFormThread(pi, fake);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
-      await deps.sendReply("t2", "note");
+      await deps.sendReply("t3", "note");
       expect(deps.pendingReplies!()).toHaveLength(1);
       startWait(pi, fake);
       await drain();
@@ -3894,14 +3907,14 @@ describe("command", () => {
       expect(deps.pendingReplies!()).toHaveLength(1);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await drain();
-      expect(await deps.sendForm("t2", { store: "redis" })).toEqual({ ok: true });
+      expect(await deps.sendForm("t3", { store: "redis" })).toEqual({ ok: true });
       expect(deps.pendingReplies!()).toHaveLength(2);
       // The answered form is already inactive; only the queued answer releases the hold.
-      expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).toEqual(["Which store?"]);
+      expect(deps.board().threads.get("t3")!.messages.map(message => message.text)).toEqual(["Which store?"]);
       startWait(pi, fake);
       await drain();
       expect(deps.pendingReplies!()).toHaveLength(0);
-      expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).toHaveLength(3);
+      expect(deps.board().threads.get("t3")!.messages.map(message => message.text)).toHaveLength(3);
       await close();
     });
 
@@ -3953,17 +3966,17 @@ describe("command", () => {
       const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
       await openFormThread(pi, fake);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
-      expect(await deps.sendForm("t2", { store: "redis" })).toEqual({ ok: true });
+      expect(await deps.sendForm("t3", { store: "redis" })).toEqual({ ok: true });
       const pending = deps.pendingReplies!();
       expect(pending).toHaveLength(1);
-      expect(pending[0]!.threadId).toBe("t2");
+      expect(pending[0]!.threadId).toBe("t3");
       expect(pending[0]!.text).toContain("User answers:");
       expect(pending[0]!.data).toEqual({ store: "redis" });
-      expect(deps.board().threads.get("t2")!.messages.map(message => message.text)).toEqual(["Which store?"]);
+      expect(deps.board().threads.get("t3")!.messages.map(message => message.text)).toEqual(["Which store?"]);
       startWait(pi, fake);
       await drain();
       expect(deps.pendingReplies!()).toHaveLength(0);
-      expect(deps.board().threads.get("t2")!.messages.filter(message => message.author === "operator")).toHaveLength(1);
+      expect(deps.board().threads.get("t3")!.messages.filter(message => message.author === "operator")).toHaveLength(1);
       await close();
     });
 
@@ -4006,8 +4019,8 @@ describe("command", () => {
       expect(deps.board().threads.get("t1")!.messages).toHaveLength(2);
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drain();
-      expect(stored(pi, 2)).toMatchObject({ kind: "reply", data: { decision: "save" } });
-      expect(stored(pi, 3)).toMatchObject({ kind: "close", id: "t1" });
+      expect(stored(pi, 4)).toMatchObject({ kind: "reply", data: { decision: "save" } });
+      expect(stored(pi, 5)).toMatchObject({ kind: "close", id: "t1" });
       const thread = deps.board().threads.get("t1")!;
       expect(thread.status).toBe("closed");
       // One row, then the close: the close never adds one.
@@ -4123,11 +4136,11 @@ describe("command", () => {
         });
         await openFormThread(pi, fake);
         await pi.handlers.get("agent_start")!({}, fake.ctx);
-        await deps.sendReply("t2", "held");
+        await deps.sendReply("t3", "held");
         const before = fake.renders;
         vi.advanceTimersByTime(1_000);
         expect(fake.renders).toBeGreaterThan(before);
-        expect(await deps.shipQueued!("t2")).toEqual({ ok: true });
+        expect(await deps.shipQueued!("t3")).toEqual({ ok: true });
         await drain();
         const flushed = fake.renders;
         vi.advanceTimersByTime(1_000);
@@ -5977,7 +5990,7 @@ describe("command", () => {
     const { pi, fake, command } = setup({ customError: new Error("no overlay") });
     await command.handler("Fresh topic", fake.ctx);
     expect(fake.customCalls).toBe(1);
-    expect(stored(pi, 1)).toMatchObject({ kind: "close", id: "t1" });
+    expect(stored(pi, 3)).toMatchObject({ kind: "close", id: "t1" });
     expect(fake.notes).toContainEqual({
       message: "ViBoard: the board could not open (no overlay); closed thread t1.",
       type: "warning",
@@ -6371,7 +6384,7 @@ describe("command", () => {
       { text: '[ViBoard thread t1] Migration storage\n\nUser answers:\n{\n  "store": "redis"\n}' },
     ]);
     expect(pi.sent[0]!.options).toBeUndefined();
-    expect(stored(pi, 2)).toMatchObject({
+    expect(stored(pi, 4)).toMatchObject({
       kind: "reply",
       id: "t1",
       text: 'User answers:\n{\n  "store": "redis"\n}',
@@ -6405,7 +6418,7 @@ describe("command", () => {
     });
     expect(text).toContain("redis");
     expect(pi.sent).toHaveLength(0);
-    expect(stored(pi, 2)).toMatchObject({
+    expect(stored(pi, 4)).toMatchObject({
       kind: "reply",
       id: "t1",
       text: 'User answers:\n{\n  "store": "redis"\n}',
@@ -6467,7 +6480,7 @@ describe("command", () => {
     pi.sendGate = gate.promise;
     await command.handler("Fresh topic", fake.ctx);
     expect(pi.sent).toEqual([]);
-    expect(stored(pi, 2)).toMatchObject({
+    expect(stored(pi, 4)).toMatchObject({
       kind: "reply",
       id: "t1",
       data: { store: "redis" },
@@ -6498,7 +6511,7 @@ describe("command", () => {
       type: "error",
     });
     expect(pi.sent).toHaveLength(0);
-    expect(stored(pi, 1)).toMatchObject({ kind: "reply", id: "t1", text: "hello" });
+    expect(stored(pi, 3)).toMatchObject({ kind: "reply", id: "t1", text: "hello" });
     expect(pi.entries.some(entry => entry.customType === DRAFT_TYPE && (entry.data as StoredEvent).text === "hello")).toBe(false);
   });
 
@@ -6526,7 +6539,7 @@ describe("command", () => {
     expect(pi.sent).toHaveLength(1);
     expect(pi.sent[0]!.text).toBe("[ViBoard thread t2] Fresh topic\n\nhi");
     expect(pi.sent[0]!.options).toBeUndefined();
-    expect(stored(pi, 2).kind).toBe("reply");
+    expect(stored(pi, 4).kind).toBe("reply");
     expect(fake.customCalls).toBe(1);
   });
 
@@ -7211,6 +7224,7 @@ describe("prompt", () => {
       actions: [
         async ({ view }) => {
           view.render(120);
+          view.reveal("t1", "threads");
           view.handleInput("ack me");
           view.handleInput("\r");
           for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -7240,6 +7254,7 @@ describe("prompt", () => {
       actions: [
         async ({ view }) => {
           view.render(120);
+          view.reveal("t1", "threads");
           view.handleInput("ack me");
           view.handleInput("\r");
           for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -7260,7 +7275,7 @@ describe("prompt", () => {
     const { pi, tool, fake, command } = setup({
       actions: [
         async ({ view }) => {
-          view.render(120);
+          view.reveal("t1", "input");
           view.handleInput("ack me");
           view.handleInput("\r");
           for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -7309,7 +7324,7 @@ describe("prompt", () => {
       },
       actions: [
         async ({ view }) => {
-          view.render(120);
+          view.reveal("t1", "input");
           view.handleInput("held reply");
           view.handleInput("\r");
           for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -7830,10 +7845,10 @@ describe("Oversight prose mirror", () => {
     await seedOversight(pi, fake);
     await proseTurn(pi, fake, [[textPart("First line.")], [textPart("Second line.")]]);
 
-    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "First line." });
-    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: "Second line." });
-    expect(typeof stored(pi, 1).at).toBe("number");
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: "First line." });
+    expect(stored(pi, 3)).toMatchObject({ kind: "post", id: "t1", text: "Second line." });
     expect(typeof stored(pi, 2).at).toBe("number");
+    expect(typeof stored(pi, 3).at).toBe("number");
 
     const read = await tool.execute("1", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
     const body = read.content[0]!.text;
@@ -7856,8 +7871,8 @@ describe("Oversight prose mirror", () => {
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     await drain();
 
-    expect(pi.entries).toHaveLength(3);
-    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t2", text: "Same words" });
+    expect(pi.entries).toHaveLength(4);
+    expect(stored(pi, 3)).toMatchObject({ kind: "post", id: "t2", text: "Same words" });
     const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
     expect(read.content[0]!.text).toContain("(open, oversight, 1 message)");
   });
@@ -7870,7 +7885,7 @@ describe("Oversight prose mirror", () => {
       { message: { role: "assistant", content: [textPart("Round one.")], usage: USAGE, stopReason: "stop" } },
       fake.ctx,
     );
-    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "Round one." });
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: "Round one." });
     const rows = pi.entries.length;
     const post = await tool.execute("1", { action: "post", thread: "t1", text: "Round one." }, undefined, undefined, fake.ctx);
     expect(pi.entries).toHaveLength(rows);
@@ -7949,8 +7964,8 @@ describe("Oversight prose mirror", () => {
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     await drain();
 
-    expect(pi.entries).toHaveLength(2);
-    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: POSTED });
+    expect(pi.entries).toHaveLength(3);
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: POSTED });
     const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
     expect(read.content[0]!.text).toContain("(open, oversight, 2 messages)");
     expect(read.content[0]!.text).not.toContain("worker roster");
@@ -7964,7 +7979,7 @@ describe("Oversight prose mirror", () => {
       { message: { role: "assistant", content: [textPart(MIRRORED)], usage: USAGE, stopReason: "stop" } },
       fake.ctx,
     );
-    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: MIRRORED });
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: MIRRORED });
     const rows = pi.entries.length;
     const post = await tool.execute("1", { action: "post", thread: "t1", text: POSTED }, undefined, undefined, fake.ctx);
     expect(pi.entries).toHaveLength(rows);
@@ -7983,9 +7998,9 @@ describe("Oversight prose mirror", () => {
       "Good to hear. Now the next bug is the footer: the plan review form's Save decision closes the thread before the ack lands, so a resumed session shows the card closed with no record of the decision. I will move the ack ahead of the close.";
     await proseTurn(pi, fake, [[textPart(followUp)], [textPart(otherBody)]]);
 
-    expect(pi.entries).toHaveLength(3);
-    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: followUp });
-    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: otherBody });
+    expect(pi.entries).toHaveLength(4);
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: followUp });
+    expect(stored(pi, 3)).toMatchObject({ kind: "post", id: "t1", text: otherBody });
   });
 
   test("a near-identical post to another thread still appends there", async () => {
@@ -8002,9 +8017,9 @@ describe("Oversight prose mirror", () => {
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     await drain();
 
-    expect(pi.entries).toHaveLength(4);
-    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t2", text: POSTED });
-    expect(stored(pi, 3)).toMatchObject({ kind: "post", id: "t1", text: MIRRORED });
+    expect(pi.entries).toHaveLength(5);
+    expect(stored(pi, 3)).toMatchObject({ kind: "post", id: "t2", text: POSTED });
+    expect(stored(pi, 4)).toMatchObject({ kind: "post", id: "t1", text: MIRRORED });
   });
 
   test("a short near pair is left alone; only the exact rule collapses it", async () => {
@@ -8012,9 +8027,9 @@ describe("Oversight prose mirror", () => {
     await seedOversight(pi, fake);
     await proseTurn(pi, fake, [[textPart("ok")], [textPart("**ok**")], [textPart("ok")]]);
 
-    expect(pi.entries).toHaveLength(3);
-    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "ok" });
-    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: "**ok**" });
+    expect(pi.entries).toHaveLength(4);
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: "ok" });
+    expect(stored(pi, 3)).toMatchObject({ kind: "post", id: "t1", text: "**ok**" });
   });
 
   test("a form post of a near-mirrored body still appends", async () => {
@@ -8039,12 +8054,12 @@ describe("Oversight prose mirror", () => {
       [{ type: "thinking", thinking: "pondering" }, { type: "toolCall", name: "read" }],
       [textPart("   \n ")],
     ]);
-    expect(pi.entries).toHaveLength(1);
+    expect(pi.entries).toHaveLength(2);
 
     await pi.handlers.get("agent_start")!({}, fake.ctx);
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     await drain();
-    expect(pi.entries).toHaveLength(1);
+    expect(pi.entries).toHaveLength(2);
   });
 
   test("no open Oversight thread appends nothing", async () => {
@@ -8078,7 +8093,7 @@ describe("Oversight prose mirror", () => {
     );
     await pi.handlers.get("agent_end")!({}, sub.ctx);
     await drain();
-    expect(pi.entries).toHaveLength(1);
+    expect(pi.entries).toHaveLength(2);
   });
 
   test("mid-turn prose reaches Oversight before agent_end, and the backstop adds no second row", async () => {
@@ -8090,13 +8105,13 @@ describe("Oversight prose mirror", () => {
       fake.ctx,
     );
 
-    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "Halfway report." });
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: "Halfway report." });
     const midTurn = await tool.execute("1", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
     expect(midTurn.content[0]!.text).toContain("Halfway report.");
 
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     await drain();
-    expect(pi.entries).toHaveLength(2);
+    expect(pi.entries).toHaveLength(3);
     const after = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
     expect((after.content[0]!.text.match(/Halfway report\./g) ?? []).length).toBe(1);
   });
@@ -8138,8 +8153,8 @@ describe("Oversight prose mirror", () => {
     const { pi, fake } = setup();
     await seedOversight(pi, fake);
     await proseTurn(pi, fake, [[textPart("Same words.")], [textPart("Same words.")]]);
-    expect(pi.entries).toHaveLength(2);
-    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "Same words." });
+    expect(pi.entries).toHaveLength(3);
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: "Same words." });
   });
 
   test("prose after an Oversight post is not mirrored", async () => {
@@ -8154,7 +8169,7 @@ describe("Oversight prose mirror", () => {
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     await drain();
 
-    expect(pi.entries).toHaveLength(2);
+    expect(pi.entries).toHaveLength(3);
     const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
     expect(read.content[0]!.text).toContain("(open, oversight, 2 messages)");
     expect(read.content[0]!.text).not.toContain("A different closing line.");
@@ -8174,8 +8189,8 @@ describe("Oversight prose mirror", () => {
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     await drain();
 
-    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t2", text: "Topic row." });
-    expect(stored(pi, 3)).toMatchObject({ kind: "post", id: "t1", text: "Prose for General." });
+    expect(stored(pi, 3)).toMatchObject({ kind: "post", id: "t2", text: "Topic row." });
+    expect(stored(pi, 4)).toMatchObject({ kind: "post", id: "t1", text: "Prose for General." });
   });
 
   test("the flag resets on the next turn", async () => {
@@ -8207,7 +8222,7 @@ describe("Oversight prose mirror", () => {
     await drain();
 
     expect(pi.entries).toHaveLength(rows);
-    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", text: "Only row." });
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", text: "Only row." });
   });
 
   test("a form post also suppresses the turn's prose", async () => {
@@ -8223,8 +8238,8 @@ describe("Oversight prose mirror", () => {
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     await drain();
 
-    expect(pi.entries).toHaveLength(2);
-    expect(stored(pi, 1)).toMatchObject({ kind: "post", id: "t1", html: form });
+    expect(pi.entries).toHaveLength(3);
+    expect(stored(pi, 2)).toMatchObject({ kind: "post", id: "t1", html: form });
     const read = await tool.execute("2", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
     expect(read.content[0]!.text).not.toContain("Prose after the form.");
   });
@@ -8406,8 +8421,8 @@ describe("advisor notes", () => {
       },
       fake.ctx,
     );
-    expect(pi.entries).toHaveLength(2);
-    expect(stored(pi, 1)).toEqual({
+    expect(pi.entries).toHaveLength(3);
+    expect(stored(pi, 2)).toEqual({
       v: 1,
       kind: "advisor",
       id: "t1",
@@ -8421,14 +8436,16 @@ describe("advisor notes", () => {
 
   test("an advisor message with no Oversight thread or no notes appends and logs nothing", async () => {
     const { pi, fake } = setup();
-    await pi.handlers.get("session_start")!({}, fake.ctx);
+    // A fresh session has no Oversight thread yet, so its notes have nowhere to land.
     await pi.handlers.get("message_end")!({ message: advisorMessage([{ note: "Something" }]) }, fake.ctx);
     expect(pi.entries).toHaveLength(0);
     expect(pi.logger.warn).toEqual([]);
 
     await seedOversight(pi, fake);
+    // Session seeding stored the Oversight thread and the TODO seed; empty notes append nothing.
+    expect(pi.entries).toHaveLength(2);
     await pi.handlers.get("message_end")!({ message: advisorMessage([]) }, fake.ctx);
-    expect(pi.entries).toHaveLength(1);
+    expect(pi.entries).toHaveLength(2);
     expect(pi.logger.warn).toEqual([]);
   });
 
@@ -8467,7 +8484,7 @@ describe("advisor notes", () => {
     }) as ExtensionAPI["appendEntry"];
     await pi.handlers.get("message_end")!({ message: advisorMessage([{ note: "Guard the retry path" }]) }, fake.ctx);
     expect(pi.logger.warn.filter(line => line.includes("advisor"))).toHaveLength(1);
-    expect(pi.entries).toHaveLength(1);
+    expect(pi.entries).toHaveLength(2);
   });
 });
 
@@ -8500,7 +8517,7 @@ describe("compaction notice", () => {
     await seedBoard(pi, fake);
     pi.handlers.get("session_compact")!(compact(182_400, 40_000), fake.ctx);
     const rows = posts(pi);
-    expect(rows.map(row => row.id)).toEqual(["t1", "t2", "t3"]);
+    expect(rows.map(row => row.id)).toEqual(["t1", "t2", "t3", "t0"]);
     for (const row of rows) {
       expect(row.label).toBe("Compaction");
       expect(row.notice).toBe("compaction");
@@ -8512,7 +8529,7 @@ describe("compaction notice", () => {
     const { pi, fake } = setup();
     await seedBoard(pi, fake);
     pi.handlers.get("session_compact")!(compact(182_400), fake.ctx);
-    expect(posts(pi).map(row => row.text)).toEqual(Array(3).fill("compacted · 182.4k tokens before"));
+    expect(posts(pi).map(row => row.text)).toEqual(Array(4).fill("compacted · 182.4k tokens before"));
   });
 
   test("a non-finite tokensBefore appends nothing", async () => {
@@ -8532,7 +8549,7 @@ describe("compaction notice", () => {
     }) as ExtensionAPI["appendEntry"];
     pi.handlers.get("session_compact")!(compact(100_000, 20_000), fake.ctx);
     expect(pi.logger.warn.filter(line => line.includes("could not record compaction notice"))).toHaveLength(1);
-    expect(posts(pi).map(row => row.id)).toEqual(["t2", "t3"]);
+    expect(posts(pi).map(row => row.id)).toEqual(["t2", "t3", "t0"]);
   });
 
   test("a subagent session_compact appends nothing", async () => {
@@ -8594,7 +8611,7 @@ describe("compaction notice", () => {
     const mirror = deps.ircThreads?.().find(thread => thread.kind === "irc")!;
     const before = mirror.messages.length;
     pi.handlers.get("session_compact")!(compact(100_000, 20_000), fake.ctx);
-    expect(posts(pi).map(row => row.id)).toEqual(["t1"]);
+    expect(posts(pi).map(row => row.id)).toEqual(["t1", "t0"]);
     expect(deps.ircThreads?.().find(thread => thread.kind === "irc")!.messages).toHaveLength(before);
   });
 });
@@ -9040,7 +9057,7 @@ describe("deadline", () => {
       }),
       actions: [
         async ({ view }) => {
-          view.render(120);
+          view.reveal("t1", "input");
           view.handleInput("ack me");
           view.handleInput("\r");
           for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -9881,7 +9898,7 @@ describe("irc looking glass", () => {
   /** Mirrors sort after the board groups: focus Threads and step down to the mirror card. */
   function selectMirror(view: BoardView): void {
     for (let step = 0; step < 4 && view.focus !== "threads"; step += 1) view.handleInput("\t");
-    for (let step = 0; step < 4 && view.selectedThreadId !== "t2"; step += 1) view.handleInput("\x1b[B");
+    for (let step = 0; step < 4 && view.selectedThreadId !== "t3"; step += 1) view.handleInput("\x1b[B");
   }
 
   const mainMessage = (text: string): unknown => ({
@@ -9907,7 +9924,7 @@ describe("irc looking glass", () => {
       card = lines.join("\n");
       // Select the mirror to read its conversation.
       selectMirror(view);
-expect(view.selectedThreadId).toBe("t2");
+expect(view.selectedThreadId).toBe("t3");
         mirrored = view.render(120).join("\n");
       expect(view.focus).not.toBe("input");
       return undefined;
@@ -9920,8 +9937,8 @@ expect(view.selectedThreadId).toBe("t2");
     expect(mirrored).toContain("WORKER Explore Audi");
     expect(mirrored).toContain("📁 /tmp/viboard");
     expect(mirrored).toContain("Steer this worker (via the director)");
-    // Nothing about the run reaches the transcript: only the created board thread is stored.
-    expect(pi.entries).toHaveLength(1);
+    // Nothing about the run reaches the transcript: only the created board thread, TODO seed, and Oversight seed are stored.
+    expect(pi.entries).toHaveLength(3);
     expect(JSON.stringify(pi.entries)).not.toContain("0-Explore");
   });
 
@@ -10230,7 +10247,7 @@ expect(view.selectedThreadId).toBe("t2");
     });
     await command.handler("Fresh", fake.ctx);
     expect(asked).toBe(1);
-    expect(card).toContain("[t2] WORKER Explore Auth");
+    expect(card).toContain("[t3] WORKER Explore Auth");
     expect(card).not.toContain("starting…");
   });
 
@@ -10278,10 +10295,10 @@ expect(view.selectedThreadId).toBe("t2");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-expect(selected).toBe("t2");
-    expect(after).toContain("[t2] WORKER Explore");
+expect(selected).toBe("t3");
+    expect(after).toContain("[t3] WORKER Explore");
       expect(after).toContain("Read src/auth.ts first.");
-      expect(pi.entries).toHaveLength(1);
+      expect(pi.entries).toHaveLength(3);
     }
   });
 
@@ -10333,9 +10350,9 @@ expect(selected).toBe("t2");
     } finally {
       registry.unregister("0-Explore");
     }
-expect(selected).toBe("t2");
+expect(selected).toBe("t3");
   expect(after).not.toContain("WORKER ");
-    expect(pi.entries).toHaveLength(1);
+    expect(pi.entries).toHaveLength(3);
   });
 
   test("steering a mirror shows the row and sends one note to the director only", async () => {
@@ -10361,14 +10378,14 @@ expect(selected).toBe("t2");
       return undefined;
     });
     await command.handler("Fresh", fake.ctx);
-    expect(selected).toBe("t2");
+    expect(selected).toBe("t3");
     expect(fake.notes).toEqual([]);
     expect(pi.sent).toHaveLength(1);
     expect(steerText).toContain(VIBOARD_IRC_STEER_MARKER);
-    expect(steerText).toContain("Worker thread t2 (worker session 0-Explore)");
+    expect(steerText).toContain("Worker thread t3 (worker session 0-Explore)");
     expect(steerText).toContain('"tighten the search"');
     expect(pi.sent[0]!.options).toBeUndefined();
-    expect(entries).toBe(1);
+    expect(entries).toBe(3);
     expect(after).toContain("Operator");
     expect(after).toContain("tighten the search");
   });
@@ -10390,9 +10407,9 @@ expect(selected).toBe("t2");
     expect(bus.listeners()).toBe(1);
     await pi.handlers.get("session_switch")!({}, fake.ctx);
     expect(bus.listeners()).toBe(0);
-    // A late event from the old run cannot resurrect a row.
+    // A late event from the old run cannot resurrect a row; reload seeds the TODO and Oversight threads.
     bus.send(agentMessage("late"));
-    expect(pi.entries).toHaveLength(0);
+    expect(pi.entries).toHaveLength(2);
   });
 
   describe("mirror activity line", () => {
@@ -10432,7 +10449,11 @@ expect(selected).toBe("t2");
       });
       await command.handler("Fresh", fake.ctx);
       expect(card).toContain("running read");
-      expect(card).not.toContain("fixing the pane gap");
+      // The Oversight card carries the session's own activity; the mirror card must show only its run's.
+      expect(card).toContain("fixing the pane gap");
+      const mirrorCard = card.slice(card.indexOf("[t3] WORKER"));
+      expect(mirrorCard).toContain("running read");
+      expect(mirrorCard).not.toContain("fixing the pane gap");
     });
 
     test("a stopped run leaves its mirror card reading idle", async () => {
@@ -10597,7 +10618,7 @@ expect(selected).toBe("t2");
       let widgets = 0;
       fake.actions.push(async ({ view }) => {
         // A director question keeps one await on the frame; the mirror must never add another.
-        await tool.execute("seed", { action: "post", thread: "t1", text: "Which database?", html: "<form><input name=db></form>" }, undefined, undefined, fake.ctx);
+        await tool.execute("seed", { action: "post", thread: "t2", text: "Which database?", html: "<form><input name=db></form>" }, undefined, undefined, fake.ctx);
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         bus.send({ type: "agent_end", yielded: true });
         before = view.render(120).join("\n");
@@ -10628,7 +10649,7 @@ expect(selected).toBe("t2");
       await pi.handlers.get("session_start")!({}, fake.ctx);
       let after = "";
       fake.actions.push(async ({ view }) => {
-        await tool.execute("seed", { action: "post", thread: "t1", text: "Which database?", html: "<form><input name=db></form>" }, undefined, undefined, fake.ctx);
+        await tool.execute("seed", { action: "post", thread: "t2", text: "Which database?", html: "<form><input name=db></form>" }, undefined, undefined, fake.ctx);
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         bus.send({ type: "agent_end", yielded: true });
         // No mirror sweep timer; only the board's 1s meter refresh.
@@ -10679,7 +10700,7 @@ expect(selected).toBe("t2");
         let kept = "";
         let gone = "";
         fake.actions.push(async ({ view }) => {
-          await tool.execute("seed", { action: "post", thread: "t1", text: "Which database?", html: "<form><input name=db></form>" }, undefined, undefined, fake.ctx);
+          await tool.execute("seed", { action: "post", thread: "t2", text: "Which database?", html: "<form><input name=db></form>" }, undefined, undefined, fake.ctx);
           pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
           bus.send({ type: "agent_end", yielded: true });
           // Past the window while the roster says running: the live card stays.
@@ -10719,7 +10740,7 @@ expect(selected).toBe("t2");
       expect(fake.widget.length).toBe(widgets);
     });
 
-    /** Seed board thread t1 so the mirror takes t2, the id the IRC tests already select. */
+    /** Seed board thread t1 so the mirror takes t3, past session-seeded TODO t0 and Oversight t2. */
     const seedThread = async (pi: FakePi, fake: FakeCtx): Promise<void> => {
       pi.entries.push({
         customType: EVENT_TYPE,
@@ -10766,14 +10787,14 @@ expect(selected).toBe("t2");
         });
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         // A running mirror has no expiry, so no countdown.
-        expect(deps.updateCountdown?.("t2")).toBeUndefined();
+        expect(deps.updateCountdown?.("t3")).toBeUndefined();
         bus.send({ type: "agent_end", yielded: true });
-        expect(deps.updateCountdown?.("t2")).toBe(120_000);
+        expect(deps.updateCountdown?.("t3")).toBe(120_000);
         vi.advanceTimersByTime(30_000);
-        expect(deps.updateCountdown?.("t2")).toBe(90_000);
+        expect(deps.updateCountdown?.("t3")).toBe(90_000);
         // The registry still reports the run running, so the card outlives its window and clamps at zero.
         vi.advanceTimersByTime(120_000);
-        expect(deps.updateCountdown?.("t2")).toBe(0);
+        expect(deps.updateCountdown?.("t3")).toBe(0);
         await close();
       } finally {
         registry.unregister("0-Explore");
@@ -10829,7 +10850,7 @@ expect(selected).toBe("t2");
   });
 
   describe("mirror facts", () => {
-    /** Seed board thread t1 so the mirror takes t2, the id the IRC tests already select. */
+    /** Seed board thread t1 so the mirror takes t3, past session-seeded TODO t0 and Oversight t2. */
     const seedThread = async (pi: FakePi, fake: FakeCtx): Promise<void> => {
       pi.entries.push({
         customType: EVENT_TYPE,
@@ -10852,7 +10873,7 @@ expect(selected).toBe("t2");
         seed: seedThread,
       });
       pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
-      const facts = deps.factsForThread!("t2");
+      const facts = deps.factsForThread!("t3");
       expect(facts?.model).toBe("worker/model");
       // The worker's own level word leads the strip; the main session has none.
       expect(facts?.thinkingLevel).toBe("low");
@@ -10867,7 +10888,7 @@ expect(selected).toBe("t2");
       expect(deps.factsForThread!("t99")).toBeUndefined();
       // A mirror has no deadline or row of its own, so an update request on it is ignored.
       const persisted = pi.entries.length;
-      deps.requestUpdate!("t2");
+      deps.requestUpdate!("t3");
       expect(pi.sent).toHaveLength(0);
       expect(pi.entries).toHaveLength(persisted);
       await close();
@@ -10888,7 +10909,7 @@ expect(selected).toBe("t2");
         seed: seedThread,
       });
       pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
-      const facts = deps.factsForThread!("t2");
+      const facts = deps.factsForThread!("t3");
       expect(facts).toBeDefined();
       expect(facts?.model).toBeUndefined();
       expect(facts?.thinkingLevel).toBeUndefined();
@@ -11190,6 +11211,9 @@ async function seed(pi: FakePi, fake: FakeCtx, events: unknown[]): Promise<void>
 /** Leave the auto-opened form, refocus it, and confirm the review is on screen. */
 async function focusPlanForm(view: BoardView, label: string): Promise<void> {
   view.render(120);
+  // The permanent Oversight thread leads the thread list; select the plan thread first.
+  if (view.selectedThreadId !== "t1") view.reveal("t1", "threads");
+  view.render(120);
   view.handleInput("\x1b");
   view.render(120);
   for (let step = 0; step < 4 && view.focus !== "form"; step += 1) view.handleInput("\t");
@@ -11488,6 +11512,7 @@ describe("planning threads", () => {
         fake.ctx,
       );
       fake.actions.push(async ({ view }) => {
+        view.reveal("t1", "threads");
         await focusPlanForm(view, queries[0]!);
         let frame = view.render(120).join("\n");
         expect(frame).toContain(queries[0]!);
@@ -11508,7 +11533,7 @@ describe("planning threads", () => {
         return undefined;
       });
       await command.handler("", fake.ctx);
-      const reply = stored(pi, 2);
+      const reply = stored(pi, 4);
       expect(reply).toMatchObject({ kind: "reply", data: { decision: "refine", q1: "Match the board." } });
       expect(reply.text).toContain("A: Match the board.");
       expect(reply.text).toContain("A: (unanswered)");
@@ -12070,6 +12095,7 @@ describe("planning threads", () => {
       await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
       await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
       fake.actions.push(async ({ view }) => {
+        view.reveal("t1", "threads");
         await focusPlanForm(view, "Execute the plan now");
         view.handleInput("\x1b[B"); // Execute -> Refine
         view.handleInput("\r"); // choose refine, move to feedback
@@ -12080,19 +12106,20 @@ describe("planning threads", () => {
         return undefined;
       });
       await command.handler("", fake.ctx);
-      expect(stored(pi, 2)).toMatchObject({ kind: "reply", data: { decision: "refine", feedback: "Add a rollback step." } });
+      expect(stored(pi, 4)).toMatchObject({ kind: "reply", data: { decision: "refine", feedback: "Add a rollback step." } });
       let read = await tool.execute("3", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
       expect(read.content[0]!.text).toContain("· drafting");
 
       await writeFile(file, "# Plan\n\n1. Add refresh.\n2. Roll back.\n");
       const second = await tool.execute("4", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
       expect(second.content[0]!.text).toContain("is in review");
-      expect(stored(pi, 3)).toMatchObject({ kind: "propose", id: "t1", path: PLAN_PATH });
-      expect(stored(pi, 3).text).toContain("2. Roll back.");
+      expect(stored(pi, 5)).toMatchObject({ kind: "propose", id: "t1", path: PLAN_PATH });
+      expect(stored(pi, 5).text).toContain("2. Roll back.");
       read = await tool.execute("5", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
       expect(read.content[0]!.text).toContain("· review");
 
       fake.actions.push(async ({ view }) => {
+        view.reveal("t1", "threads");
         expect(view.render(120).join("\n")).toContain("● plan review");
         return undefined;
       });
@@ -12112,6 +12139,7 @@ describe("planning threads", () => {
       await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
       await tool.execute("2", { action: "propose", thread: "t1" }, undefined, undefined, fake.ctx);
       fake.actions.push(async ({ view }) => {
+        view.reveal("t1", "threads");
         await focusPlanForm(view, "Execute the plan now");
         view.handleInput("\x1b[B"); // Execute -> Refine
         view.handleInput("\r"); // choose refine, move to the feedback field
@@ -12162,7 +12190,7 @@ describe("planning threads", () => {
       { text: formatReplyMessage(thread, formatDecisionReply("t1", PLAN_PATH, "execute", "")) },
     ]);
     expect(pi.sent[0]!.options).toBeUndefined();
-    expect(stored(pi, 2)).toMatchObject({ kind: "reply", id: "t1", data: { decision: "execute" } });
+    expect(stored(pi, 4)).toMatchObject({ kind: "reply", id: "t1", data: { decision: "execute" } });
     const read = await tool.execute("9", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx);
     expect(read.content[0]!.text).toContain("· approved");
   });
@@ -12183,7 +12211,7 @@ describe("planning threads", () => {
     });
     await command.handler("", fake.ctx);
     expect(pi.sent).toHaveLength(0);
-    expect(pi.entries).toHaveLength(2);
+    expect(pi.entries).toHaveLength(4);
     const read = await (viboardTool(pi).execute("9", { action: "read", thread: "t1" }, undefined, undefined, fake.ctx));
     expect(read.content[0]!.text).toContain("· review");
   });
@@ -12199,10 +12227,12 @@ describe("planning threads", () => {
       return undefined;
     });
     await command.handler("", fake.ctx);
-    expect(stored(pi, 2)).toMatchObject({ kind: "reply", data: { decision: "save" } });
-    expect(stored(pi, 3)).toMatchObject({ kind: "close", id: "t1" });
+    expect(stored(pi, 4)).toMatchObject({ kind: "reply", data: { decision: "save" } });
+    expect(stored(pi, 5)).toMatchObject({ kind: "close", id: "t1" });
     const list = await viboardTool(pi).execute("9", { action: "list" }, undefined, undefined, fake.ctx);
-    expect(list.content[0]!.text).toBe("No open ViBoard threads.");
+    expect(list.content[0]!.text).toBe(
+      'Open ViBoard threads (2):\n- t2 [oversight] "General" · 1 message · last: Operator · "General"\n- t0 [todo 0/0] "TODO" · 1 message · last: Operator · "TODO"',
+    );
   });
 
   test("an execute decision sets a one-shot ack naming the close", async () => {
@@ -12913,6 +12943,7 @@ describe("plan gate record", () => {
     expect(read.content[0]!.text).toContain("Notice: worker 0-Plan made changes before the plan decision");
     let shown = "";
     fake.actions.push(async ({ view }) => {
+      view.reveal("t1", "conversation");
       shown = view.render(120).join("\n");
       return undefined;
     });
@@ -13534,7 +13565,7 @@ describe("context control", () => {
     const marks = pi.entries.find(entry => entry.customType === CONTEXT_ENTRY_TYPE)!;
     expect(markCount(marks.data)).toBe(1);
     const rows = pi.entries.filter(entry => dataOf(entry).label === "Context");
-    expect(rows).toHaveLength(2);
+    expect(rows).toHaveLength(3);
     expect(dataOf(rows[0]!).text).toContain("elided 1 result");
     const messages = [
       {
@@ -13685,6 +13716,7 @@ describe("prompt cache stability", () => {
       settings: async () => ({ promptNudgeGap: 0 }),
       actions: [
         async ({ view }) => {
+          view.reveal("t1", "input");
           view.render(120);
           view.handleInput("ack me");
           view.handleInput("\r");
@@ -14708,24 +14740,24 @@ describe("per-thread budgets", () => {
     await pi.handlers.get("session_start")!({}, fake.ctx);
     await tool.execute("1", { action: "open", title: "Topic", text: "hello" }, undefined, undefined, fake.ctx);
     await tool.execute("2", { action: "plan", title: "Auth plan", text: "brief" }, undefined, undefined, fake.ctx);
-    const planPath = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t2")!.planPath!;
+    const planPath = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t3")!.planPath!;
     await pi.handlers.get("agent_start")!({}, fake.ctx);
-    await pi.handlers.get("message_end")!(usageMessage([{ id: "a", name: "viboard_read", arguments: { thread: "t1" } }], 1, 0.1), fake.ctx);
+    await pi.handlers.get("message_end")!(usageMessage([{ id: "a", name: "viboard_read", arguments: { thread: "t2" } }], 1, 0.1), fake.ctx);
     await pi.handlers.get("message_end")!(usageMessage([{ id: "b", name: "read", arguments: { path: planPath } }], 2, 0.2), fake.ctx);
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     const director = eventsOf(pi, "cost").filter(entry => entry.source === "director");
     expect(director).toHaveLength(2);
-    expect(director.find(entry => entry.id === "t1")).toMatchObject({ tokens: 1, cost: 0.1 });
-    expect(director.find(entry => entry.id === "t2")).toMatchObject({ tokens: 2, cost: 0.2 });
+    expect(director.find(entry => entry.id === "t2")).toMatchObject({ tokens: 1, cost: 0.1 });
+    expect(director.find(entry => entry.id === "t3")).toMatchObject({ tokens: 2, cost: 0.2 });
 
-    // Subdivision: two t1 slots and one t2 slot bill 2/3 to t1 and 1/3 to t2.
+    // Subdivision: two t2 slots and one t3 slot bill 2/3 to t2 and 1/3 to t3.
     await pi.handlers.get("agent_start")!({}, fake.ctx);
     await pi.handlers.get("message_end")!(
       usageMessage(
         [
-          { id: "c", name: "viboard_read", arguments: { thread: "t1" } },
-          { id: "d", name: "viboard_read", arguments: { thread: "t1" } },
-          { id: "e", name: "viboard_read", arguments: { thread: "t2" } },
+          { id: "c", name: "viboard_read", arguments: { thread: "t2" } },
+          { id: "d", name: "viboard_read", arguments: { thread: "t2" } },
+          { id: "e", name: "viboard_read", arguments: { thread: "t3" } },
         ],
         3,
         0.3,
@@ -14734,18 +14766,18 @@ describe("per-thread budgets", () => {
     );
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     const split = eventsOf(pi, "cost").filter(entry => entry.source === "director").slice(2);
-    expect(split.find(entry => entry.id === "t1")).toMatchObject({ tokens: 2 });
-    expect(split.find(entry => entry.id === "t2")).toMatchObject({ tokens: 1 });
-    expect(split.find(entry => entry.id === "t1")!.cost).toBeCloseTo(0.2, 10);
-    expect(split.find(entry => entry.id === "t2")!.cost).toBeCloseTo(0.1, 10);
+    expect(split.find(entry => entry.id === "t2")).toMatchObject({ tokens: 2 });
+    expect(split.find(entry => entry.id === "t3")).toMatchObject({ tokens: 1 });
+    expect(split.find(entry => entry.id === "t2")!.cost).toBeCloseTo(0.2, 10);
+    expect(split.find(entry => entry.id === "t3")!.cost).toBeCloseTo(0.1, 10);
 
     // Fallback: a no-tool call splits equally across the threads the turn touched.
     await pi.handlers.get("agent_start")!({}, fake.ctx);
     await pi.handlers.get("message_end")!(
       usageMessage(
         [
-          { id: "f", name: "viboard_read", arguments: { thread: "t1" } },
-          { id: "g", name: "viboard_read", arguments: { thread: "t2" } },
+          { id: "f", name: "viboard_read", arguments: { thread: "t2" } },
+          { id: "g", name: "viboard_read", arguments: { thread: "t3" } },
         ],
         0,
         0,
@@ -14755,8 +14787,8 @@ describe("per-thread budgets", () => {
     await pi.handlers.get("message_end")!(usageMessage([], 3, 0.3), fake.ctx);
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     const fallback = eventsOf(pi, "cost").filter(entry => entry.source === "director").slice(4);
-    expect(fallback.find(entry => entry.id === "t1")).toMatchObject({ tokens: 2, cost: 0.15 });
-    expect(fallback.find(entry => entry.id === "t2")).toMatchObject({ tokens: 1, cost: 0.15 });
+    expect(fallback.find(entry => entry.id === "t2")).toMatchObject({ tokens: 2, cost: 0.15 });
+    expect(fallback.find(entry => entry.id === "t3")).toMatchObject({ tokens: 1, cost: 0.15 });
 
     // A turn touching no thread writes no cost event.
     const before = eventsOf(pi, "cost").length;
@@ -14770,12 +14802,12 @@ describe("per-thread budgets", () => {
     const { pi, fake, tool } = setup({ idle: true });
     await pi.handlers.get("session_start")!({}, fake.ctx);
     await tool.execute("1", { action: "plan", title: "Auth", text: "brief" }, undefined, undefined, fake.ctx);
-    await tool.execute("2", { action: "budget", thread: "t1", tokens: 10 }, undefined, undefined, fake.ctx);
-    const planPath = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t1")!.planPath!;
+    await tool.execute("2", { action: "budget", thread: "t2", tokens: 10 }, undefined, undefined, fake.ctx);
+    const planPath = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t2")!.planPath!;
     const slug = planSlug(planPath)!;
     await pi.handlers.get("agent_start")!({}, fake.ctx);
     await pi.handlers.get("message_end")!(
-      usageMessage([{ id: "a", name: "viboard_read", arguments: { thread: "t1" } }], 9, 0.01),
+      usageMessage([{ id: "a", name: "viboard_read", arguments: { thread: "t2" } }], 9, 0.01),
       fake.ctx,
     );
     const notices = () =>
@@ -14787,7 +14819,7 @@ describe("per-thread budgets", () => {
     expect(notices()[0]!.text).toContain("budget warning · 90% · 9/10 tokens");
     expect((await tail(pi, fake.ctx))?.content).toContain(VIBOARD_BUDGET_MARKER);
     await pi.handlers.get("message_end")!(
-      usageMessage([{ id: "b", name: "viboard_read", arguments: { thread: "t1" } }], 2, 0.01),
+      usageMessage([{ id: "b", name: "viboard_read", arguments: { thread: "t2" } }], 2, 0.01),
       fake.ctx,
     );
     expect(notices()).toHaveLength(2);
@@ -14797,20 +14829,20 @@ describe("per-thread budgets", () => {
     expect(prompt).toContain("wrap up");
     // Spawning or steering a worker for the exhausted plan is refused; propose stays allowed.
     const refusal = await pi.handlers.get("tool_call")!(
-      { toolName: "vibe_spawn", input: { prompt: `[ViBoard plan t1 ${slug}] work` } },
+      { toolName: "vibe_spawn", input: { prompt: `[ViBoard plan t2 ${slug}] work` } },
       fake.ctx,
     );
     expect(refusal).toMatchObject({ block: true });
     // The exhausted-plan refusal runs before argument normalization and wins over a malformed shape.
     expect(
       await pi.handlers.get("tool_call")!(
-        { toolName: "task", input: { task: `[ViBoard plan t1 ${slug}] work`, tasks: "not-an-array" } },
+        { toolName: "task", input: { task: `[ViBoard plan t2 ${slug}] work`, tasks: "not-an-array" } },
         fake.ctx,
       ),
     ).toEqual(refusal);
-    expect((await pi.handlers.get("tool_call")!({ toolName: "viboard_propose", input: { thread: "t1" } }, fake.ctx))).toBeUndefined();
+    expect((await pi.handlers.get("tool_call")!({ toolName: "viboard_propose", input: { thread: "t2" } }, fake.ctx))).toBeUndefined();
     // Raising the cap clears the exhausted state without writing another notice.
-    await tool.execute("3", { action: "budget", thread: "t1", tokens: 1_000 }, undefined, undefined, fake.ctx);
+    await tool.execute("3", { action: "budget", thread: "t2", tokens: 1_000 }, undefined, undefined, fake.ctx);
     expect(notices()).toHaveLength(2);
     await pi.handlers.get("agent_end")!({}, fake.ctx);
   });
@@ -15138,7 +15170,7 @@ describe("per-thread budgets", () => {
     await pi.handlers.get("session_start")!({}, fake.ctx);
     await tool.execute("p1", { action: "plan", title: "Auth", text: "brief" }, undefined, undefined, fake.ctx);
     await tool.execute("o2", { action: "open", title: "Topic", text: "hello" }, undefined, undefined, fake.ctx);
-    const planPath = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t1")!.planPath!;
+    const planPath = rebuildBoard(fake.ctx.sessionManager.getBranch()).threads.get("t2")!.planPath!;
     const slug = planSlug(planPath)!;
     // Pair one worker with the plan and one with the topic from their spawn results.
     await pi.handlers.get("agent_start")!({}, fake.ctx);
@@ -15147,7 +15179,7 @@ describe("per-thread budgets", () => {
         type: "tool_execution_start",
         toolCallId: "sp-plan",
         toolName: "vibe_spawn",
-        args: { prompt: `[ViBoard plan t1 ${slug}] work` },
+        args: { prompt: `[ViBoard plan t2 ${slug}] work` },
       },
       fake.ctx,
     );
@@ -15166,7 +15198,7 @@ describe("per-thread budgets", () => {
         type: "tool_execution_start",
         toolCallId: "sp-topic",
         toolName: "vibe_spawn",
-        args: { prompt: "[ViBoard thread t2] work" },
+        args: { prompt: "[ViBoard thread t3] work" },
       },
       fake.ctx,
     );
@@ -15181,10 +15213,10 @@ describe("per-thread budgets", () => {
       fake.ctx,
     );
     await pi.handlers.get("agent_end")!({}, fake.ctx);
-    await tool.execute("b0", { action: "budget", thread: "t1", tokens: 10 }, undefined, undefined, fake.ctx);
+    await tool.execute("b0", { action: "budget", thread: "t2", tokens: 10 }, undefined, undefined, fake.ctx);
     await pi.handlers.get("agent_start")!({}, fake.ctx);
     await pi.handlers.get("message_end")!(
-      usageMessage([{ id: "read-plan", name: "viboard_read", arguments: { thread: "t1" } }], 11, 0.01),
+      usageMessage([{ id: "read-plan", name: "viboard_read", arguments: { thread: "t2" } }], 11, 0.01),
       fake.ctx,
     );
     await pi.handlers.get("agent_end")!({}, fake.ctx);
@@ -15194,7 +15226,7 @@ describe("per-thread budgets", () => {
     );
     expect(refusal).toMatchObject({ block: true });
     expect(typeof refusal === "object" && refusal !== null && "reason" in refusal ? refusal.reason : "").toContain(
-      "plan thread t1 is over its budget",
+      "plan thread t2 is over its budget",
     );
     expect(
       await pi.handlers.get("tool_call")!(
@@ -15203,21 +15235,21 @@ describe("per-thread budgets", () => {
       ),
     ).toBeUndefined();
     // Raising the cap lifts the block; re-exhausting reinstates it, and clearing lifts it too.
-    await tool.execute("b1", { action: "budget", thread: "t1", tokens: 1_000 }, undefined, undefined, fake.ctx);
+    await tool.execute("b1", { action: "budget", thread: "t2", tokens: 1_000 }, undefined, undefined, fake.ctx);
     expect(
       await pi.handlers.get("tool_call")!(
         { toolName: "vibe_send", input: { session: "run-plan", message: "go" } },
         fake.ctx,
       ),
     ).toBeUndefined();
-    await tool.execute("b2", { action: "budget", thread: "t1", tokens: 10 }, undefined, undefined, fake.ctx);
+    await tool.execute("b2", { action: "budget", thread: "t2", tokens: 10 }, undefined, undefined, fake.ctx);
     expect(
       await pi.handlers.get("tool_call")!(
         { toolName: "vibe_send", input: { session: "run-plan", message: "go" } },
         fake.ctx,
       ),
     ).toMatchObject({ block: true });
-    await tool.execute("b3", { action: "budget", thread: "t1" }, undefined, undefined, fake.ctx);
+    await tool.execute("b3", { action: "budget", thread: "t2" }, undefined, undefined, fake.ctx);
     expect(
       await pi.handlers.get("tool_call")!(
         { toolName: "vibe_send", input: { session: "run-plan", message: "go" } },
@@ -15466,8 +15498,10 @@ describe("plan review anchoring", () => {
         artifactsDir: dir,
         actions: [
           async ({ view }) => {
+            view.render(120);
+            expect(view.selectedThreadId).toBe("t2");
+            view.reveal("t1", "input");
             const rows = rightPaneRows(view.render(120));
-            expect(view.selectedThreadId).toBe("t1");
             expect(rows[0]).toContain("Director");
             expect(rows[1]).toContain("Plan: local://Auth-refresh-plan.md");
             expect(rows.join("\n")).not.toContain("[form]");

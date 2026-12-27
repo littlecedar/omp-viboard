@@ -187,6 +187,7 @@ import {
   buildDeadlineEvent,
   buildDraftEvent,
   buildOpenEvent,
+  buildOversightThreadEvent,
   buildPostEvent,
   buildProposeEvent,
   buildPromoteEvent,
@@ -3640,6 +3641,26 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     return event.id;
   };
 
+  // Oversight thread: the permanent session-wide card, seeded for branches that predate it.
+  const oversightThreadId = (): string | undefined =>
+    [...board.threads.values()].find(thread => thread.kind === "oversight")?.id;
+
+  /** Ensure the permanent Oversight thread exists, persisting one flagged `create` when needed. */
+  const ensureOversightThread = (ctx: ExtensionContext): string | undefined => {
+    const existing = oversightThreadId();
+    if (existing !== undefined) return existing;
+    if (ctx.agent.kind !== "main") return undefined;
+    const event = buildOversightThreadEvent(board, Date.now());
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not save the Oversight thread (${messageOf(error)}); board unchanged.`);
+      return undefined;
+    }
+    if (!applyEvent(board, event)) return undefined;
+    return event.id;
+  };
+
   const addTaskSpend = (tag: string, tokens: number, cost: number): void => {
     if (!(tokens > 0 || cost > 0)) return;
     const prior = todoTaskSpend.get(tag) ?? { tokens: 0, cost: 0 };
@@ -5996,15 +6017,25 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    * The thread the operator last wrote in: a post/read/close whose `thread` argument was dropped
    * lands there instead of failing. Gate rows speak for the plan, not the operator, so they are skipped.
    * A draft the operator has not written in yet is skipped too: its only row is the title echo.
+   * A title echo (the row a create event opens on) is not operator writing: a real operator message
+   * beats the seeded Oversight echo even when the seed is newer, and an echo is only the fallback.
    */
   const lastOperatorThread = (): string => {
-    let found: { id: string; at: number } | undefined;
+    let found: { id: string; at: number; real: boolean } | undefined;
     for (const thread of board.threads.values()) {
       if (thread.status !== "open") continue;
+      if (thread.kind === "todo") continue;
       if (awaitingOperator(thread)) continue;
-      for (const message of thread.messages) {
+      for (const [index, message] of thread.messages.entries()) {
         if (message.author !== "operator" || message.notice !== undefined) continue;
-        if (found === undefined || message.at > found.at) found = { id: thread.id, at: message.at };
+        const real = !(index === 0 && message.text === thread.title);
+        if (found === undefined) {
+          found = { id: thread.id, at: message.at, real };
+        } else if (real && !found.real) {
+          found = { id: thread.id, at: message.at, real };
+        } else if (real === found.real && message.at > found.at) {
+          found = { id: thread.id, at: message.at, real };
+        }
       }
     }
     return found?.id ?? "";
@@ -7882,6 +7913,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     todoCompletedRetentionMs = knobs.todoCompletedRetentionSeconds * 1_000;
     if (ctx.agent.kind === "main") {
       ensureTodoThread(ctx);
+      ensureOversightThread(ctx);
       refreshTodoState(ctx, { reconcile: true, ledger: "replace" });
       reconcileTodoCompletions(ctx, Date.now(), todoPhases, todoPhases);
       armTodoRetention(ctx);
@@ -8323,6 +8355,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // The permanent TODO thread reseeds when an older build/session lacked it; the cache comes
     // from the branch on reload, with active task anchors starting at the reload clock.
     ensureTodoThread(ctx);
+    ensureOversightThread(ctx);
     todoPhases = scanTodoPhases(branch);
     todoLedgerEntries = buildTodoLedger(branch);
     todoLedgerScan = { length: branch.length, last: branch[branch.length - 1] };

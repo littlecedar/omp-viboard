@@ -231,6 +231,13 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   kinds, and replay a promoted thread as a topic;
   a session from an older build lacks the `todo` event and reseeds it on load without consuming the
   next operator thread id (`ensureTodoThread` reserves `t0`). The permanent Oversight thread is seeded
+  the same way: `reload()` and `showBoard` call `ensureOversightThread(ctx)` right after
+  `ensureTodoThread(ctx)`, and when the rebuilt board has no thread of kind `oversight`,
+  `buildOversightThreadEvent(state, now)` yields one flagged `create` event (`oversight: true`, title
+  `General`, id `t${state.seq + 1}`, the next free thread id) that is appended and applied; a failed
+  append logs a warning and leaves the board unchanged. TODO is seeded first so ids are `t0` then the
+  next free id, and `rebuildBoard`'s legacy `Oversight`-title promotion and retitling to `General` run
+  first so no duplicate is seeded. Drafts are a second family (`omp-viboard-draft`). Context
   control adds two more: `omp-viboard-context` (the full marks list, last entry wins) and
   `omp-viboard-context-discipline` (strikes and revocation, written only when they change).
 - `applyEvent` is the only mutator, used both live and on replay. `rebuildBoard(entries)` replays
@@ -1339,7 +1346,10 @@ Facts an operator or support reader relies on; they have no better home.
 - `style.yaml` is read when a session loads, so edits land on a new session or an omp restart.
   Out-of-range values clamp; unknown keys are ignored.
 - The permanent thread is created as `Oversight`, displayed as `General`, and pinned above every
-  other card. Closing refuses with `error: "permanent"`; opening a second one is refused too.
+  other card. `reload()` and `showBoard` seed it through `ensureOversightThread` (one flagged `create`
+  event, title `General`, next free id) when the branch lacks a thread of kind `oversight`, after
+  `rebuildBoard`'s legacy `Oversight` promotion/retitle. Closing refuses with `error: "permanent"`;
+  opening a second one is refused too.
 - Free prose's one home is the final assistant message, which is mirrored to General. The `viboard_*`
   tools are for forms and mid-turn status; a turn that posts to General (form or text) is not mirrored,
   so its prose is not repeated there.

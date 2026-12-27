@@ -40,6 +40,7 @@ import {
   buildDeadlineEvent,
   buildDraftEvent,
   buildOpenEvent,
+  buildOversightThreadEvent,
   buildPostEvent,
   buildPruneEvent,
   buildProposeEvent,
@@ -997,6 +998,59 @@ describe("oversight thread", () => {
   function oversight(state: BoardState, at = 10): void {
     applyEvent(state, buildCreateEvent(state, "Oversight", at, undefined, true));
   }
+
+  test("buildOversightThreadEvent seeds a flagged General thread at the next id", () => {
+    const state = createBoard();
+    open(state, "Topic", "first", 5);
+    const event = buildOversightThreadEvent(state, 10);
+    expect(event).toEqual({ v: 1, kind: "create", id: "t2", title: "General", at: 10, oversight: true });
+    expect(applyEvent(state, event)).toBe(true);
+    expect(state.threads.get("t2")).toMatchObject({
+      id: "t2",
+      title: "General",
+      status: "open",
+      kind: "oversight",
+      messages: [{ author: "operator", text: "General", at: 10 }],
+    });
+    expect(state.seq).toBe(2);
+    expect(buildCreateEvent(state, "Next", 20).id).toBe("t3");
+  });
+
+  test("replay reseeds a missing Oversight once and is idempotent", () => {
+    const entries = [
+      entry(buildTodoThreadEvent(createBoard(), 5, "t0")),
+      entry({ v: 1, kind: "create", id: "t1", title: "close", at: 10 }),
+    ];
+    const before = rebuildBoard(entries);
+    expect([...before.threads.values()].filter(thread => thread.kind === "oversight")).toHaveLength(0);
+    const seed = buildOversightThreadEvent(before, 20);
+    const seededEntries = [...entries, entry(seed)];
+    const once = rebuildBoard(seededEntries);
+    const twice = rebuildBoard(seededEntries);
+    const oversightThreads = [...once.threads.values()].filter(thread => thread.kind === "oversight");
+    expect(oversightThreads).toHaveLength(1);
+    expect(oversightThreads[0]).toMatchObject({ id: "t2", title: "General", status: "open" });
+    expect(orderedOpenThreads(once)[0]).toMatchObject({ id: "t2", kind: "oversight" });
+    expect(twice).toEqual(once);
+  });
+
+  test("the seeded Oversight rejects duplicates and closes, while legacy promotion stays singular", () => {
+    const state = createBoard();
+    applyEvent(state, buildCreateEvent(state, "Topic", 5));
+    const seeded = buildOversightThreadEvent(state, 10);
+    expect(applyEvent(state, seeded)).toBe(true);
+    expect(applyEvent(state, { ...seeded, id: "t3", title: "Other", at: 11 })).toBe(false);
+    expect(applyEvent(state, buildCloseEvent("t2", 20))).toBe(false);
+    expect(state.threads.get("t2")!.status).toBe("open");
+    expect([...state.threads.values()].filter(thread => thread.kind === "oversight")).toHaveLength(1);
+
+    const legacy = rebuildBoard([
+      entry({ v: 1, kind: "create", id: "t1", title: "Oversight", at: 10 }),
+    ]);
+    const promoted = [...legacy.threads.values()].filter(thread => thread.kind === "oversight");
+    expect(promoted).toHaveLength(1);
+    expect(promoted[0]).toMatchObject({ id: "t1", title: "General", status: "open" });
+  });
 
   test("create round-trips the flag and rebuilds the kind", () => {
     const state = createBoard();
