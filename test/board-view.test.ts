@@ -39,6 +39,7 @@ import {
   buildPostEvent,
   budgetState,
   buildReplyEvent,
+  buildTodoThreadEvent,
   COMPACTION_LABEL,
   createBoard,
   formatFormInput,
@@ -54,6 +55,8 @@ import { blendHex } from "../src/tui/theme";
 import { DEFAULT_COMPOSER_SETTINGS, type ComposerSettings } from "../src/composer";
 import type { ContextDetailSnapshot } from "../src/context-detail";
 import { PLAN_OFFER_TEXT, planChoiceHtml, planOfferHtml } from "../src/plan";
+import { cloneTodoPhases, todoTaskBudgetView, type TodoLedgerEntry, type TodoPhase } from "../src/todo";
+import type { TaskBudgetView } from "../src/todo";
 import type { PaneLayout } from "../src/settings";
 import { DEFAULT_STATUS_SETTINGS, type BoardStatusFacts, type StatusSettings } from "../src/status";
 import { DEFAULT_STYLE_SETTINGS, type StyleSettings } from "../src/style";
@@ -231,6 +234,11 @@ interface HarnessOptions {
   omitThreadSort?: boolean;
   budget?: BoardViewDeps["budget"];
   setBudget?: BoardViewDeps["setBudget"];
+  todoPhases?: BoardViewDeps["todoPhases"];
+  todoLedger?: BoardViewDeps["todoLedger"];
+  commitTodo?: BoardViewDeps["commitTodo"];
+  todoTaskBudget?: BoardViewDeps["todoTaskBudget"];
+  setTodoTaskBudget?: BoardViewDeps["setTodoTaskBudget"];
   onActivity?: BoardViewDeps["onActivity"];
   cwd?: string;
   theme?: Theme;
@@ -315,6 +323,11 @@ function harness(options: HarnessOptions): Harness {
     factsForThread: options.factsForThread,
     budget: options.budget,
     setBudget: options.setBudget,
+    todoPhases: options.todoPhases,
+    todoLedger: options.todoLedger,
+    commitTodo: options.commitTodo,
+    todoTaskBudget: options.todoTaskBudget,
+    setTodoTaskBudget: options.setTodoTaskBudget,
     onActivity: options.onActivity,
     threadSort: options.omitThreadSort ? undefined : (options.threadSort ?? "created"),
     drafts: () => options.drafts ?? new Map(),
@@ -11030,6 +11043,708 @@ describe("budget bar", () => {
     h.view.handleInput("5");
     h.view.handleInput("\r");
     expect(calls).toHaveLength(0);
+  });
+
+  describe("TODO thread", () => {
+    function todoSetup(phases?: TodoPhase[]) {
+      const board = createBoard();
+      applyEvent(board, buildCreateEvent(board, "General", 10, undefined, true));
+      const todoEvent = buildTodoThreadEvent(board, 20, "t0");
+      applyEvent(board, todoEvent);
+      const topic = open(board, "Topic", "hello", 30);
+      let current = cloneTodoPhases(
+        phases ?? [
+          { name: "Plan", tasks: [{ content: "Fix build", status: "completed" }, { content: "Add tests", status: "in_progress" }] },
+          { name: "Ship", tasks: [{ content: "Write notes", status: "pending" }] },
+        ],
+      );
+      const commits: Array<{ phases: TodoPhase[]; actor: string }> = [];
+      const ledger: TodoLedgerEntry[] = [
+        { at: 200, kind: "completed", actor: "director-tool", task: "Fix build", tag: "task-fix-build", op: "done" },
+        { at: 210, kind: "task-budget", actor: "operator-command", tag: "task-fix-build", budget: { tokens: 1000, cost: null, seconds: null } },
+      ];
+      return {
+        board,
+        todoId: todoEvent.id,
+        topic,
+        ledger,
+        commits,
+        phases: () => current,
+        commitTodo: (next: TodoPhase[], actor: string) => {
+          current = cloneTodoPhases(next);
+          commits.push({ phases: cloneTodoPhases(next), actor });
+          return { ok: true as const };
+        },
+      };
+    }
+
+    test("card sits below OVERSIGHT with warning token, subject, status and ledger link", () => {
+      const setup = todoSetup();
+      const theme = fakeTheme({ fg: (color, text) => (color === "warning" ? `<w>${text}</w>` : text) });
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        theme,
+        initialThreadId: setup.todoId,
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+      });
+      const lines = h.view.render(200);
+      const left = leftText(lines);
+      expect(left).toContain("<w>TODO</w>");
+      expect(left).toContain("[t0] <w>TODO</w> Add tests, Write notes");
+      // The active task stays in the title subject only; preview rows show pending tasks.
+      expect(left).not.toContain("▣ Add tests");
+      expect(left).toContain("☐ Write notes");
+      expect(left).toContain("1/3 done · 1 active · ledger");
+      const oversightAt = left.indexOf("[t1]");
+      const todoAt = left.indexOf("[t0]");
+      const topicAt = left.indexOf("[t2]");
+      expect(oversightAt).toBeGreaterThanOrEqual(0);
+      expect(todoAt).toBeGreaterThan(oversightAt);
+      expect(topicAt).toBeGreaterThan(todoAt);
+      // Card spend comes from the dep callback; no cost renders at zero.
+      expect(plain(lines.join("\n"))).not.toContain("$0.00 TODO");
+    });
+
+    test("card preview blanks when only active tasks remain and reads no tasks when none are open", () => {
+      const activeOnly = todoSetup([
+        { name: "Plan", tasks: [{ content: "Fix build", status: "completed" }, { content: "Add tests", status: "in_progress" }] },
+      ]);
+      const activeHarness = harness({
+        board: activeOnly.board,
+        rows: 40,
+        initialThreadId: activeOnly.todoId,
+        todoPhases: activeOnly.phases,
+        todoLedger: () => activeOnly.ledger,
+      });
+      const activeLeft = leftText(activeHarness.view.render(200));
+      expect(activeLeft).toContain("[t0] TODO Add tests");
+      expect(activeLeft).toContain("1/2 done · 1 active · ledger");
+      expect(activeLeft).not.toContain("▣ Add tests");
+      expect(activeLeft).not.toContain("☐");
+      const activeRows = activeLeft.split("\n");
+      const activeCard = activeRows.findIndex(line => line.includes("[t0]"));
+      expect(activeRows[activeCard + 1]!.trim()).toBe("▌");
+      expect(activeRows[activeCard + 2]!.trim()).toBe("▌");
+
+      const none = todoSetup([{ name: "Plan", tasks: [{ content: "Fix build", status: "completed" }] }]);
+      const noneHarness = harness({
+        board: none.board,
+        rows: 40,
+        initialThreadId: none.todoId,
+        todoPhases: none.phases,
+        todoLedger: () => none.ledger,
+      });
+      const noneLeft = leftText(noneHarness.view.render(200));
+      expect(noneLeft).toContain("[t0] TODO all 1 done");
+      const noneRows = noneLeft.split("\n");
+      const noneCard = noneRows.findIndex(line => line.includes("[t0]"));
+      expect(noneRows[noneCard + 1]!.replace("▌", "").trim()).toBe("no tasks");
+    });
+
+    test("checklist task glyph sits at column 4 and clicking it toggles done", () => {
+      const setup = todoSetup();
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+        commitTodo: setup.commitTodo,
+      });
+      const lines = h.view.render(120);
+      const row = lines.findIndex(line => plain(line).includes("✓ Fix build"));
+      const divider = dividerColumn(lines);
+      const glyphCol = plain(lines[row]!).indexOf("✓");
+      expect(glyphCol).toBe(divider + 2 + 4);
+      h.view.handleInput(`\x1b[<0;${glyphCol + 1};${row + 1}M`);
+      expect(setup.commits).toHaveLength(1);
+      expect(setup.commits[0]!.phases[0]!.tasks[0]!.status).not.toBe("completed");
+    });
+
+    test("editor header, phase/task rows, hints, prompts, ledger toggle and clickable hits", () => {
+      const setup = todoSetup();
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        theme: frameTheme,
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+        commitTodo: setup.commitTodo,
+      });
+      const firstLines = h.view.render(120);
+      const first = plain(firstLines.join("\n"));
+      expect(first).toContain("TODO · 1/3 done · 1 active");
+      expect(first).toContain("▸ Plan (1/2)");
+      expect(first).toContain("✓ Fix build");
+      expect(first).toContain("▣ Add tests");
+      const paneRows = rightText(h.view.render(120)).split("\n");
+      const taskRow = paneRows.find(row => row.includes("✓ Fix build"))!;
+      const pendingRow = paneRows.find(row => row.includes("▣ Add tests"))!;
+      const phaseRow = paneRows.find(row => row.includes("▸ Plan (1/2)"))!;
+      // `rightText` keeps the pane's one-cell pad; body col 0 is index 1.
+      // Tasks sit two cells under phases: glyph column 4, content column 6; gutter stays in 0-1.
+      expect(taskRow.slice(1, 3)).toMatch(/^(?:▌ |  )$/u);
+      expect(taskRow.slice(3, 7)).toMatch(/^  [✓▣] $/u);
+      expect(taskRow[5]).toBe("✓");
+      expect(taskRow[7]).toBe("F");
+      expect(pendingRow.slice(1, 5)).toBe("    ");
+      expect(pendingRow[5]).toBe("▣");
+      expect(phaseRow.slice(1, 4)).toMatch(/^(?:▌ |  )▸$/u);
+      expect(first).toContain("l ledger");
+      expect(first).toContain("C+↑/↓");
+      expect(first).toContain("reorder");
+      expect(first).toContain("C+shift+↑/↓");
+      expect(first).toContain("drag task");
+
+      // Hints live in Conversation, below a full-width borderMuted chrome rule; Input has no hints.
+      const divider = dividerColumn(firstLines);
+      const strip = stripRows(firstLines).at(-1)!;
+      const firstPaneRows = rightText(firstLines).split("\n");
+      const hintPaneRow = firstPaneRows.findIndex(row => row.includes("l ledger"));
+      expect(hintPaneRow).toBeGreaterThan(0);
+      expect(hintPaneRow).toBeLessThan(strip);
+      const hintLine = firstLines.findIndex(line => plain(line).includes("l ledger"));
+      const ruleLine = hintLine - 1;
+      const ruleText = plain(firstLines[ruleLine]!).slice(divider + 2, -1);
+      expect(ruleText).toMatch(/^─+$/u);
+      // A blank spacer sits above the rule; the last hint row sits directly above the Input strip.
+      expect(firstPaneRows[hintPaneRow - 2]!.trim()).toBe("");
+      expect(firstPaneRows[strip - 1]).toContain("drag task");
+      const rightEdge = visibleWidth(firstLines[ruleLine]!) - 2;
+      expect(cellAt(firstLines[ruleLine]!, divider + 2)).toBe("─");
+      expect(cellAt(firstLines[ruleLine]!, rightEdge)).toBe("─");
+      const borderMuted = `\x1b[38;5;${FRAME_COLORS.borderMuted!}m`;
+      expect(sgrAt(firstLines[ruleLine]!, divider + 2)).toBe(borderMuted);
+      expect(sgrAt(firstLines[ruleLine]!, rightEdge)).toBe(borderMuted);
+      const inputText = plain(inputRows(firstLines).join("\n"));
+      expect(inputText).not.toContain("l ledger");
+      expect(inputText).not.toContain("l list");
+      expect(inputText).not.toContain("c messages");
+      expect(inputText).not.toContain("drag task");
+      expect(inputText).toContain("❯");
+
+      // Prompt label and buffer render on a modally, replacing the composer; Escape cancels.
+      h.view.handleInput("a");
+      expect(h.view.focus).toBe("input");
+      const promptedLines = h.view.render(120);
+      const prompted = plain(promptedLines.join("\n"));
+      expect(prompted).toContain("Add task:");
+      expect(prompted).toContain("Enter to add · Esc to cancel");
+      expect(plain(inputRows(promptedLines).join("\n"))).not.toContain("❯");
+      h.view.handleInput("\x1b");
+      expect(h.view.focus).toBe("conversation");
+      const afterCancel = h.view.render(120);
+      expect(plain(afterCancel.join("\n"))).not.toContain("Add task:");
+      expect(plain(inputRows(afterCancel).join("\n"))).toContain("❯");
+
+      // l toggles to the ledger newest-first and renders actor provenance and task budget rows.
+      h.view.handleInput("l");
+      const ledger = plain(h.view.render(120).join("\n"));
+      expect(ledger).toContain("✓ Fix build");
+      expect(ledger).toContain("Director (todo done)");
+      expect(ledger).toContain("Operator (task budget)");
+      expect(ledger).toContain("l list");
+      expect(ledger.indexOf("task-fix-build")).toBeLessThan(ledger.indexOf("Director (todo done)"));
+      h.view.handleInput("l");
+      expect(plain(h.view.render(120).join("\n"))).toContain("▸ Plan (1/2)");
+
+      // Header hit toggles to ledger and back; the Conversation hint hit toggles too.
+      let lines = h.view.render(120);
+      let row = plain(lines.find(line => plain(line).includes("TODO · 1/3 done"))!);
+      h.view.handleInput(`\x1b[<0;${row.indexOf("ledger") + 1};${lines.findIndex(line => plain(line).includes("TODO · 1/3 done")) + 1}M`);
+      expect(plain(h.view.render(120).join("\n"))).toContain("l list");
+      // A repeated render hits #todoPaneCache and restores the cached hint hit rect.
+      h.view.render(120);
+      lines = h.view.render(120);
+      const ledgerHintPaneRow = rightText(lines).split("\n").findIndex(paneRow => paneRow.includes("l list"));
+      expect(ledgerHintPaneRow).toBeGreaterThan(0);
+      expect(ledgerHintPaneRow).toBeLessThan(stripRows(lines).at(-1)!);
+      const hintRow = lines.findIndex(line => plain(line).includes("l list"));
+      row = plain(lines[hintRow]!);
+      h.view.handleInput(`\x1b[<0;${row.indexOf("l list") + 1};${hintRow + 1}M`);
+      expect(plain(h.view.render(120).join("\n"))).toContain("▸ Plan (1/2)");
+
+      // Card fourth-row ` · ledger` hit selects the TODO thread in ledger mode.
+      const cardLinesNow = plain(h.view.render(120).join("\n")).split("\n");
+      const cardRow = cardLinesNow.findIndex(line => line.includes("1/3 done · 1 active · ledger"));
+      const suffixAt = cardLinesNow[cardRow]!.indexOf("· ledger");
+      h.view.handleInput(`\x1b[<0;${suffixAt + 1};${cardRow + 1}M`);
+      expect(h.view.selectedThreadId).toBe(setup.todoId);
+      expect(plain(h.view.render(120).join("\n"))).toContain("Operator (task budget)");
+    });
+
+    test("checklist footer keeps a blank spacer above the rule and hints against the Input strip", () => {
+      const tasks = Array.from({ length: 30 }, (_, index) => ({
+        content: `Task ${index + 1}`,
+        status: "pending" as const,
+      }));
+      const setup = todoSetup([{ name: "Plan", tasks }]);
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+        commitTodo: setup.commitTodo,
+      });
+      let lines = h.view.render(120);
+      let strip = stripRows(lines).at(-1)!;
+      let paneRows = rightText(lines).split("\n");
+      const ruleRow = paneRows.slice(0, strip).findIndex(row => /^ *─+ *$/u.test(row));
+      const hintRow = paneRows.findIndex(row => row.includes("l ledger"));
+      expect(ruleRow).toBeGreaterThan(1);
+      expect(hintRow).toBe(ruleRow + 1);
+      // Blank spacer directly above the rule, checklist content directly above the spacer.
+      expect(paneRows[ruleRow - 1]!.trim()).toBe("");
+      expect(paneRows[ruleRow - 2]!.trim()).not.toBe("");
+      // Wrapped hints run from the rule to the Input strip with no trailing blank row.
+      expect(paneRows[strip - 1]).toContain("drag task");
+      for (let row = hintRow; row < strip; row += 1) {
+        expect(paneRows[row]!.trim()).not.toBe("");
+      }
+
+      // Hint clicks still hit their shifted rows: ledger from the checklist, list from the ledger.
+      const clickHint = (label: string): void => {
+        lines = h.view.render(120);
+        const line = lines.findIndex(row => plain(row).includes(label));
+        const col = plain(lines[line]!).indexOf(label);
+        h.view.handleInput(`\x1b[<0;${col + 1};${line + 1}M`);
+      };
+      h.view.render(120);
+      clickHint("l ledger");
+      lines = h.view.render(120);
+      strip = stripRows(lines).at(-1)!;
+      paneRows = rightText(lines).split("\n");
+      const listHintRow = paneRows.findIndex(row => row.includes("l list"));
+      expect(listHintRow).toBeGreaterThan(0);
+      expect(listHintRow).toBeLessThan(strip);
+      expect(paneRows[strip - 1]).toContain("drag task");
+      expect(plain(rightText(lines))).toContain("Operator (task budget)");
+      clickHint("l list");
+      expect(plain(rightText(h.view.render(120)))).toContain("l ledger");
+
+      // Short panes keep the footer; the spacer returns as soon as one body row fits alongside it.
+      h.setRows(12);
+      lines = h.view.render(120);
+      strip = stripRows(lines).at(-1)!;
+      paneRows = rightText(lines).split("\n");
+      let shortRule = paneRows.slice(0, strip).findIndex(row => /^ *─+ *$/u.test(row));
+      expect(shortRule).toBeGreaterThan(0);
+      expect(paneRows[shortRule - 1]!.trim()).not.toBe("");
+      expect(paneRows[strip - 1]).toContain("drag task");
+      h.setRows(14);
+      lines = h.view.render(120);
+      strip = stripRows(lines).at(-1)!;
+      paneRows = rightText(lines).split("\n");
+      shortRule = paneRows.slice(0, strip).findIndex(row => /^ *─+ *$/u.test(row));
+      expect(paneRows[shortRule - 1]!.trim()).toBe("");
+      expect(paneRows[shortRule - 2]!.trim()).not.toBe("");
+      expect(paneRows[strip - 1]).toContain("drag task");
+    });
+
+    test("scrolled TODO footer clicks stay inert while visible rows still drag and click hints", () => {
+      const buildScrolled = () => {
+        const tasks = Array.from({ length: 50 }, (_, index) => ({
+          content: `Task ${index + 1}`,
+          status: "pending" as const,
+        }));
+        const setup = todoSetup([{ name: "Plan", tasks }]);
+        const h = harness({
+          board: setup.board,
+          rows: 40,
+          initialThreadId: setup.todoId,
+          initialFocus: "conversation",
+          todoPhases: setup.phases,
+          todoLedger: () => setup.ledger,
+          commitTodo: setup.commitTodo,
+        });
+        h.view.render(120);
+        h.view.handleInput("\x1b[H");
+        h.view.render(120);
+        for (let step = 0; step < 20; step += 1) h.view.handleInput("\x1b[B");
+        const lines = h.view.render(120);
+        const strip = stripRows(lines).at(-1)!;
+        const paneRows = rightText(lines).split("\n");
+        const ruleRow = paneRows.slice(0, strip).findIndex(row => /^ *─+ *$/u.test(row));
+        const contentHeight = ruleRow - 1;
+        return { setup, h, lines, strip, paneRows, ruleRow, contentHeight };
+      };
+
+      const base = buildScrolled();
+      expect(base.paneRows[0]).toContain("Task 2");
+      expect(base.paneRows[base.contentHeight - 1]).toContain("Task 20");
+      expect(base.paneRows.join("\n")).not.toContain("Task 21");
+      expect(base.paneRows[base.contentHeight]!.trim()).toBe("");
+      expect(base.paneRows[base.ruleRow]!.trim()).toMatch(/^─+$/u);
+
+      for (const target of ["spacer", "rule", "hint"] as const) {
+        const { setup, h, lines, paneRows, ruleRow, contentHeight } = buildScrolled();
+        const divider = dividerColumn(lines);
+        const before = rightText(lines);
+        const paneRow = target === "spacer" ? contentHeight : target === "rule" ? ruleRow : ruleRow + 1;
+        const clickRow = paneRow + 1;
+        const clickCol = divider + 2 + 20;
+        const targetRow = paneRows.findIndex(row => row.includes("Task 10")) + 1;
+        const targetCol = plain(lines[targetRow]!).indexOf("Task 10");
+        h.view.handleInput(`\x1b[<0;${clickCol + 1};${clickRow + 1}M`);
+        h.view.handleInput(`\x1b[<32;${targetCol + 1};${targetRow + 1}M`);
+        h.view.handleInput(`\x1b[<0;${targetCol + 1};${targetRow + 1}m`);
+        expect(setup.commits).toHaveLength(0);
+        expect(rightText(h.view.render(120))).toBe(before);
+      }
+
+      const hint = buildScrolled();
+      const hintPaneRow = hint.paneRows.findIndex(row => row.includes("l ledger"));
+      const hintCol = plain(hint.lines[hintPaneRow + 1]!).indexOf("l ledger");
+      hint.h.view.handleInput(`\x1b[<0;${hintCol + 1};${hintPaneRow + 2}M`);
+      expect(plain(rightText(hint.h.view.render(120)))).toContain("Operator (task budget)");
+
+      const drag = buildScrolled();
+      const boardRow = (label: string): number => drag.paneRows.findIndex(row => row.includes(label)) + 1;
+      const fromRow = boardRow("Task 10");
+      const fromCol = plain(drag.lines[fromRow]!).indexOf("Task 10");
+      const toRow = boardRow("Task 15");
+      const toCol = plain(drag.lines[toRow]!).indexOf("Task 15");
+      drag.h.view.handleInput(`\x1b[<0;${fromCol + 1};${fromRow + 1}M`);
+      drag.h.view.handleInput(`\x1b[<32;${toCol + 1};${toRow + 1}M`);
+      drag.h.view.handleInput(`\x1b[<0;${toCol + 1};${toRow + 1}m`);
+      expect(drag.setup.commits).toHaveLength(1);
+      const moved = drag.setup.commits[0]!.phases[0]!.tasks.map(task => task.content);
+      expect(moved.indexOf("Task 10")).toBeGreaterThan(moved.indexOf("Task 15"));
+    });
+
+    test("TODO selection dragged into the footer stays on visible content rows", async () => {
+      const entries: TodoLedgerEntry[] = Array.from({ length: 60 }, (_, index) => ({
+        at: 1_000 + index,
+        kind: "completed",
+        actor: "director-tool",
+        task: `Entry ${String(index).padStart(2, "0")}`,
+        tag: `task-entry-${index}`,
+        op: "done",
+      }));
+      const setup = todoSetup();
+      const copies: string[] = [];
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        todoLedger: () => entries,
+        copy: async text => {
+          copies.push(text);
+          return { ok: true };
+        },
+      });
+      h.view.render(120);
+      h.view.handleInput("l");
+      h.view.render(120);
+      h.view.handleInput("\x1b[H");
+      h.view.render(120);
+      h.view.handleInput("\x1b[6~");
+      const lines = h.view.render(120);
+      const strip = stripRows(lines).at(-1)!;
+      const paneRows = rightText(lines).split("\n");
+      const ruleRow = paneRows.slice(0, strip).findIndex(row => /^ *─+ *$/u.test(row));
+      const contentHeight = ruleRow - 1;
+      const lastVisible = paneRows[contentHeight - 1]!;
+      const text = rightText(lines);
+      expect(lastVisible).toContain("Entry 24");
+      expect(text).not.toContain("Entry 23");
+      expect(paneRows[contentHeight]!.trim()).toBe("");
+      expect(paneRows[ruleRow]!.trim()).toMatch(/^─+$/u);
+      const divider = dividerColumn(lines);
+      const expected = lastVisible.slice(1, -1).trimEnd();
+      expect(expected).toContain("Entry 24");
+      const startRow = contentHeight;
+      const startCol = divider + 2;
+      const endRow = ruleRow + 2;
+      const endCol = visibleWidth(lines[0]!) - 3;
+      h.view.handleInput(`\x1b[<0;${startCol + 1};${startRow + 1}M`);
+      h.view.handleInput(`\x1b[<32;${endCol + 1};${endRow + 1}M`);
+      h.view.handleInput(`\x1b[<0;${endCol + 1};${endRow + 1}m`);
+      const after = h.view.render(120);
+      expect(after[contentHeight]!).toContain("\x1b[7m");
+      for (let paneRow = contentHeight; paneRow < strip; paneRow += 1) {
+        expect(after[paneRow + 1]!).not.toContain("\x1b[7m");
+      }
+      for (let turn = 0; turn < 8; turn += 1) await Promise.resolve();
+      expect(copies).toEqual([expected]);
+      expect(copies[0]).not.toMatch(/[─│]/u);
+      expect(copies[0]).not.toContain("l ledger");
+      expect(copies[0]).not.toContain("drag task");
+    });
+
+    test("budget bar mirrors Oversight session-wide, edits target Oversight, and task meter renders", () => {
+      const setup = todoSetup();
+      const caps: BudgetCaps = { tokens: null, cost: null, seconds: null };
+      const budgetView = {
+        caps,
+        spend: { tokens: 0, cost: 0 },
+        wallclockMs: 0,
+        state: budgetState({ ...caps, elapsedMs: 0 }, { tokens: 0, cost: 0 }, 0),
+      };
+      const setCalls: Array<{ id: string; caps: BudgetCaps | null }> = [];
+      const taskView: TaskBudgetView = todoTaskBudgetView(
+        { tokens: 1000, cost: null, seconds: null, elapsedMs: 0 },
+        { tokens: 820, cost: 0 },
+        0,
+      );
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+        budget: id => (id === "t1" ? budgetView : undefined),
+        setBudget: (id, next) => {
+          setCalls.push({ id, caps: next });
+          return { ok: true };
+        },
+        todoTaskBudget: tag => (tag === "task-fix-build" ? taskView : undefined),
+        setTodoTaskBudget: () => ({ ok: true }),
+      });
+      const text = plain(h.view.render(120).join("\n"));
+      expect(text).toContain("budget session-wide");
+      expect(text).toContain("82%");
+      const lines = h.view.render(120);
+      const barRow = lines.findIndex(line => plain(line).includes("budget session-wide"));
+      expect(plain(lines[barRow - 1]!).slice(dividerColumn(lines) + 2, -2).trim()).toMatch(/^─+$/);
+      const bar = plain(lines[barRow]!);
+      const col = bar.indexOf("tokens", bar.indexOf("budget session-wide"));
+      h.view.handleInput(`\x1b[<0;${col + 1};${barRow + 1}M`);
+      h.view.handleInput("100");
+      h.view.handleInput("\r");
+      expect(setCalls).toEqual([{ id: "t1", caps: { tokens: 100, cost: null, seconds: null } }]);
+
+      // Clicking the task meter opens the three-field task budget prompt.
+      const meterLines = h.view.render(120);
+      const meterRow = meterLines.findIndex(line => plain(line).includes("82%"));
+      const meterCol = plain(meterLines[meterRow]!).indexOf("82%");
+      h.view.handleInput(`\x1b[<0;${meterCol + 1};${meterRow + 1}M`);
+      const prompt = plain(h.view.render(120).join("\n"));
+      expect(prompt).toContain("Task budget: Fix build");
+      expect(prompt).toContain("tab next · enter save · esc cancel");
+    });
+
+    test("returning to OVERSIGHT from TODO shows its conversation again", () => {
+      const setup = todoSetup();
+      const long = Array.from({ length: 40 }, (_, index) => `oversight line ${index}`).join("\n");
+      post(setup.board, "t1", long, 25);
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: "t1",
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+      });
+      expect(rightText(h.view.render(120))).toContain("oversight line 39");
+      h.view.handleInput("\x1b[B");
+      expect(h.view.selectedThreadId).toBe(setup.todoId);
+      expect(rightText(h.view.render(120))).toContain("TODO · 1/3 done");
+      h.view.handleInput("\x1b[A");
+      expect(h.view.selectedThreadId).toBe("t1");
+      const back = rightText(h.view.render(120));
+      expect(back).toContain("oversight line 39");
+      expect(back).not.toContain("▸ Plan (1/2)");
+    });
+
+    test("form overrides the TODO editor and returns afterward", () => {
+      const setup = todoSetup();
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        commitTodo: setup.commitTodo,
+      });
+      // A form on the TODO thread: normal conversation under the form, editor after answering.
+      post(setup.board, setup.todoId, "Which?", 40, FORM_HTML);
+      const withForm = plain(h.view.render(120).join("\n"));
+      expect(withForm).toContain("Which database?");
+      expect(withForm).not.toContain("▸ Plan (1/2)");
+      h.view.handleInput("\x1b");
+      h.view.handleInput("\x1b");
+      expect(plain(h.view.render(120).join("\n"))).toContain("▸ Plan (1/2)");
+    });
+
+    test("Input stays the composer with the checklist visible; Enter sends and Ctrl+Up recalls", async () => {
+      const setup = todoSetup();
+      post(setup.board, setup.todoId, "Director check-in", 25);
+      const recalls: string[] = [];
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+        commitTodo: setup.commitTodo,
+        recallQueued: id => {
+          recalls.push(id);
+          return "queued note";
+        },
+      });
+
+      // The composer shows its prompt pip even while Conversation owns the checklist.
+      let lines = h.view.render(120);
+      expect(h.view.focus).toBe("conversation");
+      const initialInput = plain(inputRows(lines).join("\n"));
+      expect(initialInput).toContain("❯");
+      expect(initialInput).not.toContain("l ledger");
+      expect(initialInput).not.toContain("c messages");
+
+      // Tab and Shift+Tab reach the composer; Enter from Conversation falls through to focus Input.
+      h.view.handleInput("\t");
+      expect(h.view.focus).toBe("input");
+      h.view.handleInput("\x1b[Z");
+      expect(h.view.focus).toBe("conversation");
+      h.view.handleInput("\r");
+      expect(h.view.focus).toBe("input");
+      expect(plain(rightText(h.view.render(120)))).toContain("▸ Plan (1/2)");
+
+      // Single-letter TODO shortcuts do not fire while the composer has focus.
+      h.view.handleInput("a checklist note");
+      lines = h.view.render(120);
+      expect(composerText(lines)).toBe("a checklist note");
+      expect(plain(lines.join("\n"))).not.toContain("Add task:");
+      expect(plain(rightText(lines))).toContain("▸ Plan (1/2)");
+      expect(plain(rightText(lines))).toContain("l ledger");
+
+      // Enter sends through the normal composer path; the checklist stays visible.
+      h.view.handleInput("\r");
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      expect(h.sent).toEqual([[setup.todoId, "a checklist note"]]);
+      lines = h.view.render(120);
+      expect(composerText(lines)).toBe("Reply to this thread");
+      expect(plain(rightText(lines))).toContain("▸ Plan (1/2)");
+      expect(plain(rightText(lines))).toContain("l ledger");
+
+      // Ctrl+Up in the empty composer still recalls the queued prompt.
+      h.view.handleInput("\x1b[1;5A");
+      expect(recalls).toEqual([setup.todoId]);
+      expect(composerText(h.view.render(120))).toBe("queued note");
+
+      // Clicking a checklist row focuses Conversation; clicking Input reaches the composer.
+      lines = h.view.render(120);
+      const phaseRow = lines.findIndex(line => plain(line).includes("▸ Plan (1/2)"));
+      const phaseCol = plain(lines[phaseRow]!).indexOf("Plan");
+      h.view.handleInput(`\x1b[<0;${phaseCol + 1};${phaseRow + 1}M`);
+      expect(h.view.focus).toBe("conversation");
+      lines = h.view.render(120);
+      const composerRow = lines.findIndex(line => plain(line).includes("queued note"));
+      const composerCol = plain(lines[composerRow]!).indexOf("queued note");
+      h.view.handleInput(`\x1b[<0;${composerCol + 1};${composerRow + 1}M`);
+      expect(h.view.focus).toBe("input");
+    });
+
+    test("c toggles Conversation between checklist and thread messages, hiding the footer", () => {
+      const setup = todoSetup();
+      post(setup.board, setup.todoId, "Director check-in", 25);
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        theme: frameTheme,
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+      });
+      let lines = h.view.render(120);
+      expect(plain(rightText(lines))).toContain("▸ Plan (1/2)");
+      expect(plain(rightText(lines))).toContain("l ledger");
+      expect(plain(rightText(lines))).not.toContain("Director check-in");
+
+      h.view.handleInput("c");
+      expect(h.view.focus).toBe("conversation");
+      lines = h.view.render(120);
+      let paneRows = rightText(lines).split("\n");
+      let strip = stripRows(lines).at(-1)!;
+      let conversation = paneRows.slice(0, strip).join("\n");
+      expect(conversation).toContain("Director check-in");
+      expect(conversation).not.toContain("▸ Plan (1/2)");
+      expect(conversation).not.toContain("l ledger");
+      expect(conversation).not.toContain("c messages");
+      expect(conversation).not.toContain("drag task");
+      expect(paneRows.slice(0, strip).some(row => /^ *─+ *$/u.test(row))).toBe(false);
+      const modeInput = plain(inputRows(lines).join("\n"));
+      expect(modeInput).toContain("❯");
+      expect(modeInput).not.toContain("l ledger");
+      expect(modeInput).not.toContain("c messages");
+
+      // c returns to the checklist with its rule and hints.
+      h.view.handleInput("c");
+      lines = h.view.render(120);
+      paneRows = rightText(lines).split("\n");
+      strip = stripRows(lines).at(-1)!;
+      const hintPaneRow = paneRows.findIndex(row => row.includes("l ledger"));
+      expect(hintPaneRow).toBeGreaterThan(0);
+      expect(hintPaneRow).toBeLessThan(strip);
+      expect(paneRows[hintPaneRow - 1]!.trim()).toMatch(/^─+$/u);
+      expect(plain(rightText(lines))).toContain("▸ Plan (1/2)");
+    });
+
+    test("delete prompt names the phase and tasks, owns keys, and returns focus to Conversation", () => {
+      const setup = todoSetup();
+      const h = harness({
+        board: setup.board,
+        rows: 40,
+        initialThreadId: setup.todoId,
+        initialFocus: "conversation",
+        todoPhases: setup.phases,
+        todoLedger: () => setup.ledger,
+        commitTodo: setup.commitTodo,
+      });
+      h.view.render(120);
+      // Select the phase row (default selection is the first task) and open delete confirmation.
+      h.view.handleInput("\x1b[A");
+      h.view.handleInput("\x7f");
+      let lines = h.view.render(120);
+      let text = plain(lines.join("\n"));
+      expect(h.view.focus).toBe("input");
+      expect(text).toContain('Delete phase "Plan" and 2 tasks');
+      expect(text).toContain("Enter to confirm · Esc to cancel");
+      const promptInput = plain(inputRows(lines).join("\n"));
+      expect(promptInput).not.toContain("❯");
+      expect(promptInput).toContain('Delete phase "Plan" and 2 tasks');
+
+      // The modal prompt owns keys: typing does nothing and c does not toggle conversation.
+      h.view.handleInput("x");
+      h.view.handleInput("c");
+      lines = h.view.render(120);
+      expect(plain(lines.join("\n"))).toContain('Delete phase "Plan" and 2 tasks');
+      expect(plain(rightText(lines))).toContain("▸ Plan (1/2)");
+
+      // Escape cancels and returns to Conversation with the composer restored.
+      h.view.handleInput("\x1b");
+      expect(h.view.focus).toBe("conversation");
+      lines = h.view.render(120);
+      expect(plain(lines.join("\n"))).not.toContain('Delete phase "Plan"');
+      expect(plain(inputRows(lines).join("\n"))).toContain("❯");
+      expect(setup.commits).toHaveLength(0);
+
+      // Reopen and confirm: the phase and its two tasks are deleted.
+      h.view.handleInput("\x7f");
+      h.view.handleInput("\r");
+      expect(h.view.focus).toBe("conversation");
+      expect(setup.commits).toHaveLength(1);
+      expect(setup.commits[0]!.actor).toBe("operator-editor");
+      expect(setup.commits[0]!.phases.map(phase => phase.name)).toEqual(["Ship"]);
+      lines = h.view.render(120);
+      text = plain(lines.join("\n"));
+      expect(text).not.toContain("▸ Plan (1/2)");
+      expect(text).not.toContain("✓ Fix build");
+      expect(text).toContain("▸ Ship (0/1)");
+      expect(plain(inputRows(lines).join("\n"))).toContain("❯");
+    });
   });
 });
 

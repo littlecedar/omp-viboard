@@ -26,6 +26,7 @@ import type { WorkerDefinition, WorkerEvent, WorkerHost } from "./worker-runtime
 import { logger } from "@oh-my-pi/pi-utils";
 import { billableTokens, hungerScore } from "./state";
 import { compactMapFromView, type CompactMap } from "./compaction";
+import { cloneTodoPhases, normalizeTodoPhases, scanTodoPhases, type TodoPhase } from "./todo";
 
 /** Every agent a `task` spawn can name: session-tagged plus discovered bundled/user/project/plugin. */
 export async function readAgentNames(cwd: string, agentId: string): Promise<string[]> {
@@ -1170,5 +1171,81 @@ export function getBranchView(ctx: ExtensionContext): readonly unknown[] | undef
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Read the canonical todo list for a session: the live tracker on the local main AgentSession when
+ * available, else the newest canonical snapshot on the session branch.
+ *
+ * shortcut: getTodoPhases is a registry-handle method, not an extension contract; it is
+ * feature-detected and falls back to the branch scan. Upgrade when ExtensionContext exposes todos.
+ */
+export function readTodoPhases(ctx: ExtensionContext): TodoPhase[] {
+  try {
+    const session = localMainSession(ctx.agent.id);
+    if (session !== undefined) {
+      const read = Reflect.get(session, "getTodoPhases");
+      if (typeof read === "function") {
+        const phases: unknown = Reflect.apply(read, session, []);
+        return normalizeTodoPhases(phases);
+      }
+    }
+  } catch (error) {
+    logger.warn(`ViBoard: could not read the live todo list (${error instanceof Error ? error.message : String(error)}).`);
+  }
+  try {
+    return scanTodoPhases(ctx.sessionManager.getBranch());
+  } catch (error) {
+    logger.warn(
+      `ViBoard: could not scan the session branch for todos (${error instanceof Error ? error.message : String(error)}).`,
+    );
+    return [];
+  }
+}
+
+export type TodoCommitResult = { ok: true } | { ok: false; error: string };
+
+/**
+ * Commit a todo list through the host's own seam: the live AgentSession's `commitTodoPhases`
+ * (updates the tracker + appends the canonical `user_todo_edit`), else a raw
+ * `pi.appendEntry("user_todo_edit", { phases })` for branch truth. The caller validates phases and
+ * appends the `todo-actor` annotation after a successful call.
+ *
+ * shortcut: commitTodoPhases is a local AgentSession method; the fallback entry keeps the branch
+ * authoritative on hosts without it (the tracker cache syncs on the next branch reload).
+ */
+export function commitTodoPhases(
+  ctx: ExtensionContext,
+  phases: readonly TodoPhase[],
+  appendEntry?: (customType: string, data: unknown) => void,
+  warn?: (message: string) => void,
+): TodoCommitResult {
+  const copy = cloneTodoPhases(phases);
+  try {
+    const session = localMainSession(ctx.agent.id);
+    if (session !== undefined) {
+      const commit = Reflect.get(session, "commitTodoPhases");
+      if (typeof commit === "function") {
+        Reflect.apply(commit, session, [copy]);
+        return { ok: true };
+      }
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (warn !== undefined) warn(`ViBoard: live todo commit failed, using the branch fallback (${message}).`);
+    else logger.warn(`ViBoard: live todo commit failed (${message}).`);
+  }
+  if (appendEntry !== undefined) {
+    try {
+      appendEntry("user_todo_edit", { phases: copy });
+      return { ok: true };
+    } catch (error) {
+      return {
+        ok: false,
+        error: `ViBoard: could not save the todo list (${error instanceof Error ? error.message : String(error)}).`,
+      };
+    }
+  }
+  return { ok: false, error: "ViBoard: this host cannot save the todo list." };
 }
 

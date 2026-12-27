@@ -31,6 +31,8 @@ export const MAX_BUDGET_SECONDS = 604_800;
 export const BUDGET_LABEL = "Budget";
 /** Cross-factory budget snapshot seam: main publishes, workers read synchronously. */
 export const BUDGET_GLOBAL_KEY = Symbol.for("omp-viboard.budget");
+/** Cross-factory run-id → task-tag attribution seam: main publishes, workers read synchronously. */
+export const TODO_TASK_GLOBAL_KEY = Symbol.for("omp-viboard.todo-task");
 export const BUDGET_CHANNEL = "omp-viboard:budget";
 export const BUDGET_QUERY = "omp-viboard:budget-query";
 /** Speaker label of the compaction notice rows; they mark the session and never speak for a side. */
@@ -44,7 +46,8 @@ export const PLAN_URL = new RegExp(`^local://[A-Za-z0-9_-]{1,${MAX_SLUG}}-plan\\
 export type Author = "director" | "operator" | "advisor";
 /** A row that marks the session or records an operator gesture; it never speaks for a side. */
 export type NoticeKind = "compaction" | "update" | "review" | "gate" | "error" | "budget";
-export type ThreadKind = "topic" | "plan" | "irc" | "oversight";
+export type ThreadKind = "topic" | "plan" | "irc" | "oversight" | "todo";
+export type TodoActorSource = "operator-editor" | "prose" | "operator-command" | "operator-retention";
 export type PlanStage = "drafting" | "review" | "approved";
 
 export const PLAN_DECISIONS = ["execute", "refine", "save"] as const;
@@ -136,6 +139,12 @@ export interface BoardState {
   spend: Map<string, ThreadSpend>;
   /** Run id → settled spend and its source, for Oversight's detached ledger. */
   runs: Map<string, ThreadSpend & { source: CostSource }>;
+  /** Stable task tag → tag-keyed task budget (todo-task-budget events). */
+  taskBudgets: Map<string, ThreadBudget>;
+  /** Stable task tag → checkpointed active wallclock milliseconds (todo-task-time events). */
+  taskTime: Map<string, number>;
+  /** Canonical task content → completion timestamp (todo-completion events). */
+  taskCompletedAt: Map<string, number>;
 }
 
 export interface OpenEvent {
@@ -293,6 +302,56 @@ export interface DeadlineEvent {
   at: number;
 }
 
+/** Opens the permanent TODO thread; stored title is `TODO` and a second one is refused. */
+export interface TodoThreadEvent {
+  v: 1;
+  kind: "todo";
+  id: string;
+  title: string;
+  at: number;
+}
+
+/** Provenance annotation appended after a host todo edit (old builds skip it; the ledger reads it). */
+export interface TodoActorEvent {
+  v: 1;
+  kind: "todo-actor";
+  id: string;
+  source: TodoActorSource;
+  at: number;
+}
+
+/** Per-task budget keyed by the stable content-derived tag, reusing ThreadBudget caps. */
+export interface TodoTaskBudgetEvent {
+  v: 1;
+  kind: "todo-task-budget";
+  id: string;
+  task: string;
+  tokens: number | null;
+  cost: number | null;
+  seconds: number | null;
+  elapsedMs: number;
+  at: number;
+}
+
+/** Per-task active-wallclock checkpoint keyed by the stable content-derived tag. */
+export interface TodoTaskTimeEvent {
+  v: 1;
+  kind: "todo-task-time";
+  id: string;
+  task: string;
+  elapsedMs: number;
+  at: number;
+}
+
+/** Completion timestamp for one task (canonical trimmed content); `null` clears it. */
+export interface TodoCompletionEvent {
+  v: 1;
+  kind: "todo-completion";
+  id: string;
+  task: string;
+  completedAt: number | null;
+  at: number;
+}
 export type BoardEvent =
   | CreateEvent
   | OpenEvent
@@ -307,7 +366,12 @@ export type BoardEvent =
   | CostEvent
   | DeadlineEvent
   | BudgetEvent
-  | BudgetTimeEvent;
+  | BudgetTimeEvent
+  | TodoThreadEvent
+  | TodoActorEvent
+  | TodoTaskBudgetEvent
+  | TodoTaskTimeEvent
+  | TodoCompletionEvent
 
 export type Validation = { ok: true; text: string } | { ok: false; error: string };
 export type HtmlValidation = { ok: true; html: string | undefined } | { ok: false; error: string };
@@ -621,7 +685,28 @@ function splitParts(value: unknown, parentId: string): SplitPart[] | undefined {
 }
 
 export function createBoard(): BoardState {
-  return { seq: 0, threads: new Map(), spend: new Map(), runs: new Map() };
+  return {
+    seq: 0,
+    threads: new Map(),
+    spend: new Map(),
+    runs: new Map(),
+    taskBudgets: new Map(),
+    taskTime: new Map(),
+    taskCompletedAt: new Map(),
+  };
+}
+
+function isTodoActorSource(value: unknown): value is TodoActorSource {
+  return (
+    value === "operator-editor" ||
+    value === "prose" ||
+    value === "operator-command" ||
+    value === "operator-retention"
+  );
+}
+
+function isTodoTaskTag(value: unknown): value is string {
+  return typeof value === "string" && /^task-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value) && value.length <= 64;
 }
 
 /**
@@ -800,12 +885,103 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       }
       return { v: EVENT_VERSION, kind: "budget-time", id, elapsedMs: Math.floor(value.elapsedMs), at };
     }
+    case "todo": {
+      if (typeof value.title !== "string" || value.title.length < 1 || value.title.length > MAX_TITLE) return undefined;
+      return { v: EVENT_VERSION, kind: "todo", id, title: value.title, at };
+    }
+    case "todo-actor": {
+      if (!isTodoActorSource(value.source)) return undefined;
+      return { v: EVENT_VERSION, kind: "todo-actor", id, source: value.source, at };
+    }
+    case "todo-task-budget": {
+      if (!isTodoTaskTag(value.task)) return undefined;
+      const fields = parseBudgetFields(value);
+      if (fields === undefined) return undefined;
+      return { v: EVENT_VERSION, kind: "todo-task-budget", id, task: value.task, ...fields, at };
+    }
+    case "todo-task-time": {
+      if (!isTodoTaskTag(value.task)) return undefined;
+      if (typeof value.elapsedMs !== "number" || !Number.isFinite(value.elapsedMs) || value.elapsedMs < 0) {
+        return undefined;
+      }
+      return { v: EVENT_VERSION, kind: "todo-task-time", id, task: value.task, elapsedMs: Math.floor(value.elapsedMs), at };
+    }
+    case "todo-completion": {
+      if (typeof value.task !== "string") return undefined;
+      const task = value.task.trim();
+      if (task.length < 1 || task.length > 500) return undefined;
+      const completedAt = value.completedAt;
+      if (
+        completedAt !== null &&
+        (typeof completedAt !== "number" || !Number.isFinite(completedAt) || completedAt <= 0)
+      ) {
+        return undefined;
+      }
+      return { v: EVENT_VERSION, kind: "todo-completion", id, task, completedAt, at };
+    }
     default:
       return undefined;
   }
 }
 
 export function applyEvent(state: BoardState, event: BoardEvent): boolean {
+  if (event.kind === "todo") {
+    state.seq = Math.max(state.seq, Number(event.id.slice(1)));
+    if (state.threads.has(event.id)) return false;
+    if ([...state.threads.values()].some(thread => thread.kind === "todo")) return false;
+    state.threads.set(event.id, {
+      id: event.id,
+      title: event.title,
+      status: "open",
+      createdAt: event.at,
+      messages: [{ author: "operator", text: event.title, at: event.at }],
+      kind: "todo",
+    });
+    return true;
+  }
+  if (event.kind === "todo-actor") {
+    const thread = state.threads.get(event.id);
+    return thread !== undefined && thread.kind === "todo";
+  }
+  if (event.kind === "todo-completion") {
+    const thread = state.threads.get(event.id);
+    if (thread === undefined || thread.kind !== "todo") return false;
+    if (event.completedAt === null) state.taskCompletedAt.delete(event.task);
+    else state.taskCompletedAt.set(event.task, event.completedAt);
+    return true;
+  }
+  if (event.kind === "todo-task-budget") {
+    const thread = state.threads.get(event.id);
+    if (thread === undefined || thread.kind !== "todo") return false;
+    if (event.tokens === null && event.cost === null && event.seconds === null) {
+      state.taskBudgets.delete(event.task);
+      return true;
+    }
+    const prior = state.taskBudgets.get(event.task);
+    const priorElapsed = prior === undefined ? 0 : cappedElapsedMs(prior.elapsedMs, prior.seconds);
+    const timeElapsed = state.taskTime.get(event.task) ?? 0;
+    const elapsedMs = cappedElapsedMs(Math.max(priorElapsed, event.elapsedMs, timeElapsed), event.seconds);
+    state.taskBudgets.set(event.task, {
+      tokens: event.tokens,
+      cost: event.cost,
+      seconds: event.seconds,
+      elapsedMs,
+    });
+    if (elapsedMs > timeElapsed) state.taskTime.set(event.task, elapsedMs);
+    return true;
+  }
+  if (event.kind === "todo-task-time") {
+    const thread = state.threads.get(event.id);
+    if (thread === undefined || thread.kind !== "todo") return false;
+    const prior = state.taskTime.get(event.task) ?? 0;
+    const elapsedMs = Math.max(prior, event.elapsedMs);
+    state.taskTime.set(event.task, elapsedMs);
+    const budget = state.taskBudgets.get(event.task);
+    if (budget !== undefined) {
+      budget.elapsedMs = cappedElapsedMs(Math.max(budget.elapsedMs, elapsedMs), budget.seconds);
+    }
+    return true;
+  }
   if (event.kind === "create" || event.kind === "open") {
     state.seq = Math.max(state.seq, Number(event.id.slice(1)));
     if (state.threads.has(event.id)) return false;
@@ -939,8 +1115,8 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
     thread.planStage = "drafting";
     return true;
   }
-  // The Oversight thread is permanent: a forged or replayed close cannot remove it.
-  if (event.kind === "close" && thread.kind === "oversight") return false;
+  // The Oversight and TODO threads are permanent: a forged or replayed close cannot remove them.
+  if (event.kind === "close" && (thread.kind === "oversight" || thread.kind === "todo")) return false;
   // A plan thread closes only after the operator's decision, so a replayed close cannot drop an unapproved plan.
   if (event.kind === "close" && thread.kind === "plan" && thread.planStage !== "approved") return false;
 
@@ -1206,6 +1382,60 @@ export function buildBudgetTimeEvent(id: string, elapsedMs: number, now: number)
   return { v: EVENT_VERSION, kind: "budget-time", id, elapsedMs: Math.max(0, Math.floor(elapsedMs)), at: now };
 }
 
+/** Open the permanent TODO thread; the caller checks none exists before appending. */
+export function buildTodoThreadEvent(state: BoardState, now: number, id = `t${state.seq + 1}`): TodoThreadEvent {
+  return { v: EVENT_VERSION, kind: "todo", id, title: "TODO", at: now };
+}
+
+export function buildTodoActorEvent(id: string, source: TodoActorSource, now: number): TodoActorEvent {
+  return { v: EVENT_VERSION, kind: "todo-actor", id, source, at: now };
+}
+
+export function buildTodoTaskBudgetEvent(
+  id: string,
+  task: string,
+  caps: BudgetCaps | null,
+  now: number,
+  elapsedMs = 0,
+): TodoTaskBudgetEvent {
+  return {
+    v: EVENT_VERSION,
+    kind: "todo-task-budget",
+    id,
+    task,
+    tokens: caps?.tokens ?? null,
+    cost: caps?.cost ?? null,
+    seconds: caps?.seconds ?? null,
+    elapsedMs: Math.max(0, Math.floor(elapsedMs)),
+    at: now,
+  };
+}
+
+export function buildTodoTaskTimeEvent(
+  id: string,
+  task: string,
+  elapsedMs: number,
+  now: number,
+): TodoTaskTimeEvent {
+  return {
+    v: EVENT_VERSION,
+    kind: "todo-task-time",
+    id,
+    task,
+    elapsedMs: Math.max(0, Math.floor(elapsedMs)),
+    at: now,
+  };
+}
+
+export function buildTodoCompletionEvent(
+  id: string,
+  task: string,
+  completedAt: number | null,
+  now: number,
+): TodoCompletionEvent {
+  return { v: EVENT_VERSION, kind: "todo-completion", id, task: task.trim(), completedAt, at: now };
+}
+
 export const DRAFT_TYPE = "omp-viboard-draft";
 
 export interface DraftEvent {
@@ -1251,7 +1481,7 @@ export function openThreads(state: BoardState): Thread[] {
  * a draft until the operator sends the first message; the operator still sees it on the board.
  */
 export function awaitingOperator(thread: Thread): boolean {
-  if (thread.kind === "oversight") return false;
+  if (thread.kind === "oversight" || thread.kind === "todo") return false;
   const only = thread.messages[0];
   return thread.messages.length === 1 && only.author === "operator" && only.text === thread.title;
 }
@@ -1262,7 +1492,13 @@ export type ThreadSort = "created" | "activity";
 const KIND_RANK: Record<Thread["kind"], number> = { oversight: 0, plan: 1, topic: 2, irc: 3 };
 
 /**
- * Group by kind (oversight, plan, topic, IRC), then within a group either oldest-created first
+export type ThreadSort = "created" | "activity";
+
+/** Fixed group order: OVERSIGHT, TODO, topic, plan, IRC. */
+export const KIND_RANK: Record<Thread["kind"], number> = { oversight: 0, todo: 1, topic: 2, plan: 3, irc: 4 };
+
+/**
+ * Group by kind (oversight, TODO, topic, plan, IRC), then within a group either oldest-created first
  * (`created`) or last activity first (`activity`); id breaks ties.
  */
 export function orderedThreads(threads: readonly Thread[], sort: ThreadSort = "activity"): Thread[] {
@@ -1685,7 +1921,11 @@ function shorten(text: string, limit: number): string {
   return text.length <= limit ? text : `${text.slice(0, limit - 3)}...`;
 }
 
-export function formatList(state: BoardState, sort: ThreadSort = "created"): string {
+export function formatList(
+  state: BoardState,
+  sort: ThreadSort = "created",
+  todoCounts?: { completed: number; total: number },
+): string {
   const all = orderedOpenThreads(state, sort);
   // The operator's draft threads stay on the board but never reach the agent before its first message.
   const threads = all.filter(thread => !awaitingOperator(thread));
@@ -1702,12 +1942,18 @@ export function formatList(state: BoardState, sort: ThreadSort = "created"): str
   ];
   for (const thread of threads) {
     const count = thread.messages.length;
+    const todoTag =
+      thread.kind === "todo" && todoCounts !== undefined
+        ? ` [todo ${todoCounts.completed}/${todoCounts.total}]`
+        : " [todo]";
     const tag =
       thread.kind === "plan"
         ? ` [plan ${thread.planStage ?? "drafting"}]`
         : thread.kind === "oversight"
           ? " [oversight]"
-          : "";
+          : thread.kind === "todo"
+            ? todoTag
+            : "";
     const last = lastMessage(thread);
     const body = messageText(last).replace(/\s+/g, " ").trim();
     const snippet = shorten(body || "[form]", 160);
@@ -1721,6 +1967,8 @@ export interface ReadThreadOptions {
   limit?: number;
   /** The `local://` spill URL of the complete transcript, named by the omission marker. */
   fullUrl?: string;
+  /** Extra header lines for the TODO thread: dynamic subject, counts and open task tags. */
+  todo?: string;
 }
 
 /** Comma-grouped character count for omission markers. */
@@ -1784,8 +2032,10 @@ function clipTailLine(line: string, budget: number): LineSlice {
 export function formatReadThread(thread: Thread, options: ReadThreadOptions = {}): string {
   const count = thread.messages.length;
   const planSuffix = thread.kind === "plan" ? `, plan ${thread.planPath} · ${thread.planStage ?? "drafting"}` : "";
-  const kindSuffix = thread.kind === "oversight" ? ", oversight" : "";
-  const header = `Thread ${thread.id} "${thread.title}" (${thread.status}${kindSuffix}${planSuffix}, ${plural(count, "message")}):`;
+  const kindSuffix =
+    thread.kind === "oversight" ? ", oversight" : thread.kind === "todo" ? ", todo" : "";
+  const baseHeader = `Thread ${thread.id} "${thread.title}" (${thread.status}${kindSuffix}${planSuffix}, ${plural(count, "message")}):`;
+  const header = options.todo === undefined ? baseHeader : `${baseHeader}\n${options.todo}`;
   const lines = thread.messages.map((message, index) => {
     const body = messageText(message);
     return `[${index + 1}] ${speakerWord(message)}:${body ? ` ${body}` : ""}${formHtml(message) ? " [form]" : ""}`;

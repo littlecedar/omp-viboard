@@ -10,8 +10,9 @@ changing the code.
 ViBoard is a public omp extension that adds a threaded, non-blocking question board to omp's vibe mode:
 the director asks questions in threads, the operator answers asynchronously, and each answer reaches
 the director as a plain user message at a safe handoff point. The board is a fullscreen four-pane TUI
-(Threads, Stream, Conversation, Input) with topic, plan, Worker-mirror, and permanent oversight threads,
-HTML forms, reply deadlines, per-thread spend and budgets, plan review, and a compaction overlay.
+(Threads, Stream, Conversation, Input) with topic, plan, Worker-mirror, permanent oversight and TODO
+threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, plan review, and a
+compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
   repository), AGPL-3.0-only, version `0.66.7`.
@@ -44,6 +45,10 @@ flowchart LR
 ### Layering and host seams
 
 - `src/state.ts` imports nothing: pure domain (events, validation, replay, ordering, form/queue/await
+  helpers). `src/todo.ts` imports only `state`: checklist normalization, tags, marker parsing/stripping,
+  markdown round-trip, ledger diffs, task budgets, `/todo` verbs, and prose-marker application.
+  `src/todo-editor.ts` imports `{state, todo}`: the pure checklist/ledger editor machine (selection,
+  prompts, budget fields, undo, reorder/drag); `board-view.ts` mounts it and renders both modes.
   `src/worker-runtime.ts` imports nothing: host-free `WorkerRuntime` over an injected `WorkerHost`
   (spawn validation, agent alias resolution, steer/settle-queue/follow-up send routing, kill,
   definitions, persisted hydration, job-event usage folding, pending delivery, shutdown) returning
@@ -70,8 +75,9 @@ flowchart LR
 - `src/extension.ts` is the only module that receives `ExtensionAPI` and registers the tool, the
   command, and every lifecycle hook. `src/host.ts` is the only other module that takes an
   `ExtensionContext` (as a parameter) and the single place for host-private reads (registry handles,
-  `resolveJudge`, the `tui.mouse` override, `/context` modules), each guarded and marked with a
-  `shortcut:` note.
+  `resolveJudge`, the `tui.mouse` override, `/context` modules, and the live todo tracker seams
+  `readTodoPhases`/`commitTodoPhases` with their branch-scan/append fallbacks and clipboard copy), each
+  guarded and marked with a `shortcut:` note.
 - `src/tui/board-node.ts` is the one host-private mount: the `viboard` canvas role, its painter and
   pointer widget, pinned by a comment and a test.
 - Host imports are deep, unversioned subpaths (`@oh-my-pi/pi-tui/text/width`,
@@ -213,8 +219,12 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   `promote`, `split`, `recall` (legacy; a recall now leaves no row and writes nothing — the replay
   branch stays for old sessions), `cost` (optional `tokens` and `source: director|task|spawn`; absent
   `legacy`), `deadline` (per-thread countdown/reminder mute), `budget` (nullable token/cost/seconds
-  caps plus `elapsedMs`), `budget-time` (monotonic wallclock checkpoint); older builds skip the
-  unknown kinds and drop the `budget` notice kind. Drafts are a second family (`omp-viboard-draft`). Context
+  caps plus `elapsedMs`), `budget-time` (monotonic wallclock checkpoint), `todo` (the permanent TODO
+  thread, title `TODO`), `todo-actor` (`source: operator-editor|prose|operator-command`), `todo-task-budget`
+  (tag-keyed nullable token/cost/seconds caps plus `elapsedMs`; null caps clear the budget), and
+  `todo-task-time` (monotonic tag-keyed active wallclock checkpoint clamped by the seconds cap),
+  a session from an older build lacks the `todo` event and reseeds it on load without consuming the
+  next operator thread id (`ensureTodoThread` reserves `t0`). The permanent Oversight thread is seeded
   control adds two more: `omp-viboard-context` (the full marks list, last entry wins) and
   `omp-viboard-context-discipline` (strikes and revocation, written only when they change).
 - `applyEvent` is the only mutator, used both live and on replay. `rebuildBoard(entries)` replays
@@ -223,9 +233,11 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 - Rebuild runs in `reload()` from `sessionManager.getBranch()`, called by `session_start`,
   `session_switch`, `session_branch`, and `session_tree` only. Tool and message events mutate the
   in-memory board in place; the board is not re-replayed on every event.
-- Thread ordering groups oversight -> plan -> topic -> irc (topic is the catch-all rank), then sorts
-  within a group oldest-created or newest-activity first, with an id tiebreak. The board's list
-  merges board threads with live Worker mirrors through `orderedThreads([...board, ...mirrors], sort)`.
+- Thread ordering (`KIND_RANK`) groups oversight -> todo -> topic -> plan -> irc (topic is the
+  catch-all rank), then sorts within a group oldest-created or newest-activity first, with an id
+  tiebreak. The board's list merges board threads with live Worker mirrors through
+  `orderedThreads([...board, ...mirrors], sort)`. `awaitingOperator` is false for oversight and TODO
+  threads, so they never count as waiting for the operator.
 - Drafts are a second entry family (`omp-viboard-draft`): per-thread composer text is saved when
   the composer closes, the thread switches, or a turn boundary arrives, and is replayed with the
   board; a send or recall clears it. The old `draftSaveDelaySeconds` key is accepted but ignored.
@@ -234,7 +246,8 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   them; a replacement form keeps only names it still asks with the same kind, matched by option
   value. A successful submit clears the thread's entry, and the answered message is not re-stashed.
 - Invariants: ids match `t\d+`; create/open raise `seq`; duplicate ids are refused; at most one
-  oversight thread; oversight never closes (`error: "permanent"`); a plan closes only at `approved`
+  oversight thread and at most one TODO thread (both permanent and never close, `error: "permanent"`);
+  TODO has no operator budget of its own (its bar mirrors Oversight's); a plan closes only at `approved`
   (a replayed close on an undecided plan is ignored; the tool returns `error: "undecided"`); split
   requires a plan parent, unique child ids, and 2..6 parts; a review-form reply moves the stage
   (`refine` -> drafting, otherwise approved); `promote` requires an open topic with no plan path and
@@ -297,8 +310,9 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   removes only the queue item and writes no event: nothing was ever a row.
 - Slash commands: a single-line buffer starting with `/` resolves before the queue. `VIBOARD_COMMANDS`
   runs in ViBoard's own handler: `viboard`, the session-mode `goal`, `vibe`, `loop`, `rename` and
-  `btw`, plus the board-native `plan`, `budget`, `compact`, `shake`, `handoff` and `plan-review`,
-  which shadow the host names only while the board is open. `/plan <brief>` opens a plan thread and selects it
+  `btw`, plus the board-native `plan`, `todo`, `prune`, `budget`, `compact`, `shake`, `handoff` and
+  `plan-review`, which shadow the host names only while the board is open. The command
+  `/plan <brief>` opens a plan thread and selects it
   (the host's plan-mode toggle refuses in vibe mode): the title is the brief's first sentence and the
   full text is its opening message, exactly as `viboard_plan` opens one. Its plan file name is
   derived from the title — sanitized, cut to a 64-character slug at a hyphen, and number-suffixed
@@ -351,7 +365,9 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 
 - No host payload carries spend: a run's `getUsageStatistics()` gives `cost` and billable tokens
   (`input + cacheWrite + output`), read through the registry and guarded; missing reads are 0.
-  `threadSpend(id, ctx)` is the sole accounting surface and `cardCost` delegates to it.
+  `threadSpend(id, ctx)` is the sole accounting surface and `cardCost` delegates to it. The TODO card
+  maps to Oversight's session-wide spend by the same rule as its budget bar (`cardCost`/`threadSpend`
+  include `kind === "todo"`).
 - Attribution is a prompt convention: a brief opens `[ViBoard thread <id>]` (plan research may use
   `[ViBoard plan <id> <slug>]`), parsed by pairing spawn/task args with their results.
   `spawnBriefList`/`spawnNameList` cover `viboard_spawn` (`task`/`name`), `task`, and legacy
@@ -407,9 +423,59 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   all go through `applyBudgetCaps`: one event replaces caps, edits keep `elapsedMs`, clear+set starts
   at zero, and zero/blank clears a cap. Worker mirrors refuse; Oversight is allowed. The bar exists
   on every selected thread (Oversight labelled session-wide, mirrors muted), hides over forms and
-  the compaction overlay, reserves one Input body row, records hit rectangles tested before pane
-  body hits, and paints `text`/`muted` ok, `warning` warn, `error` exhausted, `accent` focused.
-  Card spend slot shows the tightest-measure meter when a budget is set.
+  Card spend slot shows the tightest-measure meter when a budget is set. The TODO card's bar mirrors
+  Oversight's session-wide caps/spend; edits from TODO (`/budget`, bar, `viboard_budget`) write the
+  Oversight `budget` event with notices on Oversight, while cardCost and bar reads both map through
+  the same session-wide spend.
+
+### TODO thread and task budgets
+
+- `ensureTodoThread` seeds the permanent `todo` thread (`t0`, title `TODO`) on load/branch switch
+  when the branch lacks one; the host todo list stays authoritative. `ensureOversightThread` runs
+  right after and seeds the permanent Oversight thread the same way (`buildOversightThreadEvent`,
+  title `General`, next free id) when the branch lacks a thread of kind `oversight`; see
+  Event-sourced board. `readTodoPhases` reads the local
+  main `AgentSession.getTodoPhases()` when available and falls back to the newest canonical branch
+  snapshot (`user_todo_edit` or non-error `todo` tool result, ignoring view/error); `commitTodoPhases`
+  commits through the live `AgentSession.commitTodoPhases()` else appends raw
+  `user_todo_edit {phases}`, then records a `todo-actor` provenance event. `board-view.ts` imports
+  pure `todo.ts` helpers and mounts `todo-editor.ts`; extension -> board-view -> {todo,todo-editor}.
+- Normalization/limits: phases/tasks trim and collapse whitespace, statuses pending/in_progress/
+  completed/abandoned (legacy `blocked` -> pending), at most one in_progress (new start demotes the
+  previous), caps 20 phases / 200 tasks / 80-char phase / 500-char task, tags `[A-Za-z0-9_-]`
+  normalized to `task-<slug>` <= 32 chars with collision suffixes; `todoSubject`/`todoHeaderText`/
+  `todoCounts` drive the card, read header, and context note. Diffing emits created/started/completed/
+  dropped/reopened/removed/renamed/moved/reordered/phase-* rows with task/previous/phase/tag fields;
+  `buildTodoLedger` rebuilds from branch entries newest-last, while `todoLedgerView` slices the newest
+  500 and reverses; live commits merge transitions and `task-budget` rows. Ledger row labels:
+  `Director (todo <op|kind>)`, `Operator`, `Operator (todo ...)`, `Operator (task budget)`.
+- Prose markers: on each main-session assistant `message_end` (not side turns), scan prose text
+  outside code fences/inline code for `{{todo:start|done|drop <tag>}}` plus relaxed `{% ... %}`,
+  `[[...]]`, and bracket `[todo ...]` forms; only tags naming existing tasks survive, capped at 8
+  written order, applied once per message object. Markers run at `message_end` before the same
+  message's tool calls land, commit through the host seam with actor `prose`, action `marker`; no-op
+  markers write nothing and unknown tags are ignored. `stripTodoMarkers` removes markers from
+  Oversight-mirrored prose; `handleTodoProseMarkers` fails open (warn only).
+- Advisory work-batch nags: `TODO_WORK_TOOLS` = edit/write/ast_edit/bash/eval/python/vibe_spawn/viboard_spawn/task;
+  one batch flags work, a `todo` tool call or successful commit accounts for it, and the next
+  `context` hook tail adds one reminder only when work is unaccounted (empty list / all done / no
+  in-progress task), never blocks tools, and clears at `agent_end` or a vibe-mode flip. The tail also
+  carries open task tags (`todoToolNote`) and task-budget alert lines.
+- Task budgets: tag-keyed caps (`todo-task-budget`, nullable tokens/cost/seconds) plus wallclock
+  (`todo-task-time`, runtime anchors); rename/reorder migrate caps/times/spend to the new tag,
+  removal drops them, and editor undo restores the pre-commit budget/time/spend/anchor snapshot.
+  Director assistant usage charges the in_progress task at `message_end` before that message's
+  markers; bound worker runs (`[ViBoard thread tN task <tag>]` -> `runTaskTag`/global binding map)
+  charge their settled delta to the tag. The task row shows `taskBudgetMeter`; budget prompts/prompts
+  are editor-native (`b`); alerts ride the tail.
+- Board `/todo` verbs (`runTodoVerb`): `list`/`edit`/`expand`, `ledger`, `collapse`, `help`/`?`,
+  `copy` (clipboard seam), `export`/`import` (Markdown round-trip, default `TODO.md`), `append`
+  (fuzzy phase or auto-create), `start`, `done`, `drop`, and immediate `rm`; mutations validate and
+  commit with actor `operator-command`, errors show a notice, and every verb stays in the board (no
+  host handoff). Board keys on the TODO card: `l` ledger/list toggle, `c` conversation mode, arrows/
+  j/k/PageUp/PageDown/Home/End select, space/d done, s start, x drop, a add, n phase, r rename,
+  delete/backspace remove (confirm), b budget, u undo, ctrl+↑/↓ and ctrl+shift+↑/↓ reorder, drag task
+  to insert in editor/ledger; composer recall (`ctrl+up`) is not shadowed.
 
 ### Worker mirrors
 
@@ -503,9 +569,9 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 
 - Registered hooks: `session_start`, `session_switch`, `session_branch`, `session_tree`,
   `agent_start`, `agent_end`, `message_start`, `message_update`, `message_end`, `tool_call`,
-  `tool_result`, `tool_execution_start`, `tool_execution_end`, `turn_end`, `session_compact`,
-  `session.compacting`, `auto_compaction_start`, `auto_compaction_end`, `mode_changed`, `context`,
-  `before_agent_start`, `session_shutdown`.
+  `tool_result`, `tool_execution_start`, `tool_execution_end`, `turn_end`, `todo_reminder`,
+  `session_compact`, `session.compacting`, `auto_compaction_start`, `auto_compaction_end`,
+  `mode_changed`, `context`, `before_agent_start`, `session_shutdown`.
 - `tool_result` rewrites model-visible results for every session, main and subagent alike: a
   successful `edit` result gets its unified diff appended as a new text block (capped at 3,000
   characters with `[… diff cut; read the file to see the rest]`); an image `read` text block
@@ -558,6 +624,7 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   block rides ONE ephemeral `custom` message appended at the tail of `event.messages` in the
   `context` hook (type `viboard-reminder`, `display:false`; the runner marks it per-call): the plan
   protocol while drafting/reviewing, the per-stage plan gate, the budget warning/exhaustion prompt,
+  the TODO open-task note and task-budget alerts, the advisory unaccounted-work batch nag, the
   full-path nudge, `VIBE_PEER_NOTE` only while a worker runs (peer id from the spawn result or
   `viboard_list`), the one-shot acknowledgment/plan ack,
   the one-shot telegraphic note set by `viboard_open`/`viboard_post`/`viboard_propose` when the
@@ -602,10 +669,24 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   `parseBudgetField` (one event only on change), Esc cancels and refocuses the composer, and invalid
   text reverts with a notice and brief error paint. A budgeted card's spend slot shows the tightest
   measure instead of cost; no strip segment is added.
+- The TODO card sits directly below OVERSIGHT (`KIND_RANK`) with the same `warning` token. Its
+  subject is derived (`todoSubject`, e.g. `Fix build, Write notes`) and includes active tasks; its
+  two summary rows show the first two pending tasks with `☐` glyphs, `no tasks` when no open tasks
+  exist, or stay blank when only active (`in_progress`) tasks remain (`✓`/`⊘`/`▣` in the pane); its
+  status row shows counts (`1/3 done · 1 active`) plus a dim clickable ` · ledger`
+  link when it fits. Selecting it swaps Conversation for the checklist/ledger pane—whose key hints
+  (`l ledger/list`, `c messages`, arrows, space, s, x, a, n, r, del, b, u, reorder, drag) sit
+  directly above the Input strip below a muted rule with a blank spacer above it—and Input for
+  labeled prompts and the three-field task-budget editor. Checklist task rows are indented two cells
+  under their phase rows (status glyph column 4, content column 6; gutter/selection/drag stays in
+  columns 0-1). The ledger mode paints newest-first rows
+  (`12:04 ✓ Fix parser · Director (todo start)`, task-budget rows `▤ tag: 1k tok / $0.50 / 60s`,
+  `Operator (task budget)`). `c` enters conversation mode; `c`/Esc returns to the checklist. Its
+  budget bar mirrors Oversight's session-wide caps/spend and edits write Oversight.
 - Cards are exactly four content rows plus a blank row (stride 5). Title:
   `[t#] mm:ss $spend TYPE [WORKER session flavor] subject ... stamp` (the spend slot shows the
   budget's tightest-measure meter when the thread has a budget). TYPE tokens: `TOPIC`
-  (`customMessageLabel`), `PLAN` (`accent`), `WORKER` (`success`), `OVERSIGHT` (`warning`). Only the
+  (`customMessageLabel`), `PLAN` (`accent`), `WORKER` (`success`), `OVERSIGHT`/`TODO` (`warning`). Only the
   subject shortens; the drop ladder is countdown -> spend -> flavor -> session name -> type -> id,
   and the stamp always survives. The selected card gets an accent `▌` gutter on its four content
   rows and a lifted subject. An unselected card with a director or advisor row past the operator's

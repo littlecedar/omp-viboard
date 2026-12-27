@@ -45,6 +45,13 @@ import {
   buildRecallEvent,
   buildReplyEvent,
   buildSplitEvent,
+  buildTodoActorEvent,
+  buildTodoCompletionEvent,
+  buildTodoTaskBudgetEvent,
+  buildTodoTaskTimeEvent,
+  buildTodoThreadEvent,
+  orderedOpenThreads,
+  orderedThreads,
   CLOSE_REQUEST_FIELD,
   CLOSE_REQUEST_TEXT,
   closeRequestChoice,
@@ -84,8 +91,6 @@ import {
   normalizeTitle,
   openThreads,
   operatorRequestedClose,
-  orderedOpenThreads,
-  orderedThreads,
   parseDraftEvent,
   parseEvent,
   parseQueueMarker,
@@ -607,9 +612,9 @@ describe("ordering and formats", () => {
       messages: [{ author: "director", text: "plan it", at: 200 }],
       kind: "plan",
     };
-    // Kind groups are fixed: plan before topic before Worker, whatever the inner sort.
-    expect(orderedThreads([irc, plan, topic], "created").map(thread => thread.id)).toEqual(["t2", "t1", "0-Explore"]);
-    expect(orderedThreads([irc, plan, topic], "activity").map(thread => thread.id)).toEqual(["t2", "t1", "0-Explore"]);
+    // Kind groups are fixed: topic before plan before Worker, whatever the inner sort.
+    expect(orderedThreads([irc, plan, topic], "created").map(thread => thread.id)).toEqual(["t1", "t2", "0-Explore"]);
+    expect(orderedThreads([irc, plan, topic], "activity").map(thread => thread.id)).toEqual(["t1", "t2", "0-Explore"]);
     // Activity mode sorts each group newest first; an empty Worker thread's activity is its creation.
     expect(orderedThreads([{ ...topic, messages: [{ author: "director", text: "x", at: 900 }] }, irc], "activity").map(thread => thread.id)).toEqual(["t1", "0-Explore"]);
   });
@@ -631,9 +636,9 @@ describe("ordering and formats", () => {
     const irc = thread("0-Explore", "irc", 50);
     expect(orderedThreads([topicNew, irc, plan, topicOld, oversight], "created").map(item => item.id)).toEqual([
       "t4",
-      "t3",
       "t1",
       "t2",
+      "t3",
       "0-Explore",
     ]);
     // Same creation time falls back to the id.
@@ -2144,5 +2149,174 @@ describe("budgets", () => {
     expect(parseBudgetArgs("bogus")).toMatchObject({ ok: false });
     expect(formatBudgetTokens(164_000)).toBe("164k");
     expect(formatBudgetClock(480_000)).toBe("8m");
+  });
+});
+describe("todo thread events, rank and task budgets", () => {
+  test("builds, parses and applies the permanent todo singleton and refuses a duplicate/close", () => {
+    const state = createBoard();
+    const event = buildTodoThreadEvent(state, 10);
+    expect(event).toEqual({ v: 1, kind: "todo", id: "t1", title: "TODO", at: 10 });
+    expect(parseEvent(event)).toEqual(event);
+    expect(applyEvent(state, event)).toBe(true);
+    expect(state.threads.get("t1")).toMatchObject({
+      id: "t1",
+      title: "TODO",
+      kind: "todo",
+      status: "open",
+      messages: [{ author: "operator", text: "TODO", at: 10 }],
+    });
+    expect(applyEvent(state, { ...event, id: "t2" })).toBe(false);
+    expect(applyEvent(state, buildCloseEvent("t1", 20))).toBe(false);
+    expect(state.threads.get("t1")!.status).toBe("open");
+    // Reserved low id does not consume the next sequential board id.
+    const low = createBoard();
+    expect(applyEvent(low, buildTodoThreadEvent(low, 10, "t0"))).toBe(true);
+    expect(allocateThreadId(low)).toBe("t1");
+    expect(parseEvent({ ...event, title: "" })).toBeUndefined();
+    expect(parseEvent({ ...event, id: "bad" })).toBeUndefined();
+    expect(parseEvent({ ...event, v: 2 })).toBeUndefined();
+    expect(parseEvent({ ...event, kind: "todo-actor", source: "bogus" })).toBeUndefined();
+    expect(parseEvent(buildTodoActorEvent("t1", "operator-command", 20))).toEqual({
+      v: 1,
+      kind: "todo-actor",
+      id: "t1",
+      source: "operator-command",
+      at: 20,
+    });
+    expect(parseEvent(buildTodoActorEvent("t1", "operator-retention", 21))).toEqual({
+      v: 1,
+      kind: "todo-actor",
+      id: "t1",
+      source: "operator-retention",
+      at: 21,
+    });
+    expect(applyEvent(state, buildTodoActorEvent("t1", "operator-retention", 21))).toBe(true);
+  });
+
+  test("parses, applies, clears and replays todo-completion records", () => {
+    const state = createBoard();
+    const thread = buildTodoThreadEvent(state, 10);
+    expect(applyEvent(state, thread)).toBe(true);
+    const event = buildTodoCompletionEvent("t1", "  Fix build  ", 1234, 20);
+    expect(event).toEqual({
+      v: 1,
+      kind: "todo-completion",
+      id: "t1",
+      task: "Fix build",
+      completedAt: 1234,
+      at: 20,
+    });
+    expect(parseEvent(event)).toEqual(event);
+    expect(parseEvent({ ...event, completedAt: null })).toEqual({ ...event, completedAt: null });
+    expect(parseEvent({ ...event, completedAt: 1 })).toEqual({ ...event, completedAt: 1 });
+    expect(parseEvent({ ...event, task: "x".repeat(500) })).toMatchObject({ task: "x".repeat(500) });
+
+    expect(parseEvent({ ...event, id: "bad" })).toBeUndefined();
+    expect(parseEvent({ ...event, task: "" })).toBeUndefined();
+    expect(parseEvent({ ...event, task: "   " })).toBeUndefined();
+    expect(parseEvent({ ...event, task: "x".repeat(501) })).toBeUndefined();
+    expect(parseEvent({ ...event, completedAt: 0 })).toBeUndefined();
+    expect(parseEvent({ ...event, completedAt: -5 })).toBeUndefined();
+    expect(parseEvent({ ...event, completedAt: Number.NaN })).toBeUndefined();
+    expect(parseEvent({ ...event, completedAt: Number.POSITIVE_INFINITY })).toBeUndefined();
+    expect(parseEvent({ ...event, completedAt: "1234" })).toBeUndefined();
+    expect(parseEvent({ ...event, at: Number.NaN })).toBeUndefined();
+    expect(parseEvent({ ...event, v: 2 })).toBeUndefined();
+
+    expect(applyEvent(state, event)).toBe(true);
+    expect(state.taskCompletedAt.get("Fix build")).toBe(1234);
+
+    // Missing or non-TODO threads reject the record without touching the map.
+    expect(applyEvent(createBoard(), event)).toBe(false);
+    const topic = createBoard();
+    applyEvent(topic, buildOpenEvent(topic, "Topic", "hi", undefined, 10));
+    expect(applyEvent(topic, event)).toBe(false);
+    expect(topic.taskCompletedAt.size).toBe(0);
+
+    expect(applyEvent(state, buildTodoCompletionEvent("t1", "Fix build", null, 30))).toBe(true);
+    expect(state.taskCompletedAt.has("Fix build")).toBe(false);
+
+    const rebuilt = rebuildBoard([
+      entry(thread),
+      entry(buildTodoCompletionEvent("t1", "Fix build", 1200, 20)),
+      entry(buildTodoCompletionEvent("t1", "Add tests", 1300, 21)),
+      entry(buildTodoCompletionEvent("t1", "Add tests", null, 22)),
+    ]);
+    expect(rebuilt.taskCompletedAt.get("Fix build")).toBe(1200);
+    expect(rebuilt.taskCompletedAt.has("Add tests")).toBe(false);
+  });
+
+  test("ranks TODO directly below Oversight in both sorts and exempts it from awaitingOperator", () => {
+    const state = createBoard();
+    applyEvent(state, buildTodoThreadEvent(state, 10));
+    applyEvent(state, buildOpenEvent(state, "Topic", "hi", undefined, 30));
+    applyEvent(state, buildCreateEvent(state, "Plan", 40, { path: "local://p-plan.md" }));
+    applyEvent(state, buildCreateEvent(state, "General", 50, undefined, true));
+    const idsCreated = orderedThreads([...state.threads.values()], "created").map(thread => thread.kind);
+    expect(idsCreated).toEqual(["oversight", "todo", "topic", "plan"]);
+    const idsActivity = orderedThreads([...state.threads.values()], "activity").map(thread => thread.kind);
+    expect(idsActivity[0]).toBe("oversight");
+    expect(idsActivity[1]).toBe("todo");
+    expect(orderedOpenThreads(state).map(thread => thread.kind).slice(0, 2)).toEqual(["oversight", "todo"]);
+    expect(awaitsOperator(state.threads.values().next().value!)).toBe(false);
+    const todo = [...state.threads.values()].find(thread => thread.kind === "todo")!;
+    expect(awaitsOperator(todo)).toBe(false);
+    expect(todo.title).toBe("TODO");
+  });
+
+  test("applies task budget and time events with caps and drops unknown/non-todo targets", () => {
+    const state = createBoard();
+    applyEvent(state, buildTodoThreadEvent(state, 10));
+    const budgetEvent = buildTodoTaskBudgetEvent("t1", "task-fix-build", { tokens: 1000, cost: 2, seconds: 60 }, 20, 500);
+    expect(budgetEvent).toEqual({
+      v: 1,
+      kind: "todo-task-budget",
+      id: "t1",
+      task: "task-fix-build",
+      tokens: 1000,
+      cost: 2,
+      seconds: 60,
+      elapsedMs: 500,
+      at: 20,
+    });
+    expect(parseEvent(budgetEvent)).toEqual(budgetEvent);
+    expect(applyEvent(state, budgetEvent)).toBe(true);
+    expect(state.taskBudgets.get("task-fix-build")).toEqual({ tokens: 1000, cost: 2, seconds: 60, elapsedMs: 500 });
+    const timeEvent = buildTodoTaskTimeEvent("t1", "task-fix-build", 45_000, 30);
+    expect(parseEvent(timeEvent)).toEqual(timeEvent);
+    expect(applyEvent(state, timeEvent)).toBe(true);
+    expect(state.taskTime.get("task-fix-build")).toBe(45_000);
+    // Time is capped by the seconds cap and replay keeps the largest checkpoint.
+    expect(applyEvent(state, buildTodoTaskTimeEvent("t1", "task-fix-build", 90_000, 40))).toBe(true);
+    expect(state.taskTime.get("task-fix-build")).toBe(90_000);
+    expect(state.taskBudgets.get("task-fix-build")!.elapsedMs).toBe(60_000);
+    // Clearing removes the budget; time survives.
+    expect(applyEvent(state, buildTodoTaskBudgetEvent("t1", "task-fix-build", null, 50))).toBe(true);
+    expect(state.taskBudgets.has("task-fix-build")).toBe(false);
+    expect(state.taskTime.get("task-fix-build")).toBe(90_000);
+    // Validation refuses invalid tags, caps and non-todo targets.
+    expect(parseEvent({ ...budgetEvent, task: "bad tag" })).toBeUndefined();
+    expect(parseEvent({ ...budgetEvent, tokens: -1 })).toBeUndefined();
+    expect(parseEvent({ ...budgetEvent, seconds: 604_801 })).toBeUndefined();
+    expect(parseEvent({ ...budgetEvent, cost: 1_000_001 })).toBeUndefined();
+    expect(parseEvent({ ...timeEvent, elapsedMs: -1 })).toBeUndefined();
+    expect(parseEvent({ ...timeEvent, task: "task-TOO" })).toBeUndefined();
+    applyEvent(state, buildOpenEvent(state, "Topic", "hi", undefined, 30));
+    expect(applyEvent(state, { ...budgetEvent, id: "t2" })).toBe(false);
+    expect(applyEvent(state, { ...timeEvent, id: "t2" })).toBe(false);
+    expect(applyEvent(state, buildTodoActorEvent("t2", "prose", 30))).toBe(false);
+  });
+
+  test("formatList and formatReadThread surface TODO counts and subject suffix", () => {
+    const state = createBoard();
+    applyEvent(state, buildTodoThreadEvent(state, 10));
+    applyEvent(state, buildCreateEvent(state, "Draft", 20));
+    expect(formatWidgetLines(state)).toEqual(["ViBoard · 2 threads · 0 plans · 0 waiting · /viboard to open"]);
+    expect(formatList(state, "created", { completed: 2, total: 5 })).toContain('[todo 2/5] "TODO"');
+    expect(formatList(state, "created")).toContain("t1 [todo]");
+    const todo = state.threads.get("t1")!;
+    const read = formatReadThread(todo, { todo: "TODO · Fix build · 0/1 done" });
+    expect(read).toContain('Thread t1 "TODO" (open, todo, 1 message):');
+    expect(read).toContain("TODO · Fix build · 0/1 done");
   });
 });

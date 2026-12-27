@@ -469,11 +469,24 @@ export const PLAN_GATE_QUERY = "omp-viboard:plan-gate-query";
 export const PLAN_GATE_BIND = "omp-viboard:bind";
 export const PLAN_GATE_BLOCK = "omp-viboard:gate-block";
 
-const THREAD_MARKER = /\[ViBoard thread (t\d+)\]/;
+const THREAD_MARKER = /\[ViBoard thread (t\d+)(?: task ([A-Za-z0-9_-]+))?\]/;
 
-/** The board thread a brief names with `[ViBoard thread tN]`. */
+/** The board thread a brief names with `[ViBoard thread tN]` (an optional `task <tag>` rides along). */
 export function matchThreadMarker(text: string): string | undefined {
   return THREAD_MARKER.exec(text)?.[1];
+}
+
+/** The task tag a brief binds with `[ViBoard thread tN task <tag>]`, normalized to `task-<slug>`. */
+export function matchTaskMarker(text: string): string | undefined {
+  const raw = THREAD_MARKER.exec(text)?.[2];
+  if (raw === undefined) return undefined;
+  const slug = raw
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (slug === "" || slug === "task") return undefined;
+  return slug.startsWith("task-") ? slug : `task-${slug}`;
 }
 
 /** `token` appears with no identifier character touching either end. */

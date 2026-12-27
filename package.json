@@ -58,6 +58,14 @@
         "step": 30,
         "description": "Worker mirror idle — seconds a yielded worker's card stays before ViBoard drops it (0 keeps every mirror)."
       },
+      "todoCompletedRetentionSeconds": {
+        "type": "number",
+        "default": 600,
+        "min": 0,
+        "max": 31536000,
+        "step": 60,
+        "description": "Completed task retention — seconds a completed TODO task stays before ViBoard removes it (0 disables automatic removal)."
+      },
       "threadSort": {
         "type": "enum",
         "values": [

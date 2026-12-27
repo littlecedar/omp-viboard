@@ -30,6 +30,14 @@ describe("settings", () => {
     expect(defaults.promptNudgeGap).toBe(DEFAULT_KNOBS.promptNudgeGap);
     expect(defaults.sessionRenameSeconds).toBe(DEFAULT_KNOBS.sessionRenameSeconds);
     expect(defaults.ircMirrorIdleSeconds).toBe(DEFAULT_KNOBS.ircMirrorIdleSeconds);
+    expect(defaults.todoCompletedRetentionSeconds).toBe(DEFAULT_KNOBS.todoCompletedRetentionSeconds);
+    expect(manifest.omp.settings.todoCompletedRetentionSeconds).toMatchObject({
+      type: "number",
+      default: 600,
+      min: 0,
+      max: 31_536_000,
+      step: 60,
+    });
     expect(defaults.initialReplyDeadlineSeconds).toBe(DEFAULT_KNOBS.initialReplyDeadlineSeconds);
     expect(defaults.successiveReplyDeadlineSeconds).toBe(DEFAULT_KNOBS.successiveReplyDeadlineSeconds);
     expect(defaults.hardUpdateDeadlineSeconds).toBe(DEFAULT_KNOBS.hardUpdateDeadlineSeconds);
@@ -249,6 +257,12 @@ test("the manifest no longer exposes single-deadline key", () => {
     }
   });
 
+    expect(DEFAULT_KNOBS.todoCompletedRetentionSeconds).toBe(600);
+    expect(readKnobs({ todoCompletedRetentionSeconds: 0 }).todoCompletedRetentionSeconds).toBe(0);
+    expect(readKnobs({ todoCompletedRetentionSeconds: "120.9" }).todoCompletedRetentionSeconds).toBe(120);
+    expect(readKnobs({ todoCompletedRetentionSeconds: -5 }).todoCompletedRetentionSeconds).toBe(0);
+    expect(readKnobs({ todoCompletedRetentionSeconds: 99_999_999 }).todoCompletedRetentionSeconds).toBe(31_536_000);
+      expect(readKnobs({ todoCompletedRetentionSeconds: junk }).todoCompletedRetentionSeconds).toBe(600);
   test("unknown keys are ignored", () => {
     expect(readKnobs({ nope: 1, draftSaveDelay: 5 })).toEqual(DEFAULT_KNOBS);
   });

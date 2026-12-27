@@ -66,6 +66,7 @@ suppresses nudges, turn-mode blocks, and the hard backstop for that thread only;
 rules from its last reply. The choice is stored as a thread event, so a reload keeps it. Worker cards
 ignore the key; plan and Oversight threads accept it.
 
+| `todoCompletedRetentionSeconds` | 600 | Seconds a completed TODO task stays before ViBoard removes it. `0` disables automatic removal. |
 ### Small-context compact mode
 
 | Setting | Default | Description |
@@ -102,7 +103,9 @@ arrow keys to move between fields, Esc to cancel. Blank or `0` clears one cap; c
 removes the budget. Invalid text reverts with a notice and writes nothing. The director can set the
 same caps with `viboard_budget`, and `/budget` on the selected thread accepts `off`, `200k`, `$5`,
 `90s`, `1h`, `01:30` and bare token counts; bare `/budget` prints the budget and spend. Worker
-mirrors are muted and read-only.
+mirrors are muted and read-only. The permanent TODO card mirrors Oversight's session-wide caps and
+spend in its bar and spend slot; editing that bar or running `/budget` on TODO writes Oversight's
+budget, and its notices appear on Oversight.
 
 Wallclock counts while the session is alive, even with the board closed, and pauses only when the
 agent has no work and you are away (terminal focus-out, or ten minutes without interaction); it
@@ -119,7 +122,67 @@ closes the thread, changes a plan stage, or completes a goal. Raising the budget
 once; a raise below spend stays exhausted. Oversight's budget covers the session-wide cap: the
 host's usage total plus detached spawn runs (deduped by run id) plus old cost events classified as
 legacy, capped against the host's subagent cost so task children are not counted twice. Director
-and task spend is already in the host total and is never added again.
+Director and task spend is already in the host total and is never added again.
+
+### TODO Checklist
+
+The permanent `TODO` card sits directly below `Oversight` and tracks the host todo list. Its subject
+lists open task names, including the active one; the two summary rows show the first two pending
+tasks (`☐`), stay blank when only an active task is open, or read `no tasks` when none are open,
+and the status reads counts like `1/3 done · 1 active` plus a clickable ` · ledger` link when it
+fits. Its spend and budget bar mirror Oversight's session-wide numbers (see [Budgets](#budgets)).
+
+Select the TODO card to edit the checklist; tasks are indented under their phase rows. `↑↓`/`j k`,
+`PageUp`/`PageDown`, and `Home`/`End` move;
+`space` or `d` toggles done; `s` starts the task; `x` drops it; `a` adds a task; `n` adds a phase;
+`r` renames the selected task or phase; `del`/`backspace` asks to delete; on a selected phase row it
+deletes the phase and all its tasks, as does `/todo rm <phase>`; `b` edits the task's
+budget; `u` undoes the last checklist commit; `ctrl+↑`/`ctrl+↓` (or `ctrl+shift+↑`/`↓`) reorders;
+dragging a task onto a row or between phases moves it. A commit opens a modal prompt in Input for
+add, new phase, and rename, or a two-choice confirm for delete; Enter commits, Esc cancels, and an
+error keeps your text. `l` or the clickable `l ledger` hint switches to the newest-first change ledger
+(`l list` returns; `j k`, PageUp/PageDown, Home/End scroll it). The hints sit directly above the
+Input strip, below a muted horizontal rule matching the budget footer rule with a blank spacer
+above the rule. Input remains
+the composer in checklist mode: type and press Enter to send, `Tab`/`Shift+Tab` or clicking Input
+focuses it, and `Ctrl+Up` recalls earlier input. `c` toggles the checklist against the thread's
+conversation and hides the rule and hints in conversation mode; `c` or Esc returns to the checklist.
+While an edit prompt is open, `Ctrl+Up` reorders instead of recalling.
+
+Task budgets are keyed by the stable tag of the task text (e.g. `task-fix-build`). The `b` editor
+shows tokens, cost, and time fields (`tab`/arrows switch, `enter` or blur commits, `esc` cancels);
+blank or `0` clears one cap, and clearing all removes the budget. Invalid text reverts with a notice.
+The task row shows a meter at the right edge; warning and exhaustion alerts ride the director's
+context tail. Renaming a task migrates its budget, time, and spend to the new tag; removing it drops
+them; undo restores the previous commit's budget snapshot. The director's assistant usage charges
+the in-progress task, and a bound worker brief (`[ViBoard thread tN task <tag>]`) charges that tag's
+settled usage. Task spend is runtime-only.
+
+Completed tasks stay in the list for ten minutes by default (`todoCompletedRetentionSeconds`), then
+ViBoard removes them automatically while keeping their phase. Completion times persist in the
+session branch, so a reload or branch switch honors the elapsed time and removes an overdue task
+right away; a task completed before its timestamp existed seeds a full window when first seen.
+Reopening, dropping, removing, or abandoning a task cancels the pending removal, while renaming a
+completed task carries its timestamp to the new name. The removal commits through the normal todo
+seam as `Operator (retention)` in the ledger and clears the task's budget, time, and spend. Undo
+restores the previous completion timestamps too. Set `todoCompletedRetentionSeconds` to `0` to
+disable automatic removal; changes take effect on the next load or board open.
+
+`/todo` stays in the board and never hands off to the host composer: `/todo` (or `list`/`edit`)
+selects the checklist; `ledger` selects the ledger; `copy` copies Markdown to the clipboard; `export
+|[<path>]` and `import [<path>]` round-trip the default `TODO.md`; `append [<phase>] <task...>` adds
+a task (fuzzy phase match or auto-create); `start <task>`, `done [<task|phase>]`, `drop
+|[<task|phase>]`, and immediate `rm [<task|phase>]` mutate using fuzzy content/tag/phase matches;
+`rm <phase>` deletes the phase and all its tasks. `collapse`, `expand`, `help`/`?` cover the rest.
+Errors show a notice and write nothing.
+
+The director may mark existing tasks from assistant prose with `{{todo:start <tag>}}`,
+`{{todo:done <tag>}}`, or `{{todo:drop <tag>}}`; `{% ... %}`, `[[...]]`, and `[todo ...]` forms work
+too. Markers inside code fences or inline code are ignored, only existing task tags apply (up to
+eight per message), a no-op writes nothing, and Oversight mirror strips the markers. When work tools
+run while the TODO list is empty, finished, or lacks an active task and no `todo` call accounts for
+the batch, the director gets one advisory reminder per batch; it never blocks a tool and clears at
+the turn end.
 
 ### Context Control
 
@@ -303,13 +366,14 @@ it back.
   `skill:<name>` and namespaced file commands work. An unknown name, and any multi-line buffer, is
   sent as an ordinary reply.
 - ViBoard runs `/goal`, `/vibe`, `/loop`, `/rename <title>`, and `/btw <question>` in place; bare
-  `/rename` and `/btw`, and every other known host command, use the handoff above except the six
+  `/rename` and `/btw`, and every other known host command, use the handoff above except the seven
   below.
-- Six names stay in the board instead of handing off. `/plan <brief>` opens a plan thread and
+- Seven names stay in the board instead of handing off. `/plan <brief>` opens a plan thread and
   selects it, the board's plan surface where the host's plan-mode toggle cannot run: the title is
   the brief's first sentence, the whole text is its opening message, and the plan file name is
   derived from the title (sanitized, cut to 64 characters, numbered until free) so a brief is never
-  refused. `/plan-review` selects the newest plan whose review form is still undecided and puts the
+  refused. `/todo` runs the checklist verbs in place (see [TODO Checklist](#todo-checklist)).
+  `/plan-review` selects the newest plan whose review form is still undecided and puts the
   caret in that form. `/budget` edits the selected thread's caps (see [Budgets](#budgets)).
   `/compact [mode] [focus]` and `/handoff [--local|focus]` run a compaction when the session is
   idle and queue it for the end of the turn otherwise; `--local` writes a model-free continuation

@@ -25,6 +25,8 @@ export interface ViboardKnobs extends PaneLayout {
   promptNudgeGap: number;
   sessionRenameSeconds: number;
   ircMirrorIdleSeconds: number;
+  /** Seconds a completed TODO task stays before ViBoard removes it; `0` disables. */
+  todoCompletedRetentionSeconds: number;
   initialReplyDeadlineSeconds: number;
   successiveReplyDeadlineSeconds: number;
   hardUpdateDeadlineSeconds: number;
@@ -49,6 +51,7 @@ export const DEFAULT_KNOBS: ViboardKnobs = {
   promptNudgeGap: 0,
   sessionRenameSeconds: 300,
   ircMirrorIdleSeconds: 300,
+  todoCompletedRetentionSeconds: 600,
   initialReplyDeadlineSeconds: 30,
   successiveReplyDeadlineSeconds: 300,
   hardUpdateDeadlineSeconds: 600,
@@ -95,6 +98,8 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   if (renameSeconds !== undefined) knobs.sessionRenameSeconds = renameSeconds;
   const mirrorIdle = secondsOf(raw.ircMirrorIdleSeconds, 86_400);
   if (mirrorIdle !== undefined) knobs.ircMirrorIdleSeconds = mirrorIdle;
+  const todoRetention = secondsOf(raw.todoCompletedRetentionSeconds, 31_536_000);
+  if (todoRetention !== undefined) knobs.todoCompletedRetentionSeconds = todoRetention;
   const initialSeconds = secondsOf(raw.initialReplyDeadlineSeconds, 3_600);
   if (initialSeconds !== undefined) knobs.initialReplyDeadlineSeconds = initialSeconds;
   // Settings stored before the minutes-to-seconds rename still time the same way: their value was minutes.

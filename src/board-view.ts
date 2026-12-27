@@ -92,6 +92,20 @@ import { DEFAULT_FRAME_FOCUS, DEFAULT_STYLE_SETTINGS, type StyleSettings } from 
 import { brandWord, gradientWord, scrollbarPaints } from "./brand";
 import { isPlanOfferForm } from "./plan";
 import {
+  stripTodoMarkers,
+  taskBudgetMeter,
+  todoHeaderText,
+  todoPhasesFingerprint,
+  todoStatusText,
+  todoSubject,
+  type TaskBudgetView,
+  type TodoActorSource,
+  type TodoLedgerEntry,
+  type TodoPhase,
+  type TodoStatus,
+} from "./todo";
+import { TodoEditor } from "./todo-editor";
+import {
   DEFAULT_STATUS_SETTINGS,
   inlineContextGauge,
   statusGitText,
@@ -399,7 +413,7 @@ export function summaryText(thread: Thread): string {
       .join(", ");
     return `${label}: answers: ${answers}`;
   }
-  const body = plainSummary(messageBody(message));
+  const body = plainSummary(stripTodoMarkers(messageBody(message)));
   const form = formHtml(message) ? " [form]" : "";
   return `${label}: ${body || "[form]"}${body ? form : ""}`;
 }
@@ -412,6 +426,7 @@ export function threadKindLabel(thread: Thread): string {
   if (thread.kind === "plan") return "PLAN";
   if (thread.kind === "irc") return "WORKER";
   if (thread.kind === "oversight") return "OVERSIGHT";
+  if (thread.kind === "todo") return "TODO";
   return "TOPIC";
 }
 
@@ -419,7 +434,7 @@ export function threadKindLabel(thread: Thread): string {
 export function threadKindColor(thread: Thread): ThemeColor {
   if (thread.kind === "plan") return "accent";
   if (thread.kind === "irc") return "success";
-  if (thread.kind === "oversight") return "warning";
+  if (thread.kind === "oversight" || thread.kind === "todo") return "warning";
   return "customMessageLabel";
 }
 
@@ -435,7 +450,12 @@ export interface ThreadTitleParts {
 }
 
 /** Card parts joined by single spaces; only the subject may shorten (IRC caps it at 32). */
-export function threadTitleParts(thread: Thread, cost = "", countdown = ""): ThreadTitleParts {
+export function threadTitleParts(
+  thread: Thread,
+  cost = "",
+  countdown = "",
+  todoSubjectOverride?: string,
+): ThreadTitleParts {
   let session = "";
   let flavor = "";
   if (thread.kind === "irc") {
@@ -445,7 +465,10 @@ export function threadTitleParts(thread: Thread, cost = "", countdown = ""): Thr
     // The definition label rides beside the session name; identical or absent draws once.
     if (name !== "" && label !== "" && label !== name) flavor = label;
   }
-  const title = collapse(sanitizeText(thread.title));
+  const title =
+    thread.kind === "todo"
+      ? collapse(sanitizeText(todoSubjectOverride ?? "no tasks"))
+      : collapse(sanitizeText(thread.title));
   return {
     id: `[${thread.id}]`,
     countdown,
@@ -458,11 +481,12 @@ export function threadTitleParts(thread: Thread, cost = "", countdown = ""): Thr
 }
 
 /** Plain first line: every segment whole except the IRC subject cap, joined by single spaces. */
-export function threadTitle(thread: Thread, cost = "", countdown = ""): string {
+export function threadTitle(thread: Thread, cost = "", countdown = "", todoSubjectOverride?: string): string {
   const { id, countdown: wait, cost: spend, type, session, flavor, subject } = threadTitleParts(
     thread,
     cost,
     countdown,
+    todoSubjectOverride,
   );
   return [id, wait, spend, type, session, flavor, subject].filter(segment => segment !== "").join(" ");
 }
@@ -520,7 +544,12 @@ export interface ThreadStatus {
  * mirror show their own owner's activity (or `idle`), a plan card its stage, and a topic card who it
  * waits on.
  */
-export function threadStatus(thread: Thread, activity: string | undefined, queued = 0): ThreadStatus {
+export function threadStatus(
+  thread: Thread,
+  activity: string | undefined,
+  queued = 0,
+  todoStatus?: string,
+): ThreadStatus {
   // The operator already answered, so their words outrank every waiting word; an IRC mirror
   // never queues (it is steered, not replied to).
   if (thread.kind !== "irc" && queued > 0)
@@ -535,6 +564,10 @@ export function threadStatus(thread: Thread, activity: string | undefined, queue
     if (stage === "approved") return { text: "approved", live: false };
     // Drafting is running activity: the director is still writing the plan.
     return { text: "drafting plan", live: true };
+  }
+  if (thread.kind === "todo") {
+    if (activeFormMessage(thread) !== undefined) return { text: "waiting for you", live: false, highlight: true };
+    return { text: todoStatus ?? "no tasks", live: false };
   }
   // The frame's await count reads the same predicate, so card and count cannot disagree.
   if (awaitsOperator(thread)) return { text: "waiting for you", live: false, highlight: true };
@@ -569,6 +602,12 @@ function statusRowLine(
  * survives, so the card never renders a partial segment or glyph. An unread card only repaints its
  * `[t#]` token with the accent; its glyphs and cells stay identical.
  */
+export interface TodoCardView {
+  subject: string;
+  summary: readonly string[];
+  ledgerLink?: boolean;
+}
+
 export function cardLines(
   thread: Thread,
   selected: boolean,
@@ -582,13 +621,14 @@ export function cardLines(
   theme?: Theme,
   focused = true,
   unread = false,
+  todo?: TodoCardView,
 ): string[] {
   const safeWidth = Math.max(1, width);
   const time = stamp(thread.messages.at(-1)?.at ?? thread.createdAt, now);
   const paint = selected && focused ? "accent" : "muted";
   const gutter = selected ? style(paint, "▌") : undefined;
   const markerText = selected ? "▌ " : "  ";
-  const parts = threadTitleParts(thread, cost, countdown);
+  const parts = threadTitleParts(thread, cost, countdown, todo?.subject);
   const timeWidth = visibleWidth(time);
   let idPart = parts.id;
   let waitPart = parts.countdown;
@@ -640,19 +680,57 @@ export function cardLines(
       : truncateToWidth(`${head} ${time}`, safeWidth);
   // The title's text sits at column 2; the body rows hang two cells deeper in both states.
   const bodyWidth = Math.max(1, safeWidth - 4);
-  const wrapped = wrapTextWithAnsi(summaryText(thread), bodyWidth);
-  const body = wrapped.slice(0, 2);
-  if (wrapped.length > 2 && body.length === 2) {
-    body[1] = truncateToWidth(`${body[1]}…`, bodyWidth);
+  const wrappedSummary = todo === undefined ? wrapTextWithAnsi(summaryText(thread), bodyWidth) : undefined;
+  const summaryLines =
+    wrappedSummary === undefined
+      ? todo!.summary.slice(0, 2).map(line => truncateToWidth(line, bodyWidth))
+      : wrappedSummary.slice(0, 2);
+  if (wrappedSummary !== undefined && wrappedSummary.length > 2 && summaryLines.length === 2) {
+    summaryLines[1] = truncateToWidth(`${summaryLines[1]}…`, bodyWidth);
   }
+  if (summaryLines.length === 0) summaryLines.push("");
+  const body = [summaryLines[0] ?? "", summaryLines[1] ?? ""];
   const rows = [
     first,
-    selected ? `${gutter}${style("text", `   ${body[0] ?? ""}`)}` : style("muted", `    ${body[0] ?? ""}`),
-    selected ? `${gutter}${style("text", `   ${body[1] ?? ""}`)}` : style("muted", `    ${body[1] ?? ""}`),
+    selected ? `${gutter}${style("text", `   ${body[0]}`)}` : style("muted", `    ${body[0]}`),
+    selected ? `${gutter}${style("text", `   ${body[1]}`)}` : style("muted", `    ${body[1]}`),
   ];
   if (status !== undefined)
-    rows.push(statusRowLine(status, safeWidth, style, paintLive, gutter, selected ? "text" : "muted"));
+    rows.push(
+      todo?.ledgerLink === true
+        ? todoStatusRowLine(status, safeWidth, style, paintLive, gutter, selected ? "text" : "muted")
+        : statusRowLine(status, safeWidth, style, paintLive, gutter, selected ? "text" : "muted"),
+    );
   return rows;
+}
+
+/** A TODO status row ends in the dim clickable ` · ledger` link when it fits. */
+function todoStatusRowLine(
+  status: ThreadStatus,
+  width: number,
+  style: StyleFn,
+  paintLive: ((text: string) => string) | undefined,
+  gutter: string | undefined,
+  staticPaint: ThemeColor,
+): string {
+  const suffix = " · ledger";
+  const lead = `${gutter ?? " "}   `;
+  const room = Math.max(1, width - visibleWidth(lead) - visibleWidth(suffix));
+  const text = truncateToWidth(collapse(status.text), room);
+  const painted =
+    status.live && paintLive !== undefined
+      ? paintLive(text)
+      : style(status.highlight === true ? "warning" : staticPaint, text);
+  const suffixPainted = visibleWidth(lead) + visibleWidth(text) + visibleWidth(suffix) <= width ? style("dim", suffix) : "";
+  return truncateToWidth(`${lead}${painted}${suffixPainted}`, Math.max(1, width));
+}
+
+/** Glyph for a TODO task's status in cards and checklist rows. */
+function todoStatusGlyph(status: TodoStatus): string {
+  if (status === "completed") return "✓";
+  if (status === "in_progress") return "▣";
+  if (status === "abandoned") return "⊘";
+  return "☐";
 }
 
 /** Cards occupy four content rows plus one blank row each. */
@@ -790,7 +868,7 @@ export function conversationLines(
         for (const wrapped of wrapTextWithAnsi(text, Math.max(1, width - 5))) lines.push(quiet(`    ${wrapped}`));
       }
     } else {
-      for (const line of render(sanitizeText(row.text), "muted em")) lines.push(`  ${line}`);
+      for (const line of render(sanitizeText(stripTodoMarkers(row.text)), "muted em")) lines.push(`  ${line}`);
     }
   }
   return lines;
@@ -1044,6 +1122,35 @@ export class BoardView {
   readonly #settings: ComposerSettings;
   readonly #editor: EditorModel;
   readonly #titleEditor: EditorModel;
+  readonly #todoEditor: TodoEditor;
+  readonly #todoPromptEditor: EditorModel;
+  readonly #todoBudgetEditor: EditorModel;
+  /** The prompt shape the one-line editor was last seeded from. */
+  #todoPromptKey: string | undefined;
+  /** The active budget field the budget editor was last seeded from. */
+  #todoBudgetKey: string | undefined;
+  /** A pointer drag on a task row, armed on press and committed on release. */
+  #todoDrag: { content: string } | undefined;
+  /** Render-time TODO pane hits in content-row coordinates (scrolled by the viewport offset). */
+  #todoRowHits: Array<{
+    line: number;
+    kind: "phase" | "task";
+    phase: string;
+    index: number;
+    content?: string;
+    glyphStart?: number;
+    glyphEnd?: number;
+    meterStart?: number;
+    meterEnd?: number;
+  }> = [];
+  /** Header ledger/list hit rect on the TODO pane's header line (content-column range). */
+  #todoHeaderHit: { line: number; start: number; end: number } | undefined;
+  /** TODO footer `l ledger`/`l list` hit rect, pane-body local row. */
+  #todoHintHit: { line: number; start: number; end: number } | undefined;
+  /** Visible TODO card ledger links from the last threads render. */
+  #todoCardLedgerHits: Array<{ threadId: string; card: number; start: number; end: number }> = [];
+  /** Last rendered TODO content viewport height, for page moves, pointer bounds and selection. */
+  #todoPaneHeight = 1;
   readonly #root: BoardFrame;
   readonly #threadsView: Viewport;
   readonly #conversationView: Viewport;
@@ -1167,6 +1274,48 @@ export class BoardView {
     this.#pendingScroll = "bottom";
 
     this.#titleEditor = new EditorModel({ placeholder: "Thread title", onSubmit: text => this.#submitTitle(text) });
+    this.#todoEditor = new TodoEditor({
+      phases: () => this.#deps.todoPhases?.() ?? [],
+      commit: (phases, actor, options) => {
+        if (this.#deps.commitTodo === undefined) return { ok: false, error: "ViBoard: todo editing is unavailable." };
+        const result = this.#deps.commitTodo(phases, actor, options);
+        if (result.ok) this.#deps.host.requestRender();
+        return result;
+      },
+      taskBudget: tag => this.#deps.todoTaskBudget?.(tag)?.budget ?? undefined,
+      setTaskBudget: (tag, caps) => {
+        if (this.#deps.setTodoTaskBudget === undefined)
+          return { ok: false, error: "ViBoard: task budgets are unavailable." };
+        const result = this.#deps.setTodoTaskBudget(tag, caps);
+        if (result.ok) this.#deps.host.requestRender();
+        return result;
+      },
+      notify: text => this.#showNotice(text, this.#selected),
+    });
+    this.#todoPromptEditor = new EditorModel({
+      placeholder: "",
+      onChange: () => {
+        const text = this.#todoPromptEditor.text();
+        if (this.#todoEditor.prompt !== undefined) this.#todoEditor.setPromptText(text);
+      },
+      onSubmit: () => {
+        this.#todoEditor.setPromptText(this.#todoPromptEditor.text());
+        this.#todoEditor.submitPrompt();
+      },
+    });
+    this.#todoBudgetEditor = new EditorModel({
+      placeholder: "",
+      onChange: () => {
+        const prompt = this.#todoEditor.budgetPrompt;
+        if (prompt !== undefined) this.#todoEditor.setBudgetDraft(prompt.field, this.#todoBudgetEditor.text());
+      },
+      onSubmit: () => {
+        const prompt = this.#todoEditor.budgetPrompt;
+        if (prompt === undefined) return;
+        this.#todoEditor.setBudgetDraft(prompt.field, this.#todoBudgetEditor.text());
+        this.#todoEditor.submitBudgetField();
+      },
+    });
 
     // Resolved per render from the live theme, so a theme swap repaints the scrollbars.
     const scrollbarTheme = {
@@ -1213,6 +1362,7 @@ export class BoardView {
       onMouse: (event, line, col, width) => this.#conversationMouse(event, line, col, width),
       pad: 1,
       padRight: 0,
+      fill: () => this.#todoEditorActive(),
     });
     this.#inputPane = new Pane({
       body: (width, height) => {
@@ -1231,6 +1381,9 @@ export class BoardView {
         if (this.#formVisible && this.#form) {
           this.#budgetEdit = undefined;
           return this.#form.render(width, height, this.#paint);
+        }
+        if (this.#todoEditorActive() && this.#todoEditor.activePrompt !== undefined) {
+          return this.#renderTodoPrompt(width, height);
         }
         if (this.#budgetEdit !== undefined && this.#budgetEdit.threadId !== this.#selected) this.#blurBudget();
         const bar = this.#budgetRow(width, height);
@@ -1774,6 +1927,7 @@ export class BoardView {
     this.#statusCache = undefined;
     this.#streamCache = undefined;
     this.#resolveSelection();
+    this.#syncTodoEditor();
     this.#syncRead(this.#threads());
     this.#syncForm();
     this.#applyLayout();
@@ -1788,15 +1942,40 @@ export class BoardView {
       this.#titlePrompt === false &&
       (this.#focus === "form" || (formVisible && this.#focus === "input"));
     this.#form?.setCaret(formFocused);
-    this.#editor.setCaret(this.focused && this.#focus === "input" && !formVisible && this.#titlePrompt === false);
+    const todoEditorActive = !contextDetailOpen && this.#todoEditorActive();
+    const todoPromptActive = todoEditorActive && this.#todoEditor.activePrompt !== undefined;
+    const todoPrompt = todoPromptActive ? this.#todoEditor.prompt : undefined;
+    const todoBudgetPrompt = todoPromptActive ? this.#todoEditor.budgetPrompt : undefined;
+    const todoPromptFocused =
+      this.focused && this.#focus === "input" && !formVisible && !contextDetailOpen && this.#titlePrompt === false;
+    this.#todoPromptEditor.setCaret(todoPromptFocused && todoPrompt !== undefined && todoPrompt.kind !== "confirm-delete");
+    this.#todoBudgetEditor.setCaret(todoPromptFocused && todoBudgetPrompt !== undefined);
+    this.#editor.setCaret(
+      this.focused &&
+        this.#focus === "input" &&
+        !formVisible &&
+        this.#titlePrompt === false &&
+        !todoPromptActive &&
+        !contextDetailOpen,
+    );
     this.#titleEditor.setCaret(this.focused && this.#titlePrompt !== false);
     const formEditor = formFocused ? this.#form?.activeEditor() : undefined;
+    const todoInputEditor =
+      todoPromptFocused && todoPrompt !== undefined && todoPrompt.kind !== "confirm-delete"
+        ? this.#todoPromptEditor.node
+        : todoPromptFocused && todoBudgetPrompt !== undefined
+          ? this.#todoBudgetEditor.node
+          : undefined;
     const inputEditor =
       this.#titlePrompt !== false
         ? this.#titleEditor.node
-        : this.#focus === "input" && !formVisible
-          ? this.#editor.node
-          : undefined;
+        : contextDetailOpen
+          ? undefined
+          : todoInputEditor !== undefined
+            ? todoInputEditor
+            : this.#focus === "input" && !formVisible && !todoPromptActive
+              ? this.#editor.node
+              : undefined;
     this.#paint.setFocus(this.focused ? (formEditor ?? inputEditor ?? null) : null);
     this.#root.setHeight(Math.max(2, Math.floor(this.#deps.host.terminal.rows)));
     const safeWidth = Math.max(1, width);
@@ -1847,6 +2026,7 @@ export class BoardView {
       this.#deps.host.requestRender();
       return true;
     }
+    if (this.#todoKeyScope() && this.#todoKey(key)) return true;
     if (key.id === "ctrl+p") {
       this.#openTitlePrompt("plan");
       return true;
@@ -2016,6 +2196,239 @@ export class BoardView {
     return true;
   }
 
+  /** Keys for the selected TODO thread: checklist navigation, prompts, reorder, conversation toggle. */
+  #todoKey(key: KeyEvent): boolean {
+    const rendered = (): true => {
+      this.#deps.host.requestRender();
+      return true;
+    };
+    if (this.#todoDrag !== undefined) {
+      if (key.id === "escape") {
+        this.#todoEditor.dragCancel();
+        this.#todoDrag = undefined;
+        return rendered();
+      }
+      return true;
+    }
+    const prompt = this.#todoEditor.prompt;
+    if (prompt !== undefined) {
+      if (prompt.kind === "confirm-delete") {
+        if (key.id === "escape") {
+          this.#todoEditor.cancelPrompt();
+          this.#todoPromptKey = undefined;
+          this.#focus = "conversation";
+          return rendered();
+        }
+        if (key.id === "enter") {
+          this.#todoEditor.confirmDelete();
+          if (this.#todoEditor.prompt === undefined) {
+            this.#todoPromptKey = undefined;
+            this.#focus = "conversation";
+          }
+          return rendered();
+        }
+        return true;
+      }
+      if (key.id === "escape") {
+        this.#todoEditor.cancelPrompt();
+        this.#todoPromptKey = undefined;
+        this.#focus = "conversation";
+        return rendered();
+      }
+      if (key.id === "enter") {
+        this.#todoEditor.setPromptText(this.#todoPromptEditor.text());
+        this.#todoEditor.submitPrompt();
+        if (this.#todoEditor.prompt === undefined) {
+          this.#todoPromptKey = undefined;
+          this.#focus = "conversation";
+        }
+        return rendered();
+      }
+      this.#todoPromptEditor.handleKey(key);
+      this.#todoEditor.setPromptText(this.#todoPromptEditor.text());
+      return rendered();
+    }
+    const budget = this.#todoEditor.budgetPrompt;
+    if (budget !== undefined) {
+      const resyncBudget = (): void => {
+        const next = this.#todoEditor.budgetPrompt;
+        if (next === undefined) {
+          this.#todoBudgetKey = undefined;
+          this.#focus = "conversation";
+          return;
+        }
+        this.#todoBudgetKey = `${next.tag}|${next.field}|${next.baseFingerprint}`;
+        this.#todoBudgetEditor.setText(next.values[next.field]);
+      };
+      if (key.id === "escape") {
+        this.#todoEditor.cancelPrompt();
+        this.#todoBudgetKey = undefined;
+        this.#focus = "conversation";
+        return rendered();
+      }
+      if (key.id === "tab" || key.id === "shift+tab" || key.id === "up" || key.id === "down") {
+        this.#todoEditor.setBudgetDraft(budget.field, this.#todoBudgetEditor.text());
+        this.#todoEditor.moveBudgetField(key.id === "shift+tab" || key.id === "up" ? -1 : 1);
+        resyncBudget();
+        return rendered();
+      }
+      if (key.id === "enter") {
+        this.#todoEditor.setBudgetDraft(budget.field, this.#todoBudgetEditor.text());
+        this.#todoEditor.submitBudgetField();
+        resyncBudget();
+        return rendered();
+      }
+      this.#todoBudgetEditor.handleKey(key);
+      this.#todoEditor.setBudgetDraft(budget.field, this.#todoBudgetEditor.text());
+      return rendered();
+    }
+    if (this.#todoEditor.mode === "conversation") {
+      if (key.id === "c") {
+        if (this.#focus === "conversation" || this.#editor.text() === "") {
+          this.#selection = undefined;
+          this.#selectionCandidate = undefined;
+          this.#todoEditor.setMode("editor");
+          this.#focus = "conversation";
+          return rendered();
+        }
+        return false;
+      }
+      if (key.id === "escape") {
+        if (this.#editor.text() === "" || this.#focus === "conversation") {
+          this.#selection = undefined;
+          this.#selectionCandidate = undefined;
+          this.#todoEditor.setMode("editor");
+          this.#focus = "conversation";
+          return rendered();
+        }
+        return false;
+      }
+      return false;
+    }
+    if (key.id === "tab" || key.id === "shift+tab" || key.id === "escape" || key.id === "enter") return false;
+    if (key.id.startsWith("ctrl+") || key.id.startsWith("meta+") || key.id.startsWith("alt+")) {
+      if (key.id === "ctrl+up" || key.id === "ctrl+shift+up") {
+        this.#todoEditor.reorder(-1);
+        return rendered();
+      }
+      if (key.id === "ctrl+down" || key.id === "ctrl+shift+down") {
+        this.#todoEditor.reorder(1);
+        return rendered();
+      }
+      return false;
+    }
+    if (key.id === "l") {
+      this.#todoEditor.toggleLedger();
+      return rendered();
+    }
+    if (key.id === "c") {
+      this.#selection = undefined;
+      this.#selectionCandidate = undefined;
+      this.#todoEditor.setMode("conversation");
+      this.#focus = "conversation";
+      return rendered();
+    }
+    const view = this.#todoEditor.view;
+    if (view === "ledger") {
+      if (key.id === "up" || key.id === "k") {
+        this.#conversationView.scroll(-1);
+        return rendered();
+      }
+      if (key.id === "down" || key.id === "j") {
+        this.#conversationView.scroll(1);
+        return rendered();
+      }
+      if (key.id === "pageUp") {
+        this.#conversationView.page(-1);
+        return rendered();
+      }
+      if (key.id === "pageDown") {
+        this.#conversationView.page(1);
+        return rendered();
+      }
+      if (key.id === "home") {
+        this.#conversationView.scrollToTop();
+        return rendered();
+      }
+      if (key.id === "end") {
+        this.#conversationView.scrollToBottom();
+        return rendered();
+      }
+      return true;
+    }
+    if (key.id === "up" || key.id === "k") {
+      this.#todoEditor.moveSelection(-1);
+      return rendered();
+    }
+    if (key.id === "down" || key.id === "j") {
+      this.#todoEditor.moveSelection(1);
+      return rendered();
+    }
+    if (key.id === "pageUp") {
+      this.#todoEditor.pageSelection(-1, Math.max(1, this.#todoPaneHeight - 1));
+      return rendered();
+    }
+    if (key.id === "pageDown") {
+      this.#todoEditor.pageSelection(1, Math.max(1, this.#todoPaneHeight - 1));
+      return rendered();
+    }
+    if (key.id === "home") {
+      this.#todoEditor.selectFirst();
+      return rendered();
+    }
+    if (key.id === "end") {
+      this.#todoEditor.selectLast();
+      return rendered();
+    }
+    if (key.id === "space" || key.id === "d") {
+      this.#todoEditor.toggleCompleted();
+      return rendered();
+    }
+    if (key.id === "s") {
+      this.#todoEditor.startSelected();
+      return rendered();
+    }
+    if (key.id === "x") {
+      this.#todoEditor.toggleAbandoned();
+      return rendered();
+    }
+    if (key.id === "a") {
+      this.#todoEditor.beginAdd();
+      this.#todoPromptKey = undefined;
+      this.#focus = "input";
+      return rendered();
+    }
+    if (key.id === "n") {
+      this.#todoEditor.beginNewPhase();
+      this.#todoPromptKey = undefined;
+      this.#focus = "input";
+      return rendered();
+    }
+    if (key.id === "r") {
+      this.#todoEditor.beginRename();
+      this.#todoPromptKey = undefined;
+      if (this.#todoEditor.prompt !== undefined) this.#focus = "input";
+      return rendered();
+    }
+    if (key.id === "b") {
+      this.#todoEditor.beginBudget();
+      this.#todoBudgetKey = undefined;
+      if (this.#todoEditor.budgetPrompt !== undefined) this.#focus = "input";
+      return rendered();
+    }
+    if (key.id === "delete" || key.id === "backspace") {
+      this.#todoEditor.beginDelete();
+      this.#todoPromptKey = undefined;
+      if (this.#todoEditor.prompt !== undefined) this.#focus = "input";
+      return rendered();
+    }
+    if (key.id === "u") {
+      this.#todoEditor.undo();
+      return rendered();
+    }
+    return true;
+  }
+
   /** A paste goes where the cursor is: the title prompt, the form's field, or the composer. */
   #handlePaste(paste: PasteEvent): boolean {
     if (this.#compactionCovering()) return true;
@@ -2023,6 +2436,21 @@ export class BoardView {
     if (this.#titlePrompt) return this.#titleEditor.handlePaste(paste);
     const form = this.#formVisible ? this.#form : undefined;
     if (form && (this.#focus === "form" || this.#focus === "input")) return form.handlePaste(paste);
+    if (this.#todoEditorActive()) {
+      const prompt = this.#todoEditor.prompt;
+      if (prompt !== undefined) {
+        if (prompt.kind === "confirm-delete") return true;
+        const handled = this.#todoPromptEditor.handlePaste(paste);
+        this.#todoEditor.setPromptText(this.#todoPromptEditor.text());
+        return handled;
+      }
+      if (this.#todoEditor.budgetPrompt !== undefined) {
+        const handled = this.#todoBudgetEditor.handlePaste(paste);
+        const active = this.#todoEditor.budgetPrompt;
+        if (active !== undefined) this.#todoEditor.setBudgetDraft(active.field, this.#todoBudgetEditor.text());
+        return handled;
+      }
+    }
     if (this.#focus === "input") return this.#editor.handlePaste(paste);
     if (!this.#selected) return false;
     this.#focus = form ? "form" : "input";
@@ -2057,6 +2485,10 @@ export class BoardView {
       this.#deps.host.requestRender();
       return;
     }
+    if (this.#todoMouse(board)) {
+      this.#deps.host.requestRender();
+      return;
+    }
     const budgetHit = this.#budgetHitAt(board);
     if (budgetHit !== undefined) {
       this.#budgetClick(budgetHit);
@@ -2071,6 +2503,120 @@ export class BoardView {
     if (board.leftClick && this.#budgetEdit !== undefined) this.#blurBudget();
     this.#root.routeMouse(board, board.row, board.col);
     this.#deps.host.requestRender();
+  }
+
+  /** Pointer handling on the TODO pane: row hits, header/hint hits, task drag with insertion bar. */
+  #todoMouse(event: BoardMouseEvent): boolean {
+    if (event.wheel !== null) return false;
+    const thread = this.#thread();
+    if (thread?.kind !== "todo" || !this.#todoEditorActive()) return false;
+    const rect = this.#paneRect(this.#right, 0, false, this.#lastWidth);
+    if (rect === undefined) return false;
+    const viewportHeight = Math.max(1, this.#todoPaneHeight);
+    const inside =
+      event.row >= rect.top && event.row <= rect.bottom && event.col >= rect.left && event.col <= rect.right;
+    const localLine = event.row - rect.top;
+    const contentLine =
+      localLine >= 0 && localLine < viewportHeight
+        ? localLine + this.#conversationView.getScrollOffset()
+        : undefined;
+    const bodyCol = event.col - (rect.left + 1);
+    const rowHitAt = (line: number | undefined) =>
+      line === undefined ? undefined : this.#todoRowHits.find(hit => hit.line === line);
+    const aimDrag = (hit: { kind: "phase" | "task"; phase: string; index: number }): void => {
+      if (hit.kind === "phase") {
+        const phase = this.#todoPhases().find(item => item.name === hit.phase);
+        this.#todoEditor.dragTarget(hit.phase, phase?.tasks.length ?? 0);
+      } else {
+        this.#todoEditor.dragTarget(hit.phase, hit.index);
+      }
+    };
+    if (this.#todoDrag !== undefined) {
+      if (event.leftClick) {
+        // A new press aborts any unpressed-but-unreleased drag and is handled as a fresh click.
+        this.#todoEditor.dragCancel();
+        this.#todoDrag = undefined;
+      } else if (event.release) {
+        if (inside) {
+          const hit = rowHitAt(contentLine);
+          if (hit !== undefined) {
+            aimDrag(hit);
+            this.#todoEditor.dragRelease();
+          } else {
+            this.#todoEditor.dragCancel();
+          }
+        } else {
+          this.#todoEditor.dragCancel();
+        }
+        this.#todoDrag = undefined;
+        return true;
+      } else if (event.motion) {
+        if (inside) {
+          const hit = rowHitAt(contentLine);
+          if (hit !== undefined) aimDrag(hit);
+          // Edge hover scrolls one row per report, matching the scrollbar's own step.
+          if (localLine <= 0) this.#conversationView.scroll(-1);
+          else if (localLine >= viewportHeight - 1) this.#conversationView.scroll(1);
+        }
+        return true;
+      }
+      return true;
+    }
+    if (!inside || !event.leftClick) return false;
+    const hintHit = this.#todoHintHit;
+    if (
+      hintHit !== undefined &&
+      localLine === hintHit.line &&
+      bodyCol >= hintHit.start &&
+      bodyCol < hintHit.end
+    ) {
+      this.#focus = "conversation";
+      this.#todoEditor.toggleLedger();
+      return true;
+    }
+    if (
+      this.#todoHeaderHit !== undefined &&
+      contentLine === this.#todoHeaderHit.line &&
+      bodyCol >= this.#todoHeaderHit.start &&
+      bodyCol < this.#todoHeaderHit.end
+    ) {
+      this.#focus = "conversation";
+      this.#todoEditor.toggleLedger();
+      return true;
+    }
+    const hit = rowHitAt(contentLine);
+    if (hit === undefined) return false;
+    this.#focus = "conversation";
+    if (hit.kind === "phase") {
+      this.#todoEditor.selectPhase(hit.phase);
+      return true;
+    }
+    if (hit.content !== undefined) {
+      if (hit.glyphStart !== undefined && hit.glyphEnd !== undefined && bodyCol >= hit.glyphStart && bodyCol < hit.glyphEnd) {
+        this.#todoEditor.selectTask(hit.content);
+        this.#todoEditor.toggleCompleted();
+        return true;
+      }
+      if (
+        hit.meterStart !== undefined &&
+        hit.meterEnd !== undefined &&
+        bodyCol >= hit.meterStart &&
+        bodyCol < hit.meterEnd
+      ) {
+        this.#todoEditor.selectTask(hit.content);
+        this.#todoEditor.beginBudget();
+        if (this.#todoEditor.budgetPrompt !== undefined) {
+          this.#focus = "input";
+          this.#todoBudgetKey = undefined;
+        }
+        return true;
+      }
+      this.#todoEditor.selectTask(hit.content);
+      this.#todoEditor.dragStart(hit.content);
+      this.#todoDrag = { content: hit.content };
+      return true;
+    }
+    return false;
   }
 
   /** The bar field under a board-cell click, from the rectangles recorded by the last render. */
@@ -2133,10 +2679,119 @@ export class BoardView {
     return this.#thread()?.kind === "irc";
   }
 
+  /** The authoritative TODO list snapshot, or an empty list when the extension supplied none. */
+  #todoPhases(): readonly TodoPhase[] {
+    return this.#deps.todoPhases?.() ?? [];
+  }
+
+  /** Whether the TODO checklist/ledger owns the selected thread's panes this frame. */
+  #todoEditorActive(): boolean {
+    const thread = this.#thread();
+    if (thread?.kind !== "todo") return false;
+    if (this.#formVisible && this.#form !== undefined) return false;
+    if (this.#compactionCovering()) return false;
+    return this.#todoEditor.mode === "editor";
+  }
+
+  /** Whether the TODO checklist/conversation or an open prompt owns keys instead of the composer. */
+  #todoKeyScope(): boolean {
+    const thread = this.#thread();
+    if (thread?.kind !== "todo") return false;
+    if (this.#formVisible && this.#form !== undefined) return false;
+    if (this.#compactionCovering()) return false;
+    if (this.#todoEditor.activePrompt !== undefined) return true;
+    if (this.#focus === "conversation") return true;
+    // Conversation mode keeps its empty-composer c/Escape shortcuts; typing and submission fall
+    // through #todoKey to the composer, while a non-empty draft owns every key itself.
+    return this.#focus === "input" && this.#todoEditor.mode === "conversation" && this.#editor.text() === "";
+  }
+
+  /** Pull the host list into the editor, cancel a vanished drag, and seed the prompt editors when shapes change. */
+  #syncTodoEditor(): void {
+    const phases = this.#todoPhasesForFrame();
+    const fingerprint = this.#todoPhasesFingerprint();
+    if (fingerprint !== this.#todoPhasesSynced) {
+      this.#todoPhasesSynced = fingerprint;
+      this.#todoEditor.sync(phases);
+    }
+    if (this.#todoDrag !== undefined) {
+      const exists = phases.some(phase => phase.tasks.some(task => task.content === this.#todoDrag!.content));
+      if (!exists) {
+        this.#todoDrag = undefined;
+        this.#todoEditor.dragCancel();
+      }
+    }
+    const prompt = this.#todoEditor.prompt;
+    if (prompt === undefined) {
+      this.#todoPromptKey = undefined;
+    } else if (prompt.kind !== "confirm-delete") {
+      const target = prompt.kind === "rename" ? ("content" in prompt.target ? `t:${prompt.target.content}` : `p:${prompt.target.name}`) : "";
+      const key = `${prompt.kind}|${target}|${prompt.baseFingerprint}`;
+      if (this.#todoPromptKey !== key) {
+        this.#todoPromptKey = key;
+        this.#todoPromptEditor.setText(prompt.text);
+      }
+    } else {
+      this.#todoPromptKey = undefined;
+    }
+    const budget = this.#todoEditor.budgetPrompt;
+    if (budget === undefined) {
+      this.#todoBudgetKey = undefined;
+      return;
+    }
+    const budgetKey = `${budget.tag}|${budget.field}|${budget.baseFingerprint}`;
+    if (this.#todoBudgetKey !== budgetKey) {
+      this.#todoBudgetKey = budgetKey;
+      this.#todoBudgetEditor.setText(budget.values[budget.field]);
+    }
+  }
+
+  /** Unread director prose past the last look; TODO keeps it while the checklist hides messages. */
+  #todoUnreadDirector(thread: Thread, seen: ReadonlyMap<string, number> | undefined): boolean {
+    const count = seen?.get(thread.id);
+    if (count === undefined || thread.messages.length <= count) return false;
+    return thread.messages.slice(count).some(message => message.author === "director");
+  }
+
+  /** Card summary rows for TODO: the first two pending tasks, else `no tasks` or blank when only active tasks remain. */
+  #todoCardSummary(phases: readonly TodoPhase[]): string[] {
+    const open = phases.flatMap(phase =>
+      phase.tasks.filter(task => task.status === "pending" || task.status === "in_progress"),
+    );
+    if (open.length === 0) return ["no tasks"];
+    return open
+      .filter(task => task.status === "pending")
+      .slice(0, 2)
+      .map(task => `${todoStatusGlyph(task.status)} ${task.content}`);
+  }
+
+  /** A task row's tag-keyed budget meter, right-aligned; undefined when the tag has no cap. */
+  #todoTaskMeter(tag: string): { text: string; level: "ok" | "warn" | "exhausted" } | undefined {
+    if (tag === "" || this.#deps.todoTaskBudget === undefined) return undefined;
+    const view = this.#deps.todoTaskBudget(tag);
+    if (view === undefined) return undefined;
+    return taskBudgetMeter(view.budget, view.spend, view.wallclockMs);
+  }
+
+  /** Select the TODO thread, focus its pane, and show the requested list/ledger view. */
+  revealTodo(id: string, view: "editor" | "ledger" = "editor"): void {
+    if (id !== this.#selected) this.#select(id, false);
+    const thread = this.#thread();
+    if (thread?.kind !== "todo") return;
+    this.#todoEditor.resetForSelection();
+    this.#todoEditor.sync(this.#todoPhases());
+    if (view === "ledger") this.#todoEditor.showLedger();
+    this.#focus = "conversation";
+    this.#pendingScroll = 0;
+    this.#deps.host.requestRender();
+  }
+
   #resolveSelection(): void {
     const threads = this.#threads();
     if (this.#selected !== undefined && threads.some(thread => thread.id === this.#selected)) return;
-    this.#select(threads[0]?.id, false);
+    // The permanent TODO reference sits above ordinary threads but never hijacks an untouched board.
+    const fallback = threads.find(thread => thread.kind !== "todo") ?? threads[0];
+    this.#select(fallback?.id, false);
   }
 
   #indexOfSelected(): number {
@@ -2155,6 +2810,7 @@ export class BoardView {
 
   #select(id: string | undefined, requestRender = true): void {
     this.#scrollDrag = undefined;
+    this.#todoDrag = undefined;
     if (id === this.#selected) {
       this.#revealSelection();
       if (requestRender) this.#deps.host.requestRender();
@@ -2162,10 +2818,15 @@ export class BoardView {
     }
     if (this.#budgetEdit !== undefined && this.#budgetEdit.threadId !== id) this.#blurBudget();
     // A selection is a look: the card is read from here on; only rows arriving later can mark it.
+    // The TODO checklist hides messages, so its director prose stays unread until conversation opens.
     const target = id === undefined ? undefined : this.#threads().find(thread => thread.id === id);
-    if (target !== undefined) this.#deps.markSeen?.(target.id, target.messages.length);
+    if (target !== undefined && target.kind !== "todo") this.#deps.markSeen?.(target.id, target.messages.length);
     this.#flushDraft();
     this.#selected = id;
+    this.#todoEditor.resetForSelection();
+    this.#todoEditor.sync(this.#todoPhases());
+    this.#todoPromptKey = undefined;
+    this.#todoBudgetKey = undefined;
     this.#threadsCache = undefined;
     this.#conversationCache = undefined;
     this.#notice = undefined;
@@ -2194,7 +2855,15 @@ export class BoardView {
     if (mark === undefined) return;
     const seen = this.#deps.seenCounts?.();
     for (const thread of threads) {
-      if (thread.kind !== "irc" && seen?.get(thread.id) === undefined) mark(thread.id, thread.messages.length);
+      if (thread.kind === "irc") continue;
+      const count = seen?.get(thread.id);
+      if (count === undefined) {
+        mark(thread.id, thread.messages.length);
+        continue;
+      }
+      if (thread.id === this.#selected && count !== thread.messages.length && !(thread.kind === "todo" && this.#todoEditorActive())) {
+        mark(thread.id, thread.messages.length);
+      }
     }
     const selected = threads.find(thread => thread.id === this.#selected);
     if (selected !== undefined) mark(selected.id, selected.messages.length);
@@ -2202,7 +2871,10 @@ export class BoardView {
 
   /** News from a side that speaks: a director or advisor row past the last look; operator rows wait. */
   #unread(thread: Thread, seen: ReadonlyMap<string, number> | undefined): boolean {
-    if (thread.kind === "irc" || thread.id === this.#selected) return false;
+    if (thread.kind === "irc") return false;
+    if (thread.id === this.#selected) {
+      return thread.kind === "todo" && this.#todoEditorActive() && this.#todoUnreadDirector(thread, seen);
+    }
     const count = seen?.get(thread.id);
     if (count === undefined || thread.messages.length <= count) return false;
     return thread.messages.slice(count).some(message => message.author !== "operator");
@@ -2895,7 +3567,24 @@ export class BoardView {
     // A click anywhere in the pane focuses it; only a card under the pointer changes the selection.
     this.#focus = "threads";
     const threads = this.#threads();
-    const index = cardIndexAt(line, this.#threadsView.getScrollOffset());
+    const offset = this.#threadsView.getScrollOffset();
+    const index = cardIndexAt(line, offset);
+    const cardRow = (offset + Math.max(0, line)) % 5;
+    const ledgerHit =
+      cardRow === 3
+        ? this.#todoCardLedgerHits.find(
+            hit => hit.card === index && col >= hit.start && col < hit.end,
+          )
+        : undefined;
+    if (ledgerHit !== undefined) {
+      this.#select(ledgerHit.threadId, false);
+      this.#todoEditor.resetForSelection();
+      this.#todoEditor.sync(this.#todoPhases());
+      this.#todoEditor.showLedger();
+      this.#focus = "conversation";
+      this.#deps.host.requestRender();
+      return true;
+    }
     if (index >= 0 && index < threads.length) this.#select(threads[index]!.id);
     else this.#deps.host.requestRender();
     return true;
@@ -2952,11 +3641,36 @@ export class BoardView {
     return true;
   }
 
+  #oversightThread(): Thread | undefined {
+    return this.#threads().find(thread => thread.kind === "oversight");
+  }
+
+  /** A thread's budget view once per frame; a TODO mirrors the permanent Oversight thread's view. */
+  #budgetViewForId(id: string): ThreadBudgetView | undefined {
+    if (this.#budgetViewFrame.has(id)) return this.#budgetViewFrame.get(id);
+    let view = this.#deps.budget?.(id);
+    if (view === undefined) {
+      const thread = this.#threads().find(entry => entry.id === id);
+      if (thread?.kind === "todo") {
+        const oversight = this.#oversightThread();
+        if (oversight !== undefined) view = this.#deps.budget?.(oversight.id);
+      }
+    }
+    this.#budgetViewFrame.set(id, view);
+    return view;
+  }
+
+  /** The budget event owner for a bar edit: TODO edits write the Oversight event. */
+  #budgetTargetId(thread: Thread): string {
+    if (thread.kind === "todo") return this.#oversightThread()?.id ?? thread.id;
+    return thread.id;
+  }
+
   /** The selected thread's budget view; mirrors and unset budgets synthesize a blank read. */
   #selectedBudget(): { thread: Thread; view: ThreadBudgetView } | undefined {
     const thread = this.#thread();
     if (thread === undefined) return undefined;
-    const view = this.#deps.budget?.(thread.id);
+    const view = this.#budgetViewForId(thread.id);
     if (view !== undefined) return { thread, view };
     const spend = { tokens: 0, cost: 0 };
     return {
@@ -3001,7 +3715,7 @@ export class BoardView {
     const { thread, view } = selected;
     const editable = this.#budgetEditable(thread);
     const editing = this.#budgetEdit?.threadId === thread.id ? this.#budgetEdit : undefined;
-    const prefixText = thread.kind === "oversight" ? "budget session-wide" : "budget";
+    const prefixText = thread.kind === "oversight" || thread.kind === "todo" ? "budget session-wide" : "budget";
     const prefix = this.#style("muted", prefixText);
     const parts: string[] = [];
     const hits: Array<{ field: BudgetField; start: number; end: number }> = [];
@@ -3036,7 +3750,7 @@ export class BoardView {
     const selected = this.#selectedBudget();
     if (selected === undefined || !this.#budgetEditable(selected.thread)) return;
     if (this.#budgetEdit !== undefined && !this.#commitBudgetField()) return;
-    const view = this.#deps.budget?.(selected.thread.id);
+    const view = this.#budgetViewForId(selected.thread.id);
     if (view === undefined) return;
     this.#focus = "input";
     this.#budgetEdit = {
@@ -3052,7 +3766,7 @@ export class BoardView {
   #commitBudgetField(): boolean {
     const edit = this.#budgetEdit;
     if (edit === undefined) return true;
-    const view = this.#deps.budget?.(edit.threadId);
+    const view = this.#budgetViewForId(edit.threadId);
     const thread = this.#threads().find(entry => entry.id === edit.threadId);
     if (view === undefined || thread === undefined) {
       this.#budgetEdit = undefined;
@@ -3076,7 +3790,7 @@ export class BoardView {
     if (changed) {
       if (this.#deps.setBudget === undefined) return false;
       const result = this.#deps.setBudget(
-        edit.threadId,
+        this.#budgetTargetId(thread),
         caps.tokens === null && caps.cost === null && caps.seconds === null ? null : caps,
       );
       if (!result.ok) {
@@ -3103,7 +3817,7 @@ export class BoardView {
   #moveBudgetField(field: BudgetField): void {
     const edit = this.#budgetEdit;
     if (edit === undefined) return;
-    const view = this.#deps.budget?.(edit.threadId);
+    const view = this.#budgetViewForId(edit.threadId);
     if (view === undefined) {
       this.#budgetEdit = undefined;
       return;
@@ -3395,6 +4109,341 @@ export class BoardView {
     return Math.max(0, bodyRows - rows.length);
   }
 
+  /** Format one ledger row: `12:04 ✓ Fix parser · Director (todo start)` or an operator task budget. */
+  #todoLedgerLine(entry: TodoLedgerEntry, width: number): string {
+    const date = new Date(entry.at);
+    const clock = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+    const budgetText = (): string => {
+      if (entry.budget === null || entry.budget === undefined) return "cleared";
+      const parts: string[] = [];
+      if (entry.budget.tokens !== null) parts.push(`${formatBudgetTokens(entry.budget.tokens)} tok`);
+      if (entry.budget.cost !== null) parts.push(`$${entry.budget.cost.toFixed(2)}`);
+      if (entry.budget.seconds !== null) parts.push(formatBudgetClock(entry.budget.seconds * 1_000));
+      return parts.join(" / ");
+    };
+    let glyph = "·";
+    let glyphColor: ThemeColor = "muted";
+    let text = "";
+    switch (entry.kind) {
+      case "created":
+        glyph = "+";
+        glyphColor = "success";
+        text = entry.task ?? entry.phase ?? "";
+        break;
+      case "started":
+        glyph = "▣";
+        glyphColor = "accent";
+        text = entry.task ?? entry.phase ?? "";
+        break;
+      case "completed":
+        glyph = "✓";
+        glyphColor = "success";
+        text = entry.task ?? entry.phase ?? "";
+        break;
+      case "dropped":
+        glyph = "⊘";
+        glyphColor = "dim";
+        text = entry.task ?? entry.phase ?? "";
+        break;
+      case "reopened":
+        glyph = "↺";
+        glyphColor = "warning";
+        text = entry.task ?? entry.phase ?? "";
+        break;
+      case "removed":
+        glyph = "−";
+        glyphColor = "error";
+        text = entry.task ?? entry.phase ?? "";
+        break;
+      case "renamed":
+        glyph = "✎";
+        text = `${entry.previous ?? ""} → ${entry.task ?? entry.phase ?? ""}`;
+        break;
+      case "moved":
+      case "reordered":
+        glyph = "↕";
+        text = `${entry.task ?? ""}${entry.phase !== undefined && entry.fromPhase !== undefined && entry.phase !== entry.fromPhase ? ` → ${entry.phase}` : ""}`;
+        break;
+      case "phase-added":
+        glyph = "+";
+        glyphColor = "success";
+        text = `Phase ${entry.phase ?? ""}`;
+        break;
+      case "phase-renamed":
+        glyph = "✎";
+        text = `Phase ${entry.previous ?? ""} → ${entry.phase ?? ""}`;
+        break;
+      case "phase-removed":
+        glyph = "−";
+        glyphColor = "error";
+        text = `Phase ${entry.phase ?? ""}`;
+        break;
+      case "task-budget":
+        glyph = "▤";
+        glyphColor = "warning";
+        text = `${entry.tag ?? ""}: ${budgetText()}`;
+        break;
+    }
+    const actor =
+      entry.kind === "task-budget"
+        ? "Operator (task budget)"
+        : entry.actor === "director-tool"
+          ? `Director (todo ${entry.op ?? entry.kind})`
+          : entry.actor === "operator-editor"
+            ? "Operator"
+            : entry.actor === "operator-command"
+              ? "Operator"
+              : entry.actor === "operator-retention"
+                ? "Operator (retention)"
+                : entry.actor === "prose"
+                  ? "Director (prose)"
+                  : "Operator";
+    const line = `${this.#style("dim", clock)} ${this.#style(glyphColor, glyph)} ${text} ${this.#style("dim", `· ${actor}`)}`;
+    return truncateToWidth(line, Math.max(1, width));
+  }
+
+  /** Ledger rows in display order, cached by the stable ledger array, width, and theme epoch. */
+  #todoLedgerLinesFor(
+    entries: readonly TodoLedgerEntry[],
+    width: number,
+    epoch: number,
+  ): string[] {
+    const cached = this.#todoLedgerLines;
+    if (cached !== undefined && cached.entries === entries && cached.width === width && cached.epoch === epoch) {
+      return cached.lines;
+    }
+    const sorted = [...entries].sort((a, b) => b.at - a.at);
+    const lines = sorted.map(entry => this.#todoLedgerLine(entry, width));
+    this.#todoLedgerLines = { entries, width, epoch, lines };
+    return lines;
+  }
+
+  /** TODO checklist/ledger pane: header, rows with status glyphs and meters, viewport scrolling. */
+  #renderTodoPane(width: number, height: number): readonly string[] {
+    const contentWidth = Math.max(1, width - 1);
+    const phases = this.#todoPhasesForFrame();
+    const editor = this.#todoEditor;
+    const view = editor.view;
+    const epoch = this.#deps.themeEpoch?.() ?? 0;
+    const rawLedger = this.#deps.todoLedger?.();
+    const notice = this.#notice !== undefined && this.#notice.threadId === this.#selected ? this.#notice.text : "";
+    const thread = this.#thread();
+    const seen = this.#deps.seenCounts?.();
+    const seenCount = thread === undefined ? "" : String(seen?.get(thread.id) ?? "");
+    const unreadDirector = thread !== undefined && this.#todoUnreadDirector(thread, seen);
+    const viewLabel = view === "ledger" ? "list" : "ledger";
+    const viewAction = view === "ledger" ? "l list" : "l ledger";
+    const hint = `${viewAction} · c messages · ↑↓ move · space done · s start · x drop · a add · n phase · r rename · del delete · b budget · u undo · C+↑/↓ reorder · C+shift+↑/↓ · drag task`;
+    const wrappedHints = wrapTextWithAnsi(hint, Math.max(1, width));
+    const footerRows = 1 + wrappedHints.length;
+    const { contentHeight: viewportHeight, spacer } = this.#paneFooterLayout(height, footerRows);
+    const footerSignature = `${footerRows}:${spacer ? 1 : 0}:${wrappedHints.join("\n")}`;
+    const baseKey = [
+      width,
+      height,
+      epoch,
+      this.#todoPhasesFingerprint(),
+      view,
+      footerSignature,
+      unreadDirector ? "unread" : "",
+      seenCount,
+      editor.rowIndex(),
+      editor.drag === undefined
+        ? ""
+        : `${editor.drag.content}|${editor.drag.target?.phase ?? ""}|${editor.drag.target?.index ?? -1}`,
+      rawLedger === undefined ? "" : `${rawLedger.length}:${rawLedger.at(-1)?.at ?? 0}:${rawLedger.at(-1)?.kind ?? ""}`,
+      String(this.#deps.budgetEpoch?.() ?? 0),
+      notice,
+    ].join("|");
+    const pendingBefore = this.#pendingScroll === undefined ? "" : String(this.#pendingScroll);
+    const cacheKey = `${baseKey}|${this.#conversationView.getScrollOffset()}|${pendingBefore}`;
+    const cachedPane = this.#todoPaneCache;
+    if (cachedPane?.key === cacheKey) {
+      this.#todoPaneHeight = cachedPane.paneHeight;
+      this.#todoRowHits = cachedPane.rowHits.map(hit => ({ ...hit }));
+      this.#todoHeaderHit = cachedPane.headerHit === undefined ? undefined : { ...cachedPane.headerHit };
+      this.#todoHintHit = cachedPane.hintHit === undefined ? undefined : { ...cachedPane.hintHit };
+      this.#conversationView.setHeight(cachedPane.paneHeight);
+      return cachedPane.rows;
+    }
+    this.#todoPaneHeight = Math.max(1, viewportHeight);
+    this.#todoRowHits = [];
+    this.#todoHeaderHit = undefined;
+    this.#todoHintHit = undefined;
+    const headerText = todoHeaderText(phases);
+    const leftPlain = `TODO · ${headerText}`;
+    const leftPainted = `${this.#style("accent", "TODO")}${this.#style("muted", ` · ${headerText}`)}`;
+    const rightPainted = this.#style("dim", viewLabel);
+    const room = contentWidth - visibleWidth(leftPlain) - visibleWidth(viewLabel);
+    const lines: string[] = [];
+    if (room >= 1) {
+      lines.push(`${leftPainted}${" ".repeat(room)}${rightPainted}`);
+      this.#todoHeaderHit = {
+        line: 0,
+        start: contentWidth - visibleWidth(viewLabel),
+        end: contentWidth,
+      };
+    } else {
+      lines.push(truncateToWidth(leftPainted, contentWidth));
+    }
+    if (unreadDirector) {
+      lines.push(truncateToWidth(this.#style("warning", "new message from Director · c to read"), contentWidth));
+    }
+    if (view === "ledger") {
+      const entries = rawLedger ?? [];
+      if (entries.length === 0) lines.push(this.#style("muted", "No changes recorded yet."));
+      else lines.push(...this.#todoLedgerLinesFor(entries, contentWidth, epoch));
+    } else {
+      const rows = editor.rows();
+      if (rows.length === 0) {
+        lines.push(this.#style("muted", "No tasks yet; press a to add one."));
+      }
+      const drag = editor.drag;
+      for (const row of rows) {
+        const line = lines.length;
+        if (row.kind === "phase") {
+          const phase = phases.find(item => item.name === row.name);
+          const taskCount = phase?.tasks.length ?? 0;
+          const bar = drag?.target !== undefined && drag.target.phase === row.name && drag.target.index >= taskCount;
+          const prefix = bar ? this.#style("accent", "┃ ") : row.selected ? this.#style("accent", "▌ ") : "  ";
+          const glyph = this.#style(row.selected ? "accent" : "muted", "▸");
+          const text = this.#style(row.selected ? "text" : "muted", `${row.name} (${row.done}/${row.total})`);
+          lines.push(truncateToWidth(`${prefix}${glyph} ${text}`, contentWidth));
+          this.#todoRowHits.push({
+            line,
+            kind: "phase",
+            phase: row.name,
+            index: row.index,
+          });
+          continue;
+        }
+        const bar = drag?.target !== undefined && drag.target.phase === row.phase && drag.target.index === row.index;
+        const prefix = bar ? this.#style("accent", "┃ ") : row.selected ? this.#style("accent", "▌ ") : "  ";
+        const glyph = todoStatusGlyph(row.status);
+        const glyphColor: ThemeColor =
+          row.status === "completed"
+            ? "success"
+            : row.status === "in_progress"
+              ? "accent"
+              : row.status === "abandoned"
+                ? "dim"
+                : "muted";
+        const meter = this.#todoTaskMeter(row.tag);
+        const meterText = meter?.text ?? "";
+        const meterWidth = meter === undefined ? 0 : visibleWidth(meterText) + 1;
+        const contentRoom = Math.max(1, contentWidth - 6 - meterWidth);
+        const content = truncateToWidth(row.content, contentRoom);
+        const contentPainted = row.selected ? this.#style("text", content) : content;
+        let rendered = `${prefix}  ${this.#style(glyphColor, glyph)} ${contentPainted}`;
+        let meterStart: number | undefined;
+        let meterEnd: number | undefined;
+        if (meter !== undefined) {
+          const gap = Math.max(1, contentWidth - visibleWidth(rendered) - visibleWidth(meterText));
+          const target = contentWidth - visibleWidth(meterText);
+          rendered += " ".repeat(gap);
+          meterStart = target;
+          meterEnd = target + visibleWidth(meterText);
+          rendered += this.#style(meter.level === "exhausted" ? "error" : meter.level === "warn" ? "warning" : "muted", meterText);
+        }
+        lines.push(truncateToWidth(rendered, contentWidth));
+        this.#todoRowHits.push({
+          line,
+          kind: "task",
+          phase: row.phase,
+          index: row.index,
+          content: row.content,
+          glyphStart: 4,
+          glyphEnd: 5,
+          ...(meterStart === undefined ? {} : { meterStart, meterEnd }),
+        });
+      }
+    }
+    if (this.#notice !== undefined && this.#notice.threadId === this.#selected) {
+      lines.push(...this.#noticeLines(contentWidth));
+    }
+    this.#conversationView.setHeight(viewportHeight);
+    this.#conversationView.setLines(lines);
+    const pending = this.#pendingScroll;
+    this.#pendingScroll = undefined;
+    if (view === "list") {
+      const selectedRow = editor.rowIndex();
+      if (selectedRow >= 0) {
+        const target = 1 + (unreadDirector ? 1 : 0) + selectedRow;
+        const offset = this.#conversationView.getScrollOffset();
+        if (target < offset) this.#conversationView.setScrollOffset(target);
+        else if (target >= offset + viewportHeight) {
+          this.#conversationView.setScrollOffset(target - viewportHeight + 1);
+        }
+      }
+      if (pending === "bottom") this.#conversationView.scrollToBottom();
+      else if (typeof pending === "number") this.#conversationView.setScrollOffset(pending);
+    } else if (pending === "bottom") {
+      this.#conversationView.scrollToBottom();
+    } else if (typeof pending === "number") {
+      this.#conversationView.setScrollOffset(pending);
+    }
+    const footerLines: string[] = [this.#chromeRule(width)];
+    let footerHit: { index: number; start: number; end: number } | undefined;
+    for (const [index, line] of wrappedHints.entries()) {
+      if (footerHit === undefined) {
+        const plain = plainText(line);
+        const at = plain.indexOf(viewAction);
+        if (at >= 0) {
+          const start = visibleWidth(plain.slice(0, at));
+          footerHit = { index, start, end: start + visibleWidth(viewAction) };
+        }
+      }
+      footerLines.push(this.#style("muted", line));
+    }
+    const rows = this.#fitPaneRows(this.#conversationView.render(width), height, footerLines).slice(0, height);
+    if (footerHit !== undefined) {
+      const line = viewportHeight + (spacer ? 1 : 0) + 1 + footerHit.index;
+      if (line < rows.length) {
+        this.#todoHintHit = { line, start: footerHit.start, end: footerHit.end };
+      }
+    }
+    this.#todoPaneCache = {
+      key: `${baseKey}|${this.#conversationView.getScrollOffset()}|`,
+      rows,
+      rowHits: this.#todoRowHits.map(hit => ({ ...hit })),
+      headerHit: this.#todoHeaderHit === undefined ? undefined : { ...this.#todoHeaderHit },
+      hintHit: this.#todoHintHit === undefined ? undefined : { ...this.#todoHintHit },
+      paneHeight: this.#todoPaneHeight,
+    };
+    return rows;
+  }
+
+  /** TODO prompt Input body: labeled prompts and the budget three-field form. */
+  #renderTodoPrompt(width: number, height: number): readonly string[] {
+    const footer = this.#budgetFooter(width, height);
+    const rows: string[] = [];
+    const prompt = this.#todoEditor.prompt;
+    const budget = this.#todoEditor.budgetPrompt;
+    if (prompt !== undefined) {
+      if (prompt.kind === "confirm-delete") {
+        rows.push(truncateToWidth(this.#style("warning", prompt.label), width));
+        rows.push(this.#style("muted", "Enter to confirm · Esc to cancel"));
+      } else {
+        rows.push(truncateToWidth(this.#style("muted", prompt.label), width));
+        const painted = this.#todoPromptEditor.render(width, this.#paint);
+        for (const row of painted) rows.push(row);
+        rows.push(this.#style("muted", prompt.kind === "add" ? "Enter to add · Esc to cancel" : "Enter to save · Esc to cancel"));
+      }
+    } else if (budget !== undefined) {
+      rows.push(truncateToWidth(this.#style("accent", `Task budget: ${budget.task}`), width));
+      const summary = `tokens ${budget.values.tokens || "—"}  cost ${budget.values.cost || "—"}  time ${budget.values.seconds || "—"}`;
+      rows.push(truncateToWidth(this.#style("dim", summary), width));
+      const fieldLabel = budget.field === "seconds" ? "time" : budget.field;
+      const label = `${fieldLabel}:`;
+      const editorWidth = Math.max(1, width - visibleWidth(label) - 1);
+      const editorRow = this.#todoBudgetEditor.render(editorWidth, this.#paint)[0] ?? "";
+      rows.push(truncateToWidth(`${this.#style("accent", label)} ${editorRow}`, width));
+      if (budget.error !== undefined) rows.push(truncateToWidth(this.#style("error", budget.error), width));
+      rows.push(this.#style("muted", "tab next · enter save · esc cancel"));
+    }
+    return this.#fitPaneRows(rows, height, footer);
+  }
+
   #renderConversation(width: number, height: number): readonly string[] {
     // The always-on scrollbar owns the pane's last column; the Markdown body spans the rest minus its
     // 2-space indent and one blank cell before the bar.
@@ -3402,6 +4451,12 @@ export class BoardView {
     this.#conversationHeight = Math.max(1, height);
     this.#setConversationSize(Math.max(1, contentWidth - 3), Math.max(1, height));
     const thread = this.#thread();
+    if (thread !== undefined && this.#todoEditorActive()) {
+      // The TODO pane reuses this viewport, so its lines no longer match the cached conversation key.
+      this.#conversationViewKey = undefined;
+      return this.#renderTodoPane(width, height);
+    }
+    this.#todoHintHit = undefined;
     this.#conversationView.setHeight(height);
     let anchor: number | undefined;
     if (!thread) {
@@ -3772,6 +4827,7 @@ export class BoardView {
     const state = this.#contextDetail;
     if (state === undefined) return [];
     this.#contextDetailHits = [];
+    this.#todoHintHit = undefined;
     this.#syncContextDetail(false);
     const model = state.model;
     const widthSafe = Math.max(1, Math.floor(width));

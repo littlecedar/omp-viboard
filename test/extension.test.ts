@@ -42,6 +42,7 @@ import viboardExtension, {
   VIBOARD_RULES,
   VIBOARD_RULES_MARKER,
   VIBOARD_REMINDER_TYPE,
+  TODO_WORK_TOOLS,
   VIBOARD_NUDGE,
   QUESTION_FORM_ERROR,
   questionFormError,
@@ -72,6 +73,7 @@ import { z as realZod } from "@oh-my-pi/omptype/zod";
 import { adaptSchemaForStrict, isJsonSchemaValueValid, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
 import type { IrcSession } from "../src/irc";
+import type { TodoPhase, TodoStatus } from "../src/todo";
 import {
   BUDGET_CHANNEL,
   BUDGET_GLOBAL_KEY,
@@ -85,6 +87,7 @@ import {
   MAX_READ_CHARS,
   REVIEW_REQUEST,
   REVIEW_ROW,
+  TODO_TASK_GLOBAL_KEY,
   activeFormMessage,
   buildProposeEvent,
   closeRequestHtml,
@@ -14392,6 +14395,794 @@ describe("tool result rewrites", () => {
     });
     expect(handler(broken, fake.ctx)).toBeUndefined();
     expect(pi.logger.warn).toEqual(["ViBoard: could not rewrite a tool result: rewrite boom"]);
+  });
+});
+
+describe("todo integration", () => {
+  const phasesWith = (status: TodoStatus = "pending"): TodoPhase[] => [
+    {
+      name: "Tasks",
+      tasks: [
+        { content: "Fix build", status },
+        { content: "Write notes", status },
+      ],
+    },
+  ];
+  const seededPhases = (): TodoPhase[] => phasesWith("pending");
+  const editEntries = (pi: FakePi) => pi.entries.filter(entry => entry.customType === "user_todo_edit");
+  const latestEdit = (pi: FakePi): TodoPhase[] | undefined => {
+    const entry = editEntries(pi).at(-1);
+    return entry ? (entry.data as { phases: TodoPhase[] }).phases : undefined;
+  };
+  const actorEntries = (pi: FakePi) =>
+    pi.entries
+      .map(entry => entry.data as { kind?: string; source?: string })
+      .filter(data => data.kind === "todo-actor");
+  const completionEntries = (pi: FakePi) =>
+    pi.entries
+      .map(entry => entry.data as { kind?: string; task?: string; completedAt?: number | null; at?: number })
+      .filter(data => data.kind === "todo-completion");
+  const todoThreadEntry = (at: number) => ({
+    customType: EVENT_TYPE,
+    data: { v: 1, kind: "todo", id: "t0", title: "TODO", at },
+  });
+  const completionEntry = (task: string, completedAt: number | null, at: number) => ({
+    customType: EVENT_TYPE,
+    data: { v: 1, kind: "todo-completion", id: "t0", task, completedAt, at },
+  });
+  const openTodoBoard = (
+    options: FakeCtxOptions & { seed?: (pi: FakePi, fake: FakeCtx) => Promise<void> } = {},
+  ) =>
+    openBoard({
+      shimmer: async () => undefined,
+      ...options,
+      seed: async (pi, fake) => {
+        if (options.seed !== undefined) {
+          await options.seed(pi, fake);
+          return;
+        }
+        pi.entries.push({ customType: "user_todo_edit", data: { phases: seededPhases() } });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+  const assistantEvent = (
+    content: unknown[],
+    usage = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0, cost: { total: 0 }, reasoningTokens: 0 },
+  ) => ({
+    message: {
+      role: "assistant",
+      content,
+      usage,
+      stopReason: "stop",
+    },
+  });
+  const tailText = async (pi: FakePi, ctx: ExtensionContext): Promise<string> => {
+    const result = (await pi.handlers.get("context")!({ type: "context", messages: [] }, ctx)) as
+      | { messages: Array<{ customType?: string; content?: unknown }> }
+      | undefined;
+    let reminder: { customType?: string; content?: unknown } | undefined;
+    for (const message of result?.messages ?? []) {
+      if (message.customType === VIBOARD_REMINDER_TYPE) reminder = message;
+    }
+    return (reminder?.content as string | undefined) ?? "";
+  };
+
+  test("ledger view stays stable and refills ignore irrelevant branch entries", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push({ customType: "user_todo_edit", data: { phases: seededPhases() } });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      const first = deps.todoLedger!();
+      expect(first.length).toBeGreaterThan(0);
+      expect(deps.todoLedger!()).toBe(first);
+      // An unrelated branch entry rebuilds nothing: the stable view survives.
+      pi.entries.push({ customType: "unrelated-entry", data: { at: 1 } });
+      await pi.handlers.get("todo_reminder")!({}, fake.ctx);
+      expect(deps.todoLedger!()).toBe(first);
+      // A todo-relevant branch entry refills the view.
+      pi.entries.push({ customType: "user_todo_edit", data: { phases: phasesWith("completed") } });
+      await pi.handlers.get("todo_reminder")!({}, fake.ctx);
+      const next = deps.todoLedger!();
+      expect(next).not.toBe(first);
+      expect(next.length).toBeGreaterThan(first.length);
+    } finally {
+      await close();
+    }
+  });
+
+  test("seeds the permanent TODO thread and reseeds it on a branch switch", async () => {
+    const { pi, fake, tool } = setup();
+    pi.entries.push({ customType: "user_todo_edit", data: { phases: seededPhases() } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    expect(pi.entries.some(entry => (entry.data as { kind?: string }).kind === "todo")).toBe(true);
+    const read = await tool.execute("r", { action: "read", thread: "t0" }, undefined, undefined, fake.ctx);
+    expect(read.content[0]!.text).toContain("TODO · Fix build, Write notes · 0/2 done");
+    expect(read.content[0]!.text).toContain("- task-fix-build: Fix build (pending, Tasks)");
+    expect(read.content[0]!.text).toContain("- task-write-notes: Write notes (pending, Tasks)");
+    const refused = await tool.execute("c", { action: "close", thread: "t0" }, undefined, undefined, fake.ctx);
+    expect(refused.details).toMatchObject({ action: "close", id: "t0", error: "permanent" });
+    expect(refused.content[0]!.text).toContain("permanent");
+
+    // Branch switch to a branch without a TODO event adds one again without consuming t1.
+    pi.entries.splice(0, pi.entries.length, { customType: "user_todo_edit", data: { phases: [] } });
+    await pi.handlers.get("session_switch")!({}, fake.ctx);
+    const todoEvents = pi.entries.filter(entry => (entry.data as { kind?: string }).kind === "todo");
+    expect(todoEvents).toHaveLength(1);
+    expect((todoEvents[0]!.data as { id: string }).id).toBe("t0");
+    const second = await tool.execute("r2", { action: "read", thread: "t0" }, undefined, undefined, fake.ctx);
+    expect(second.content[0]!.text).toContain("TODO · no tasks");
+  });
+
+  test("live local session commit seam updates the tracker, records todo-actor, and refreshes from the tracker", async () => {
+    const registry = AgentRegistry.global();
+    let live: TodoPhase[] = seededPhases();
+    const commits: unknown[] = [];
+    registry.register({
+      id: MAIN_AGENT_ID,
+      displayName: "Main",
+      kind: "main",
+      session: {
+        getTodoPhases: () => live,
+        commitTodoPhases: (next: TodoPhase[]) => {
+          commits.push(next);
+          live = next;
+        },
+      } as never,
+    });
+    try {
+      const board = await openBoard();
+      try {
+        expect(board.deps.todoPhases?.()).toEqual(live);
+        const next: TodoPhase[] = [
+          { name: "Tasks", tasks: [{ content: "Fix build", status: "in_progress" }, { content: "Write notes", status: "pending" }] },
+        ];
+        expect(board.deps.commitTodo?.(next, "operator-editor", { action: "editor" })).toEqual({ ok: true });
+        expect(commits).toHaveLength(1);
+        expect(editEntries(board.pi)).toHaveLength(0);
+        expect(actorEntries(board.pi).at(-1)).toMatchObject({ source: "operator-editor" });
+        expect(board.deps.todoPhases?.()).toEqual(next);
+
+        live = [
+          { name: "Tasks", tasks: [{ content: "Fix build", status: "completed" }, { content: "Write notes", status: "pending" }] },
+        ] as TodoPhase[];
+        await board.pi.handlers.get("todo_reminder")!({}, board.fake.ctx);
+        expect(board.deps.todoPhases?.()).toEqual(live);
+      } finally {
+        await board.close();
+      }
+    } finally {
+      registry.unregister(MAIN_AGENT_ID);
+    }
+  });
+
+  test("prose markers update existing tasks once per message, before the same message's calls", async () => {
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const { pi, fake } = setup();
+      pi.entries.push({ customType: "user_todo_edit", data: { phases: seededPhases() } });
+      await pi.handlers.get("session_start")!({}, fake.ctx);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      const before = editEntries(pi).length;
+      const message = assistantEvent([
+        { type: "text", text: "Working {{todo:start task-fix-build}} and [todo start task-fix-build]" },
+        { type: "toolCall", id: "call-1", name: "todo", arguments: { op: "done", task: "Fix build" } },
+      ]);
+      await pi.handlers.get("message_end")!(message, fake.ctx);
+      expect(editEntries(pi)).toHaveLength(before + 1);
+      expect(latestEdit(pi)?.[0]?.tasks.find(task => task.content === "Fix build")?.status).toBe("in_progress");
+      expect(actorEntries(pi).at(-1)).toMatchObject({ source: "prose" });
+      // The marker committed at message_end, before the tool call result lands.
+      const toolCallEntryAt = pi.entries.length;
+      now += 5;
+      pi.handlers.get("tool_execution_end")!(
+        {
+          type: "tool_execution_end",
+          toolCallId: "call-1",
+          toolName: "todo",
+          result: { details: { op: "done", phases: [{ name: "Tasks", tasks: [{ content: "Fix build", status: "completed" }, { content: "Write notes", status: "pending" }] }] } },
+          isError: false,
+        },
+        fake.ctx,
+      );
+      expect(pi.entries.length).toBeGreaterThan(toolCallEntryAt);
+      const afterCall = await tailText(pi, fake.ctx);
+      expect(afterCall).not.toContain("task-fix-build:");
+      expect(afterCall).toContain("- task-write-notes:");
+      // Replaying the same message object scans once.
+      const afterTool = editEntries(pi).length;
+      await pi.handlers.get("message_end")!(message, fake.ctx);
+      expect(editEntries(pi)).toHaveLength(afterTool);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  test("relaxed marker forms apply, unknown/no-op markers write nothing, and code/tool/subagent prose is ignored", async () => {
+    const { pi, fake } = setup();
+    pi.entries.push({ customType: "user_todo_edit", data: { phases: seededPhases() } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    const base = editEntries(pi).length;
+    // Unknown tag and no-op markers write nothing.
+    await pi.handlers.get("message_end")!(assistantEvent([{ type: "text", text: "{{todo:done task-missing}}" }]), fake.ctx);
+    expect(editEntries(pi)).toHaveLength(base);
+    await pi.handlers.get("message_end")!(
+      assistantEvent([{ type: "text", text: "```\n{{todo:start task-fix-build}}\n```\n`{{todo:start task-fix-build}}`" }]),
+      fake.ctx,
+    );
+    expect(editEntries(pi)).toHaveLength(base);
+    await pi.handlers.get("message_end")!(
+      {
+        message: {
+          role: "toolResult",
+          content: [{ type: "text", text: "{{todo:start task-fix-build}}" }],
+          toolName: "bash",
+          isError: false,
+        },
+      },
+      fake.ctx,
+    );
+    expect(editEntries(pi)).toHaveLength(base);
+    const sub = setup({ kind: "sub", agentId: "0-Work", parentId: "Main" });
+    sub.pi.entries.push({ customType: "user_todo_edit", data: { phases: seededPhases() } });
+    await sub.pi.handlers.get("session_start")!({}, sub.fake.ctx);
+    await sub.pi.handlers.get("message_end")!(
+      assistantEvent([{ type: "text", text: "{{todo:start task-fix-build}}" }]),
+      sub.fake.ctx,
+    );
+    expect(editEntries(sub.pi)).toHaveLength(1);
+
+    // Relaxed bracket and {% %} forms both apply.
+    await pi.handlers.get("message_end")!(
+      assistantEvent([{ type: "text", text: "{% todo start task-fix-build %}" }]),
+      fake.ctx,
+    );
+    expect(editEntries(pi)).toHaveLength(base + 1);
+    expect(latestEdit(pi)?.[0]?.tasks[0]?.status).toBe("in_progress");
+    await pi.handlers.get("message_end")!(
+      assistantEvent([{ type: "text", text: "[todo done task-fix-build]" }]),
+      fake.ctx,
+    );
+    expect(editEntries(pi)).toHaveLength(base + 2);
+    expect(latestEdit(pi)?.[0]?.tasks[0]?.status).toBe("completed");
+  });
+
+  test("work batches nag once each, stay advisory, reset at agent_end, and account for todo calls", async () => {
+    const { pi, fake } = setup();
+    pi.entries.push({ customType: "user_todo_edit", data: { phases: [] } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await pi.handlers.get("agent_start")!({}, fake.ctx);
+    expect(Object.keys(TODO_WORK_TOOLS).sort()).toEqual(["ast_edit", "bash", "edit", "eval", "python", "task", "vibe_spawn", "viboard_spawn", "write"]);
+    for (const toolName of ["read", "viboard_read", "todo"]) {
+      pi.handlers.get("tool_execution_end")!(
+        { type: "tool_execution_end", toolCallId: `quiet-${toolName}`, toolName, result: {}, isError: false },
+        fake.ctx,
+      );
+    }
+    expect(await tailText(pi, fake.ctx)).not.toContain("The TODO list is empty while work is happening.");
+    // A work batch of three tools produces one nag, then clears until more work happens.
+    for (const [index, toolName] of ["edit", "bash", "write"].entries()) {
+      pi.handlers.get("tool_execution_end")!(
+        { type: "tool_execution_end", toolCallId: `w${index}`, toolName, result: {}, isError: false },
+        fake.ctx,
+      );
+    }
+    const firstNag = await tailText(pi, fake.ctx);
+    expect(firstNag).toContain("The TODO list is empty while work is happening.");
+    expect(await tailText(pi, fake.ctx)).not.toContain("The TODO list is empty while work is happening.");
+    pi.handlers.get("tool_execution_end")!(
+      { type: "tool_execution_end", toolCallId: "w-next", toolName: "edit", result: {}, isError: false },
+      fake.ctx,
+    );
+    expect(await tailText(pi, fake.ctx)).toContain("The TODO list is empty while work is happening.");
+    expect(await tailText(pi, fake.ctx)).not.toContain("The TODO list is empty while work is happening.");
+    // agent_end clears the pending batch without a nag.
+    pi.handlers.get("tool_execution_end")!(
+      { type: "tool_execution_end", toolCallId: "w-end", toolName: "edit", result: {}, isError: false },
+      fake.ctx,
+    );
+    await pi.handlers.get("agent_end")!({}, fake.ctx);
+    expect(await tailText(pi, fake.ctx)).not.toContain("The TODO list is empty while work is happening.");
+    // A todo call accounts for the batch.
+    pi.handlers.get("tool_execution_end")!(
+      { type: "tool_execution_end", toolCallId: "w-acc", toolName: "edit", result: {}, isError: false },
+      fake.ctx,
+    );
+    pi.handlers.get("tool_execution_end")!(
+      { type: "tool_execution_end", toolCallId: "todo-acc", toolName: "todo", result: { details: { op: "view", phases: [] } }, isError: false },
+      fake.ctx,
+    );
+    expect(await tailText(pi, fake.ctx)).not.toContain("The TODO list is empty while work is happening.");
+    // The advisory never blocks work tools.
+    const advice = await pi.handlers.get("tool_call")!(
+      { type: "tool_call", toolName: "edit", input: { path: "src/a.ts", edits: [] } },
+      fake.ctx,
+    );
+    expect(advice ?? {}).not.toMatchObject({ block: true });
+  });
+
+  test("open-task tail and task-budget attribution charge director usage and bound worker runs by tag", async () => {
+    const registry = AgentRegistry.global();
+    registry.register({
+      id: "0-Build",
+      displayName: "Build",
+      kind: "sub",
+      session: {
+        sessionManager: {
+          getUsageStatistics: () => ({ input: 50, output: 0, cacheWrite: 0, cacheRead: 0, cost: 0.5 }),
+        },
+      } as never,
+    });
+    const board = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push({
+          customType: "user_todo_edit",
+          data: { phases: [{ name: "Tasks", tasks: [{ content: "Fix build", status: "in_progress" }, { content: "Write notes", status: "pending" }] }] },
+        });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      const { pi, fake, deps } = board;
+      expect(await tailText(pi, fake.ctx)).toContain("Open todo tasks (tags for markers):");
+      expect(deps.todoTaskBudget?.("task-fix-build")?.spend).toEqual({ tokens: 0, cost: 0 });
+      expect(deps.setTodoTaskBudget?.("task-fix-build", { tokens: 100, cost: 1, seconds: null })).toEqual({ ok: true });
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await pi.handlers.get("message_end")!(
+        assistantEvent([{ type: "text", text: "Progress" }], {
+          input: 60,
+          output: 40,
+          cacheWrite: 0,
+          cacheRead: 0,
+          cost: { total: 0.2 },
+          reasoningTokens: 0,
+        }),
+        fake.ctx,
+      );
+      expect(deps.todoTaskBudget?.("task-fix-build")?.spend.tokens).toBe(100);
+      expect(deps.todoTaskBudget?.("task-fix-build")?.spend.cost).toBeCloseTo(0.2);
+      const tail = await tailText(pi, fake.ctx);
+      expect(tail).toContain("[ViBoard] task budgets:");
+      expect(tail).toContain("task-fix-build");
+
+      // A bound worker run charges the task tag its brief names.
+      pi.handlers.get("tool_execution_start")!(
+        { type: "tool_execution_start", toolCallId: "sp1", toolName: "vibe_spawn", args: { prompt: "[ViBoard thread t0 task fix-build] build it" } },
+        fake.ctx,
+      );
+      pi.handlers.get("tool_execution_end")!(
+        { type: "tool_execution_end", toolCallId: "sp1", toolName: "vibe_spawn", result: { details: { spawned: { id: "0-Build" } } }, isError: false },
+        fake.ctx,
+      );
+      expect(deps.todoTaskBudget?.("task-fix-build")?.spend.tokens).toBe(150);
+      expect(deps.todoTaskBudget?.("task-fix-build")?.spend.cost).toBeCloseTo(0.7);
+
+      // Usage charges the active task before this message's marker completes it; later calls stop charging.
+      await pi.handlers.get("message_end")!(
+        assistantEvent([{ type: "text", text: "Done {{todo:done task-fix-build}}" }], {
+          input: 20,
+          output: 0,
+          cacheWrite: 0,
+          cacheRead: 0,
+          cost: { total: 0.1 },
+          reasoningTokens: 0,
+        }),
+        fake.ctx,
+      );
+      expect(deps.todoTaskBudget?.("task-fix-build")?.spend.tokens).toBe(170);
+      await pi.handlers.get("message_end")!(
+        assistantEvent([{ type: "text", text: "More" }], {
+          input: 50,
+          output: 0,
+          cacheWrite: 0,
+          cacheRead: 0,
+          cost: { total: 0.3 },
+          reasoningTokens: 0,
+        }),
+        fake.ctx,
+      );
+      expect(deps.todoTaskBudget?.("task-fix-build")?.spend.tokens).toBe(170);
+    } finally {
+      await board.close();
+      registry.unregister("0-Build");
+      const bindings = Reflect.get(globalThis, TODO_TASK_GLOBAL_KEY);
+      if (bindings instanceof Map) bindings.delete("0-Build");
+    }
+  });
+
+  test("a viboard_spawn task brief charges the task tag it names", async () => {
+    const registry = AgentRegistry.global();
+    registry.register({
+      id: "run-9",
+      displayName: "Build",
+      kind: "sub",
+      session: {
+        sessionManager: {
+          getUsageStatistics: () => ({ input: 50, output: 0, cacheWrite: 0, cacheRead: 0, cost: 0.5 }),
+        },
+      } as never,
+    });
+    const board = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push({
+          customType: "user_todo_edit",
+          data: { phases: [{ name: "Tasks", tasks: [{ content: "Fix build", status: "in_progress" }] }] },
+        });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      const { pi, fake, deps } = board;
+      pi.handlers.get("tool_execution_start")!(
+        {
+          type: "tool_execution_start",
+          toolCallId: "sp1",
+          toolName: "viboard_spawn",
+          args: { task: "[ViBoard thread t0 task fix-build] build it" },
+        },
+        fake.ctx,
+      );
+      pi.handlers.get("tool_execution_end")!(
+        {
+          type: "tool_execution_end",
+          toolCallId: "sp1",
+          toolName: "viboard_spawn",
+          result: {
+            details: {
+              action: "spawn",
+              id: "run-9",
+              worker: { id: "run-9", agent: "task", jobId: "run-9-t1", state: "running" },
+            },
+          },
+          isError: false,
+        },
+        fake.ctx,
+      );
+      const spend = deps.todoTaskBudget?.("task-fix-build")?.spend;
+      expect(spend?.tokens).toBe(50);
+      expect(spend?.cost).toBeCloseTo(0.5);
+    } finally {
+      await board.close();
+      registry.unregister("run-9");
+      const bindings = Reflect.get(globalThis, TODO_TASK_GLOBAL_KEY);
+      if (bindings instanceof Map) bindings.delete("run-9");
+    }
+  });
+
+  test("/todo board verbs commit with operator-command provenance, copy, refuse errors, and never hand off", async () => {
+    const copied: string[] = [];
+    const board = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push({ customType: "user_todo_edit", data: { phases: seededPhases() } });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+      copyClipboard: async text => {
+        copied.push(text);
+        return { ok: true };
+      },
+    });
+    try {
+      const { pi, fake, deps } = board;
+      expect(await deps.viBoardCommand!("/todo append docs Update docs", "t0")).toBe(true);
+      expect(latestEdit(pi)?.at(-1)?.tasks.at(-1)).toMatchObject({ content: "Update docs", status: "pending" });
+      expect(actorEntries(pi).at(-1)).toMatchObject({ source: "operator-command" });
+      expect(fake.editorText).toBeUndefined();
+      expect(pi.sent).toEqual([]);
+      expect(actorEntries(pi).at(-1)?.source).toBe("operator-command");
+
+      const before = editEntries(pi).length;
+      expect(await deps.viBoardCommand!("/todo start no-such-task", "t0")).toBe(true);
+      expect(editEntries(pi)).toHaveLength(before);
+      expect(fake.editorText).toBeUndefined();
+
+      expect(await deps.viBoardCommand!("/todo copy", "t0")).toBe(true);
+      expect(copied).toHaveLength(1);
+      expect(copied[0]).toContain("- [ ] Fix build");
+      expect(fake.editorText).toBeUndefined();
+
+      expect(await deps.viBoardCommand!("/todo list", "t0")).toBe(true);
+      expect(await deps.viBoardCommand!("/todo ledger", "t0")).toBe(true);
+      expect(fake.editorText).toBeUndefined();
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("TODO budget mirror writes Oversight and editor undo restores the pre-commit task budget", async () => {
+    const board = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push({ customType: "user_todo_edit", data: { phases: seededPhases() } });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      const { pi, fake, deps } = board;
+      const oversightId = (deps.board().threads.get("t1")?.kind === "oversight" ? "t1" : [...deps.board().threads.values()].find(thread => thread.kind === "oversight")?.id)!;
+      expect(deps.setBudget?.("t0", { tokens: 900, cost: null, seconds: null })).toEqual({ ok: true });
+      const budgetEvents = pi.entries
+        .map(entry => entry.data as { kind?: string; id?: string; tokens?: number | null })
+        .filter(data => data.kind === "budget" && data.tokens === 900);
+      expect(budgetEvents).toHaveLength(1);
+      expect(budgetEvents[0]?.id).toBe(oversightId);
+      expect(deps.budget?.("t0")?.caps.tokens).toBe(900);
+      expect(deps.budget?.(oversightId)?.caps.tokens).toBe(900);
+
+      expect(deps.commitTodo?.(phasesWith("in_progress"), "operator-editor", { action: "editor" })).toEqual({ ok: true });
+      expect(deps.setTodoTaskBudget?.("task-fix-build", { tokens: 500, cost: null, seconds: null })).toEqual({ ok: true });
+      const ledger = deps.todoLedger?.() ?? [];
+      expect(ledger.some(entry => entry.kind === "task-budget" && entry.tag === "task-fix-build")).toBe(true);
+      expect(ledger.some(entry => entry.kind === "started" && entry.task === "Fix build")).toBe(true);
+      expect(deps.todoTaskBudget?.("task-fix-build")?.budget?.tokens).toBe(500);
+
+      expect(
+        deps.commitTodo?.(phasesWith("pending"), "operator-editor", { action: "undo", undo: true }),
+      ).toEqual({ ok: true });
+      expect(deps.todoTaskBudget?.("task-fix-build")?.budget).toBeNull();
+      // A /budget command on TODO targets Oversight too.
+      await deps.viBoardCommand!("/budget 1200", "t0");
+      expect(deps.board().threads.get(oversightId)?.budget?.tokens).toBe(1200);
+      expect(deps.board().threads.get("t0")?.budget).toBeUndefined();
+      expect(fake.editorText).toBeUndefined();
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("completing a task arms retention that deletes after ten minutes with operator-retention provenance and budget cleanup", async () => {
+    vi.useFakeTimers();
+    try {
+      const board = await openBoard({
+        shimmer: async () => undefined,
+        seed: async (pi, fake) => {
+          pi.entries.push({ customType: "user_todo_edit", data: { phases: seededPhases() } });
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      });
+      const { pi, fake, deps } = board;
+      try {
+        expect(deps.setTodoTaskBudget?.("task-fix-build", { tokens: 500, cost: null, seconds: null })).toEqual({ ok: true });
+        const baseline = fake.timers.size;
+        expect(deps.commitTodo?.(phasesWith("completed"), "operator-editor", { action: "editor" })).toEqual({ ok: true });
+        expect(fake.timers.size).toBeGreaterThan(baseline);
+        expect(completionEntries(pi)).toHaveLength(2);
+        expect(completionEntries(pi).every(entry => typeof entry.completedAt === "number" && entry.completedAt > 0)).toBe(true);
+        await board.close();
+        // The timer survives a closed board and fires at ten minutes, not before.
+        vi.advanceTimersByTime(599_999);
+        expect(deps.todoPhases?.()).toEqual(phasesWith("completed"));
+        expect(deps.todoTaskBudget?.("task-fix-build")?.budget?.tokens).toBe(500);
+        vi.advanceTimersByTime(1);
+        expect(deps.todoPhases?.()).toEqual([{ name: "Tasks", tasks: [] }]);
+        expect(latestEdit(pi)).toEqual([{ name: "Tasks", tasks: [] }]);
+        expect(actorEntries(pi).at(-1)).toMatchObject({ source: "operator-retention" });
+        expect(deps.todoTaskBudget?.("task-fix-build")?.budget).toBeNull();
+        const ledger = deps.todoLedger?.() ?? [];
+        expect(
+          ledger.some(
+            entry =>
+              entry.kind === "removed" &&
+              entry.actor === "operator-retention" &&
+              entry.task === "Fix build" &&
+              entry.phase === "Tasks",
+          ),
+        ).toBe(true);
+        expect(
+          completionEntries(pi)
+            .filter(entry => entry.completedAt === null)
+            .map(entry => entry.task)
+            .sort(),
+        ).toEqual(["Fix build", "Write notes"]);
+      } finally {
+        await board.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("reopening a completed task cancels retention and clears its completion record", async () => {
+    vi.useFakeTimers();
+    try {
+      const board = await openTodoBoard();
+      const { pi, deps } = board;
+      try {
+        expect(deps.commitTodo?.(phasesWith("completed"), "operator-editor", { action: "editor" })).toEqual({ ok: true });
+        expect(completionEntries(pi)).toHaveLength(2);
+        vi.advanceTimersByTime(5 * 60_000);
+        expect(deps.commitTodo?.(seededPhases(), "operator-editor", { action: "editor" })).toEqual({ ok: true });
+        expect(completionEntries(pi).filter(entry => entry.completedAt === null)).toHaveLength(2);
+        await board.close();
+        vi.advanceTimersByTime(20 * 60_000);
+        expect(deps.todoPhases?.()).toEqual(seededPhases());
+        expect(latestEdit(pi)).toEqual(seededPhases());
+        expect(actorEntries(pi).some(entry => entry.source === "operator-retention")).toBe(false);
+      } finally {
+        await board.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("completing a task again restarts the retention window", async () => {
+    vi.useFakeTimers();
+    try {
+      const board = await openTodoBoard();
+      const { pi, deps } = board;
+      try {
+        expect(deps.commitTodo?.(phasesWith("completed"), "operator-editor", { action: "editor" })).toEqual({ ok: true });
+        vi.advanceTimersByTime(5 * 60_000);
+        expect(deps.commitTodo?.(seededPhases(), "operator-editor", { action: "editor" })).toEqual({ ok: true });
+        expect(deps.commitTodo?.(phasesWith("completed"), "operator-editor", { action: "editor" })).toEqual({ ok: true });
+        await board.close();
+        // The original ten-minute deadline passes without deleting the recompleted task.
+        vi.advanceTimersByTime(5 * 60_000);
+        expect(deps.todoPhases?.()).toEqual(phasesWith("completed"));
+        expect(actorEntries(pi).some(entry => entry.source === "operator-retention")).toBe(false);
+        vi.advanceTimersByTime(4 * 60_000 + 59_000);
+        expect(deps.todoPhases?.()).toEqual(phasesWith("completed"));
+        vi.advanceTimersByTime(1_000);
+        expect(deps.todoPhases?.()).toEqual([{ name: "Tasks", tasks: [] }]);
+        expect(actorEntries(pi).at(-1)).toMatchObject({ source: "operator-retention" });
+      } finally {
+        await board.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("renaming a completed task transfers its completion timestamp and keeps the original deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const board = await openTodoBoard();
+      const { pi, deps } = board;
+      try {
+        expect(deps.commitTodo?.(phasesWith("completed"), "operator-editor", { action: "editor" })).toEqual({ ok: true });
+        const completedAt = completionEntries(pi).find(entry => entry.task === "Fix build")?.completedAt;
+        expect(typeof completedAt).toBe("number");
+        vi.advanceTimersByTime(4 * 60_000);
+        const renamed: TodoPhase[] = [
+          {
+            name: "Tasks",
+            tasks: [
+              { content: "Fix build now", status: "completed" },
+              { content: "Write notes", status: "pending" },
+            ],
+          },
+        ];
+        expect(deps.commitTodo?.(renamed, "operator-editor", { action: "editor" })).toEqual({ ok: true });
+        expect(
+          completionEntries(pi).filter(entry => entry.task === "Fix build now").at(-1),
+        ).toMatchObject({ completedAt });
+        expect(
+          completionEntries(pi).filter(entry => entry.task === "Fix build").at(-1)?.completedAt,
+        ).toBeNull();
+        await board.close();
+        vi.advanceTimersByTime(5 * 60_000 + 59_000);
+        expect(deps.todoPhases?.()).toEqual(renamed);
+        vi.advanceTimersByTime(1_000);
+        expect(deps.todoPhases?.()).toEqual([{ name: "Tasks", tasks: [{ content: "Write notes", status: "pending" }] }]);
+        expect(actorEntries(pi).at(-1)).toMatchObject({ source: "operator-retention" });
+      } finally {
+        await board.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("reload honors a persisted completion timestamp and removes an overdue task immediately", async () => {
+    vi.useFakeTimers();
+    try {
+      const board = await openTodoBoard({
+        seed: async (pi, fake) => {
+          const now = Date.now();
+          pi.entries.push(
+            todoThreadEntry(now - 15 * 60_000),
+            { customType: "user_todo_edit", data: { phases: phasesWith("completed") } },
+            completionEntry("Fix build", now - 9 * 60_000, now - 9 * 60_000),
+            completionEntry("Write notes", now - 11 * 60_000, now - 11 * 60_000),
+          );
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      });
+      const { pi, deps } = board;
+      try {
+        await board.close();
+        vi.advanceTimersByTime(1);
+        expect(deps.todoPhases?.()).toEqual([
+          { name: "Tasks", tasks: [{ content: "Fix build", status: "completed" }] },
+        ]);
+        expect(actorEntries(pi).at(-1)).toMatchObject({ source: "operator-retention" });
+        vi.advanceTimersByTime(59_999);
+        expect(deps.todoPhases?.()).toEqual([{ name: "Tasks", tasks: [] }]);
+        expect(latestEdit(pi)).toEqual([{ name: "Tasks", tasks: [] }]);
+      } finally {
+        await board.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("reload seeds a fresh completion timestamp when the persisted record is missing", async () => {
+    vi.useFakeTimers();
+    try {
+      const board = await openTodoBoard({
+        seed: async (pi, fake) => {
+          pi.entries.push(
+            todoThreadEntry(Date.now() - 5 * 60_000),
+            { customType: "user_todo_edit", data: { phases: phasesWith("completed") } },
+          );
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      });
+      const { pi, deps } = board;
+      try {
+        const seeded = completionEntries(pi);
+        expect(seeded).toHaveLength(2);
+        expect(seeded.every(entry => typeof entry.completedAt === "number" && entry.completedAt > 0)).toBe(true);
+        await board.close();
+        vi.advanceTimersByTime(599_999);
+        expect(deps.todoPhases?.()).toEqual(phasesWith("completed"));
+        vi.advanceTimersByTime(1);
+        expect(deps.todoPhases?.()).toEqual([{ name: "Tasks", tasks: [] }]);
+        expect(actorEntries(pi).at(-1)).toMatchObject({ source: "operator-retention" });
+      } finally {
+        await board.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("setting todoCompletedRetentionSeconds to 0 disables completion writes and deletion", async () => {
+    vi.useFakeTimers();
+    try {
+      const board = await openTodoBoard({ settings: async () => ({ todoCompletedRetentionSeconds: 0 }) });
+      const { pi, deps } = board;
+      try {
+        expect(deps.commitTodo?.(phasesWith("completed"), "operator-editor", { action: "editor" })).toEqual({ ok: true });
+        expect(completionEntries(pi)).toEqual([]);
+        await board.close();
+        vi.advanceTimersByTime(20 * 60_000);
+        expect(deps.todoPhases?.()).toEqual(phasesWith("completed"));
+        expect(latestEdit(pi)).toEqual(phasesWith("completed"));
+        expect(actorEntries(pi).some(entry => entry.source === "operator-retention")).toBe(false);
+      } finally {
+        await board.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("session shutdown clears the retention timer", async () => {
+    vi.useFakeTimers();
+    try {
+      const board = await openTodoBoard();
+      const { pi, fake, deps } = board;
+      try {
+        expect(deps.commitTodo?.(phasesWith("completed"), "operator-editor", { action: "editor" })).toEqual({ ok: true });
+        expect(completionEntries(pi)).toHaveLength(2);
+        pi.handlers.get("session_shutdown")!({}, fake.ctx);
+        await board.close();
+        const edits = editEntries(pi).length;
+        vi.advanceTimersByTime(20 * 60_000);
+        expect(editEntries(pi)).toHaveLength(edits);
+        expect(deps.todoPhases?.()).toEqual(phasesWith("completed"));
+        expect(actorEntries(pi).some(entry => entry.source === "operator-retention")).toBe(false);
+      } finally {
+        await board.close();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
