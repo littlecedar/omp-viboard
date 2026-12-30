@@ -75,7 +75,10 @@ their word overrides it. Asking them about every thread before closing it is not
 If `viboard_close` refuses with `error: "pending"`, a close request or queued answer is already
 waiting on the operator; do not post another. If it refuses with `error: "form open"`, answer the
 open form first. After a `ctrl-r` review request, `viboard_close` closes directly even while a form
-is open.
+is open. `QUESTION` threads are the exception: they never close directly, even after `ctrl-r`.
+Pass `answer` with the proposed answer for the linked field; the board posts a close request and
+the thread closes only when the operator accepts (the accepted answer backfills the parent form) or
+stays open with their clarification. While a `QUESTION` is open, its parent form cannot submit.
 
 ## One thread never closes
 
@@ -104,6 +107,12 @@ or one of its ask phrases — and the refusal names the phrase.
 
 If their answer changes an earlier question, post a replacement form for the changed part;
 the previous form is already answered and will not come back.
+
+The operator can press `ctrl-d` on a form field to open a child `QUESTION` thread and discuss it
+there; the parent field locks until that thread closes, and an accepted proposed answer backfills
+it. A `QUESTION` can itself open child `QUESTION`s; questions there take forms, not prose (a prose
+question is refused like on any other thread), and its parent form waits for every direct child
+`QUESTION` to close before submitting.
 
 ## Plan threads
 

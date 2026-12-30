@@ -164,11 +164,40 @@ export interface FormAnswers {
   text?: string;
 }
 
+/** What Ctrl-D or a top-edge discuss click hands to the board for one active field. */
+export interface AskInfo {
+  field: string;
+  fieldKind: "text" | "choice";
+  label: string;
+  /** The typed editor text, or the Other text for a choice group; closed-set choices start empty. */
+  text: string;
+}
+
+/** One direct child QUESTION thread's effect on a parent form field. */
+export interface FormQuestionLink {
+  id: string;
+  field: string;
+  fieldKind: "text" | "choice";
+  label: string;
+  /** The exact lock placeholder painted while this QUESTION is open. */
+  placeholder: string;
+  /** A closed QUESTION's accepted answer, clipped to the backfill cap; absent until an answer closes it. */
+  answer: string | undefined;
+  clipped: boolean;
+  status: "open" | "closed";
+}
+
 export interface BoardFormOptions {
   onSubmit: (data: HtmlFormData) => void;
   onCancel: () => void;
   /** Called after any edit in a field editor, so the board repaints what the form now shows. */
   onChange?: () => void;
+  /** A discuss button click or Ctrl-D opens this field as a QUESTION thread. */
+  onAsk?: (info: AskInfo) => void;
+  /** A click on an open link's placeholder reveals that QUESTION thread. */
+  onOpenQuestion?: (questionId: string) => void;
+  /** Submit was pressed while these linked QUESTION threads are still open. */
+  onBlockedSubmit?: (openIds: readonly string[]) => void;
   theme: BoardTheme;
   /** The frame's session accent ramp for this render; undefined keeps the flat tokens. */
   accent?: () => SessionAccentStops | undefined;
@@ -191,6 +220,10 @@ export interface FormHit {
   field: number;
   option?: number;
   submit?: true;
+  /** A top-edge discuss button or a locked placeholder row consumes the click as an action. */
+  action?: "ask" | "open-question";
+  /** The linked QUESTION thread a placeholder row belongs to. */
+  questionId?: string;
 }
 
 interface FieldState {
@@ -210,6 +243,11 @@ interface Row {
   submit?: true;
   /** The active editor's caret row: the one the pane scrolls to keep visible. */
   caret?: boolean;
+  /** A locked field's placeholder row opens its QUESTION thread on click. */
+  action?: "open-question";
+  questionId?: string;
+  /** The top-edge discuss button's body-local span on this row. */
+  ask?: { start: number; width: number };
 }
 
 /** The box glyphs the form's field blocks draw with. */
@@ -235,6 +273,14 @@ export class BoardForm {
   /** The dim hint a field's empty editor draws, by field index. */
   readonly #placeholders = new Map<number, string>();
   readonly #state: FieldState[] = [];
+  /** Fields locked by an open child QUESTION thread, with the placeholder and thread id to show. */
+  readonly #locked = new Map<number, { placeholder: string; questionId: string }>();
+  /** Every open child QUESTION id from the latest link sync, even when its field is missing. */
+  readonly #openQuestions = new Set<string>();
+  /** Closed QUESTION ids whose answer was already applied to this form, so edits are kept. */
+  readonly #appliedQuestions = new Set<string>();
+  /** Fields the operator has edited (or restored from saved answers); closed answers never clobber them. */
+  readonly #fieldDirty = new Set<number>();
   /** The field the cursor is in, the row within it, and whether it sits on the submit row. */
   #field = 0;
   #row = 0;
@@ -268,7 +314,10 @@ export class BoardForm {
         field.kind === "text"
           ? new EditorModel({
               onSubmit: () => {},
-              onChange: () => this.#options.onChange?.(),
+              onChange: () => {
+                this.#fieldDirty.add(index);
+                this.#options.onChange?.();
+              },
             })
           : undefined;
       if (field.kind === "text") text?.setText(field.value);
@@ -277,6 +326,7 @@ export class BoardForm {
         other: new EditorModel({
           onSubmit: () => {},
           onChange: () => {
+            this.#fieldDirty.add(index);
             this.#syncOther(index);
             this.#options.onChange?.();
           },
@@ -290,6 +340,7 @@ export class BoardForm {
     for (const [index, field] of form.fields.entries()) {
       const saved = field.name ? options.answers?.[field.name] : undefined;
       if (!saved || saved.kind !== field.kind) continue;
+      this.#fieldDirty.add(index);
       const state = this.#state[index]!;
       if (field.kind === "text") {
         state.text?.setText(saved.text ?? "");
@@ -331,6 +382,15 @@ export class BoardForm {
     const marker = below > 0 && this.#height >= 2 && !coversCursor ? below : 0;
     this.#hits = [];
     for (const [index, row] of (marker > 0 ? visible.slice(0, -1) : visible).entries()) {
+      if (row.ask !== undefined && row.field !== undefined) {
+        this.#hits.push({
+          row: index,
+          col: row.ask.start,
+          width: row.ask.width,
+          field: row.field,
+          action: "ask",
+        });
+      }
       if (row.field === undefined) continue;
       this.#hits.push({
         row: index,
@@ -339,6 +399,8 @@ export class BoardForm {
         field: row.field,
         option: row.option,
         ...(row.submit === true ? { submit: true as const } : {}),
+        ...(row.action === undefined ? {} : { action: row.action }),
+        ...(row.questionId === undefined ? {} : { questionId: row.questionId }),
       });
     }
     const text = visible.map(row => row.text);
@@ -362,12 +424,25 @@ export class BoardForm {
     return field === undefined ? undefined : this.#editorOf(field)?.node;
   }
 
-  /** The click target drawn at `row` of the last render. */
-  hitAt(row: number): FormHit | undefined {
-    return this.#hits.find(hit => hit.row === row);
+  /** The click target drawn at `row` of the last render; an action span wins over its row field. */
+  hitAt(row: number, col: number): FormHit | undefined {
+    const hits = this.#hits.filter(hit => hit.row === row);
+    const action = hits.find(hit => hit.action !== undefined && col >= hit.col && col < hit.col + hit.width);
+    if (action !== undefined) return action;
+    return hits.find(hit => hit.action === undefined);
   }
 
   handleMouse(hit: FormHit): void {
+    if (hit.action === "ask") {
+      const info = this.#askInfoForField(hit.field);
+      if (info !== undefined) this.#options.onAsk?.(info);
+      return;
+    }
+    if (hit.action === "open-question") {
+      if (hit.questionId !== undefined) this.#options.onOpenQuestion?.(hit.questionId);
+      return;
+    }
+    if (this.#locked.has(hit.field)) return;
     const field = this.#form.fields[Math.min(hit.field, Math.max(0, this.#form.fields.length - 1))];
     // A disabled option is no cursor target: a click on it changes nothing.
     if (field !== undefined && hit.option !== undefined && this.#disabled(field, hit.option)) return;
@@ -399,7 +474,8 @@ export class BoardForm {
     }
     const field = this.#form.fields[this.#field];
     const editor = field === undefined ? undefined : this.#editorOf(field);
-    if (editor && !this.#onSubmitRow && this.#row === this.#editorRow(field!)) {
+    const locked = this.#locked.has(this.#field);
+    if (editor && !locked && !this.#onSubmitRow && this.#row === this.#editorRow(field!)) {
       // Enter advances to the next field; Ctrl+Enter is the submit. A textarea keeps Enter as its
       // own newline key.
       if (key.id === "enter" && !(field!.kind === "text" && field!.multiline)) {
@@ -444,6 +520,7 @@ export class BoardForm {
         return true;
       case "left":
       case "right": {
+        if (locked) return true;
         // A select's one line steps through its options with the horizontal arrows, never landing
         // on a disabled one.
         const select = this.#form.fields[this.#field];
@@ -456,6 +533,7 @@ export class BoardForm {
           const at = (((current + step * hop) % count) + count) % count;
           if (select.options[at]!.disabled === true) continue;
           state.checked = new Set([at]);
+          this.#fieldDirty.add(this.#field);
           break;
         }
         return true;
@@ -468,14 +546,15 @@ export class BoardForm {
 
   handlePaste(paste: PasteEvent): boolean {
     const field = this.#form.fields[this.#field];
-    return field === undefined ? false : (this.#editorOf(field)?.handlePaste(paste) ?? false);
+    if (field === undefined || this.#locked.has(this.#field)) return false;
+    return this.#editorOf(field)?.handlePaste(paste) ?? false;
   }
 
   /** Every named field's operator input, so a rebuilt form can keep what it still asks. */
   answers(): Readonly<Record<string, FormAnswers>> {
     const answers: Record<string, FormAnswers> = {};
     this.#form.fields.forEach((field, index) => {
-      if (!field.name) return;
+      if (!field.name || this.#locked.has(index)) return;
       const state = this.#state[index]!;
       if (field.kind === "text") {
         answers[field.name] = { kind: "text", values: [], other: "", text: state.text?.text() ?? "" };
@@ -492,6 +571,10 @@ export class BoardForm {
     const data = defaultFormData(this.#form);
     this.#form.fields.forEach((field, index) => {
       if (!field.name) return;
+      if (this.#locked.has(index)) {
+        delete data[field.name];
+        return;
+      }
       const state = this.#state[index]!;
       if (field.kind === "text") {
         data[field.name] = textValue(field, state.text?.text() ?? "");
@@ -753,31 +836,80 @@ export class BoardForm {
     return `${corner(glyphs.bottomLeft)}${this.#rulePaint(glyphs.horizontal.repeat(room), chrome, tone)}${corner(glyphs.bottomRight)}`;
   }
 
-  /** A block's top edge: its question and counter sit in a rule run that ramps cell by cell. */
-  #topEdge(legend: string, chrome: BlockChrome, tone: string | undefined, paintQuestion: (text: string) => string, width: number, counter: string): string {
+  /** The discuss button's tier for a block width, after a small leading rule run. */
+  #buttonSpec(width: number, askable: boolean): { text: string; width: number; lead: number } | undefined {
+    if (!askable) return undefined;
+    const room = Math.max(0, width - 2);
+    const text = width >= 24 ? "┤ discuss ├" : width >= 14 ? "┤ disc ├" : "┤d├";
+    const buttonWidth = visibleWidth(text);
+    if (room < buttonWidth + 1) return undefined;
+    return { text, width: buttonWidth, lead: Math.min(2, room - buttonWidth) };
+  }
+
+  /** A block's top edge: its discuss button, question and counter share one ramped rule run. */
+  #topEdge(
+    legend: string,
+    chrome: BlockChrome,
+    tone: string | undefined,
+    paintQuestion: (text: string) => string,
+    width: number,
+    counter: string,
+    askable: boolean,
+  ): { text: string; button?: { start: number; width: number } } {
     const glyphs = this.#box();
     const room = Math.max(0, width - 2);
     // The counter is never cut; the question yields to it, and to the corners on a tiny block.
     const mark = visibleWidth(counter) + 2 <= room ? counter : "";
-    const label = legend === "" ? "" : truncateToWidth(legend, Math.max(0, room - 5 - visibleWidth(mark)), Ellipsis.Omit);
-    const corner = chrome.paint;
     const tail = mark === "" ? "" : ` ${mark} `;
-    const fill = Math.max(0, room - 1 - (label === "" ? 0 : visibleWidth(label) + 2) - visibleWidth(tail));
-    // The rule cells ramp as one run: the lead before the question, then the fill after it.
-    const cells = label === "" ? fill + 1 : fill + 3;
+    const tailWidth = visibleWidth(tail);
+    const corner = chrome.paint;
+    const cornerText = (glyph: string): string => corner(glyph);
+    const spec = this.#buttonSpec(width, askable);
+    const button = spec !== undefined && spec.width + tailWidth <= room ? spec : undefined;
+    if (button === undefined) {
+      const label =
+        legend === ""
+          ? ""
+          : truncateToWidth(legend, Math.max(0, room - 5 - visibleWidth(mark)), Ellipsis.Omit);
+      const fill = Math.max(0, room - 1 - (label === "" ? 0 : visibleWidth(label) + 2) - tailWidth);
+      // The rule cells ramp as one run: the lead before the question, then the fill after it.
+      const cells = label === "" ? fill + 1 : fill + 3;
+      let seen = 0;
+      const rule = (text: string): string => {
+        const start = seen;
+        seen += visibleWidth(text);
+        return this.#rulePaint(text, chrome, tone, offset => (cells <= 1 ? 0 : (start + offset) / (cells - 1)));
+      };
+      const head =
+        label === ""
+          ? `${cornerText(glyphs.topLeft)}${rule(glyphs.horizontal.repeat(fill + 1))}`
+          : `${cornerText(glyphs.topLeft)}${rule(`${glyphs.horizontal} `)}${paintQuestion(label)}${rule(` ${glyphs.horizontal.repeat(fill)}`)}`;
+      const tailText = tail === "" ? "" : corner(tail);
+      return { text: `${head}${tailText}${cornerText(glyphs.topRight)}` };
+    }
+    const lead = Math.min(button.lead, Math.max(0, room - button.width - tailWidth));
+    const labelRoom = Math.max(0, room - lead - button.width - 3 - tailWidth);
+    const label = legend === "" ? "" : truncateToWidth(legend, labelRoom, Ellipsis.Omit);
+    const withLabel = label !== "";
+    const fill = Math.max(0, room - lead - button.width - (withLabel ? 3 + visibleWidth(label) : 0) - tailWidth);
+    const cells = lead + fill + (withLabel ? 1 : 0);
     let seen = 0;
     const rule = (text: string): string => {
       const start = seen;
       seen += visibleWidth(text);
       return this.#rulePaint(text, chrome, tone, offset => (cells <= 1 ? 0 : (start + offset) / (cells - 1)));
     };
-    const cornerText = (glyph: string): string => corner(glyph);
-    const head =
-      label === ""
-        ? `${cornerText(glyphs.topLeft)}${rule(glyphs.horizontal.repeat(fill + 1))}`
-        : `${cornerText(glyphs.topLeft)}${rule(`${glyphs.horizontal} `)}${paintQuestion(label)}${rule(` ${glyphs.horizontal.repeat(fill)}`)}`;
+    const buttonPaint = (text: string): string => this.#hexPaint(chrome.ramp?.from, text) ?? chrome.paint(text);
+    const leadRule = rule(glyphs.horizontal.repeat(lead));
+    const buttonText = buttonPaint(button.text);
+    const head = withLabel
+      ? `${cornerText(glyphs.topLeft)}${leadRule}${buttonText}${rule(glyphs.horizontal)} ${paintQuestion(label)}${rule(` ${glyphs.horizontal.repeat(fill)}`)}`
+      : `${cornerText(glyphs.topLeft)}${leadRule}${buttonText}${rule(glyphs.horizontal.repeat(fill))}`;
     const tailText = tail === "" ? "" : corner(tail);
-    return `${head}${tailText}${cornerText(glyphs.topRight)}`;
+    return {
+      text: `${head}${tailText}${cornerText(glyphs.topRight)}`,
+      button: { start: 1 + lead, width: button.width },
+    };
   }
 
   /** The dim `▾ N more` overflow marker, right-aligned in the pane's body. */
@@ -798,6 +930,7 @@ export class BoardForm {
   #fieldBlock(field: FormField, index: number, env: PaintEnvironment): Row[] {
     const state = this.#state[index]!;
     const active = !this.#onSubmitRow && this.#field === index;
+    const locked = this.#locked.get(index);
     const chrome = this.#blockChrome(active);
     const tone = active ? undefined : "borderMuted";
     const bodyText = (text: string): string => this.#bodyPaint(text);
@@ -811,11 +944,24 @@ export class BoardForm {
     const counter = `${index + 1}/${this.#form.fields.length}`;
     // A group whose question is just its lone option's label draws the label once, as the option.
     const repeatsOption = field.kind === "choice" && field.options.some(option => spansText(option.label) === question);
+    const askable = field.name !== "" && locked === undefined;
+    const button = this.#buttonSpec(width, askable);
+    const buttonRoom = button === undefined ? 0 : button.width + button.lead;
     // A question the edge would cut moves inside the block, so every word stays readable.
-    const onEdge = repeatsOption || visibleWidth(question) <= width - 7 - visibleWidth(counter);
+    const onEdge = repeatsOption || visibleWidth(question) <= width - 7 - visibleWidth(counter) - buttonRoom;
+    const edge = this.#topEdge(
+      onEdge && !repeatsOption ? question : "",
+      chrome,
+      tone,
+      paintQuestion,
+      width,
+      counter,
+      askable,
+    );
     rows.push({
-      text: this.#topEdge(onEdge && !repeatsOption ? question : "", chrome, tone, paintQuestion, width, counter),
+      text: edge.text,
       field: index,
+      ...(edge.button === undefined ? {} : { ask: edge.button }),
     });
     const line = (text: string, extra: Partial<Row> = {}): void => {
       body.push({ content: text, extra });
@@ -834,7 +980,17 @@ export class BoardForm {
         line(`${indent}${text}${tail}`, { field: index, option, ...(at === caret ? { caret: true } : {}) });
       }
     };
-    if (field.kind === "text") {
+    if (locked !== undefined) {
+      const placeholder =
+        locked.placeholder || `[${locked.questionId}] QUESTION opened to generate an answer. Discuss there.`;
+      for (const row of wrapTextWithAnsi(placeholder, contentWidth)) {
+        line(secondaryText(row), {
+          field: index,
+          action: "open-question",
+          questionId: locked.questionId,
+        });
+      }
+    } else if (field.kind === "text") {
       editorRows(state.text!, 0, "  ");
     } else if (field.select && !field.multi) {
       const chosen = field.options.findIndex((_option, at) => state.checked.has(at));
@@ -953,7 +1109,9 @@ export class BoardForm {
       submit: true,
       field: Math.max(0, this.#field),
     });
-    content.push({ text: secondaryText("enter choose/advance · tab next · C+enter submit · esc cancel") });
+    content.push({
+      text: secondaryText("enter choose/advance · tab next · C-d discuss · C+enter submit · esc cancel"),
+    });
     return content;
   }
 
@@ -977,7 +1135,7 @@ export class BoardForm {
       return;
     }
     const field = this.#form.fields[this.#field];
-    if (field === undefined) return;
+    if (field === undefined || this.#locked.has(this.#field)) return;
     // A disabled option is no cursor target, so it decides nothing.
     if (this.#disabled(field, this.#row)) return;
     if (field.kind === "text") {
@@ -1001,6 +1159,7 @@ export class BoardForm {
       // `choiceValue` prefers any Other text over the picked option, so a stale answer must not win.
       state.other.setText("");
     }
+    this.#fieldDirty.add(this.#field);
     // Enter on an answer moves on to the next field, or to Submit after the last one.
     if (confirm) this.#stepField(1);
   }
@@ -1023,6 +1182,18 @@ export class BoardForm {
     for (;;) {
       const current = this.#form.fields[at];
       if (current === undefined) return { field: at, row: 0, submit: true };
+      if (this.#locked.has(at)) {
+        if (delta < 0) {
+          if (at === 0) return { field: 0, row: 0, submit: false };
+          at -= 1;
+          next = this.#optionRows(this.#form.fields[at]!);
+          continue;
+        }
+        if (at >= this.#form.fields.length - 1) return { field: at, row: 0, submit: true };
+        at += 1;
+        next = 0;
+        continue;
+      }
       if (next < 0) {
         if (at === 0) return { field: 0, row: 0, submit: false };
         at -= 1;
@@ -1049,16 +1220,222 @@ export class BoardForm {
       this.#onSubmitRow = true;
       return true;
     }
-    // Submit sits after the last field, so Tab wraps through it and Shift+Tab wraps back to it.
-    const here = this.#onSubmitRow ? count : this.#field;
-    const next = (here + delta + count + 1) % (count + 1);
-    this.#onSubmitRow = next === count;
-    this.#field = Math.min(next, count - 1);
-    this.#row = this.#firstEnabled(this.#field);
+    // Submit sits after the last field, so Tab wraps through it and Shift+Tab wraps back to it;
+    // locked fields are never cursor stops.
+    let here = this.#onSubmitRow ? count : this.#field;
+    for (let hop = 0; hop < count + 1; hop += 1) {
+      here = (here + delta + count + 1) % (count + 1);
+      if (here === count || !this.#locked.has(here)) {
+        this.#onSubmitRow = here === count;
+        this.#field = Math.min(here, count - 1);
+        this.#row = this.#firstEnabled(this.#field);
+        return true;
+      }
+    }
     return true;
   }
 
+  /** The active cursor field's ask information, or undefined on Submit / locked / unnamed fields. */
+  askInfo(): AskInfo | undefined {
+    if (this.#onSubmitRow) return undefined;
+    return this.#askInfoForField(this.#field);
+  }
+
+  #askInfoForField(index: number): AskInfo | undefined {
+    const field = this.#form.fields[index];
+    if (field === undefined || field.name === "" || this.#locked.has(index)) return undefined;
+    const state = this.#state[index]!;
+    const text = field.kind === "text" ? (state.text?.text() ?? "") : field.other ? state.other.text() : "";
+    return {
+      field: field.name,
+      fieldKind: field.kind,
+      label: this.#labelForField(field),
+      text,
+    };
+  }
+
+  #labelForField(field: FormField): string {
+    const collapse = (text: string): string => text.replace(/\s+/g, " ").trim();
+    const question = collapse(this.#questions.get(field) ?? "");
+    const name = collapse(field.name);
+    if (question !== "" && question !== name) return question;
+    if (field.kind === "choice") {
+      const labels = field.options.map(option => collapse(spansText(option.label))).filter(label => label !== "");
+      if (labels.length > 0) return labels.join(" / ");
+    }
+    return name;
+  }
+
+  #clearField(index: number): void {
+    const field = this.#form.fields[index];
+    const state = this.#state[index]!;
+    state.checked = new Set();
+    state.other.setText("");
+    if (field?.kind === "text") state.text?.setText("");
+  }
+
+  #clampCursor(): void {
+    if (this.#onSubmitRow) return;
+    const count = this.#form.fields.length;
+    if (count === 0) {
+      this.#onSubmitRow = true;
+      return;
+    }
+    if (!this.#locked.has(this.#field)) return;
+    for (let hop = 1; hop <= count; hop += 1) {
+      const at = (this.#field + hop) % count;
+      if (!this.#locked.has(at)) {
+        this.#field = at;
+        this.#row = this.#firstEnabled(at);
+        return;
+      }
+    }
+    this.#onSubmitRow = true;
+    this.#row = 0;
+  }
+
+  /**
+   * Apply direct child QUESTION links: exact field name else a unique normalized label match.
+   * Open links lock their field to the placeholder and block Submit; a closed accepted answer
+   * fills the field once, adapting to its current kind, and never clobbers a user edit.
+   * Returns the first notice for the board to show, or undefined when everything applied.
+   */
+  applyQuestionLinks(links: readonly FormQuestionLink[]): string | undefined {
+    const normalize = (text: string): string => text.replace(/\s+/g, " ").trim().toLowerCase();
+    this.#openQuestions.clear();
+    let notice: string | undefined;
+    const fail = (text: string): void => {
+      if (notice === undefined) notice = text;
+    };
+    const fields = this.#form.fields.map((field, index) => ({ field, index }));
+    const resolved: Array<{ link: FormQuestionLink; index: number }> = [];
+    const desiredOpen = new Map<number, FormQuestionLink>();
+    for (const link of links) {
+      if (link.status === "open") this.#openQuestions.add(link.id);
+      const named = fields.find(entry => entry.field.name !== "" && entry.field.name === link.field);
+      let index = named?.index;
+      if (index === undefined) {
+        const target = normalize(link.label);
+        const matches =
+          target === ""
+            ? []
+            : fields.filter(
+                entry => entry.field.name !== "" && normalize(this.#labelForField(entry.field)) === target,
+              );
+        if (matches.length === 1) index = matches[0]!.index;
+        else if (matches.length > 1) {
+          fail(
+            `ViBoard: [${link.id}] QUESTION field "${link.field}" matches more than one field on this form; answer it directly.`,
+          );
+          continue;
+        } else {
+          fail(
+            `ViBoard: [${link.id}] QUESTION field "${link.field}" is no longer on this form; answer it directly.`,
+          );
+          continue;
+        }
+      }
+      if (link.status === "open") desiredOpen.set(index, link);
+      else resolved.push({ link, index });
+    }
+    // A field whose open link vanished unlocks before a closed answer can fill it.
+    for (const index of [...this.#locked.keys()]) if (!desiredOpen.has(index)) this.#locked.delete(index);
+    // Closed answers apply oldest-first, so a newer answer for the same field wins.
+    for (const { link, index } of resolved) {
+      if (desiredOpen.has(index) || this.#appliedQuestions.has(link.id)) continue;
+      this.#appliedQuestions.add(link.id);
+      if (this.#fieldDirty.has(index)) {
+        if (link.clipped) {
+          fail(`ViBoard: [${link.id}] QUESTION answer for "${link.field}" was clipped; edit it before submitting.`);
+        }
+        continue;
+      }
+      if (link.answer === undefined) {
+        this.#clearField(index);
+        fail(
+          `ViBoard: [${link.id}] QUESTION closed without a recorded answer for field "${link.field}"; answer it directly.`,
+        );
+        continue;
+      }
+      const field = this.#form.fields[index]!;
+      const failure = this.#fillAnswer(field, index, link.answer, link.id);
+      if (failure !== undefined) fail(failure);
+      if (link.clipped) {
+        fail(`ViBoard: [${link.id}] QUESTION answer for "${link.field}" was clipped; edit it before submitting.`);
+      }
+    }
+    for (const [index, link] of desiredOpen) {
+      this.#locked.set(index, {
+        placeholder: link.placeholder || `[${link.id}] QUESTION opened to generate an answer. Discuss there.`,
+        questionId: link.id,
+      });
+      this.#clearField(index);
+      this.#fieldDirty.delete(index);
+    }
+    this.#clampCursor();
+    return notice;
+  }
+
+  #fillAnswer(field: FormField, index: number, answer: string, questionId: string): string | undefined {
+    const state = this.#state[index]!;
+    if (field.kind === "text") {
+      state.other.setText("");
+      state.checked = new Set();
+      state.text?.setText(answer);
+      this.#fieldDirty.delete(index);
+      return undefined;
+    }
+    const normalize = (text: string): string => text.replace(/\s+/g, " ").trim().toLowerCase();
+    const target = normalize(answer);
+    const matchesFor = (token: string): number[] => {
+      const at: number[] = [];
+      field.options.forEach((option, optionIndex) => {
+        if (option.disabled) return;
+        if (normalize(option.value) === token || normalize(spansText(option.label)) === token) at.push(optionIndex);
+      });
+      return at;
+    };
+    let matched = target === "" ? [] : matchesFor(target);
+    if (field.multi && matched.length === 0 && target !== "") {
+      const parts = answer.split(/[,\n]/).map(normalize).filter(part => part !== "");
+      if (parts.length > 1) {
+        const union = new Set<number>();
+        let all = true;
+        for (const part of parts) {
+          const at = matchesFor(part);
+          if (at.length === 0) {
+            all = false;
+            break;
+          }
+          for (const optionIndex of at) union.add(optionIndex);
+        }
+        if (all) matched = [...union];
+      }
+    }
+    if (matched.length > 0 && (field.multi || matched.length === 1)) {
+      state.checked = new Set(matched);
+      state.other.setText("");
+      this.#fieldDirty.delete(index);
+      return undefined;
+    }
+    if (matched.length > 1) {
+      return `ViBoard: [${questionId}] QUESTION answer for "${field.name}" matches more than one option; pick one directly.`;
+    }
+    if (field.other) {
+      state.checked = new Set();
+      state.other.setText(answer);
+      this.#syncOther(index);
+      this.#fieldDirty.delete(index);
+      return undefined;
+    }
+    return `ViBoard: [${questionId}] QUESTION answer for "${field.name}" does not match any option on this form; answer it directly.`;
+  }
+
   #submit(): void {
+    if (this.#openQuestions.size > 0) {
+      this.#options.onBlockedSubmit?.([...this.#openQuestions]);
+      return;
+    }
     this.#options.onSubmit(this.data());
   }
 }

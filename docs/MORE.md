@@ -15,10 +15,18 @@ omp plugin config get omp-viboard <knob>
 
 | Setting | Default | Description |
 | --- | ---: | --- |
-| `leftColumnPercent` | 40 | Left column width at open, percent (20–80). |
-| `threadsPercent` | 70 | Threads' share of the left column; Stream takes the rest (20–80). |
-| `conversationPercent` | 70 | Conversation's share of the right column; Input takes the rest (20–80). |
+| `leftColumnPercent` | 34 | Left column width baseline, percent (20–80). |
+| `threadsPercent` | 67 | Threads' share of the left column baseline; Stream takes the rest (20–80). |
+| `conversationPercent` | 67 | Conversation's share of the right column baseline; Input takes the rest (20–80). |
 | `threadSort` | `activity` | `activity`: newest first within each kind. `created`: oldest first. |
+
+The three percentages are the board-open baseline for every thread without a saved shape and for a
+double-click frame reset. Each thread remembers its own divider drags across thread switches,
+closing the board, and reloads, stored on the current session branch as `omp-viboard-pane-shape`
+entries; older builds ignore them. All Worker mirror cards share one saved shape. Double-clicking
+any pane frame (outer border, divider, strip rule, or separator) resets the current thread's shape —
+or the shared mirror shape — to this baseline without touching other threads. The reset clears the
+override, so a later settings change applies to that thread again.
 
 ### Reminders and deadlines
 
@@ -86,8 +94,9 @@ background timer drives thread or message retention (completed TODO task retenti
 timer; see [TODO Checklist](#todo-checklist)). The command runs both passes with no argument or with `all`, only closed
 pruning with `closed`, and only message trimming with `messages`, reporting its counts in-board (or
 as a notification when the board is closed). Pruned threads and trimmed rows disappear from the
-board and `viboard_read`, and pruning drops the thread's draft, seen, plan-reveal, deadline, budget,
-and plan-gate runtime state; the host's raw session file keeps its append-only entries.
+board and `viboard_read`; pruning drops the thread's pane shape, draft, seen, plan-reveal, deadline,
+budget, and plan-gate runtime state while the shared Worker mirror shape stays; the host's raw
+session file keeps its append-only entries.
 
 ### Small-context compact mode
 
@@ -239,8 +248,10 @@ output. ViBoard asks the session's model and can overwrite `/rename`. `sessionRe
 stops future writes but does not restore omp's automatic naming in this session; set `0` and start
 `/new` to hand it back.
 
-Layout applies next open; drag dividers for this session. Most settings wait for the next open.
-Reminders, await, rename, mirror expiry, deadlines, and retention apply from the next turn or open.
+Layout sets the baseline next open; divider drags are remembered per thread across switches, close,
+and reload, and double-clicking a pane frame resets that thread or the shared Worker mirror shape to
+the baseline. Most settings wait for the next open. Reminders, await, rename, mirror expiry,
+deadlines, and retention apply from the next turn or open.
 
 ### Appearance
 
@@ -289,8 +300,9 @@ secondary-tone placeholder.
 - **The director keeps getting reminders.** Increase `initialReplyDeadlineSeconds` or
   `successiveReplyDeadlineSeconds`, or set the relevant value to `0`. `hardUpdateDeadlineSeconds`
   is a separate backstop, including for `turn` mode.
-- **A setting did not change anything.** Layout and most settings apply next open; reminders,
-  await, rename, mirror, and deadlines apply from the next turn. Code changes need an omp restart.
+- **A setting did not change anything.** Layout and most settings apply next open, while saved
+  per-thread pane shapes keep their overrides until reset; reminders, await, rename, mirror, and
+  deadlines apply from the next turn. Code changes need an omp restart.
 - **`Shift+Enter` sends instead of making a newline.** In tmux without `extended-keys on`, it may
   arrive as plain `Enter`. Use `Alt+Enter` or `Ctrl+J`, or enable `set -g extended-keys on` in a
   tmux version that forwards them.
@@ -318,7 +330,8 @@ secondary-tone placeholder.
   pending close requests, and queued input pause trimming, and the newest rows, latest proposal or
   form, and newest operator row survive.
 - **An idle worker card disappeared.** Yielded `WORKER` cards expire after `ircMirrorIdleSeconds`; set
-  it to `0` to keep every mirror. Stream redraws use the host's shimmer timer.
+  it to `0` to keep every mirror. Live activity rows redraw on the host's shimmer timer; the
+  Director working/idle strip state is static and still updates with shimmer off.
 - **A tool call was rejected for an argument name.** ViBoard and omp's `read`/`bash`/`write`/`edit`
   tools accept common aliases (`thread_id`/`id`, `file_path`, `cmd`, ...); the canonical name wins
   when both appear, and a missing required argument returns the parameter list. The synonyms are
@@ -326,6 +339,25 @@ secondary-tone placeholder.
   if an argument-mapping bug appears).
 
 ## How It Works
+
+### Board keys
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+N` | New thread menu: choose Topic (default) or Plan, then type the title. |
+| `Ctrl+D` | Discuss the focused form field in a `QUESTION` thread, carrying any typed text into it. |
+| `Ctrl+R` | Ask the director to review the thread and close it if settled. |
+| `Ctrl+U` | Request a status update. |
+| `Ctrl+K` | Compact the session. |
+| `Ctrl+S` | Flip the thread sort order (Threads focused). |
+| `Ctrl+F` | Cue the newest active form or plan review. |
+| `Ctrl+T` | Mute or unmute the selected thread's update countdown. |
+| `Alt+C` | Copy the pane selection, or the focused pane's visible rows. |
+| `Ctrl+Up` | Recall the newest queued prompt into Input (reorders tasks while a TODO edit prompt is open). |
+
+The new-thread menu's Plan entry follows `/plan` semantics: the typed line is both the title source
+and the opening brief, duplicate titles get a free numbered plan path (`-2`, `-3`, …), and the plan
+starts in `drafting`.
 
 ### Copying text
 
@@ -350,12 +382,38 @@ a mapped middle-click). Paste the tmux paste buffer with `prefix + ]` (`paste-bu
 
 - `TOPIC` — one topic; several can progress in parallel.
 - `PLAN` — a proposal and your decision.
+- `QUESTION` — discussion of one field in a parent thread's active form; closes only when you
+  accept a proposed answer.
 - `WORKER` — a read-only subagent mirror, runtime only.
 - `OVERSIGHT` — the permanent cross-cutting thread, displayed as `General`.
+
+The Stream strip carries the Director's state at all times: the host's live working sentence (the
+same text Oversight shows, or `Working…` when none) from `agent_start` to `agent_end` — tool
+execution and waits included — and a static `idle` otherwise. It does not depend on shimmer or
+motion, stays visible regardless of the selected thread or Thread list scroll, and clips last when
+the strip narrows. An approved `PLAN` card shows that same live activity row while the director
+works and returns to `approved` once idle.
 
 When the director reads a very long thread, `viboard_read` keeps its opening and newest messages,
 marks the omitted middle range, and links the full transcript as a `local://` file the director
 can read with line selectors. The board's Conversation pane still shows every message.
+
+### Question threads
+
+Press `Ctrl+D` on a form field (or click its discuss affordance) to move the field's typed text into
+a linked `QUESTION` thread and focus its Input pane. The field locks in the parent form with a
+placeholder naming that thread; clicking the placeholder reveals it. Only a topic, plan, or
+`QUESTION` parent with an active form can open one, one open `QUESTION` per field, and a `QUESTION`
+can open child `QUESTION`s from its own forms. The parent form cannot be submitted while any direct
+child `QUESTION` is open, and a prose question is refused as on any other thread.
+
+A `QUESTION` never closes directly, even after `Ctrl+R`. The director's `viboard_close` must supply
+`answer` (the proposed answer for the linked field, up to 2,000 characters) and posts a close-request
+form that shows it, preselects `keep`, and takes an optional clarification. Choosing `close` stores
+the reply, closes the thread, and backfills the answer into the parent form field; choosing `keep`
+requires a clarification, stays open, and delivers it to the director. A pending close request
+blocks another request, and queued operator input blocks closing until it commits. Reload and replay
+rebuild the links, locks, accepted answers, and close request from the session entries.
 
 ### Tool Results
 
@@ -394,8 +452,9 @@ worker's opening prompt, or its read of the plan file, and it reaches that worke
 Approving or closing the plan releases it. Undecided plans cannot close directly: ask the director
 to propose and choose **Save and stop**, or abandon the plan. Once approved, the director can ask
 to close the thread and you confirm on the close form; after a `Ctrl-R` review request the director
-can close it directly. An unanswered form also blocks a
-proposal. The drafting worker writes the plan to a file; the director checks that file, then posts
+can close it directly. An unanswered form (including a form with an open child `QUESTION`) also
+blocks a proposal; a `QUESTION` itself always closes through an accepted proposed answer. The
+drafting worker writes the plan to a file; the director checks that file, then posts
 it whole for your decision. A plan too large for one review is refused, not shortened, and must be
 split into child plans.
 

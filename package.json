@@ -176,7 +176,7 @@
       },
       "leftColumnPercent": {
         "type": "number",
-        "default": 40,
+        "default": 34,
         "min": 20,
         "max": 80,
         "step": 1,
@@ -184,7 +184,7 @@
       },
       "threadsPercent": {
         "type": "number",
-        "default": 70,
+        "default": 67,
         "min": 20,
         "max": 80,
         "step": 1,
@@ -192,7 +192,7 @@
       },
       "conversationPercent": {
         "type": "number",
-        "default": 70,
+        "default": 67,
         "min": 20,
         "max": 80,
         "step": 1,
