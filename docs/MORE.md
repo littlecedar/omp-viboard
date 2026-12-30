@@ -401,19 +401,28 @@ can read with line selectors. The board's Conversation pane still shows every me
 ### Question threads
 
 Press `Ctrl+D` on a form field (or click its discuss affordance) to move the field's typed text into
-a linked `QUESTION` thread and focus its Input pane. The field locks in the parent form with a
+a linked `QUESTION` thread and focus its Input pane. The thread opens with the complete field
+question as its Director-authored opening row (its list title stays capped at 120 characters), while
+the typed text lives only in the draft until you send it. The field locks in the parent form with a
 placeholder naming that thread; clicking the placeholder reveals it. Only a topic, plan, or
-`QUESTION` parent with an active form can open one, one open `QUESTION` per field, and a `QUESTION`
-can open child `QUESTION`s from its own forms. The parent form cannot be submitted while any direct
-child `QUESTION` is open, and a prose question is refused as on any other thread.
+`QUESTION` parent with an active form can open one (field label 1-2,000 characters), one open
+`QUESTION` per field, and a `QUESTION` can open child `QUESTION`s from its own forms. The parent
+form's Submit stays muted and inert while any direct child `QUESTION` is open, the parent cannot be
+closed or split with open children (`viboard_close` returns `error: "open children"` naming them),
+and a prose question is refused as on any other thread. Plan-linked `QUESTION` cards render under
+their plan with a curvy connector; topic-rooted or orphaned questions stay in the regular question
+group.
 
 A `QUESTION` never closes directly, even after `Ctrl+R`. The director's `viboard_close` must supply
 `answer` (the proposed answer for the linked field, up to 2,000 characters) and posts a close-request
-form that shows it, preselects `keep`, and takes an optional clarification. Choosing `close` stores
-the reply, closes the thread, and backfills the answer into the parent form field; choosing `keep`
-requires a clarification, stays open, and delivers it to the director. A pending close request
-blocks another request, and queued operator input blocks closing until it commits. Reload and replay
-rebuild the links, locks, accepted answers, and close request from the session entries.
+form that shows it, preselects `keep`, keeps a human caption above the radio group, offers no
+discuss control, and takes an optional clarification. Choosing `close` stores the reply, closes the
+thread with `closeAnswer`, and backfills the answer into the parent form field; choosing `keep`
+requires a clarification, stays open, and delivers it to the director. An answerless QUESTION close
+is refused, a pending close request blocks another request, and queued operator input blocks closing
+until it commits. A closed QUESTION awaiting its parent form's backfill is retained even past
+closed-thread retention until the parent is answered or closed. Reload and replay rebuild the links,
+locks, accepted answers, and close request from the session entries.
 
 ### Tool Results
 

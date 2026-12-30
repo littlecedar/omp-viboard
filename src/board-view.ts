@@ -337,7 +337,6 @@ export interface BoardViewDeps {
   openQuestion?: (info: {
     parentId: string;
     field: string;
-    fieldKind: "text" | "choice";
     label: string;
     text: string;
   }) => { ok: true; id: string } | { ok: false; error: string };
@@ -726,21 +725,112 @@ export function threadStatus(
   return { text: "waiting for agent", live: false };
 }
 
-/** One status row: the card's fixed four-cell hanging indent, clipped to the card, never wrapped. */
+/** Plan-rooted QUESTION tree geometry a Threads card paints its curvy connector from. */
+export interface CardTree {
+  /** 0 for a plan (or an unlinked card); 1 for a direct plan QUESTION, +1 per nested QUESTION. */
+  depth: number;
+  /** Whether the card has visible direct QUESTION children in the ordered list. */
+  hasChildren: boolean;
+  /** Per level 1..depth: whether that level's rail continues past this card (later sibling). */
+  continues: readonly boolean[];
+}
+
+function cardTreeKey(tree: CardTree | undefined): string {
+  if (tree === undefined) return "";
+  return `${tree.depth}|${tree.hasChildren ? 1 : 0}|${tree.continues.map(flag => (flag ? 1 : 0)).join("")}`;
+}
+
+interface TreeGlyphs {
+  vertical: string;
+  horizontal: string;
+  teeRight: string;
+  bottomLeft: string;
+}
+
+function fittedTree(tree: CardTree | undefined, width: number): CardTree | undefined {
+  if (tree === undefined) return undefined;
+  if (tree.depth > 0 && 1 + 3 * tree.depth + 2 >= Math.max(1, width)) return undefined;
+  return tree;
+}
+
+function treeGlyphs(theme: Theme | undefined): TreeGlyphs {
+  const box = theme?.symbols.box;
+  return {
+    vertical: box?.vertical ?? " ",
+    horizontal: box?.horizontal ?? " ",
+    teeRight: box?.teeRight ?? " ",
+    bottomLeft: box?.bottomLeft ?? " ",
+  };
+}
+
+/**
+ * The connector cells left of a card's title or body: column 0 keeps the selection bar, every
+ * depth level owns three cells (rail, arm, spacer), and body rows add the next-level rail.
+ */
+function treePrefix(
+  tree: CardTree,
+  row: "title" | "body",
+  selected: boolean,
+  focused: boolean,
+  style: StyleFn,
+  glyphs: TreeGlyphs,
+): string {
+  const paint = selected && focused ? "accent" : "muted";
+  const bar = selected ? style(paint, "▌") : " ";
+  const border = (text: string): string => style("borderMuted", text);
+  if (tree.depth === 0) {
+    if (row === "title") return selected ? style(paint, "▌ ") : style(paint, "  ");
+    const rail = tree.hasChildren ? border(glyphs.vertical) : " ";
+    return selected ? `${bar}${rail}  ` : ` ${rail}  `;
+  }
+  let prefix = bar;
+  for (let level = 1; level <= tree.depth; level += 1) {
+    const continues = tree.continues[level - 1] === true;
+    if (row === "title" && level === tree.depth) {
+      prefix += border(continues ? glyphs.teeRight : glyphs.bottomLeft);
+      prefix += border(glyphs.horizontal);
+      prefix += " ";
+    } else {
+      prefix += continues ? border(glyphs.vertical) : " ";
+      prefix += "  ";
+    }
+  }
+  if (row === "body") {
+    prefix += tree.hasChildren ? border(glyphs.vertical) : " ";
+    prefix += " ";
+  }
+  return prefix;
+}
+
+/** The blank separator row after a card: it carries the rails that connect to what follows. */
+export function questionTreeBlankLine(
+  tree: CardTree,
+  width: number,
+  style: StyleFn,
+  theme?: Theme,
+): string {
+  const fitted = fittedTree(tree, width);
+  if (fitted === undefined || (fitted.depth === 0 && !fitted.hasChildren)) return "";
+  const prefix = treePrefix(fitted, "body", false, false, style, treeGlyphs(theme)).replace(/ +$/, "");
+  return truncateToWidth(prefix, Math.max(1, width));
+}
+
+/** One status row: the card's hanging body indent, clipped to the card, never wrapped. */
 function statusRowLine(
   status: ThreadStatus,
   width: number,
   style: StyleFn,
-  paintLive?: (text: string) => string,
-  gutter?: string,
+  paintLive: ((text: string) => string) | undefined,
+  prefix: string,
+  bodyCol: number,
   staticPaint: ThemeColor = "muted",
 ): string {
-  const text = truncateToWidth(collapse(status.text), Math.max(1, width - 4));
+  const text = truncateToWidth(collapse(status.text), Math.max(1, width - bodyCol));
   const painted =
     status.live && paintLive !== undefined
       ? paintLive(text)
       : style(status.highlight === true ? "warning" : staticPaint, text);
-  return truncateToWidth(`${gutter ?? " "}   ${painted}`, Math.max(1, width));
+  return truncateToWidth(`${prefix}${painted}`, Math.max(1, width));
 }
 
 /**
@@ -774,12 +864,25 @@ export function cardLines(
   focused = true,
   unread = false,
   todo?: TodoCardView,
+  tree?: CardTree,
 ): string[] {
   const safeWidth = Math.max(1, width);
   const time = stamp(thread.messages.at(-1)?.at ?? thread.createdAt, now);
   const paint = selected && focused ? "accent" : "muted";
   const gutter = selected ? style(paint, "▌") : undefined;
   const markerText = selected ? "▌ " : "  ";
+  const treeInfo = fittedTree(tree, safeWidth);
+  const depth = treeInfo !== undefined && treeInfo.depth > 0 ? Math.floor(treeInfo.depth) : 0;
+  const titleCol = depth === 0 ? 2 : 1 + 3 * depth;
+  const bodyCol = titleCol + 2;
+  const glyphs = treeGlyphs(theme);
+  const titlePrefix =
+    depth > 0 && treeInfo !== undefined ? treePrefix(treeInfo, "title", selected, focused, style, glyphs) : "";
+  const titlePrefixWidth = visibleWidth(titlePrefix);
+  const bodyPrefix =
+    treeInfo !== undefined && (depth > 0 || treeInfo.hasChildren)
+      ? treePrefix(treeInfo, "body", selected, focused, style, glyphs)
+      : undefined;
   const parts = threadTitleParts(thread, cost, countdown, todo?.subject);
   const timeWidth = visibleWidth(time);
   let idPart = parts.id;
@@ -793,9 +896,11 @@ export function cardLines(
   const headFor = (subject: string): string => {
     const list = tokens();
     if (subject !== "") list.push(subject);
+    if (depth > 0) return list.join(" ");
     return list.length === 0 ? markerText : `${markerText}${list.join(" ")}`;
   };
-  const fits = (subject: string): boolean => visibleWidth(headFor(subject)) + 1 + timeWidth <= safeWidth;
+  const fits = (subject: string): boolean =>
+    titlePrefixWidth + visibleWidth(headFor(subject)) + 1 + timeWidth <= safeWidth;
   // Whole segments drop from the optional end (countdown → id) until the prefix plus stamp fits;
   // the subject then takes the cells that are left.
   if (!fits("")) waitPart = "";
@@ -810,14 +915,14 @@ export function cardLines(
       subject = parts.subject;
     } else {
       const separator = tokens().length === 0 ? 0 : 1;
-      const room = safeWidth - timeWidth - 1 - visibleWidth(headFor("")) - separator;
+      const room = safeWidth - timeWidth - 1 - titlePrefixWidth - visibleWidth(headFor("")) - separator;
       if (room >= 1) subject = truncateToWidth(parts.subject, room);
     }
   }
   const head = headFor(subject);
-  const gap = safeWidth - visibleWidth(head) - timeWidth;
+  const gap = safeWidth - titlePrefixWidth - visibleWidth(head) - timeWidth;
   const styled = [
-    style(paint, markerText),
+    ...(depth === 0 ? [style(paint, markerText)] : []),
     ...(idPart === "" ? [] : [style(unread ? "accent" : "muted", idPart)]),
     ...(waitPart === "" ? [] : [style("muted", waitPart)]),
     ...(spendPart === "" ? [] : [spendPaint(theme, style, spendPart)]),
@@ -828,10 +933,10 @@ export function cardLines(
   ];
   const first =
     gap >= 1
-      ? `${styled.slice(0, 1).join("")}${styled.slice(1).join(" ")}${style("muted", `${" ".repeat(gap)}${time}`)}`
-      : truncateToWidth(`${head} ${time}`, safeWidth);
-  // The title's text sits at column 2; the body rows hang two cells deeper in both states.
-  const bodyWidth = Math.max(1, safeWidth - 4);
+      ? `${titlePrefix}${styled.slice(0, 1).join("")}${styled.slice(1).join(" ")}${style("muted", `${" ".repeat(gap)}${time}`)}`
+      : truncateToWidth(`${titlePrefix}${head} ${time}`, safeWidth);
+  // The title's text starts at its depth column; the body rows hang two cells deeper in both states.
+  const bodyWidth = Math.max(1, safeWidth - bodyCol);
   const wrappedSummary = todo === undefined ? wrapTextWithAnsi(summaryText(thread), bodyWidth) : undefined;
   const summaryLines =
     wrappedSummary === undefined
@@ -842,16 +947,24 @@ export function cardLines(
   }
   if (summaryLines.length === 0) summaryLines.push("");
   const body = [summaryLines[0] ?? "", summaryLines[1] ?? ""];
-  const rows = [
-    first,
-    selected ? `${gutter}${style("text", `   ${body[0]}`)}` : style("muted", `    ${body[0]}`),
-    selected ? `${gutter}${style("text", `   ${body[1]}`)}` : style("muted", `    ${body[1]}`),
-  ];
+  const bodyLine = (text: string): string => {
+    if (bodyPrefix !== undefined) return `${bodyPrefix}${selected ? style("text", text) : style("muted", text)}`;
+    return selected ? `${gutter}${style("text", `   ${text}`)}` : style("muted", `    ${text}`);
+  };
+  const rows = [first, bodyLine(body[0]), bodyLine(body[1])];
   if (status !== undefined)
     rows.push(
       todo?.ledgerLink === true
         ? todoStatusRowLine(status, safeWidth, style, paintLive, gutter, selected ? "text" : "muted")
-        : statusRowLine(status, safeWidth, style, paintLive, gutter, selected ? "text" : "muted"),
+        : statusRowLine(
+            status,
+            safeWidth,
+            style,
+            paintLive,
+            bodyPrefix ?? (selected ? `${gutter}   ` : "    "),
+            bodyCol,
+            selected ? "text" : "muted",
+          ),
     );
   return rows;
 }
@@ -4132,6 +4245,7 @@ export class BoardView {
         return new BoardForm(parseHtmlForm(decodeFormEntities(html)), {
           title: message.choice === "plan" ? "Plan review" : message.closeRequest === true ? "Close thread" : "Form",
           otherRow: message.choice !== "plan" && message.closeRequest !== true && !isPlanOfferForm(html),
+          showAsk: message.closeRequest !== true,
           answers: this.#formAnswers.get(thread.id),
           theme: this.#deps.theme,
           accent: () => this.#accent,
@@ -4146,10 +4260,11 @@ export class BoardView {
           onAsk: info => this.#askField(info),
           onOpenQuestion: questionId => this.#openQuestion(questionId),
           onBlockedSubmit: ids => {
-            const first = ids[0];
-            if (first === undefined) return;
+            if (ids.length === 0) return;
+            const list = ids.map(id => `[${id}]`).join(", ");
+            const noun = ids.length === 1 ? "QUESTION" : "QUESTION threads";
             this.#showNotice(
-              `ViBoard: Submit waits for [${first}] QUESTION to close before this form can be sent.`,
+              `ViBoard: Submit waits for ${list} ${noun} to close before this form can be sent.`,
               thread.id,
             );
             this.#deps.host.requestRender();
@@ -4179,7 +4294,6 @@ export class BoardView {
     return questionLinksFor(state, parentId).map(link => ({
       id: link.id,
       field: link.field,
-      fieldKind: link.fieldKind,
       label: link.label,
       placeholder: link.status === "open" ? questionLockText(link.id) : "",
       answer: link.answer,
@@ -4223,7 +4337,6 @@ export class BoardView {
     const result = this.#deps.openQuestion({
       parentId: thread.id,
       field: info.field,
-      fieldKind: info.fieldKind,
       label: info.label,
       text: info.text,
     });
@@ -4965,8 +5078,49 @@ export class BoardView {
     return `${formatBudgetClock(view.wallclockMs)}/${formatBudgetClock(limit)}`;
   }
 
+  /** Plan-rooted QUESTION tree geometry for the ordered Threads list, computed before clipping. */
+  #threadTree(threads: readonly Thread[]): Map<string, CardTree> {
+    const byId = new Map(threads.map(thread => [thread.id, thread]));
+    const children = new Map<string, Thread[]>();
+    const rooted = (thread: Thread): boolean => {
+      let current: Thread | undefined = thread;
+      const seen = new Set<string>();
+      while (current !== undefined && current.kind === "question") {
+        if (seen.has(current.id)) return false;
+        seen.add(current.id);
+        const parentId: string | undefined = current.questionLink?.parentId;
+        current = parentId === undefined ? undefined : byId.get(parentId);
+        if (current === undefined || current.status !== "open") return false;
+      }
+      return current !== undefined && current.kind === "plan" && current.status === "open";
+    };
+    for (const thread of threads) {
+      if (thread.kind !== "question" || !rooted(thread)) continue;
+      const parentId = thread.questionLink?.parentId;
+      if (parentId === undefined) continue;
+      const list = children.get(parentId) ?? [];
+      list.push(thread);
+      children.set(parentId, list);
+    }
+    const info = new Map<string, CardTree>();
+    const visit = (node: Thread, depth: number, continues: readonly boolean[]): void => {
+      const kids = children.get(node.id) ?? [];
+      info.set(node.id, { depth, hasChildren: kids.length > 0, continues });
+      kids.forEach((child, index) => visit(child, depth + 1, [...continues, index < kids.length - 1]));
+    };
+    for (const thread of threads) {
+      if (thread.kind === "plan" && thread.status === "open") visit(thread, 0, []);
+    }
+    return info;
+  }
+
   /** Explicit threads-pane signature: every input the cards paint from, plus the 1s countdown bucket. */
-  #threadsSignature(width: number, height: number, threads: readonly Thread[]): string {
+  #threadsSignature(
+    width: number,
+    height: number,
+    threads: readonly Thread[],
+    tree: ReadonlyMap<string, CardTree>,
+  ): string {
     const now = Date.now();
     const seen = this.#seenMap();
     const countdowns = this.#countdowns();
@@ -5035,6 +5189,7 @@ export class BoardView {
           this.#unread(thread, seen) ? "u" : "",
           activity ?? "",
           wait,
+          cardTreeKey(tree.get(thread.id)),
         ].join(","),
       );
     }
@@ -5048,7 +5203,8 @@ export class BoardView {
     // Reserve auto-scrollbar column so content never hits the viewport's truncation.
     const contentWidth = Math.max(1, width - 1);
     const threads = this.#threads();
-    const key = this.#threadsSignature(width, height, threads);
+    const tree = this.#threadTree(threads);
+    const key = this.#threadsSignature(width, height, threads, tree);
     const cachedPane = this.#threadsPaneCache;
     if (cachedPane?.key === key) return cachedPane.rows;
     this.#threadsWidth = contentWidth;
@@ -5100,6 +5256,7 @@ export class BoardView {
       );
       const unread = this.#unread(thread, seen);
       const last = thread.messages.at(-1);
+      const cardTree = tree.get(thread.id);
       const cardKey = [
         contentWidth,
         thread.id === this.#selected ? "s" : "",
@@ -5124,6 +5281,7 @@ export class BoardView {
         unread ? "u" : "",
         activity ?? "",
         thread.kind === "todo" ? `${phasesKey}|${todoSubjectText}` : "",
+        cardTreeKey(cardTree),
       ].join("\0");
       const cachedCard = this.#cardRowsCache.get(thread.id);
       const cardRows =
@@ -5143,6 +5301,7 @@ export class BoardView {
               threadsFocus,
               unread,
               threadTodo,
+              cardTree,
             );
       nextCardCache.set(thread.id, { key: cardKey, rows: cardRows });
       lines.push(...cardRows);
@@ -5159,7 +5318,11 @@ export class BoardView {
           });
         }
       }
-      lines.push("");
+      lines.push(
+        cardTree === undefined
+          ? ""
+          : questionTreeBlankLine(cardTree, contentWidth, this.#style, this.#deps.theme),
+      );
     });
     this.#cardRowsCache = nextCardCache;
     this.#threadsView.setHeight(height);

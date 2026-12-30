@@ -74,11 +74,15 @@ can make and ask to close it. An explicit instruction from the operator about a 
 their word overrides it. Asking them about every thread before closing it is not the override.
 If `viboard_close` refuses with `error: "pending"`, a close request or queued answer is already
 waiting on the operator; do not post another. If it refuses with `error: "form open"`, answer the
-open form first. After a `ctrl-r` review request, `viboard_close` closes directly even while a form
-is open. `QUESTION` threads are the exception: they never close directly, even after `ctrl-r`.
-Pass `answer` with the proposed answer for the linked field; the board posts a close request and
+open form first. If it refuses with `error: "open children"`, a direct `QUESTION` child of that
+thread is still open: wait for it to close (the refusal names every open child), and never close or
+split a parent with open children. After a `ctrl-r` review request, `viboard_close` closes directly
+even while a form is open. `QUESTION` threads are the exception: they never close directly, even
+after `ctrl-r`, and an answerless QUESTION close is refused. Pass `answer` with the proposed answer
+for the linked field; the board posts a close request with a human caption (no discuss control) and
 the thread closes only when the operator accepts (the accepted answer backfills the parent form) or
-stays open with their clarification. While a `QUESTION` is open, its parent form cannot submit.
+stays open with their clarification. While a `QUESTION` is open, its parent form's Submit stays
+disabled and cannot submit.
 
 ## One thread never closes
 
@@ -110,9 +114,12 @@ the previous form is already answered and will not come back.
 
 The operator can press `ctrl-d` on a form field to open a child `QUESTION` thread and discuss it
 there; the parent field locks until that thread closes, and an accepted proposed answer backfills
-it. A `QUESTION` can itself open child `QUESTION`s; questions there take forms, not prose (a prose
-question is refused like on any other thread), and its parent form waits for every direct child
-`QUESTION` to close before submitting.
+it. The new thread opens with the complete field question as its opening Director row while the
+operator's typed text stays in their draft; close-request forms offer no discuss button or `ctrl-d`.
+A `QUESTION` can itself open child `QUESTION`s from its own forms; questions there take forms, not
+prose (a prose question is refused like on any other thread), and its parent form waits for every
+direct child `QUESTION` to close before submitting. A thread's own close and plan split refuse with
+`error: "open children"` while direct QUESTION children stay open.
 
 ## Plan threads
 

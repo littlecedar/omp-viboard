@@ -85,7 +85,9 @@ import {
   EVENT_TYPE,
   MAX_MESSAGE,
   MAX_PROPOSED_ANSWER,
+  MAX_QUESTION_LABEL,
   MAX_READ_CHARS,
+  MAX_TITLE,
   PANE_SHAPE_MIRROR_KEY,
   PANE_SHAPE_TYPE,
   QUESTION_CLOSE_REQUEST_TEXT,
@@ -18326,7 +18328,6 @@ describe("QUESTION threads", () => {
     const opened = deps.openQuestion!({
       parentId: "t1",
       field: "db",
-      fieldKind: "choice",
       label: "Which database?",
       text: "why",
     });
@@ -18571,7 +18572,6 @@ describe("QUESTION threads", () => {
       const nested = deps.openQuestion!({
         parentId: questionId,
         field: "notes",
-        fieldKind: "text",
         label: "Notes",
         text: "detail",
       });
@@ -18580,7 +18580,6 @@ describe("QUESTION threads", () => {
       const duplicate = deps.openQuestion!({
         parentId: questionId,
         field: "notes",
-        fieldKind: "text",
         label: "Notes",
         text: "",
       });
@@ -18615,7 +18614,6 @@ describe("QUESTION threads", () => {
       const duplicate = deps.openQuestion!({
         parentId: "t1",
         field: "db",
-        fieldKind: "choice",
         label: "Which database?",
         text: "",
       });
@@ -18632,7 +18630,6 @@ describe("QUESTION threads", () => {
       const noForm = deps.openQuestion!({
         parentId: opened.details.id!,
         field: "x",
-        fieldKind: "text",
         label: "X",
         text: "",
       });
@@ -18641,11 +18638,226 @@ describe("QUESTION threads", () => {
       const badField = deps.openQuestion!({
         parentId: "t1",
         field: "",
-        fieldKind: "text",
         label: "X",
         text: "",
       });
       expect(badField.ok).toBe(false);
+      const emptyLabel = deps.openQuestion!({
+        parentId: "t1",
+        field: "other",
+        label: "   ",
+        text: "",
+      });
+      expect(emptyLabel.ok).toBe(false);
+      if (!emptyLabel.ok) expect(emptyLabel.error).toContain(`1-${MAX_QUESTION_LABEL}`);
+      const longLabel = deps.openQuestion!({
+        parentId: "t1",
+        field: "other",
+        label: "x".repeat(MAX_QUESTION_LABEL + 1),
+        text: "",
+      });
+      expect(longLabel.ok).toBe(false);
+      if (!longLabel.ok) expect(longLabel.error).toContain(`1-${MAX_QUESTION_LABEL}`);
+    } finally {
+      await close();
+    }
+  });
+
+  test("openQuestion seeds the complete field question as the Director row and keeps typed text only as the draft", async () => {
+    const { pi, fake, deps, close, questionId } = await openQuestionBoard();
+    try {
+      const thread = deps.board().threads.get(questionId)!;
+      expect(thread.messages).toHaveLength(1);
+      expect(thread.messages[0]).toMatchObject({ author: "director", text: "Which database?" });
+      const drafts = pi.entries.filter(entry => entry.customType === DRAFT_TYPE).map(entry => entry.data);
+      expect(drafts).toContainEqual(expect.objectContaining({ id: questionId, text: "why" }));
+      expect(thread.messages.some(message => message.text === "why")).toBe(false);
+      const label = `Which database should the shared staging cluster use for the migration? ${"x".repeat(160)}`;
+      const long = deps.openQuestion!({
+        parentId: "t1",
+        field: "other",
+        label,
+        text: "",
+      });
+      expect(long.ok).toBe(true);
+      if (!long.ok) throw new Error(long.error);
+      const longThread = deps.board().threads.get(long.id)!;
+      expect(longThread.title.length).toBe(MAX_TITLE);
+      expect(longThread.messages).toEqual([{ author: "director", text: label, at: expect.any(Number) }]);
+      // A stored question event still parses without the removed fieldKind.
+      expect(pi.entries.some(entry => entry.data && (entry.data as StoredEvent).kind === "question")).toBe(true);
+      void fake;
+    } finally {
+      await close();
+    }
+  });
+
+  test("viboard_close refuses a parent with open QUESTION children and succeeds after they close", async () => {
+    const { pi, fake, deps, tool, close, questionId } = await openQuestionBoard();
+    try {
+      expect(await deps.sendReply("t1", REVIEW_REQUEST)).toEqual({ ok: true });
+      await drain();
+      const before = pi.entries.length;
+      const refused = await tool.execute("c1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(refused.details).toMatchObject({ action: "close", id: "t1", error: "open children" });
+      expect(refused.content[0]!.text).toContain(`[${questionId}]`);
+      expect(pi.entries).toHaveLength(before);
+      // Even a ctrl-r review request does not bypass the open-child guard.
+      const stillRefused = await tool.execute("c2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(stillRefused.details).toMatchObject({ action: "close", id: "t1", error: "open children" });
+      expect(pi.entries).toHaveLength(before);
+      await postCloseRequest(tool, fake, questionId);
+      expect(await deps.sendForm(questionId, { close_request: "close", clarification: "" })).toEqual({ ok: true });
+      await drain();
+      expect(deps.board().threads.get(questionId)!.status).toBe("closed");
+      const closed = await tool.execute("c3", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(closed.details.error).toBeUndefined();
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+    } finally {
+      await close();
+    }
+  });
+
+  test("a parent close-request answer is refused while a QUESTION child is open, then succeeds", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: async (pi, fake) => {
+        await viboardTool(pi).execute(
+          "s1",
+          { action: "open", title: "Settled", text: "done" },
+          undefined,
+          undefined,
+          fake.ctx,
+        );
+        const closeReq = await viboardTool(pi).execute(
+          "s2",
+          { action: "close", thread: "t1" },
+          undefined,
+          undefined,
+          fake.ctx,
+        );
+        expect(closeReq.details.error).toBeUndefined();
+      },
+    });
+    const tool = viboardTool(pi);
+    try {
+      expect(activeFormMessage(deps.board().threads.get("t1")!)?.closeRequest).toBe(true);
+      const child = deps.openQuestion!({
+        parentId: "t1",
+        field: "close_request",
+        label: "Close this thread?",
+        text: "",
+      });
+      expect(child.ok).toBe(true);
+      if (!child.ok) throw new Error(child.error);
+      const refused = await deps.sendForm("t1", { close_request: "close" });
+      expect(refused).toEqual({
+        ok: false,
+        error: `ViBoard: wait for [${child.id}] QUESTION to close before submitting this form.`,
+      });
+      const parent = deps.board().threads.get("t1")!;
+      expect(parent.status).toBe("open");
+      expect(activeFormMessage(parent)?.closeRequest).toBe(true);
+      await postCloseRequest(tool, fake, child.id, "close");
+      expect(await deps.sendForm(child.id, { close_request: "close", clarification: "" })).toEqual({ ok: true });
+      await drain();
+      expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
+      await drain();
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+    } finally {
+      await close();
+    }
+  });
+
+  test("a plan save is refused while a QUESTION child is open, then closes after it closes", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: async (pi, fake) => seed(pi, fake, planEvents(planChoiceHtml())),
+    });
+    const tool = viboardTool(pi);
+    try {
+      expect(deps.board().threads.get("t1")!.kind).toBe("plan");
+      expect(activeFormMessage(deps.board().threads.get("t1")!)?.choice).toBe("plan");
+      const child = deps.openQuestion!({
+        parentId: "t1",
+        field: "decision",
+        label: "Plan decision",
+        text: "",
+      });
+      expect(child.ok).toBe(true);
+      if (!child.ok) throw new Error(child.error);
+      const refused = await deps.sendForm("t1", { decision: "save" });
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) expect(refused.error).toContain(`[${child.id}]`);
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(activeFormMessage(deps.board().threads.get("t1")!)).toBeDefined();
+      await postCloseRequest(tool, fake, child.id, "save");
+      expect(await deps.sendForm(child.id, { close_request: "close", clarification: "" })).toEqual({ ok: true });
+      await drain();
+      expect(await deps.sendForm("t1", { decision: "save" })).toEqual({ ok: true });
+      await drain();
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+    } finally {
+      await close();
+    }
+  });
+
+  test("a nested QUESTION close request refuses while its child is open and accepts after", async () => {
+    const { fake, deps, tool, close, questionId } = await openQuestionBoard();
+    try {
+      await postCloseRequest(tool, fake, questionId, "postgres");
+      const child = deps.openQuestion!({
+        parentId: questionId,
+        field: "close_request",
+        label: "Close with this answer or keep it open.",
+        text: "",
+      });
+      expect(child.ok).toBe(true);
+      if (!child.ok) throw new Error(child.error);
+      const refused = await deps.sendForm(questionId, { close_request: "close", clarification: "" });
+      expect(refused).toEqual({
+        ok: false,
+        error: `ViBoard: wait for [${child.id}] QUESTION to close before submitting this form.`,
+      });
+      expect(deps.board().threads.get(questionId)!.status).toBe("open");
+      expect(activeFormMessage(deps.board().threads.get(questionId)!)).toBeDefined();
+      await postCloseRequest(tool, fake, child.id, "close");
+      expect(await deps.sendForm(child.id, { close_request: "close", clarification: "" })).toEqual({ ok: true });
+      await drain();
+      expect(await deps.sendForm(questionId, { close_request: "close", clarification: "" })).toEqual({ ok: true });
+      await drain();
+      const thread = deps.board().threads.get(questionId)!;
+      expect(thread.status).toBe("closed");
+      expect(thread.closeAnswer).toBe("postgres");
+    } finally {
+      await close();
+    }
+  });
+
+  test("multi-child wait and close refusals list every open child id", async () => {
+    const { fake, deps, tool, close, questionId } = await openQuestionBoard();
+    try {
+      const second = deps.openQuestion!({
+        parentId: "t1",
+        field: "other",
+        label: "Other",
+        text: "",
+      });
+      expect(second.ok).toBe(true);
+      if (!second.ok) throw new Error(second.error);
+      const refused = await deps.sendForm("t1", { db: "sqlite" });
+      expect(refused).toEqual({
+        ok: false,
+        error: `ViBoard: wait for [${questionId}], [${second.id}] QUESTION threads to close before submitting this form.`,
+      });
+      const closeRefused = await tool.execute(
+        "c1",
+        { action: "close", thread: "t1" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(closeRefused.details).toMatchObject({ action: "close", id: "t1", error: "open children" });
+      expect(closeRefused.content[0]!.text).toContain(`[${questionId}]`);
+      expect(closeRefused.content[0]!.text).toContain(`[${second.id}]`);
     } finally {
       await close();
     }

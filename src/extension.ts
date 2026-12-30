@@ -242,6 +242,7 @@ import {
   normalizeMessage,
   normalizePlanText,
   normalizeTitle,
+  openQuestionChildIds,
   openQuestionThreadsFor,
   openThreads,
   operatorRequestedClose,
@@ -259,6 +260,7 @@ import {
   type BudgetLevel,
   type BudgetSnapshot,
   type BudgetState,
+  type CloseEvent,
   type CostSource,
   type PaneShape,
   type PlanDecision,
@@ -5448,15 +5450,47 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   ): void => {
     const thread = board.threads.get(threadId);
     if (thread?.status !== "open") return;
+    const openChildren = openQuestionChildIds(board, threadId);
+    if (openChildren.length > 0) {
+      const ids = openChildren.map(id => `[${id}]`).join(", ");
+      pi.logger.warn(
+        `ViBoard: thread ${threadId} still has open QUESTION children (${openChildren.join(", ")}); not closing.`,
+      );
+      ctx.ui.notify(
+        `ViBoard: thread ${threadId} still has open QUESTION ${
+          openChildren.length === 1 ? "child" : "children"
+        } (${ids}); not closed.`,
+        "warning",
+      );
+      return;
+    }
     const closeAt = Date.now();
+    let close: CloseEvent;
+    if (thread.kind === "question") {
+      const cleaned =
+        acceptedAnswer === undefined ? "" : sanitizeText(acceptedAnswer.replace(/\r\n?/g, "\n")).trim();
+      if (cleaned === "") {
+        pi.logger.warn(`ViBoard: QUESTION ${threadId} cannot close without an accepted answer.`);
+        ctx.ui.notify(`ViBoard: QUESTION ${threadId} needs an accepted answer before it can close.`, "warning");
+        return;
+      }
+      close = buildCloseEvent(threadId, closeAt, cleaned);
+    } else {
+      close = buildCloseEvent(threadId, closeAt);
+    }
     if (thread.budget !== undefined) flushBudgetThread(threadId, closeAt);
-    const close =
-      thread.kind === "question" && acceptedAnswer !== undefined
-        ? buildCloseEvent(threadId, closeAt, acceptedAnswer)
-        : buildCloseEvent(threadId, closeAt);
     try {
       pi.appendEntry(EVENT_TYPE, close);
-      if (!applyEvent(board, close)) return;
+      if (!applyEvent(board, close)) {
+        pi.logger.warn(`ViBoard: close event for thread ${threadId} was refused; thread kept open.`);
+        ctx.ui.notify(
+          reason === "save"
+            ? "ViBoard: the decision was saved but the thread could not be closed."
+            : "ViBoard: the answer was saved but the thread could not be closed.",
+          "warning",
+        );
+        return;
+      }
       const closedBudget = board.threads.get(threadId)?.budget;
       if (closedBudget !== undefined) delete closedBudget.anchorAt;
       forgetClosedThread(threadId);
@@ -5937,7 +5971,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    */
   const openQuestionThread = (
     ctx: ExtensionContext,
-    input: { parentId: string; field: string; fieldKind: "text" | "choice"; label: string; text: string },
+    input: { parentId: string; field: string; label: string; text: string },
   ): { ok: true; id: string } | { ok: false; error: string } => {
     const parent = board.threads.get(input.parentId);
     if (!parent || parent.status !== "open") {
@@ -5953,12 +5987,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (field === "" || field.length > MAX_QUESTION_FIELD) {
       return { ok: false, error: `ViBoard: the field name must be 1-${MAX_QUESTION_FIELD} characters.` };
     }
-    if (input.fieldKind !== "text" && input.fieldKind !== "choice") {
-      return { ok: false, error: "ViBoard: the field kind must be text or choice." };
-    }
     const label = sanitizeText(String(input.label ?? "")).trim();
-    if (label.length > MAX_QUESTION_LABEL) {
-      return { ok: false, error: `ViBoard: the field label is too long (${label.length} > ${MAX_QUESTION_LABEL} characters).` };
+    if (label === "" || label.length > MAX_QUESTION_LABEL) {
+      return { ok: false, error: `ViBoard: the field label must be 1-${MAX_QUESTION_LABEL} characters.` };
     }
     const text = typeof input.text === "string" ? input.text.replace(/\r\n?/g, "\n") : "";
     if (text.length > MAX_MESSAGE) {
@@ -5968,7 +5999,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (duplicate) {
       return { ok: false, error: `ViBoard: [${duplicate.id}] QUESTION is already open for field "${field}"; discuss there.` };
     }
-    const event = buildQuestionEvent(board, parent.id, field, input.fieldKind, label, Date.now());
+    const event = buildQuestionEvent(board, parent.id, field, label, Date.now());
     try {
       pi.appendEntry(EVENT_TYPE, event);
     } catch (error) {
@@ -5992,9 +6023,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     noteOperatorActivity();
     const active = activeFormMessage(thread);
     if (!active) return { ok: false, error: "ViBoard: this thread has no active form." };
-    const openChild = openQuestionThreadsFor(board, threadId)[0];
-    if (openChild !== undefined) {
-      return { ok: false, error: `ViBoard: wait for [${openChild.id}] QUESTION to close before submitting this form.` };
+    const openChildren = openQuestionThreadsFor(board, threadId);
+    if (openChildren.length > 0) {
+      const ids = openChildren.map(child => `[${child.id}]`).join(", ");
+      const noun = openChildren.length === 1 ? "QUESTION" : "QUESTION threads";
+      return { ok: false, error: `ViBoard: wait for ${ids} ${noun} to close before submitting this form.` };
     }
     const data = sanitizeFormData(incoming);
     if (Object.keys(data).length === 0) return { ok: false, error: "ViBoard: form has no named answers; thread kept open." };
@@ -6793,6 +6826,19 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           return textResult(
             `ViBoard: plan thread ${threadId} has not been decided. Propose it and let the operator choose Save to close it unexecuted, or ask the operator to abandon the plan; the decision arrives through the form, so do not retry the close.`,
             { action: "close", id: threadId, error: "undecided", open: openThreads(board).length },
+          );
+        }
+        // Open direct QUESTION children hold the thread open: closing it would orphan them and
+        // lose their pending answer backfill.
+        const childIds = openQuestionChildIds(board, threadId);
+        if (childIds.length > 0) {
+          const ids = childIds.map(id => `[${id}]`).join(", ");
+          const noun = childIds.length === 1 ? "child" : "children";
+          return textResult(
+            `ViBoard: thread ${threadId} still has open QUESTION ${noun}: ${ids}. Wait for ${
+              childIds.length === 1 ? "it" : "them"
+            } to close before closing this thread.`,
+            { action: "close", id: threadId, error: "open children", open: openThreads(board).length },
           );
         }
         // A pending close request or another unanswered form is the operator's question: asking
