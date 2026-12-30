@@ -376,6 +376,8 @@ function createDeps(world: FixtureWorld, fixture: BenchFixture): BoardViewDeps {
     },
     status: statusFacts,
     markdown: hostMarkdown,
+    paneShapes: () => new Map(),
+    savePaneShape: () => {},
     initialThreadId: world.selected,
     initialFocus: "input",
     composer: DEFAULT_COMPOSER_SETTINGS,

@@ -491,6 +491,8 @@ describe("TODO board interactions", () => {
       saveDraft: (id, text) => {
         drafts.set(id, text);
       },
+      paneShapes: () => new Map(),
+      savePaneShape: () => {},
       stream: () => ({ blocks: [], active: false, updatedAt: undefined }),
       sendReply: async () => ({ ok: true }),
       sendForm: async () => ({ ok: true }),

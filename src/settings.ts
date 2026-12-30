@@ -1,5 +1,5 @@
 import { getPluginSettings } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
-import type { ThreadSort } from "./state";
+import { PANE_PERCENT_MAX, PANE_PERCENT_MIN, type ThreadSort } from "./state";
 
 export const PLUGIN_NAME = "omp-viboard";
 
@@ -10,9 +10,9 @@ export interface PaneLayout {
 }
 
 export const DEFAULT_PANE_LAYOUT: PaneLayout = {
-  leftColumnPercent: 40,
-  threadsPercent: 70,
-  conversationPercent: 70,
+  leftColumnPercent: 34,
+  threadsPercent: 67,
+  conversationPercent: 67,
 };
 
 /** How a reply deadline reaches the director: mid-turn aside, or the next turn's prompt. */
@@ -143,7 +143,7 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   }
   const percent = (value: unknown, fallback: number): number => {
     const parsed = numeric(value);
-    return parsed === undefined ? fallback : Math.max(20, Math.min(80, Math.floor(parsed)));
+    return parsed === undefined ? fallback : Math.max(PANE_PERCENT_MIN, Math.min(PANE_PERCENT_MAX, Math.floor(parsed)));
   };
   knobs.leftColumnPercent = percent(raw.leftColumnPercent, DEFAULT_PANE_LAYOUT.leftColumnPercent);
   knobs.threadsPercent = percent(raw.threadsPercent, DEFAULT_PANE_LAYOUT.threadsPercent);

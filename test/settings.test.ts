@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_KNOBS, PLUGIN_NAME, readKnobs } from "../src/settings";
+import { PANE_PERCENT_MAX, PANE_PERCENT_MIN } from "../src/state";
 
 const manifest = (await Bun.file(new URL("../package.json", import.meta.url)).json()) as {
   omp: { settings: Record<string, { default: unknown; type?: string; values?: string[]; enum?: string[] }> };
@@ -96,14 +97,16 @@ describe("settings", () => {
   });
 
   test("pane percentages floor, accept numeric strings, and clamp", () => {
-    expect(readKnobs({ leftColumnPercent: 10 }).leftColumnPercent).toBe(20);
-    expect(readKnobs({ leftColumnPercent: 90 }).leftColumnPercent).toBe(80);
+    expect(readKnobs({ leftColumnPercent: 10 }).leftColumnPercent).toBe(PANE_PERCENT_MIN);
+    expect(readKnobs({ leftColumnPercent: PANE_PERCENT_MIN - 1 }).leftColumnPercent).toBe(PANE_PERCENT_MIN);
+    expect(readKnobs({ leftColumnPercent: PANE_PERCENT_MAX + 1 }).leftColumnPercent).toBe(PANE_PERCENT_MAX);
+    expect(readKnobs({ leftColumnPercent: 90 }).leftColumnPercent).toBe(PANE_PERCENT_MAX);
     expect(readKnobs({ threadsPercent: "45" }).threadsPercent).toBe(45);
     expect(readKnobs({ conversationPercent: 60.9 }).conversationPercent).toBe(60);
     for (const junk of [Number.NaN, "abc", null, undefined, true, {}]) {
-      expect(readKnobs({ leftColumnPercent: junk }).leftColumnPercent).toBe(40);
-      expect(readKnobs({ threadsPercent: junk }).threadsPercent).toBe(70);
-      expect(readKnobs({ conversationPercent: junk }).conversationPercent).toBe(70);
+      expect(readKnobs({ leftColumnPercent: junk }).leftColumnPercent).toBe(34);
+      expect(readKnobs({ threadsPercent: junk }).threadsPercent).toBe(67);
+      expect(readKnobs({ conversationPercent: junk }).conversationPercent).toBe(67);
     }
   });
 

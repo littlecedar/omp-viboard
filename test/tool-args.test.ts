@@ -39,6 +39,14 @@ describe("ViBoard argument aliases", () => {
     expect(okArgs(normalizeViboardArgs("viboard_post", { text: "T", tid: "t4" }))).toEqual({ text: "T", thread: "t4" });
     expect(okArgs(normalizeViboardArgs("viboard_read", { tid: "t1" }))).toEqual({ thread: "t1" });
     expect(okArgs(normalizeViboardArgs("viboard_close", { thread_id: "t9" }))).toEqual({ thread: "t9" });
+    expect(okArgs(normalizeViboardArgs("viboard_close", { id: "t9", proposed_answer: "yes" }))).toEqual({
+      thread: "t9",
+      answer: "yes",
+    });
+    expect(okArgs(normalizeViboardArgs("viboard_close", { thread: "t9", answer: "canon", proposedAnswer: "alias" }))).toEqual({
+      thread: "t9",
+      answer: "canon",
+    });
     expect(
       okArgs(normalizeViboardArgs("viboard_plan", { heading: "Plan", brief: "Brief text", plan_slug: "slug-1" })),
     ).toEqual({ title: "Plan", text: "Brief text", slug: "slug-1" });
@@ -158,7 +166,8 @@ describe("ViBoard argument aliases", () => {
     expect(normalizeViboardArgs("viboard_close", {})).toEqual({
       ok: false,
       block: true,
-      reason: 'viboard_close: missing required argument "thread". viboard_close takes: thread (string, required).',
+      reason:
+        'viboard_close: missing required argument "thread". viboard_close takes: thread (string, required), answer (string, optional).',
       args: {},
     });
     expect(normalizeViboardArgs("viboard_post", { a: 1, b: 2 })).toMatchObject({
@@ -235,7 +244,7 @@ describe("ViBoard argument aliases", () => {
         ok: false,
         block: true,
         reason:
-          "viboard_close: arguments must be an object. viboard_close takes: thread (string, required).",
+          "viboard_close: arguments must be an object. viboard_close takes: thread (string, required), answer (string, optional).",
       });
     }
     expect(normalizeViboardArgs("viboard_missing", {})).toEqual({
@@ -276,7 +285,7 @@ describe("exported helpers", () => {
 
   test("formatExpectedParams follows declared keys when provided", () => {
     expect(formatExpectedParams(VIBOARD_ARG_SPECS.viboard_close!)).toBe(
-      "viboard_close takes: thread (string, required)",
+      "viboard_close takes: thread (string, required), answer (string, optional)",
     );
     expect(formatExpectedParams(VIBOARD_ARG_SPECS.viboard_post!, ["text", "thread"])).toBe(
       "viboard_post takes: text (string, required), thread (string, optional)",

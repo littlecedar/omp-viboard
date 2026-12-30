@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1761 pass / 0
-fail / 20,987 expect() calls across 28 files, Bun 1.4.5; measured 2026-12-27).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1820 pass / 0
+fail / 21,517 expect() calls across 28 files, Bun 1.4.5; measured 2026-12-29).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,11 +15,11 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.67.2`.
+  repository), AGPL-3.0-only, version `0.68.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
-- 36 source files (23 in `src/`, 13 in `src/tui/`), about 34.7k lines; 28 `bun:test` files plus one
-  helper, about 45.0k lines.
+- 36 source files (23 in `src/`, 13 in `src/tui/`), about 36.2k lines; 28 `bun:test` files plus one
+  helper, about 47.7k lines.
 - User-visible branding is always `ViBoard`; identifiers stay lowercase (`viboard_*` tools, `/viboard`
   command, `omp-viboard` package).
 - `README.md` is the operator manual (quickstart, board, tasks, keys, other install routes,
@@ -218,7 +218,8 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 ### Event-sourced board
 
 - Session entries are `{type:"custom", customType:"omp-viboard", data:<BoardEvent>}` with
-  `EVENT_VERSION = 1`. Events: `create`, `open`, `post`, `reply`, `advisor`, `close`, `propose`,
+  `EVENT_VERSION = 1`. Events: `create`, `open`, `post`, `reply`, `advisor`, `close`, `question`
+  (linked to one parent form field: `title`, `parentId`, `field`, `fieldKind`, `label`), `propose`,
   `promote`, `split`, `recall` (legacy; a recall now leaves no row and writes nothing — the replay
   branch stays for old sessions), `cost` (optional `tokens` and `source: director|task|spawn`; absent
   `legacy`), `deadline` (per-thread countdown/reminder mute), `budget` (nullable token/cost/seconds
@@ -237,8 +238,11 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   `General`, id `t${state.seq + 1}`, the next free thread id) that is appended and applied; a failed
   append logs a warning and leaves the board unchanged. TODO is seeded first so ids are `t0` then the
   next free id, and `rebuildBoard`'s legacy `Oversight`-title promotion and retitling to `General` run
-  first so no duplicate is seeded. Drafts are a second family (`omp-viboard-draft`). Context
-  control adds two more: `omp-viboard-context` (the full marks list, last entry wins) and
+  first so no duplicate is seeded. Drafts are a second family (`omp-viboard-draft`); pane shapes are a
+  third (`omp-viboard-pane-shape`, per durable thread plus the shared `__worker__` sentinel for IRC
+  mirrors): last entry wins, `shape: null` clears, and double-clicking a pane frame resets the
+  selected thread or mirror to the board-open baseline. Context control adds two more:
+  `omp-viboard-context` (the full marks list, last entry wins) and
   `omp-viboard-context-discipline` (strikes and revocation, written only when they change).
 - `applyEvent` is the only mutator, used both live and on replay. `rebuildBoard(entries)` replays
   matching entries, then promotes the newest open thread titled `Oversight` and retitles a legacy
@@ -253,9 +257,10 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   limit, never while an active form, undecided plan review, pending close request, or queued input
   holds it, and preserves the newest row, latest director proposal/form, and newest operator row.
   Append-then-apply failures leave live state untouched and log once per streak. A successful prune
-  cleans every thread-keyed runtime map (drafts, seen, plan-reveal, deadlines, budget notices,
-  ack/prompt, turn sets, run bindings, plan-gate bindings) and clears pruned threads from reloaded
-  drafts. Triggers: `reload()` after rebuild, `showBoard`, main `agent_end` when terminal, host-idle,
+  cleans every thread-keyed runtime map (pane shapes, drafts, seen, plan-reveal, deadlines, budget
+  notices, ack/prompt, turn sets, run bindings, plan-gate bindings) and clears pruned threads from
+  reloaded drafts and pane shapes while keeping the `__worker__` mirror shape. Triggers: `reload()`
+  after rebuild, `showBoard`, main `agent_end` when terminal, host-idle,
   and not compacting or handing off, and `/viboard prune [closed|messages|all]`; never side turns or
   subagents, no timer. `rebuildBoard` applies both kinds in order and pre-scans prune ids to skip
   their replay while keeping `seq`, splits, cost, and trim cutoffs exact. Old builds skip unknown kinds.
@@ -277,17 +282,25 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   (a replayed close on an undecided plan is ignored; the tool returns `error: "undecided"`); split
   requires a plan parent, unique child ids, and 2..6 parts; a review-form reply moves the stage
   (`refine` -> drafting, otherwise approved); `promote` requires an open topic with no plan path and
-  a valid, unused plan URL, then keeps id and messages while setting kind/plan path/drafting. An
-  older build skips the unknown kind and replays a promoted thread as a topic.
+  a valid, unused plan URL, then keeps id and messages while setting kind/plan path/drafting.
+  `question` requires an open topic/plan/question parent with an active form and no other open
+  child for the same field (field 1-200, label 1-2,000); child QUESTIONs may nest, an open direct
+  child blocks submitting the parent form, and only an explicit `closeAnswer` closes a QUESTION with
+  its accepted answer (clipped to 4,000 for backfill). An older build skips the unknown kind and
+  replays a promoted thread as a topic.
 - Closing needs both sides: `viboard_close` closes directly only after the operator's `ctrl-r`
   review request (below); otherwise it posts a board-authored close-request `post` event
   (`closeRequest: true`, carrying `<form>` with radio `close_request`
   values `close`/`keep`, `keep` preselected) and refuses while another form is open
-  (`error: "form open"`) or a close request is already pending (`error: "pending"`). The durable
-  `closeRequest` message marker — not answer data or prose — is what lets only that form's `close`
-  answer close the thread; a normal form carrying a `close_request` field cannot close it.
-  Oversight still refuses `permanent`, an undecided plan still refuses `undecided`, and a legacy
-  raw `close` event still close-replays through `applyEvent`.
+  (`error: "form open"`) or a close request is already pending (`error: "pending"`). A QUESTION
+  never closes directly: `viboard_close` requires `answer` (1-2,000 characters) and posts the same
+  close-request form carrying `proposedAnswer`, preselecting `keep` with an optional clarification;
+  accepting stores the reply, closes with `closeAnswer`, and backfills the parent form field,
+  while keeping requires a clarification and delivers it. The durable `closeRequest` message marker
+  — not answer data or prose — is what lets only that form's `close` answer close the thread; a
+  normal form carrying a `close_request` field cannot close it. Oversight still refuses
+  `permanent`, an undecided plan still refuses `undecided`, and a legacy raw `close` event still
+  close-replays through `applyEvent`.
 - The operator's `ctrl-r` review request is durable consent to close. `operatorRequestedClose`
   reads the newest operator row, skipping director/advisor rows and session notices (compaction,
   gate, error): `notice === "review"` means the request is pending. A later operator reply, form
@@ -297,13 +310,16 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   the ctrl-r direct-close branch, and that branch refuses `error: "pending"` for any other queued
   item on the thread until it commits. `viboard_close` then closes directly with the normal close
   cleanup, even with a form open or a close request pending; otherwise the pending/form-open gates
-  and close-request form apply. A `ctrl-r` request alone never closes the thread.
+  and close-request form apply. QUESTION threads never take the direct-close branch: a `ctrl-r`
+  request is only a review trigger there, while an open form still needs an answer unless that
+  request is the newest operator row. A `ctrl-r` request alone never closes the thread.
 - Tool path: validate -> `pi.appendEntry` -> `applyEvent` -> `afterBoardChange` (widget refresh,
   deadlines, bump). An append throw leaves state untouched and returns `error: "append failed"`.
   Reply and form-answer paths apply even when the append throws (warning only), so a delivered answer
   is not lost.
-- Limits: title 120, message 20,000, form 20,000, slug 64, plan parts 6, run id 200; a plan body
-  is refused above the review cap, never truncated.
+- Limits: title 120, message 20,000, form 20,000, slug 64, plan parts 6, run id 200, question field
+  200, question label 2,000, proposed answer 2,000, clarification 4,000; a plan body is refused
+  above the review cap, never truncated.
 
 ### Operator input queue
 
@@ -384,9 +400,11 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   (the host's plan-mode toggle refuses in vibe mode): the title is the brief's first sentence and the
   full text is its opening message, exactly as `viboard_plan` opens one. Its plan file name is
   derived from the title — sanitized, cut to a 64-character slug at a hyphen, and number-suffixed
-  (`-2`, `-3`, …) until free — so no brief is refused for its slug. The board's plan prompt
-  (`Ctrl+P`) opens one the same way, the typed line as both subject and brief, and shows a refused
-  title inline in the prompt instead of notifying;
+  (`-2`, `-3`, …) until free — so no brief is refused for its slug. `Ctrl+N` opens the board's
+  two-step new-thread menu in Stream: choose Topic (the default) or Plan, then type the title. Plan
+  follows `/plan` semantics through `createPlanThread` — the typed line is both title source and
+  opening brief, the path is free-numbered, and the thread opens with `planStage: "drafting"` —
+  and a refused title shows inline in the menu instead of notifying; `Ctrl+P` is unbound;
   `/plan-review` selects the newest undecided plan review and focuses its form; `/compact [mode]
   [focus]` and `/handoff [--local|focus]` run now when idle and queue for the turn's end otherwise;
   `/shake [elide|images|thinking]` trims the context and paints the host's summary as a `Context`
@@ -725,7 +743,7 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 
 ### Board rendering
 
-- Four panes: Threads/Stream on the left, Conversation/Input on the right. Default 40/60 and 70/30
+- Four panes: Threads/Stream on the left, Conversation/Input on the right. Default 34/66 and 67/33
   splits. Both strips share a row, so a `┼` sits at the divider. Panes are titleless; Conversation,
   Input, and Stream inset content one cell; Conversation and Stream own a scrollbar in the last
   column. Stream is the last stop in the Tab cycle (`threads → conversation → input → stream`), and
@@ -765,15 +783,18 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   last look paints its `[t#]` token in `accent`; the counts are session-runtime and survive a board
   reopen, while read, selected, and Worker cards keep it `muted`. A Worker subject caps at 32 visible
   characters.
-- Status rows: oversight/Worker activity (`idle` fallback) and a plan still `drafting plan` shimmer
-  while live and paint static when the shimmer mode is off; plan `waiting for you` (review) and
-  topic `waiting for you` paint `warning` whether selected or not; plan `approved` and topic
-  `waiting for agent` keep the normal selected/muted paint. A topic says `waiting for you` only
-  when the director's last prose line asks the operator something (an open form always waits).
+- Status rows: oversight/Worker activity (`idle` fallback), an approved plan follows the Director's
+  live activity while a run is in flight and falls back to static `approved` when idle, and a plan
+  still `drafting plan` shimmers while live and paints static when the shimmer mode is off; plan
+  `waiting for you` (review) and topic `waiting for you` paint `warning` whether selected or not;
+  topic `waiting for agent` keeps the normal selected/muted paint. A topic says `waiting for you`
+  only when the director's last prose line asks the operator something (an open form always waits).
   A reply still held in the delivery queue reads `1 response queued` / `N responses queued` and
   outranks every waiting word (including a review plan and the `idle` fallback); a Worker mirror is
   steered, never queued, and keeps its activity row.
-- Stream strip: form marker (`● ask form` / `● plan review`), model with the compact effort glyph,
+- Stream strip: form marker (`● ask form` / `● plan review`), the persistent Director state (the
+  host working text while a main run is in flight, `Working…` when none, static `idle` otherwise;
+  independent of shimmer/motion and clipped last when narrow), model with the compact effort glyph,
   advisor icon when configured, thinking-level word, preset extras, and the live `t/s` segment at
   the right edge. Cost is never drawn. Input strip: the context reading (host gauge ladder, with
   `×N` compactions, the queued-compaction shrink mark and dotted cut share, and armed/running
@@ -835,6 +856,19 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   the first `Esc` clears a selection before the second closes the board. A plain click copies
   nothing. The selection clears on thread switch, TODO/conversation mode change, context detail
   open, compaction cover, and a press outside the selected pane.
+- Thread creation is a modal two-step menu in the Stream pane (`Ctrl+N`, shown only while a
+  creation dep exists): the kind picker (`New thread`, `Thread kind:`, `Topic`/`Plan` rows with an
+  accent `▌ ` selected marker, `↑/↓ choose · Enter next · Esc cancel`) then the title editor
+  (`New thread`/`New plan`, `Thread title:`, inline error, `Enter to create · Esc back`). Only
+  creatable kinds are offered (Topic default, Plan when `createPlanThread` is wired); Esc in the
+  title step returns to kinds keeping the text, and a second Esc cancels and restores the prior
+  focus. The menu outranks Context detail and every form/TODO/composer key; a compaction cover
+  outranks it and cancels it at key time and on the run sync site. It suppresses composer/TODO/form
+  carets, composer popups and form auto-focus. It is modal for pointers too: kind-row hits are
+  recorded in Pane body-local coordinates so a left click selects and advances, while clicks, drags
+  and wheels in Threads, Conversation, Input and Stream outside those rows change neither focus,
+  thread selection, scroll, text selection, copy nor the composer draft; title-step clicks change
+  nothing. `C-n new` is hinted for either creation dep; `C-p` is unbound.
 - `StreamFeed` is an in-memory tail (24 blocks, 8,000 chars per block, 24,000 total) of text,
   thinking, and tool blocks. A tool call is one dim row (`▸ name detail`) with a ` · 3 lines` or
   ` · ✗ exit 1` result tail. The pane keeps earlier turns; only the live rate and turn summary
@@ -909,9 +943,9 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 |`draftSaveDelaySeconds`|0.8 (deprecated, ignored)|`awaitNudge`|true|
 |`promptNudgeGap`|0|`awaitJudgeThreshold`|70|
 |`sessionRenameSeconds`|300|`threadSort`|`activity`|
-|`ircMirrorIdleSeconds`|300|`leftColumnPercent`|40|
-|`initialReplyDeadlineSeconds`|30|`threadsPercent`|70|
-|`initialReplyDeadlineMode`|`nudge`|`conversationPercent`|70|
+|`ircMirrorIdleSeconds`|300|`leftColumnPercent`|34|
+|`initialReplyDeadlineSeconds`|30|`threadsPercent`|67|
+|`initialReplyDeadlineMode`|`nudge`|`conversationPercent`|67|
 |`successiveReplyDeadlineSeconds`|300|`successiveReplyDeadlineMode`|`turn`|
 |`hardUpdateDeadlineSeconds`|600|`contextTool`|true|
 |`compactPrompt`|`auto`|`closedThreadRetentionSeconds`|900|
@@ -985,7 +1019,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.67.2  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.68.0  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1194,8 +1228,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-27 with Bun 1.4.5: **1761 pass / 0 fail / 20,987 expect() calls across 28
-  files** (6.94 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-29 with Bun 1.4.5: **1820 pass / 0 fail / 21,517 expect() calls across 28
+  files** (6.20 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
   `src/<module>.ts` for 21 of them, including `worker-runtime`, `host-worker`, `host-contract`,
@@ -1242,7 +1276,11 @@ is a regression even when the suite is green.
   `todo`/`todo-actor`/`todo-task-budget`/`todo-task-time` event validation, task tags/migration,
   and `/todo` verbs,
   `questionFormError` naming the matched
-  `ASK_PHRASES` entry, `error: "form required"`, `error: "undecided"`, the two-step close agreement
+  `ASK_PHRASES` entry, `error: "form required"`, `error: "undecided"`, QUESTION links (field lock,
+  one open per field, nested children, parent Submit refused until children close, accepted answer
+  backfill), QUESTION close protocol (`answer` required, `proposedAnswer` + durable `closeRequest`
+  marker, acceptance closes with `closeAnswer`, keep needs clarification, never direct-closes on
+  `ctrl-r`, reload/replay), the two-step close agreement
   (`error: "pending"` / `"form open"`, durable `closeRequest` marker, operator row before the close
   event), the `ctrl-r` review-row close predicate and direct close, manifest parity, and skill
   packaging.
@@ -1274,7 +1312,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.67.2`; newest tag `v0.67.2` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.68.0`; newest tag `v0.68.0` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -1325,6 +1363,8 @@ Facts an operator or support reader relies on; they have no better home.
 - Keys go to a visible form even while focus is `input`; `Esc` returns the pane to `input`.
   Board action keys are matched before editor dispatch, so `ctrl+k` (compact), `ctrl-t` (toggle
   update countdown) and `ctrl+u` (update request) run the board action, not the editor motion.
+  `Ctrl+N` opens the new-thread menu (Topic default, Plan second, then title) and is modal over
+  Context detail, forms, TODO and the composer; `Ctrl+P` is unbound.
 - A reply sent from the composer while the thread's form is still active (after `Esc`) carries a
   note asking the director to revise the form if the input changes a question; the form stays open.
 - `/goal`, `/vibe`, `/loop`, `/rename <title>`, and `/btw <question>` run in the composer in place;

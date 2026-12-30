@@ -20,6 +20,16 @@ export const MAX_QUERY_LENGTH = 500;
 export const MAX_QUERY_ANSWER = 1_000;
 /** Refine feedback typed beside the answers on a query form. */
 export const MAX_QUERY_FEEDBACK = 4_000;
+/** Parent form field name a QUESTION thread is linked to. */
+export const MAX_QUESTION_FIELD = 200;
+/** Human label for the linked field, used to find it again after a rename. */
+export const MAX_QUESTION_LABEL = 2_000;
+/** Backfilled field answer read from a closed QUESTION thread's accepted close. */
+export const MAX_QUESTION_ANSWER = 4_000;
+/** Proposed answer carried by a QUESTION close request; fits the escaped close form under MAX_HTML. */
+export const MAX_PROPOSED_ANSWER = 2_000;
+/** Clarification text the operator sends when keeping a QUESTION thread open. */
+export const MAX_CLARIFY = 4_000;
 /** Cap on a run id a cost event may name; registry ids are short, so anything long is corrupt. */
 export const MAX_RUN_ID = 200;
 /** Budget ceilings and the warning band; all caps enforce together and `0` means unset. */
@@ -46,7 +56,15 @@ export const PLAN_URL = new RegExp(`^local://[A-Za-z0-9_-]{1,${MAX_SLUG}}-plan\\
 export type Author = "director" | "operator" | "advisor";
 /** A row that marks the session or records an operator gesture; it never speaks for a side. */
 export type NoticeKind = "compaction" | "update" | "review" | "gate" | "error" | "budget";
-export type ThreadKind = "topic" | "plan" | "irc" | "oversight" | "todo";
+export type ThreadKind = "topic" | "plan" | "question" | "irc" | "oversight" | "todo";
+export type QuestionFieldKind = "text" | "choice";
+/** A QUESTION thread's link back to the parent field it was opened to generate an answer for. */
+export interface QuestionLink {
+  parentId: string;
+  field: string;
+  fieldKind: QuestionFieldKind;
+  label: string;
+}
 export type TodoActorSource = "operator-editor" | "prose" | "operator-command" | "operator-retention";
 export type PlanStage = "drafting" | "review" | "approved";
 
@@ -80,6 +98,8 @@ export interface Message {
   answered?: boolean;
   /** Board-authored close request: the only form whose `close` answer closes the thread. */
   closeRequest?: true;
+  /** QUESTION close request: the proposed field answer the operator accepts or rejects. */
+  proposedAnswer?: string;
 }
 
 export interface Thread {
@@ -97,6 +117,10 @@ export interface Thread {
   agentName?: string;
   /** IRC threads carry the worker's agent definition label (`task`, `sonic`), shown after the session name. */
   agentType?: string;
+  /** A QUESTION thread's parent field link; absent on every other kind. */
+  questionLink?: QuestionLink;
+  /** A QUESTION thread's accepted proposed answer, durable in its close event and read for backfill. */
+  closeAnswer?: string;
   /** When an explicit close or split closed the thread; absent while open and on legacy rows. */
   closedAt?: number;
   /** `ctrl+t` muted this thread's automatic update countdown and deadline reminders. */
@@ -171,6 +195,8 @@ export interface PostEvent {
   notice?: NoticeKind;
   /** Board-authored close request form; only the operator's `close` answer closes the thread. */
   closeRequest?: true;
+  /** QUESTION close request: the proposed field answer, valid only on a question close request. */
+  proposedAnswer?: string;
   at: number;
 }
 
@@ -197,6 +223,21 @@ export interface CloseEvent {
   v: 1;
   kind: "close";
   id: string;
+  /** A QUESTION thread's accepted proposed answer; absent on every other close. */
+  closeAnswer?: string;
+  at: number;
+}
+
+/** Opens a QUESTION thread linked to one parent form field. */
+export interface QuestionEvent {
+  v: 1;
+  kind: "question";
+  id: string;
+  title: string;
+  parentId: string;
+  field: string;
+  fieldKind: QuestionFieldKind;
+  label: string;
   at: number;
 }
 
@@ -376,6 +417,7 @@ export interface TrimEvent {
 export type BoardEvent =
   | CreateEvent
   | OpenEvent
+  | QuestionEvent
   | PostEvent
   | ReplyEvent
   | AdvisorEvent
@@ -824,6 +866,13 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       const notice = optionalNotice(value.notice);
       if (value.closeRequest !== undefined && value.closeRequest !== true) return undefined;
       if (value.closeRequest === true && html === undefined) return undefined;
+      let proposedAnswer: string | undefined;
+      if (value.proposedAnswer !== undefined) {
+        if (value.closeRequest !== true || typeof value.proposedAnswer !== "string") return undefined;
+        const cleaned = sanitizeText(value.proposedAnswer.replace(/\r\n?/g, "\n")).trim();
+        if (cleaned === "" || cleaned.length > MAX_PROPOSED_ANSWER) return undefined;
+        proposedAnswer = cleaned;
+      }
       return {
         v: EVENT_VERSION,
         kind: "post",
@@ -834,6 +883,7 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
         ...(label === undefined ? {} : { label }),
         ...(notice === undefined ? {} : { notice }),
         ...(value.closeRequest === true ? { closeRequest: true as const } : {}),
+        ...(proposedAnswer === undefined ? {} : { proposedAnswer }),
       };
     }
     case "reply": {
@@ -855,8 +905,38 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       if (typeof value.text !== "string" || value.text.length > MAX_MESSAGE) return undefined;
       return { v: EVENT_VERSION, kind: "advisor", id, text: value.text, at };
     }
-    case "close":
-      return { v: EVENT_VERSION, kind: "close", id, at };
+    case "close": {
+      let closeAnswer: string | undefined;
+      if (value.closeAnswer !== undefined) {
+        if (typeof value.closeAnswer !== "string") return undefined;
+        const cleaned = sanitizeText(value.closeAnswer.replace(/\r\n?/g, "\n")).trim();
+        if (cleaned === "" || cleaned.length > MAX_QUESTION_ANSWER) return undefined;
+        closeAnswer = cleaned;
+      }
+      return { v: EVENT_VERSION, kind: "close", id, at, ...(closeAnswer === undefined ? {} : { closeAnswer }) };
+    }
+    case "question": {
+      if (typeof value.title !== "string" || value.title.trim() === "" || value.title.length > MAX_TITLE) return undefined;
+      if (!isThreadId(value.parentId) || value.parentId === id) return undefined;
+      if (typeof value.field !== "string") return undefined;
+      const field = value.field.trim();
+      if (field === "" || field.length > MAX_QUESTION_FIELD) return undefined;
+      if (value.fieldKind !== "text" && value.fieldKind !== "choice") return undefined;
+      if (typeof value.label !== "string") return undefined;
+      const label = value.label.trim();
+      if (label.length > MAX_QUESTION_LABEL) return undefined;
+      return {
+        v: EVENT_VERSION,
+        kind: "question",
+        id,
+        title: value.title,
+        parentId: value.parentId,
+        field,
+        fieldKind: value.fieldKind,
+        label,
+        at,
+      };
+    }
     case "propose": {
       if (typeof value.path !== "string" || !PLAN_URL.test(value.path)) return undefined;
       if (typeof value.text !== "string" || value.text.length < 1 || value.text.length > MAX_MESSAGE) return undefined;
@@ -1063,6 +1143,41 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
     });
     return true;
   }
+  if (event.kind === "question") {
+    if (state.threads.has(event.id)) return false;
+    const parent = state.threads.get(event.parentId);
+    if (!parent || parent.status !== "open") return false;
+    if (parent.kind !== "topic" && parent.kind !== "plan" && parent.kind !== "question") return false;
+    if (activeFormMessage(parent) === undefined) return false;
+    // Parent links always run upward by id, so a child can never close a cycle.
+    if (Number(event.id.slice(1)) <= Number(event.parentId.slice(1))) return false;
+    for (const thread of state.threads.values()) {
+      if (
+        thread.status === "open" &&
+        thread.kind === "question" &&
+        thread.questionLink?.parentId === event.parentId &&
+        thread.questionLink.field === event.field
+      ) {
+        return false;
+      }
+    }
+    state.seq = Math.max(state.seq, Number(event.id.slice(1)));
+    state.threads.set(event.id, {
+      id: event.id,
+      title: event.title,
+      status: "open",
+      createdAt: event.at,
+      messages: [{ author: "operator", text: event.title, at: event.at }],
+      kind: "question",
+      questionLink: {
+        parentId: event.parentId,
+        field: event.field,
+        fieldKind: event.fieldKind,
+        label: event.label,
+      },
+    });
+    return true;
+  }
 
   // Spend folds without the open guard: a settled run's cost survives the card it accumulated under.
   if (event.kind === "cost") {
@@ -1184,6 +1299,8 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
   if (event.kind === "close" && (thread.kind === "oversight" || thread.kind === "todo")) return false;
   // A plan thread closes only after the operator's decision, so a replayed close cannot drop an unapproved plan.
   if (event.kind === "close" && thread.kind === "plan" && thread.planStage !== "approved") return false;
+  // Only a QUESTION thread carries an accepted answer on its close; other kinds keep the old shape.
+  if (event.kind === "close" && event.closeAnswer !== undefined && thread.kind !== "question") return false;
 
   if (event.kind === "propose") {
     if (thread.kind !== "plan") return false;
@@ -1200,6 +1317,8 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
     return true;
   }
   if (event.kind === "post") {
+    if (event.proposedAnswer !== undefined && (event.closeRequest !== true || thread.kind !== "question")) return false;
+    if (event.closeRequest === true && thread.kind === "question" && event.proposedAnswer === undefined) return false;
     thread.messages.push({
       author: "director",
       text: event.text,
@@ -1208,6 +1327,7 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       ...(event.label === undefined ? {} : { label: event.label }),
       ...(event.notice === undefined ? {} : { notice: event.notice }),
       ...(event.closeRequest === true ? { closeRequest: true as const } : {}),
+      ...(event.proposedAnswer === undefined ? {} : { proposedAnswer: event.proposedAnswer }),
     });
     return true;
   }
@@ -1230,6 +1350,9 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
     }
     return true;
   }
+  if (event.kind === "close" && thread.kind === "question" && event.closeAnswer !== undefined) {
+    thread.closeAnswer = event.closeAnswer;
+  }
   thread.status = "closed";
   thread.closedAt = event.at;
   return true;
@@ -1241,6 +1364,9 @@ interface Lifecycle {
   planStage?: PlanStage;
   /** The latest unanswered director form; only a proposal form makes a plan decision count. */
   formKind?: "propose" | "other";
+  /** A QUESTION lifecycle's parent link, for duplicate open parent+field checks. */
+  questionParent?: string;
+  questionField?: string;
 }
 
 /** A real named form control; `data-name` metadata does not make a form answerable. */
@@ -1284,6 +1410,36 @@ function scanPrunedThreads(events: readonly BoardEvent[]): { skip: Set<string>; 
       if (live.has(event.id) || hasTodo) continue;
       hasTodo = true;
       live.set(event.id, { kind: "todo", status: "open" });
+      pruned.delete(event.id);
+      continue;
+    }
+    if (event.kind === "question") {
+      maxSeq = Math.max(maxSeq, Number(event.id.slice(1)));
+      if (live.has(event.id)) continue;
+      const parent = live.get(event.parentId);
+      if (!parent || parent.status !== "open") continue;
+      if (parent.kind !== "topic" && parent.kind !== "plan" && parent.kind !== "question") continue;
+      if (parent.formKind === undefined) continue;
+      if (Number(event.id.slice(1)) <= Number(event.parentId.slice(1))) continue;
+      let duplicate = false;
+      for (const thread of live.values()) {
+        if (
+          thread.status === "open" &&
+          thread.kind === "question" &&
+          thread.questionParent === event.parentId &&
+          thread.questionField === event.field
+        ) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (duplicate) continue;
+      live.set(event.id, {
+        kind: "question",
+        status: "open",
+        questionParent: event.parentId,
+        questionField: event.field,
+      });
       pruned.delete(event.id);
       continue;
     }
@@ -1553,8 +1709,54 @@ export function buildCloseRequestEvent(id: string, now: number): PostEvent {
   };
 }
 
-export function buildCloseEvent(id: string, now: number): CloseEvent {
-  return { v: EVENT_VERSION, kind: "close", id, at: now };
+/** A QUESTION close request: the proposed answer is durable and shown read-only beside the radios. */
+export function buildQuestionCloseRequestEvent(id: string, answer: string, now: number): PostEvent {
+  const proposedAnswer = sanitizeText(answer.replace(/\r\n?/g, "\n")).trim();
+  return {
+    v: EVENT_VERSION,
+    kind: "post",
+    id,
+    text: QUESTION_CLOSE_REQUEST_TEXT,
+    html: questionCloseHtml(proposedAnswer),
+    closeRequest: true,
+    proposedAnswer,
+    at: now,
+  };
+}
+
+export function buildCloseEvent(id: string, now: number, closeAnswer?: string): CloseEvent {
+  const cleaned = closeAnswer === undefined ? undefined : sanitizeText(closeAnswer.replace(/\r\n?/g, "\n")).trim();
+  return {
+    v: EVENT_VERSION,
+    kind: "close",
+    id,
+    ...(cleaned === undefined || cleaned === "" ? {} : { closeAnswer: cleaned }),
+    at: now,
+  };
+}
+
+/** Open a QUESTION thread linked to one parent form field; the id is the next board number. */
+export function buildQuestionEvent(
+  state: BoardState,
+  parentId: string,
+  field: string,
+  fieldKind: QuestionFieldKind,
+  label: string,
+  now: number,
+): QuestionEvent {
+  const cleanField = sanitizeText(field).trim();
+  const cleanLabel = sanitizeText(label).trim();
+  return {
+    v: EVENT_VERSION,
+    kind: "question",
+    id: `t${state.seq + 1}`,
+    title: questionTitle(cleanField, cleanLabel),
+    parentId,
+    field: cleanField,
+    fieldKind,
+    label: cleanLabel,
+    at: now,
+  };
 }
 
 export function buildPruneEvent(threads: readonly string[], seq: number, now: number): PruneEvent {
@@ -1696,8 +1898,156 @@ export function rebuildDrafts(entries: Iterable<unknown>): Map<string, string> {
   return drafts;
 }
 
+export const PANE_SHAPE_TYPE = "omp-viboard-pane-shape";
+/** Durable key sharing one pane shape across every runtime-only IRC worker mirror. */
+export const PANE_SHAPE_MIRROR_KEY = "__worker__";
+export const PANE_PERCENT_MIN = 20;
+export const PANE_PERCENT_MAX = 80;
+
+export interface PaneShape {
+  leftColumnPercent: number;
+  threadsPercent: number;
+  conversationPercent: number;
+}
+
+export interface PaneShapeEvent {
+  v: 1;
+  id: string;
+  shape: PaneShape | null;
+  at: number;
+}
+
+export function isPaneShapeKey(value: unknown): value is string {
+  return value === PANE_SHAPE_MIRROR_KEY || isThreadId(value);
+}
+
+function clampPanePercent(value: number): number {
+  return Math.round(Math.max(PANE_PERCENT_MIN, Math.min(PANE_PERCENT_MAX, value)) * 100) / 100;
+}
+
+export function buildPaneShapeEvent(id: string, shape: PaneShape | null, now: number): PaneShapeEvent {
+  return {
+    v: EVENT_VERSION,
+    id,
+    shape:
+      shape === null
+        ? null
+        : {
+            leftColumnPercent: clampPanePercent(shape.leftColumnPercent),
+            threadsPercent: clampPanePercent(shape.threadsPercent),
+            conversationPercent: clampPanePercent(shape.conversationPercent),
+          },
+    at: now,
+  };
+}
+
+function parsePanePercent(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  if (value < PANE_PERCENT_MIN || value > PANE_PERCENT_MAX) return undefined;
+  return Math.round(value * 100) / 100;
+}
+
+export function parsePaneShapeEvent(value: unknown): PaneShapeEvent | undefined {
+  if (!isPlainObject(value)) return undefined;
+  if (value.v !== EVENT_VERSION) return undefined;
+  if (!isPaneShapeKey(value.id)) return undefined;
+  if (typeof value.at !== "number" || !Number.isFinite(value.at)) return undefined;
+  let shape: PaneShape | null;
+  if (value.shape === null) shape = null;
+  else {
+    if (!isPlainObject(value.shape)) return undefined;
+    const leftColumnPercent = parsePanePercent(value.shape.leftColumnPercent);
+    const threadsPercent = parsePanePercent(value.shape.threadsPercent);
+    const conversationPercent = parsePanePercent(value.shape.conversationPercent);
+    if (leftColumnPercent === undefined || threadsPercent === undefined || conversationPercent === undefined) {
+      return undefined;
+    }
+    shape = { leftColumnPercent, threadsPercent, conversationPercent };
+  }
+  return { v: EVENT_VERSION, id: value.id, shape, at: value.at };
+}
+
+export function rebuildPaneShapes(entries: Iterable<unknown>): Map<string, PaneShape> {
+  const shapes = new Map<string, PaneShape>();
+  for (const entry of entries) {
+    if (!isPlainObject(entry)) continue;
+    if (entry.type !== "custom" || entry.customType !== PANE_SHAPE_TYPE) continue;
+    const event = parsePaneShapeEvent(entry.data);
+    if (!event) continue;
+    if (event.shape === null) shapes.delete(event.id);
+    else shapes.set(event.id, event.shape);
+  }
+  return shapes;
+}
+
 export function openThreads(state: BoardState): Thread[] {
   return [...state.threads.values()].filter(thread => thread.status === "open");
+}
+
+/** A QUESTION thread's title: the field label when it has one, else the field name, capped. */
+export function questionTitle(field: string, label: string): string {
+  const collapsed = (text: string): string => sanitizeText(text).replace(/\s+/g, " ").trim();
+  const raw = collapsed(label) || collapsed(field);
+  return raw.length <= MAX_TITLE ? raw : raw.slice(0, MAX_TITLE).trimEnd();
+}
+
+/** The exact placeholder painted on a parent field locked by an open QUESTION thread. */
+export function questionLockText(id: string): string {
+  return `[${id}] QUESTION opened to generate an answer. Discuss there.`;
+}
+
+export interface QuestionLinkView {
+  id: string;
+  parentId: string;
+  field: string;
+  fieldKind: QuestionFieldKind;
+  label: string;
+  status: Thread["status"];
+  /** A closed QUESTION thread's accepted answer clipped to MAX_QUESTION_ANSWER, else undefined. */
+  answer: string | undefined;
+  clipped: boolean;
+}
+
+/** Direct QUESTION children of one parent, oldest first; only explicit closeAnswer fills an answer. */
+export function questionLinksFor(state: BoardState, parentId: string): QuestionLinkView[] {
+  const children: Thread[] = [];
+  for (const thread of state.threads.values()) {
+    if (thread.kind === "question" && thread.questionLink?.parentId === parentId) children.push(thread);
+  }
+  children.sort(
+    (a, b) => a.createdAt - b.createdAt || Number(a.id.slice(1)) - Number(b.id.slice(1)),
+  );
+  return children.map(thread => {
+    const link = thread.questionLink!;
+    let answer: string | undefined;
+    let clipped = false;
+    if (thread.status === "closed" && thread.closeAnswer !== undefined) {
+      if (thread.closeAnswer.length > MAX_QUESTION_ANSWER) {
+        answer = thread.closeAnswer.slice(0, MAX_QUESTION_ANSWER);
+        clipped = true;
+      } else answer = thread.closeAnswer;
+    }
+    return {
+      id: thread.id,
+      parentId: link.parentId,
+      field: link.field,
+      fieldKind: link.fieldKind,
+      label: link.label,
+      status: thread.status,
+      answer,
+      clipped,
+    };
+  });
+}
+
+/** Direct open QUESTION children of one parent, oldest first. */
+export function openQuestionThreadsFor(state: BoardState, parentId: string): Thread[] {
+  return [...state.threads.values()]
+    .filter(
+      thread =>
+        thread.status === "open" && thread.kind === "question" && thread.questionLink?.parentId === parentId,
+    )
+    .sort((a, b) => a.createdAt - b.createdAt || Number(a.id.slice(1)) - Number(b.id.slice(1)));
 }
 
 /**
@@ -1852,8 +2202,15 @@ export function planThreadTrim(thread: Thread, options: ThreadTrimOptions): Trim
 
 export type ThreadSort = "created" | "activity";
 
-/** Fixed group order: OVERSIGHT, TODO, topic, plan, IRC. */
-export const KIND_RANK: Record<Thread["kind"], number> = { oversight: 0, todo: 1, topic: 2, plan: 3, irc: 4 };
+/** Fixed group order: OVERSIGHT, TODO, topic, plan, QUESTION, IRC. */
+export const KIND_RANK: Record<Thread["kind"], number> = {
+  oversight: 0,
+  todo: 1,
+  topic: 2,
+  plan: 3,
+  question: 4,
+  irc: 5,
+};
 
 /**
  * Group by kind (oversight, TODO, topic, plan, IRC), then within a group either oldest-created first
@@ -2311,7 +2668,9 @@ export function formatList(
           ? " [oversight]"
           : thread.kind === "todo"
             ? todoTag
-            : "";
+            : thread.kind === "question"
+              ? " [question]"
+              : "";
     const last = lastMessage(thread);
     const body = messageText(last).replace(/\s+/g, " ").trim();
     const snippet = shorten(body || "[form]", 160);
@@ -2391,7 +2750,13 @@ export function formatReadThread(thread: Thread, options: ReadThreadOptions = {}
   const count = thread.messages.length;
   const planSuffix = thread.kind === "plan" ? `, plan ${thread.planPath} · ${thread.planStage ?? "drafting"}` : "";
   const kindSuffix =
-    thread.kind === "oversight" ? ", oversight" : thread.kind === "todo" ? ", todo" : "";
+    thread.kind === "oversight"
+      ? ", oversight"
+      : thread.kind === "todo"
+        ? ", todo"
+        : thread.kind === "question" && thread.questionLink !== undefined
+          ? `, question for ${thread.questionLink.parentId} field ${thread.questionLink.field}`
+          : "";
   const baseHeader = `Thread ${thread.id} "${thread.title}" (${thread.status}${kindSuffix}${planSuffix}, ${plural(count, "message")}):`;
   const header = options.todo === undefined ? baseHeader : `${baseHeader}\n${options.todo}`;
   const lines = thread.messages.map((message, index) => {
@@ -2506,6 +2871,8 @@ export const CLOSE_REQUEST_FIELD = "close_request";
 export type CloseRequestChoice = "close" | "keep";
 export const CLOSE_REQUEST_TEXT =
   "Close this thread? The director thinks it is settled; agree to close it, or keep it open.";
+export const QUESTION_CLOSE_REQUEST_TEXT =
+  "QUESTION close request: accept the proposed answer or keep it open.";
 
 /** One radio group; `keep` is preselected so Enter never closes a thread by accident. */
 export function closeRequestHtml(): string {
@@ -2513,6 +2880,30 @@ export function closeRequestHtml(): string {
   <p>Close this thread?</p>
   <label><input type="radio" name="${CLOSE_REQUEST_FIELD}" value="close"> Close the thread</label>
   <label><input type="radio" name="${CLOSE_REQUEST_FIELD}" value="keep" checked> Keep it open</label>
+</form>`;
+}
+
+function escapeQuestionHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * A QUESTION thread's close form: the proposed answer as read-only escaped prose, an
+ * accept/keep radio pair (keep preselected), and the clarification textarea keep requires.
+ */
+export function questionCloseHtml(answer: string): string {
+  const safe = escapeQuestionHtml(sanitizeText(answer.replace(/\r\n?/g, "\n")));
+  return `<form>
+  <p>Proposed answer:</p>
+  <pre>${safe}</pre>
+  <label><input type="radio" name="${CLOSE_REQUEST_FIELD}" value="close"> Close with this answer</label>
+  <label><input type="radio" name="${CLOSE_REQUEST_FIELD}" value="keep" checked> Keep open</label>
+  <textarea name="clarification" placeholder="Clarification (needed when keeping open)" maxlength="${MAX_CLARIFY}"></textarea>
 </form>`;
 }
 
@@ -2524,6 +2915,10 @@ export function closeRequestChoice(data: Record<string, unknown>): CloseRequestC
 
 export function formatCloseRequestResult(id: string): string {
   return `Close request posted on ViBoard thread ${id}; pending the operator's answer — it stays open until they agree.`;
+}
+
+export function formatQuestionCloseRequestResult(id: string): string {
+  return `Close request posted on ViBoard QUESTION thread ${id}; proposed answer recorded; pending the operator's accept or reject.`;
 }
 
 export function formatCloseByOperatorRequestResult(id: string): string {
@@ -2611,6 +3006,8 @@ export interface QueuedInput {
   notice?: NoticeKind;
   /** A close-request form answer; `close` closes the thread at commit after the reply row. */
   closeRequest?: CloseRequestChoice;
+  /** A QUESTION close acceptance: the proposed answer becomes the thread's durable closeAnswer. */
+  closeAnswer?: string;
   /** When it entered the queue; the pending band's age counts from here. */
   queuedAt?: number;
   /** The composer text it carries, restored by a recall; absent for form answers and steers. */

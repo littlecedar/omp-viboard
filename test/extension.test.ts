@@ -84,7 +84,11 @@ import {
   DRAFT_TYPE,
   EVENT_TYPE,
   MAX_MESSAGE,
+  MAX_PROPOSED_ANSWER,
   MAX_READ_CHARS,
+  PANE_SHAPE_MIRROR_KEY,
+  PANE_SHAPE_TYPE,
+  QUESTION_CLOSE_REQUEST_TEXT,
   REVIEW_REQUEST,
   REVIEW_ROW,
   TODO_TASK_GLOBAL_KEY,
@@ -94,12 +98,15 @@ import {
   formatCloseByOperatorRequestResult,
   formatCloseRequestResult,
   formatFormAnswer,
+  formatQuestionCloseRequestResult,
+  questionLinksFor,
   formatList,
   formatReadThread,
   formatReplyMessage,
   lastReplyMessage,
   operatorRequestedClose,
   rebuildBoard,
+  type PaneShape,
   type Thread,
 } from "../src/state";
 import {
@@ -190,6 +197,8 @@ interface StoredEvent {
   label?: string;
   notice?: string;
   closeRequest?: boolean;
+  proposedAnswer?: string;
+  closeAnswer?: string;
   at?: number;
   data?: unknown;
 }
@@ -1022,6 +1031,8 @@ describe("registration", () => {
       }
     }
     expect(pi.tools[0]!.description).toContain("one topic per thread");
+    const closeTool = pi.tools.find(candidate => candidate.name === "viboard_close")!;
+    expect(closeTool.description).toContain("QUESTION needs answer (proposed field answer)");
     const context = pi.tools.find(candidate => candidate.name === "viboard_context")!;
     expect(context.description).toContain("never elide one anchor twice in a turn");
     expect(context.description).toContain("the third revokes the tools");
@@ -1040,6 +1051,7 @@ describe("registration", () => {
     expect(list).toEqual({});
     expect(read!.thread).toMatchObject({ __optional: true });
     expect(close!.thread).toMatchObject({ __optional: false });
+    expect(close!.answer).toMatchObject({ __optional: true });
     expect(plan!.title).toMatchObject({ __optional: false });
     expect(plan!.text).toMatchObject({ __optional: false });
     expect(plan!.slug).toMatchObject({ __optional: true });
@@ -1707,7 +1719,7 @@ describe("tool actions", () => {
     // Closing is destructive: a dropped id must not pick the thread they are still answering.
     const closed = await tool.execute("4", { action: "close" }, undefined, undefined, fake.ctx);
     expect(closed.content[0].text).toBe(
-      'viboard_close: missing required argument "thread". viboard_close takes: thread (string, required).',
+      'viboard_close: missing required argument "thread". viboard_close takes: thread (string, required), answer (string, optional).',
     );
     expect(closed.details).toMatchObject({ action: "close", error: "invalid arguments" });
   });
@@ -2182,13 +2194,14 @@ describe("command", () => {
     const { pi, fake, command } = setup({
       actions: [
         async ({ view }) => {
-          view.render(120);
+          view.render(160);
           view.handleInput("\x0e");
           for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          view.handleInput("\r");
           for (const char of "Oversight") view.handleInput(char);
           view.handleInput("\r");
           for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
-          shown = view.render(120).join("\n");
+          shown = view.render(160).join("\n");
           return { kind: "close" };
         },
       ],
@@ -2199,7 +2212,7 @@ describe("command", () => {
     expect(shown).toContain("already exists");
   });
 
-  test("ctrl-n prompts in the board and opens a new thread", async () => {
+  test("ctrl-n opens the kind menu and creates a new topic thread from input", async () => {
     let selected: string | undefined;
     let text = "";
     const { pi, fake, command } = setup({
@@ -2208,6 +2221,7 @@ describe("command", () => {
           view.render(120);
           view.handleInput("\x0e");
           for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          view.handleInput("\r");
           for (const char of "From key") view.handleInput(char);
           view.handleInput("\r");
           for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
@@ -2224,13 +2238,16 @@ describe("command", () => {
     expect(widgetLines(fake)).toEqual(["ViBoard · 4 threads · 0 plans · 0 waiting · /viboard to open"]);
   });
 
-  test("a cancelled new-thread prompt opens nothing", async () => {
+  test("a cancelled new-thread menu opens nothing", async () => {
     const { pi, fake, command } = setup({
       actions: [
         async ({ view }) => {
           view.render(120);
           view.handleInput("\x0e");
           for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+          view.handleInput("\r");
+          for (const char of "Discarded") view.handleInput(char);
+          view.handleInput("\x1b");
           view.handleInput("\x1b");
           for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
           return { kind: "close" };
@@ -6111,6 +6128,47 @@ describe("command", () => {
     // The tick repaints the open board, and the moment the turn ends the timer is gone.
     expect(renders).toBeGreaterThan(0);
     expect(timerCounts!.after).toBe(timerCounts!.base);
+  });
+
+  test("the Director working indicator renders without shimmer and repaints on turn_end", async () => {
+    let started = "";
+    let turned = "";
+    let ended = "";
+    let startRenders = 0;
+    let turnRenders = 0;
+    let endRenders = 0;
+    const { pi, fake, command } = setup({
+      model: { name: "mock-model" },
+      shimmer: async () => undefined,
+      actions: [
+        async ({ view }) => {
+          const beforeStart = fake.renders;
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          startRenders = fake.renders - beforeStart;
+          started = plain(view.render(120).join("\n"));
+          const beforeTurn = fake.renders;
+          pi.handlers.get("turn_end")!(
+            { type: "turn_end", message: { role: "assistant", usage: { output: 0 } }, toolResults: [] },
+            fake.ctx,
+          );
+          turnRenders = fake.renders - beforeTurn;
+          turned = plain(view.render(120).join("\n"));
+          const beforeEnd = fake.renders;
+          await pi.handlers.get("agent_end")!({}, fake.ctx);
+          endRenders = fake.renders - beforeEnd;
+          ended = plain(view.render(120).join("\n"));
+          return { kind: "close" };
+        },
+      ],
+    });
+    await command.handler("", fake.ctx);
+    expect(startRenders).toBeGreaterThan(0);
+    expect(turnRenders).toBeGreaterThan(0);
+    expect(endRenders).toBeGreaterThan(0);
+    expect(started).toContain("Working…");
+    expect(turned).toContain("Working…");
+    expect(ended).not.toContain("Working…");
+    expect(ended).toContain("idle");
   });
 
   test("composer keys and deferred markers keep the pending shimmer timer instead of churning it", async () => {
@@ -10030,7 +10088,7 @@ expect(view.selectedThreadId).toBe("t3");
         },
         fake.ctx,
       );
-      card = view.render(120).join("\n");
+      card = view.render(160).join("\n");
       return undefined;
     });
     await command.handler("Fresh", fake.ctx);
@@ -10183,7 +10241,7 @@ expect(view.selectedThreadId).toBe("t3");
         },
         fake.ctx,
       );
-      card = view.render(120).join("\n");
+      card = view.render(160).join("\n");
       return undefined;
     });
     await command.handler("Fresh", fake.ctx);
@@ -10429,6 +10487,7 @@ expect(selected).toBe("t3");
       const { pi, fake, command } = setup({ ircSession: () => bus.session });
       runRef("0-Explore", "  running read  ");
       let card = "";
+      let lines: string[] = [];
       fake.actions.push(async ({ view }) => {
         pi.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, lifecycle("started"));
         // The director's own line exists at the same time: a live turn carrying an intent.
@@ -10444,14 +10503,18 @@ expect(selected).toBe("t3");
           fake.ctx,
         );
         selectMirror(view);
-        card = plain(view.render(120).join("\n"));
+        lines = view.render(120).map(plain);
+        card = lines.join("\n");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
       expect(card).toContain("running read");
-      // The Oversight card carries the session's own activity; the mirror card must show only its run's.
+      // The Oversight card and the global Stream strip carry the session's own activity; the mirror
+      // card's own rows must show only its run's.
       expect(card).toContain("fixing the pane gap");
-      const mirrorCard = card.slice(card.indexOf("[t3] WORKER"));
+      const mirrorAt = lines.findIndex(line => line.includes("[t3] WORKER"));
+      expect(mirrorAt).toBeGreaterThanOrEqual(0);
+      const mirrorCard = lines.slice(mirrorAt, mirrorAt + 4).join("\n");
       expect(mirrorCard).toContain("running read");
       expect(mirrorCard).not.toContain("fixing the pane gap");
     });
@@ -11008,7 +11071,7 @@ describe("thread spend", () => {
   async function renderBoard(pi: FakePi, fake: FakeCtx): Promise<string> {
     let text = "";
     fake.actions.push(async ({ view }) => {
-      text = view.render(120).join("\n");
+      text = view.render(160).join("\n");
       return undefined;
     });
     await pi.commands.get("viboard")!.handler("", fake.ctx);
@@ -12395,7 +12458,7 @@ describe("planning threads", () => {
     expect(pi.entries).toHaveLength(0);
   });
 
-  test("the board's plan prompt opens a brief-first plan thread", async () => {
+  test("createPlanThread opens a brief-first plan thread with a free plan path", async () => {
     const { pi, deps, close } = await openBoard();
     const created = deps.createPlanThread?.("auth refresh");
     expect(created).toEqual({ ok: true, id: "t2" });
@@ -12412,7 +12475,7 @@ describe("planning threads", () => {
     await close();
   });
 
-  test("the board's plan prompt refuses an empty title without appending", async () => {
+  test("createPlanThread refuses an empty title without appending", async () => {
     const { pi, deps, close } = await openBoard();
     const before = pi.entries.length;
     expect(deps.createPlanThread?.("")).toEqual({
@@ -12420,6 +12483,46 @@ describe("planning threads", () => {
       error: "ViBoard: title is required (max 120 characters).",
     });
     expect(pi.entries).toHaveLength(before);
+    await close();
+  });
+
+  test("the board's C-n Plan flow opens brief-first plan threads and suffixes duplicate paths", async () => {
+    const { pi, deps, view, close } = await openBoard();
+    const createPlan = (title: string): StoredEvent => {
+      view.render(160);
+      view.handleInput("\x0e");
+      view.handleInput("j");
+      view.handleInput("\r");
+      for (const char of title) view.handleInput(char);
+      view.handleInput("\r");
+      return stored(pi, pi.entries.length - 1);
+    };
+    const first = createPlan("Auth refresh");
+    expect(first).toMatchObject({
+      kind: "open",
+      title: "Auth refresh",
+      text: "Auth refresh",
+      plan: { path: "local://Auth-refresh-plan.md" },
+    });
+    expect(deps.board().threads.get(first.id!)).toMatchObject({
+      kind: "plan",
+      planPath: "local://Auth-refresh-plan.md",
+      planStage: "drafting",
+      status: "open",
+    });
+    const second = createPlan("Auth refresh");
+    expect(second).toMatchObject({
+      kind: "open",
+      title: "Auth refresh",
+      text: "Auth refresh",
+      plan: { path: "local://Auth-refresh-2-plan.md" },
+    });
+    expect(deps.board().threads.get(second.id!)).toMatchObject({
+      kind: "plan",
+      planPath: "local://Auth-refresh-2-plan.md",
+      planStage: "drafting",
+      status: "open",
+    });
     await close();
   });
 });
@@ -13835,7 +13938,8 @@ describe("prompt cache stability", () => {
     acceptsBase("viboard_threads", {});
     acceptsStrict("viboard_threads", {});
     acceptsBase("viboard_close", { thread: "t1" });
-    acceptsStrict("viboard_close", { thread: "t1" });
+    acceptsBase("viboard_close", { thread: "t1", answer: "SQLite" });
+    acceptsStrict("viboard_close", { thread: "t1", answer: null });
     refuses("viboard_close", false, {});
     acceptsBase("viboard_propose", { thread: "t1" });
     acceptsBase("viboard_propose", { thread: "t1", query: ["Which store?"] });
@@ -17926,6 +18030,625 @@ describe("thread retention", () => {
     ]);
     expect(retentionEvents(pi)).toHaveLength(0);
     expect(sub.modeSetCalls).toHaveLength(0);
+  });
+});
+
+describe("pane shapes (extension)", () => {
+  const press = (view: BoardView, row: number, col: number, button = 0): void => {
+    view.handleInput(`\x1b[<${button};${col + 1};${row + 1}M`);
+  };
+  const release = (view: BoardView, row: number, col: number, button = 0): void => {
+    view.handleInput(`\x1b[<${button};${col + 1};${row + 1}m`);
+  };
+  const dividerCol = (view: BoardView, width = 120): number => plain(view.render(width)[0]!).indexOf("┬");
+  const shapeEntries = (pi: FakePi) =>
+    pi.entries
+      .filter(entry => entry.customType === PANE_SHAPE_TYPE)
+      .map(entry => entry.data as { v: number; id: string; shape: PaneShape | null; at: number });
+  const seedTwoTopics = async (pi: FakePi, fake: FakeCtx): Promise<void> => {
+    pi.entries.push(
+      { customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 } },
+      { customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t2", title: "Two", text: "second", at: 20 } },
+    );
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+  };
+
+  test("a divider drag appends one pane shape entry, writes no board event, and a reopen restores it", async () => {
+    const first = await openBoard({ seed: seedTwoTopics });
+    let stored: Array<{ customType: string; data: unknown }>;
+    try {
+      const { pi, deps, view } = first;
+      view.reveal("t1", "threads");
+      const boardEvents = pi.entries.filter(entry => entry.customType === EVENT_TYPE).length;
+      expect(dividerCol(view)).toBe(41);
+      press(view, 2, 41);
+      view.handleInput("\x1b[<32;72;3M");
+      release(view, 2, 71);
+      const entries = shapeEntries(pi);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({
+        v: 1,
+        id: "t1",
+        shape: { leftColumnPercent: 59.75, threadsPercent: 67, conversationPercent: 67 },
+      });
+      expect(deps.paneShapes!().get("t1")).toEqual({
+        leftColumnPercent: 59.75,
+        threadsPercent: 67,
+        conversationPercent: 67,
+      });
+      expect(pi.entries.filter(entry => entry.customType === EVENT_TYPE)).toHaveLength(boardEvents);
+      stored = pi.entries.map(entry => ({ customType: entry.customType, data: entry.data }));
+    } finally {
+      await first.close();
+    }
+    const reopened = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push(...stored);
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      reopened.view.reveal("t1", "threads");
+      expect(dividerCol(reopened.view)).toBe(71);
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  test("switching threads persists and restores each thread's shape", async () => {
+    const { pi, view, close } = await openBoard({ seed: seedTwoTopics });
+    try {
+      view.reveal("t1", "threads");
+      view.render(120);
+      press(view, 2, 41);
+      view.handleInput("\x1b[<32;72;3M");
+      release(view, 2, 71);
+      view.reveal("t2", "threads");
+      expect(dividerCol(view)).toBe(41);
+      press(view, 2, 41);
+      view.handleInput("\x1b[<32;52;3M");
+      release(view, 2, 51);
+      expect(shapeEntries(pi)).toHaveLength(2);
+      expect(shapeEntries(pi)[1]!.shape).toEqual({
+        leftColumnPercent: 42.8,
+        threadsPercent: 67,
+        conversationPercent: 67,
+      });
+      view.reveal("t1", "threads");
+      expect(dividerCol(view)).toBe(71);
+      view.reveal("t2", "threads");
+      expect(dividerCol(view)).toBe(51);
+    } finally {
+      await close();
+    }
+  });
+
+  test("frame double-click reset appends a null shape and preserves other threads", async () => {
+    const { pi, deps, view, close } = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push(
+          { customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 } },
+          { customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t2", title: "Two", text: "second", at: 20 } },
+          {
+            customType: PANE_SHAPE_TYPE,
+            data: { v: 1, id: "t1", shape: { leftColumnPercent: 55, threadsPercent: 50, conversationPercent: 50 }, at: 30 },
+          },
+          {
+            customType: PANE_SHAPE_TYPE,
+            data: { v: 1, id: "t2", shape: { leftColumnPercent: 45, threadsPercent: 50, conversationPercent: 50 }, at: 31 },
+          },
+        );
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      view.reveal("t1", "threads");
+      expect(dividerCol(view)).toBe(65);
+      press(view, 2, 65);
+      release(view, 2, 65);
+      press(view, 2, 65);
+      release(view, 2, 65);
+      const entries = shapeEntries(pi);
+      expect(entries.at(-1)).toMatchObject({ v: 1, id: "t1", shape: null });
+      expect(deps.paneShapes!().has("t1")).toBe(false);
+      expect(deps.paneShapes!().get("t2")).toEqual({
+        leftColumnPercent: 45,
+        threadsPercent: 50,
+        conversationPercent: 50,
+      });
+      expect(dividerCol(view)).toBe(41);
+      expect(view.selectedThreadId).toBe("t1");
+      // Resetting an already-unsaved, baseline thread writes nothing more.
+      const written = shapeEntries(pi).length;
+      press(view, 2, 41);
+      release(view, 2, 41);
+      press(view, 2, 41);
+      release(view, 2, 41);
+      expect(shapeEntries(pi)).toHaveLength(written);
+    } finally {
+      await close();
+    }
+  });
+
+  test("reload rebuilds shapes from the branch, drops missing ids, keeps the mirror sentinel, and ignores malformed entries", async () => {
+    const shape = (left: number): PaneShape => ({ leftColumnPercent: left, threadsPercent: 50, conversationPercent: 50 });
+    const { deps, close } = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push(
+          { customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 } },
+          { customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t2", title: "Two", text: "second", at: 20 } },
+          { customType: PANE_SHAPE_TYPE, data: { v: 1, id: "t1", shape: shape(55), at: 30 } },
+          { customType: PANE_SHAPE_TYPE, data: { v: 1, id: "t99", shape: shape(45), at: 31 } },
+          { customType: PANE_SHAPE_TYPE, data: { v: 1, id: PANE_SHAPE_MIRROR_KEY, shape: shape(60), at: 32 } },
+          { customType: PANE_SHAPE_TYPE, data: { v: 1, id: "bad", shape: shape(40), at: 33 } },
+          {
+            customType: PANE_SHAPE_TYPE,
+            data: { v: 1, id: "t2", shape: { leftColumnPercent: 95, threadsPercent: 50, conversationPercent: 50 }, at: 34 },
+          },
+        );
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      expect(deps.paneShapes!().get("t1")).toEqual(shape(55));
+      expect(deps.paneShapes!().get(PANE_SHAPE_MIRROR_KEY)).toEqual(shape(60));
+      expect(deps.paneShapes!().has("t99")).toBe(false);
+      expect(deps.paneShapes!().has("bad")).toBe(false);
+      expect(deps.paneShapes!().has("t2")).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  test("prune cleanup drops pruned thread shapes but never the mirror sentinel", async () => {
+    const now = Date.now();
+    let settings: Record<string, unknown> = {
+      closedThreadRetentionSeconds: 0,
+      closedThreadRetentionMax: 0,
+      threadMessageRetention: 0,
+    };
+    const shape = (left: number): PaneShape => ({ leftColumnPercent: left, threadsPercent: 50, conversationPercent: 50 });
+    const board = await openBoard({
+      settings: async () => settings,
+      seed: async (pi, fake) => {
+        pi.entries.push(
+          { customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t1", title: "Old", text: "first", at: now - 902_000 } },
+          { customType: EVENT_TYPE, data: { v: 1, kind: "close", id: "t1", at: now - 901_000 } },
+          { customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t2", title: "Live", text: "second", at: now - 5_000 } },
+          { customType: PANE_SHAPE_TYPE, data: { v: 1, id: "t1", shape: shape(55), at: now - 900_000 } },
+          { customType: PANE_SHAPE_TYPE, data: { v: 1, id: "t2", shape: shape(45), at: now - 4_000 } },
+          { customType: PANE_SHAPE_TYPE, data: { v: 1, id: PANE_SHAPE_MIRROR_KEY, shape: shape(60), at: now - 3_000 } },
+        );
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      const { deps, view } = board;
+      expect(deps.paneShapes!().has("t1")).toBe(true);
+      view.reveal("t2", "threads");
+      settings = { ...settings, closedThreadRetentionSeconds: 1, closedThreadRetentionMax: 1 };
+      await deps.viBoardCommand!("/viboard prune closed", "t2");
+      expect(deps.board().threads.has("t1")).toBe(false);
+      expect(deps.paneShapes!().has("t1")).toBe(false);
+      expect(deps.paneShapes!().get("t2")).toEqual(shape(45));
+      expect(deps.paneShapes!().get(PANE_SHAPE_MIRROR_KEY)).toEqual(shape(60));
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("a reload refreshes an open board's ratios and flushes the outgoing dirty shape first", async () => {
+    const board = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push(
+          { customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 } },
+          {
+            customType: PANE_SHAPE_TYPE,
+            data: { v: 1, id: "t1", shape: { leftColumnPercent: 50, threadsPercent: 50, conversationPercent: 50 }, at: 20 },
+          },
+        );
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      const { pi, deps, view, fake } = board;
+      view.reveal("t1", "threads");
+      expect(dividerCol(view)).toBe(60);
+      press(view, 2, 60);
+      view.handleInput("\x1b[<32;72;3M");
+      pi.entries.push({
+        customType: PANE_SHAPE_TYPE,
+        data: { v: 1, id: "t1", shape: { leftColumnPercent: 45, threadsPercent: 55, conversationPercent: 60 }, at: 30 },
+      });
+      const before = pi.entries.length;
+      await pi.handlers.get("session_branch")!({}, fake.ctx);
+      const appended = pi.entries.slice(before).map(entry => entry.data as { id?: string; shape?: PaneShape | null });
+      expect(appended.some(data => data.id === "t1" && data.shape?.leftColumnPercent === 59.75)).toBe(true);
+      expect(deps.paneShapes!().get("t1")).toEqual({
+        leftColumnPercent: 45,
+        threadsPercent: 55,
+        conversationPercent: 60,
+      });
+      expect(dividerCol(view)).toBe(54);
+    } finally {
+      await board.close();
+    }
+  });
+
+  test("an append failure logs a warning and keeps the live shape map", async () => {
+    const { pi, deps, view, close } = await openBoard({ seed: seedTwoTopics });
+    try {
+      view.reveal("t1", "threads");
+      view.render(120);
+      pi.appendError = new Error("disk full");
+      press(view, 2, 41);
+      view.handleInput("\x1b[<32;72;3M");
+      release(view, 2, 71);
+      expect(pi.logger.warn.some(line => line.includes("could not save the pane shape"))).toBe(true);
+      expect(deps.paneShapes!().get("t1")).toEqual({
+        leftColumnPercent: 59.75,
+        threadsPercent: 67,
+        conversationPercent: 67,
+      });
+      expect(shapeEntries(pi)).toHaveLength(0);
+    } finally {
+      pi.appendError = undefined;
+      await close();
+    }
+  });
+});
+
+describe("QUESTION threads", () => {
+  const QUESTION_FORM = [
+    "<form>",
+    "<p>Which database?</p>",
+    '<label><input type="radio" name="db" value="sqlite"> SQLite</label>',
+    '<label><input type="radio" name="db" value="postgres"> Postgres</label>',
+    "</form>",
+  ].join("");
+  const eventsOf = (pi: FakePi): StoredEvent[] => pi.entries.map(entry => entry.data as StoredEvent);
+  const drain = async (): Promise<void> => {
+    for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
+  };
+  const openQuestionBoard = async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: async (pi, fake) => {
+        await viboardTool(pi).execute(
+          "open",
+          { action: "open", title: "Storage", text: "Which?", html: QUESTION_FORM },
+          undefined,
+          undefined,
+          fake.ctx,
+        );
+      },
+    });
+    const tool = viboardTool(pi);
+    const opened = deps.openQuestion!({
+      parentId: "t1",
+      field: "db",
+      fieldKind: "choice",
+      label: "Which database?",
+      text: "why",
+    });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) throw new Error(opened.error);
+    return { pi, fake, deps, tool, close, questionId: opened.id };
+  };
+  const postCloseRequest = async (
+    tool: FakeTool,
+    fake: FakeCtx,
+    id: string,
+    answer = "postgres",
+  ): Promise<void> => {
+    const result = await tool.execute("close", { action: "close", thread: id, answer }, undefined, undefined, fake.ctx);
+    expect(result.details.error).toBeUndefined();
+    expect(result.content[0]!.text).toBe(formatQuestionCloseRequestResult(id));
+  };
+
+  test("viboard_close on a QUESTION needs a proposed answer and posts a close request, never a close", async () => {
+    const { pi, fake, deps, tool, close, questionId } = await openQuestionBoard();
+    try {
+      expect(deps.board().threads.get(questionId)!.kind).toBe("question");
+      const before = pi.entries.length;
+      const missing = await tool.execute(
+        "c0",
+        { action: "close", thread: questionId },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(missing.details).toMatchObject({ action: "close", id: questionId, error: "answer required" });
+      expect(missing.content[0]!.text).toBe(
+        "ViBoard: a QUESTION thread close request needs answer: the proposed answer for the linked field.",
+      );
+      const blank = await tool.execute(
+        "c1",
+        { action: "close", thread: questionId, answer: "   " },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(blank.details).toMatchObject({ error: "answer required" });
+      const oversize = await tool.execute(
+        "c2",
+        { action: "close", thread: questionId, answer: "x".repeat(MAX_PROPOSED_ANSWER + 1) },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(oversize.details).toMatchObject({ error: "answer required" });
+      expect(pi.entries).toHaveLength(before);
+
+      const posted = await tool.execute(
+        "c3",
+        { action: "close", thread: questionId, answer: '  <postgres & "yes">  ' },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(posted.details.error).toBeUndefined();
+      expect(posted.details).toMatchObject({ action: "close", id: questionId });
+      expect(posted.content[0]!.text).toBe(formatQuestionCloseRequestResult(questionId));
+      const thread = deps.board().threads.get(questionId)!;
+      expect(thread.status).toBe("open");
+      expect(activeFormMessage(thread)?.proposedAnswer).toBe('<postgres & "yes">');
+      expect(eventsOf(pi).filter(event => event.kind === "close")).toEqual([]);
+      const stored = eventsOf(pi).at(-1)!;
+      expect(stored).toMatchObject({
+        kind: "post",
+        id: questionId,
+        text: QUESTION_CLOSE_REQUEST_TEXT,
+        closeRequest: true,
+        proposedAnswer: '<postgres & "yes">',
+      });
+      expect(stored.html).toContain("&lt;postgres &amp; &quot;yes&quot;&gt;");
+      // A second request while the first is pending is refused.
+      const pending = await tool.execute(
+        "c4",
+        { action: "close", thread: questionId, answer: "other" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(pending.details).toMatchObject({ action: "close", id: questionId, error: "pending" });
+      expect(pending.content[0]!.text).toContain("already has a pending close request");
+
+      // Non-QUESTION close stays unchanged even when answer is supplied.
+      const opened = await tool.execute(
+        "o2",
+        { action: "open", title: "Settled", text: "done" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      const normalId = opened.details.id!;
+      expect(normalId).not.toBe(questionId);
+      const normal = await tool.execute(
+        "c5",
+        { action: "close", thread: normalId, answer: "ignored" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(normal.content[0]!.text).toBe(formatCloseRequestResult(normalId));
+      const normalEvent = eventsOf(pi).at(-1)!;
+      expect(normalEvent).toMatchObject({ kind: "post", id: normalId, text: CLOSE_REQUEST_TEXT, closeRequest: true });
+      expect(normalEvent.proposedAnswer).toBeUndefined();
+    } finally {
+      await close();
+    }
+  });
+
+  test("Ctrl-r never direct-closes a QUESTION and queued input holds a close request", async () => {
+    const { pi, fake, deps, tool, close, questionId } = await openQuestionBoard();
+    try {
+      expect(await deps.sendReply(questionId, REVIEW_REQUEST)).toEqual({ ok: true });
+      await drain();
+      expect(operatorRequestedClose(deps.board().threads.get(questionId)!)).toBe(true);
+      const requested = await tool.execute(
+        "c1",
+        { action: "close", thread: questionId, answer: "postgres" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(requested.details.error).toBeUndefined();
+      expect(requested.content[0]!.text).toBe(formatQuestionCloseRequestResult(questionId));
+      expect(deps.board().threads.get(questionId)!.status).toBe("open");
+      expect(eventsOf(pi).filter(event => event.kind === "close")).toEqual([]);
+    } finally {
+      await close();
+    }
+
+    // Queued operator input waits before a QUESTION close request can post.
+    const queued = await openQuestionBoard();
+    try {
+      await queued.pi.handlers.get("agent_start")!({}, queued.fake.ctx);
+      expect(await queued.deps.sendReply(queued.questionId, "held input")).toEqual({ ok: true });
+      const before = queued.pi.entries.length;
+      const refused = await queued.tool.execute(
+        "c1",
+        { action: "close", thread: queued.questionId, answer: "postgres" },
+        undefined,
+        undefined,
+        queued.fake.ctx,
+      );
+      expect(refused.details).toMatchObject({ action: "close", id: queued.questionId, error: "pending" });
+      expect(refused.content[0]!.text).toContain("queued input");
+      expect(queued.pi.entries).toHaveLength(before);
+      await queued.pi.handlers.get("agent_end")!({}, queued.fake.ctx);
+      await drain();
+    } finally {
+      await queued.close();
+    }
+  });
+
+  test("accept stores the reply, closes with closeAnswer, and backfills the parent link", async () => {
+    const { pi, fake, deps, tool, close, questionId } = await openQuestionBoard();
+    try {
+      await postCloseRequest(tool, fake, questionId);
+      expect(await deps.sendForm(questionId, { close_request: "close", clarification: "" })).toEqual({ ok: true });
+      await drain();
+      const thread = deps.board().threads.get(questionId)!;
+      expect(thread.status).toBe("closed");
+      expect(thread.closeAnswer).toBe("postgres");
+      const events = eventsOf(pi).filter(event => event.id === questionId);
+      expect(events.slice(-2)).toMatchObject([
+        { kind: "reply", text: "Accepted the proposed answer.", data: { close_request: "close", clarification: "" } },
+        { kind: "close", closeAnswer: "postgres" },
+      ]);
+      expect(pi.sent.at(-1)!.text).toContain("Accepted the proposed answer.");
+      expect(questionLinksFor(deps.board(), "t1")[0]).toMatchObject({ id: questionId, answer: "postgres" });
+      const rebuilt = rebuildBoard(fake.ctx.sessionManager.getBranch());
+      expect(rebuilt.threads.get(questionId)).toMatchObject({ status: "closed", closeAnswer: "postgres" });
+      expect(questionLinksFor(rebuilt, "t1")[0]!.answer).toBe("postgres");
+    } finally {
+      await close();
+    }
+  });
+
+  test("keep requires clarification, stays open, delivers it, and a second proposal can be accepted", async () => {
+    const { pi, fake, deps, tool, close, questionId } = await openQuestionBoard();
+    try {
+      await postCloseRequest(tool, fake, questionId);
+      const blankKeep = await deps.sendForm(questionId, { close_request: "keep" });
+      expect(blankKeep.ok).toBe(false);
+      if (!blankKeep.ok) expect(blankKeep.error).toContain("clarification");
+      const tooLong = await deps.sendForm(questionId, {
+        close_request: "keep",
+        clarification: "x".repeat(4_001),
+      });
+      expect(tooLong.ok).toBe(false);
+      const keep = await deps.sendForm(questionId, {
+        close_request: "keep",
+        clarification: "still unsure",
+      });
+      expect(keep).toEqual({ ok: true });
+      await drain();
+      let thread = deps.board().threads.get(questionId)!;
+      expect(thread.status).toBe("open");
+      expect(thread.closeAnswer).toBeUndefined();
+      expect(activeFormMessage(thread)).toBeUndefined();
+      expect(eventsOf(pi).filter(event => event.kind === "close" && event.id === questionId)).toEqual([]);
+      expect(pi.sent.at(-1)!.text).toContain("Rejected the proposed answer: still unsure");
+      expect(questionLinksFor(deps.board(), "t1")[0]!.answer).toBeUndefined();
+      // The director can propose again; accepting the second proposal closes with that answer.
+      await postCloseRequest(tool, fake, questionId, "sqlite");
+      expect(await deps.sendForm(questionId, { close_request: "close", clarification: "" })).toEqual({ ok: true });
+      await drain();
+      thread = deps.board().threads.get(questionId)!;
+      expect(thread.status).toBe("closed");
+      expect(thread.closeAnswer).toBe("sqlite");
+    } finally {
+      await close();
+    }
+  });
+
+  test("a QUESTION accepts a director form, opens nested QUESTIONs, blocks Submit until they close, and refuses prose questions", async () => {
+    const { pi, fake, deps, tool, close, questionId } = await openQuestionBoard();
+    try {
+      const formHtml = '<form><p>Notes</p><label><input type="text" name="notes"></label></form>';
+      const posted = await tool.execute(
+        "p1",
+        { action: "post", thread: questionId, text: "Next?", html: formHtml },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(posted.details.error).toBeUndefined();
+      expect(activeFormMessage(deps.board().threads.get(questionId)!)).toBeDefined();
+      const beforeProse = pi.entries.length;
+      const prose = await tool.execute(
+        "p2",
+        { action: "post", thread: questionId, text: "Still unsure?" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(prose.details).toMatchObject({ action: "post", id: questionId, error: "form required" });
+      expect(pi.entries).toHaveLength(beforeProse);
+
+      const nested = deps.openQuestion!({
+        parentId: questionId,
+        field: "notes",
+        fieldKind: "text",
+        label: "Notes",
+        text: "detail",
+      });
+      expect(nested.ok).toBe(true);
+      if (!nested.ok) throw new Error(nested.error);
+      const duplicate = deps.openQuestion!({
+        parentId: questionId,
+        field: "notes",
+        fieldKind: "text",
+        label: "Notes",
+        text: "",
+      });
+      expect(duplicate.ok).toBe(false);
+      if (!duplicate.ok) expect(duplicate.error).toContain("already open");
+
+      const blocked = await deps.sendForm(questionId, { notes: "done" });
+      expect(blocked).toEqual({
+        ok: false,
+        error: `ViBoard: wait for [${nested.id}] QUESTION to close before submitting this form.`,
+      });
+      await postCloseRequest(tool, fake, nested.id, "resolved");
+      expect(await deps.sendForm(nested.id, { close_request: "close", clarification: "" })).toEqual({ ok: true });
+      await drain();
+      expect(deps.board().threads.get(nested.id)!.status).toBe("closed");
+      expect(await deps.sendForm(questionId, { notes: "done" })).toEqual({ ok: true });
+      await drain();
+      expect(deps.board().threads.get(questionId)!.messages.at(-1)).toMatchObject({
+        author: "operator",
+        data: { notes: "done" },
+      });
+    } finally {
+      await close();
+    }
+  });
+
+  test("openQuestion validates the parent, active form, duplicate field and draft persistence", async () => {
+    const { pi, fake, deps, tool, close, questionId } = await openQuestionBoard();
+    try {
+      expect(questionId).not.toBe("t1");
+      expect(pi.entries.some(entry => entry.customType === DRAFT_TYPE)).toBe(true);
+      const duplicate = deps.openQuestion!({
+        parentId: "t1",
+        field: "db",
+        fieldKind: "choice",
+        label: "Which database?",
+        text: "",
+      });
+      expect(duplicate.ok).toBe(false);
+      if (!duplicate.ok) expect(duplicate.error).toContain("already open");
+      // A closed parent refuses a question, and a plain thread without a form refuses too.
+      const opened = await tool.execute(
+        "o2",
+        { action: "open", title: "NoForm", text: "plain" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      const noForm = deps.openQuestion!({
+        parentId: opened.details.id!,
+        field: "x",
+        fieldKind: "text",
+        label: "X",
+        text: "",
+      });
+      expect(noForm.ok).toBe(false);
+      if (!noForm.ok) expect(noForm.error).toContain("no active form");
+      const badField = deps.openQuestion!({
+        parentId: "t1",
+        field: "",
+        fieldKind: "text",
+        label: "X",
+        text: "",
+      });
+      expect(badField.ok).toBe(false);
+    } finally {
+      await close();
+    }
   });
 });
 

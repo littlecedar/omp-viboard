@@ -15,7 +15,13 @@ import {
   type MentionPaletteView,
 } from "./tui/editor";
 import { decodeFormEntities } from "./tui/entities";
-import { BoardForm, type FormAnswers, formTextPalette } from "./tui/form";
+import {
+  BoardForm,
+  type AskInfo,
+  type FormAnswers,
+  type FormQuestionLink,
+  formTextPalette,
+} from "./tui/form";
 import { billingSummary, formatTokenCount } from "./tui/format";
 import { type BoardMouseEvent, decodeInput, type MouseEvent, toBoardMouse } from "./tui/keys";
 import { ColumnSplit, type LayoutChild, RowStack } from "./tui/layout";
@@ -82,10 +88,15 @@ import {
   openThreads,
   orderedThreads,
   parseBudgetField,
+  questionLinksFor,
+  questionLockText,
   QUEUE_MARKER,
   REVIEW_REQUEST,
   sanitizeText,
   splitComposer,
+  PANE_PERCENT_MAX,
+  PANE_PERCENT_MIN,
+  PANE_SHAPE_MIRROR_KEY,
   type BoardState,
   type BudgetCaps,
   type BudgetLevel,
@@ -93,6 +104,7 @@ import {
   type ConversationSize,
   type Message,
   type NoticeKind,
+  type PaneShape,
   type Thread,
   type ThreadSort,
   type ThreadSpend,
@@ -164,10 +176,11 @@ const BUDGET_FIELDS = ["tokens", "cost", "seconds"] as const;
 type BudgetField = (typeof BUDGET_FIELDS)[number];
 const BUDGET_FIELD_LABEL: Record<BudgetField, string> = { tokens: "tokens", cost: "cost", seconds: "time" };
 
+type NewThreadKind = "topic" | "plan";
+
 const REVIEW_ACTION = "C-r review & close";
 const COMPACT_ACTION = "C-k compact";
 const NEW_ACTION = "C-n new";
-const PLAN_ACTION = "C-p plan";
 const UPDATE_ACTION = "C-u request update";
 /** The notice row for a reply typed while an ask form is open; the instruction itself stays out of the body. */
 const FORM_OPEN_ROW = "typed while the form is open";
@@ -275,6 +288,12 @@ export interface BoardViewDeps {
   /** Initial thread order; `ctrl-s` flips it for this board session. */
   threadSort?: ThreadSort;
   drafts(): ReadonlyMap<string, string>;
+  /** Saved pane shapes per durable thread id and the shared Worker mirror sentinel. */
+  paneShapes(): ReadonlyMap<string, PaneShape>;
+  /** Persist a thread's/mirror's pane shape; undefined clears the override. */
+  savePaneShape(threadId: string, shape: PaneShape | undefined): void;
+  /** Pointer timing clock for pane-frame double-clicks; defaults to `Date.now`. */
+  now?: () => number;
   /** Runtime-only read state owned by the extension, so a reopened board keeps it: seen message counts. */
   seenCounts?: () => ReadonlyMap<string, number>;
   /** Record a thread as read at `count` messages. */
@@ -314,6 +333,14 @@ export interface BoardViewDeps {
   onComposerChange?: () => void;
   createThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
   createPlanThread?: (title: string) => { ok: true; id: string } | { ok: false; error: string };
+  /** Open a QUESTION thread for one field of the selected thread's active Director form. */
+  openQuestion?: (info: {
+    parentId: string;
+    field: string;
+    fieldKind: "text" | "choice";
+    label: string;
+    text: string;
+  }) => { ok: true; id: string } | { ok: false; error: string };
   cwd: string;
   composer?: ComposerSettings;
   layout?: PaneLayout;
@@ -545,13 +572,14 @@ const IRC_SUBJECT_MAX = 32;
 /** Kind word on the card's first line; a plan's stage lives on its status row, never here. */
 export function threadKindLabel(thread: Thread): string {
   if (thread.kind === "plan") return "PLAN";
+  if (thread.kind === "question") return "QUESTION";
   if (thread.kind === "irc") return "WORKER";
   if (thread.kind === "oversight") return "OVERSIGHT";
   if (thread.kind === "todo") return "TODO";
   return "TOPIC";
 }
 
-/** Per-kind type token color: TOPIC is the host's custom-message purple, never the IRC green. */
+/** Per-kind type token color: TOPIC/QUESTION is the host's custom-message purple, never the IRC green. */
 export function threadKindColor(thread: Thread): ThemeColor {
   if (thread.kind === "plan") return "accent";
   if (thread.kind === "irc") return "success";
@@ -662,8 +690,8 @@ export interface ThreadStatus {
 /**
  * What a thread's fourth row says, with no model calls: a reply still held in the delivery queue
  * says `N responses queued` and outranks everything below; otherwise the Oversight card and an IRC
- * mirror show their own owner's activity (or `idle`), a plan card its stage, and a topic card who it
- * waits on.
+ * mirror show their own owner's activity (or `idle`), a plan card its stage (an approved plan shows
+ * the director's live activity while it works), and a topic card who it waits on.
  */
 export function threadStatus(
   thread: Thread,
@@ -682,7 +710,10 @@ export function threadStatus(
   if (thread.kind === "plan") {
     const stage = thread.planStage ?? "drafting";
     if (stage === "review") return { text: "waiting for you", live: false, highlight: true };
-    if (stage === "approved") return { text: "approved", live: false };
+    if (stage === "approved") {
+      const text = activity === undefined ? "" : collapse(sanitizeText(activity));
+      return text === "" ? { text: "approved", live: false } : { text, live: true };
+    }
     // Drafting is running activity: the director is still writing the plan.
     return { text: "drafting plan", live: true };
   }
@@ -1324,6 +1355,15 @@ interface ContextDetailBodyItem {
   hit?: { kind: "overview"; rowKey: string; selectable: boolean } | { kind: "entry"; entryId: string };
 }
 
+/** Pointer double-click window and slop for resetting the selected thread's pane shape. */
+const PANE_RESET_DOUBLE_CLICK_MS = 500;
+const PANE_RESET_CLICK_SLOP = 1;
+
+/** A pane percentage clamped to the supported band and rounded to two decimals. */
+function panePercent(value: number): number {
+  return Math.round(Math.max(PANE_PERCENT_MIN, Math.min(PANE_PERCENT_MAX, value)) * 100) / 100;
+}
+
 /** Fullscreen four-pane board: threads, stream, conversation, input. */
 export class BoardView {
   /** Set by the host mount; the board routes focus internally. */
@@ -1386,7 +1426,19 @@ export class BoardView {
   #leftRatio: number;
   #threadsRatio: number;
   #conversationRatio: number;
+  /** The board-open settings layout, normalized: the baseline for unsaved threads and frame resets. */
+  #baselineShape: PaneShape;
+  /** Whether the live ratios differ from the selected thread's persisted shape. */
+  #shapeDirty = false;
   #drag: "columns" | "threads" | "conversation" | "cross" | undefined;
+  /** Whether the active drag actually moved a divider. */
+  #dragMoved = false;
+  /** A left press on a pane-frame cell waiting for its release to become a clean click. */
+  #framePress: { row: number; col: number; at: number } | undefined;
+  /** The last clean frame click, for matching a double-click reset. */
+  #lastFrameClick: { row: number; col: number; at: number } | undefined;
+  /** Swallow the release that belongs to the reset press that just fired. */
+  #swallowRelease = false;
   /** A live scrollbar-thumb grab: the view, its render width, the pointer's grip and pane-top row. */
   #scrollDrag: { view: Viewport; width: number; grab: number; origin: number } | undefined;
   #lastWidth = 0;
@@ -1419,7 +1471,11 @@ export class BoardView {
   get #busy(): boolean {
     return this.#progress !== undefined;
   }
-  #titlePrompt: "topic" | "plan" | false = false;
+  #newThread:
+    | { step: "kind" | "title"; kind: NewThreadKind; kinds: readonly NewThreadKind[] }
+    | undefined;
+  /** Kind-menu row hits from the last render, in Pane body-local line indices. */
+  #newThreadHits: Array<{ line: number; kind: NewThreadKind }> = [];
   #titleError: string | undefined;
   #titleFocus: PaneFocus | undefined;
   #dirtyText: string | undefined;
@@ -1517,6 +1573,11 @@ export class BoardView {
   #formAnswers = new Map<string, Readonly<Record<string, FormAnswers>>>();
   /** The form message that was answered: its answers must not be stashed again on release. */
   #formAnswered: Message | undefined;
+  /** The form and links signature last synced, so applyQuestionLinks runs only on a change. */
+  #questionLinksForm: BoardForm | undefined;
+  #questionLinksKey = "";
+  /** The last link failure notice shown for this form, so a stable failure paints once. */
+  #questionLinkNoticeKey = "";
   #formVisible = false;
   #autoFocusForm = false;
   /** The open Context detail overlay: model, load phase, viewed thread, and focus to restore. */
@@ -1538,11 +1599,17 @@ export class BoardView {
     this.#settings = deps.composer ?? DEFAULT_COMPOSER_SETTINGS;
     this.#statusSettings = deps.statusSettings ?? DEFAULT_STATUS_SETTINGS;
     const layout = deps.layout ?? DEFAULT_PANE_LAYOUT;
-    const ratio = (value: number): number => Math.max(0.2, Math.min(0.8, value / 100));
-    this.#leftRatio = ratio(layout.leftColumnPercent);
-    this.#threadsRatio = ratio(layout.threadsPercent);
-    this.#conversationRatio = ratio(layout.conversationPercent);
+    this.#baselineShape = {
+      leftColumnPercent: panePercent(layout.leftColumnPercent),
+      threadsPercent: panePercent(layout.threadsPercent),
+      conversationPercent: panePercent(layout.conversationPercent),
+    };
     this.#selected = deps.initialThreadId;
+    const initialKey = this.#paneShapeKey(this.#selected);
+    const initial = this.#ratiosFor(initialKey === undefined ? undefined : deps.paneShapes().get(initialKey));
+    this.#leftRatio = initial.left;
+    this.#threadsRatio = initial.threads;
+    this.#conversationRatio = initial.conversation;
     this.#focus = deps.initialFocus ?? "threads";
     this.#paint = staticEnvironment(deps.theme);
     this.#editor = new EditorModel({
@@ -1644,10 +1711,12 @@ export class BoardView {
     });
     this.#streamPane = new Pane({
       body: (width, height) => {
-        if (this.#titlePrompt) return this.#renderTitlePrompt(width);
+        if (this.#newThread !== undefined) return this.#renderNewThreadMenu(width);
         return this.#renderStream(width, height);
       },
-      onMouse: (event, line, col, width) => this.#scrollMouse(this.#streamView, event, line, col, width),
+      onMouse: (event, line, col, width) =>
+        this.#newThreadMouse(event, line, col, width) ||
+        this.#scrollMouse(this.#streamView, event, line, col, width),
       pad: 1,
       padRight: 0,
     });
@@ -1662,7 +1731,10 @@ export class BoardView {
       body: (width, height) => {
         this.#budgetHits = [];
         this.#budgetBarRow = -1;
-        if (this.#compactionRun() !== undefined) this.#closeContextDetail(false);
+        if (this.#compactionRun() !== undefined) {
+          this.#closeContextDetail(false);
+          if (this.#newThread !== undefined) this.#closeNewThreadMenu();
+        }
         const overlay = this.#renderCompactOverlay(width, height);
         if (overlay !== undefined) {
           this.#budgetEdit = undefined;
@@ -1683,7 +1755,7 @@ export class BoardView {
         const footer = this.#budgetFooter(width, height);
         const { contentHeight: composerHeight } = this.#paneFooterLayout(height, footer?.length ?? 0);
         const popup =
-          this.focused && this.#focus === "input" && this.#titlePrompt === false
+          this.focused && this.#focus === "input" && this.#newThread === undefined
             ? this.#editor.autocompleteView()
             : { items: [], selected: 0, offset: 0 };
         // The mention palette's scope strip takes one popup row of its own.
@@ -1714,6 +1786,7 @@ export class BoardView {
         (this.#formVisible && this.#form !== undefined) ||
         this.#selectedBudget() !== undefined,
       onMouse: (event, line, col) => {
+        if (this.#newThread !== undefined) return true;
         if (this.#compactionCovering()) return true;
         if (this.#contextDetail !== undefined) return this.#contextDetailMouse(event, line, col);
         if (event.wheel !== null && this.#formVisible && this.#form) {
@@ -1731,7 +1804,7 @@ export class BoardView {
         if (!event.leftClick) return false;
         if (this.#formVisible && this.#form) {
           this.#focus = "form";
-          const hit = this.#form.hitAt(line);
+          const hit = this.#form.hitAt(line, col);
           if (hit) this.#form.handleMouse(hit);
           this.#deps.host.requestRender();
           return true;
@@ -1744,7 +1817,7 @@ export class BoardView {
         }
         this.#focus = "input";
         // The popup's first row is body row 0, above the composer; it is only drawn while focused.
-        if (this.focused && this.#titlePrompt === false) {
+        if (this.focused && this.#newThread === undefined) {
           const popup = this.#editor.autocompleteView();
           const row = line - (popup.mention === undefined ? 0 : 1);
           if (row >= 0 && row < popup.items.length) this.#editor.autocompleteAccept(popup.offset + row);
@@ -2099,6 +2172,95 @@ export class BoardView {
     ]);
   }
 
+  /** Ratios for a saved shape, or the board-open baseline when the thread has none. */
+  #ratiosFor(shape: PaneShape | undefined): { left: number; threads: number; conversation: number } {
+    const source = shape ?? this.#baselineShape;
+    const ratio = (percent: number): number =>
+      Math.max(PANE_PERCENT_MIN / 100, Math.min(PANE_PERCENT_MAX / 100, percent / 100));
+    return {
+      left: ratio(source.leftColumnPercent),
+      threads: ratio(source.threadsPercent),
+      conversation: ratio(source.conversationPercent),
+    };
+  }
+
+  /** The live ratios as the two-decimal percentages a shape entry stores. */
+  #currentShape(): PaneShape {
+    return {
+      leftColumnPercent: panePercent(this.#leftRatio * 100),
+      threadsPercent: panePercent(this.#threadsRatio * 100),
+      conversationPercent: panePercent(this.#conversationRatio * 100),
+    };
+  }
+
+  #applyShape(shape: PaneShape | undefined): void {
+    const ratios = this.#ratiosFor(shape);
+    this.#leftRatio = ratios.left;
+    this.#threadsRatio = ratios.threads;
+    this.#conversationRatio = ratios.conversation;
+    this.#applyLayout();
+  }
+
+  /** The durable shape key for a thread: its own id, the shared mirror sentinel, or undefined. */
+  #paneShapeKey(id: string | undefined): string | undefined {
+    if (id === undefined) return undefined;
+    if (this.#deps.ircThreads?.().some(thread => thread.id === id && thread.kind === "irc")) {
+      return PANE_SHAPE_MIRROR_KEY;
+    }
+    const thread = this.#threads().find(entry => entry.id === id);
+    if (thread?.kind === "irc") return PANE_SHAPE_MIRROR_KEY;
+    if (thread !== undefined) return id;
+    return this.#boardFrame().threads.has(id) ? id : undefined;
+  }
+
+  #loadThreadShape(id: string | undefined): void {
+    const key = this.#paneShapeKey(id);
+    this.#applyShape(key === undefined ? undefined : this.#deps.paneShapes().get(key));
+    this.#shapeDirty = false;
+  }
+
+  /** Save the selected thread's (or mirror's) live shape; equal-to-baseline clears the override. */
+  #persistShape(clear: boolean): void {
+    const key = this.#paneShapeKey(this.#selected);
+    if (key === undefined) return;
+    if (clear) {
+      this.#deps.savePaneShape(key, undefined);
+      this.#shapeDirty = false;
+      return;
+    }
+    if (!this.#shapeDirty) return;
+    const current = this.#currentShape();
+    const baseline = this.#baselineShape;
+    const atBaseline =
+      current.leftColumnPercent === baseline.leftColumnPercent &&
+      current.threadsPercent === baseline.threadsPercent &&
+      current.conversationPercent === baseline.conversationPercent;
+    this.#deps.savePaneShape(key, atBaseline ? undefined : current);
+    this.#shapeDirty = false;
+  }
+
+  /** Flush any unsaved pane shape under the current map before the extension replaces it on reload. */
+  flushPaneShape(): void {
+    this.#persistShape(false);
+  }
+
+  /**
+   * Re-read the selected thread's (or shared mirror's) shape after the extension rebuilt its map on
+   * reload or a branch switch, returning to the baseline when the key has none.
+   */
+  reloadPaneShapes(): void {
+    this.#frameBoardState = undefined;
+    this.#threadsCache = undefined;
+    this.#loadThreadShape(this.#selected);
+    this.#shapeDirty = false;
+    this.#framePress = undefined;
+    this.#lastFrameClick = undefined;
+    this.#swallowRelease = false;
+    this.#dragMoved = false;
+    this.#drag = undefined;
+    this.#deps.host.requestRender();
+  }
+
   get selectedThreadId(): string | undefined {
     return this.#selected;
   }
@@ -2131,12 +2293,15 @@ export class BoardView {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#persistShape(false);
     this.#flushDraft();
     this.#releaseForm();
     this.#contextDetail = undefined;
     this.#contextDetailHits = [];
-    this.#titlePrompt = false;
+    this.#newThread = undefined;
+    this.#newThreadHits = [];
     this.#titleError = undefined;
+    this.#titleFocus = undefined;
     this.#editor.dispose();
     this.#titleEditor.dispose();
     this.#drag = undefined;
@@ -2239,7 +2404,7 @@ export class BoardView {
     const formFocused =
       !contextDetailOpen &&
       this.focused &&
-      this.#titlePrompt === false &&
+      this.#newThread === undefined &&
       (this.#focus === "form" || (formVisible && this.#focus === "input"));
     this.#form?.setCaret(formFocused);
     const todoEditorActive = !contextDetailOpen && this.#todoEditorActive();
@@ -2247,18 +2412,18 @@ export class BoardView {
     const todoPrompt = todoPromptActive ? this.#todoEditor.prompt : undefined;
     const todoBudgetPrompt = todoPromptActive ? this.#todoEditor.budgetPrompt : undefined;
     const todoPromptFocused =
-      this.focused && this.#focus === "input" && !formVisible && !contextDetailOpen && this.#titlePrompt === false;
+      this.focused && this.#focus === "input" && !formVisible && !contextDetailOpen && this.#newThread === undefined;
     this.#todoPromptEditor.setCaret(todoPromptFocused && todoPrompt !== undefined && todoPrompt.kind !== "confirm-delete");
     this.#todoBudgetEditor.setCaret(todoPromptFocused && todoBudgetPrompt !== undefined);
     this.#editor.setCaret(
       this.focused &&
         this.#focus === "input" &&
         !formVisible &&
-        this.#titlePrompt === false &&
+        this.#newThread === undefined &&
         !todoPromptActive &&
         !contextDetailOpen,
     );
-    this.#titleEditor.setCaret(this.focused && this.#titlePrompt !== false);
+    this.#titleEditor.setCaret(this.focused && this.#newThread?.step === "title");
     const formEditor = formFocused ? this.#form?.activeEditor() : undefined;
     const todoInputEditor =
       todoPromptFocused && todoPrompt !== undefined && todoPrompt.kind !== "confirm-delete"
@@ -2267,8 +2432,10 @@ export class BoardView {
           ? this.#todoBudgetEditor.node
           : undefined;
     const inputEditor =
-      this.#titlePrompt !== false
-        ? this.#titleEditor.node
+      this.#newThread !== undefined
+        ? this.#newThread.step === "title"
+          ? this.#titleEditor.node
+          : undefined
         : contextDetailOpen
           ? undefined
           : todoInputEditor !== undefined
@@ -2426,7 +2593,14 @@ export class BoardView {
   /** One key; true keeps it from the host (the board is a fullscreen modal). */
   #handleKey(key: KeyEvent): boolean {
     // The overlay covers the composer: typing waits for it; escape keeps its normal meaning.
-    if (this.#compactionCovering() && key.id !== "escape") return true;
+    if (this.#compactionCovering()) {
+      if (this.#newThread !== undefined) this.#closeNewThreadMenu();
+      if (key.id !== "escape") return true;
+    } else if (this.#newThread !== undefined) {
+      this.#newThreadKey(key);
+      this.#deps.host.requestRender();
+      return true;
+    }
     if (this.#contextDetail !== undefined && !this.#compactionCovering()) {
       const passThrough = key.id === "tab" || key.id === "shift+tab" || key.id.startsWith("ctrl+");
       if (!passThrough) {
@@ -2435,16 +2609,6 @@ export class BoardView {
         return true;
       }
     }
-    if (this.#titlePrompt) {
-      if (key.id === "escape") {
-        this.#closeTitlePrompt();
-        this.#deps.host.requestRender();
-        return true;
-      }
-      this.#titleEditor.handleKey(key);
-      this.#deps.host.requestRender();
-      return true;
-    }
     if (this.#budgetEdit !== undefined && this.#budgetKey(key)) return true;
     // The open composer popup owns up/down/tab/enter/escape; every other key flows as today.
     if (this.#focus === "input" && !(this.#formVisible && this.#form) && this.#editor.autocompleteKey(key)) {
@@ -2452,12 +2616,8 @@ export class BoardView {
       return true;
     }
     if (this.#todoKeyScope() && this.#todoKey(key)) return true;
-    if (key.id === "ctrl+p") {
-      this.#openTitlePrompt("plan");
-      return true;
-    }
     if (key.id === "ctrl+n") {
-      this.#openTitlePrompt("topic");
+      this.#openNewThreadMenu();
       return true;
     }
     if (
@@ -2541,6 +2701,23 @@ export class BoardView {
     }
     const visibleForm = this.#formVisible ? this.#form : undefined;
     const formFocused = visibleForm !== undefined && (this.#focus === "form" || this.#focus === "input");
+    if (key.id === "ctrl+d") {
+      if (
+        formFocused &&
+        !this.#compactionCovering() &&
+        this.#newThread === undefined &&
+        this.#contextDetail === undefined &&
+        this.#budgetEdit === undefined &&
+        !(this.#todoEditorActive() && this.#todoEditor.activePrompt !== undefined)
+      ) {
+        const info = visibleForm.askInfo();
+        if (info !== undefined) {
+          this.#askField(info);
+          this.#deps.host.requestRender();
+          return true;
+        }
+      }
+    }
     if (key.id === "tab" || key.id === "shift+tab") {
       if (this.#focus === "form") {
         this.#form?.handleKey(key);
@@ -2870,11 +3047,13 @@ export class BoardView {
     return true;
   }
 
-  /** A paste goes where the cursor is: the title prompt, the form's field, or the composer. */
+  /** A paste goes where the cursor is: the menu title step, the form's field, or the composer. */
   #handlePaste(paste: PasteEvent): boolean {
     if (this.#compactionCovering()) return true;
+    if (this.#newThread !== undefined) {
+      return this.#newThread.step === "title" ? this.#titleEditor.handlePaste(paste) : true;
+    }
     if (this.#contextDetail !== undefined) return true;
-    if (this.#titlePrompt) return this.#titleEditor.handlePaste(paste);
     const form = this.#formVisible ? this.#form : undefined;
     if (form && (this.#focus === "form" || this.#focus === "input")) return form.handlePaste(paste);
     if (this.#todoEditorActive()) {
@@ -2898,9 +3077,113 @@ export class BoardView {
     return form ? form.handlePaste(paste) : this.#editor.handlePaste(paste);
   }
 
+  /** Clear the selected thread's (or shared mirror's) saved shape and return to the baseline. */
+  #resetPaneShape(): void {
+    const key = this.#paneShapeKey(this.#selected);
+    if (key !== undefined) this.#persistShape(true);
+    this.#applyShape(undefined);
+    this.#shapeDirty = false;
+    this.#framePress = undefined;
+    this.#lastFrameClick = undefined;
+    this.#drag = undefined;
+    this.#dragMoved = false;
+    this.#swallowRelease = true;
+    this.#deps.host.requestRender();
+  }
+
+  /**
+   * Whether a board cell is pane-frame chrome: the one-cell ring around any pane rect, outside
+   * every pane body and below/above the footer row. Interactive frame controls keep their clicks.
+   */
+  #frameResetCell(row: number, col: number): boolean {
+    if (this.#lastWidth <= 0 || this.#lastHeight <= 0) return false;
+    // Full chrome keeps the review link on the footer row; compact chrome makes it the bottom border.
+    if (row === this.#footerRow()) return false;
+    if (row === 0) {
+      const { sort } = this.#frameStatusLayout(this.#lastWidth);
+      if (sort !== undefined && col >= sort.start && col < sort.end) return false;
+    }
+    if (this.#inputStripCell(row, col) !== undefined) return false;
+    const width = this.#lastWidth;
+    for (const rect of [
+      this.#paneRect(this.#left, 0, true, width),
+      this.#paneRect(this.#left, 2, true, width),
+      this.#paneRect(this.#right, 0, false, width),
+      this.#paneRect(this.#right, 2, false, width),
+    ]) {
+      if (rect === undefined) continue;
+      if (col < rect.left - 1 || col > rect.right + 1 || row < rect.top - 1 || row > rect.bottom + 1) continue;
+      if (col >= rect.left && col <= rect.right && row >= rect.top && row <= rect.bottom) continue;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Track frame clicks for the double-click pane reset. Returns true when the event was the reset
+   * press or the release that press swallows, so no drag, selection, or pane routing sees it.
+   */
+  #frameResetMouse(board: BoardMouseEvent): boolean {
+    if (board.motion || board.wheel !== null) {
+      this.#framePress = undefined;
+      this.#lastFrameClick = undefined;
+      return false;
+    }
+    if (board.leftClick) {
+      this.#swallowRelease = false;
+      this.#dragMoved = false;
+      if (!this.#frameResetCell(board.row, board.col)) {
+        this.#framePress = undefined;
+        this.#lastFrameClick = undefined;
+        return false;
+      }
+      const now = (this.#deps.now ?? Date.now)();
+      const prior = this.#lastFrameClick;
+      if (
+        prior !== undefined &&
+        now - prior.at <= PANE_RESET_DOUBLE_CLICK_MS &&
+        Math.abs(board.row - prior.row) <= PANE_RESET_CLICK_SLOP &&
+        Math.abs(board.col - prior.col) <= PANE_RESET_CLICK_SLOP
+      ) {
+        this.#resetPaneShape();
+        return true;
+      }
+      this.#framePress = { row: board.row, col: board.col, at: now };
+      this.#lastFrameClick = undefined;
+      return false;
+    }
+    if (board.leftRelease) {
+      if (this.#swallowRelease) {
+        this.#swallowRelease = false;
+        return true;
+      }
+      const press = this.#framePress;
+      this.#framePress = undefined;
+      if (
+        press !== undefined &&
+        !this.#dragMoved &&
+        this.#frameResetCell(board.row, board.col) &&
+        Math.abs(board.row - press.row) <= PANE_RESET_CLICK_SLOP &&
+        Math.abs(board.col - press.col) <= PANE_RESET_CLICK_SLOP
+      ) {
+        this.#lastFrameClick = { row: press.row, col: press.col, at: press.at };
+      } else {
+        this.#lastFrameClick = undefined;
+      }
+    }
+    return false;
+  }
+
   /** A pointer report in board cells: a divider or thumb drag wins, then the frame's click targets. */
   #mouse(event: MouseEvent): void {
     const board = toBoardMouse(event);
+    if (this.#newThread !== undefined) {
+      // The menu is modal for pointers too: only a Stream kind-row hit can act; panes guard the rest.
+      this.#framePress = undefined;
+      this.#lastFrameClick = undefined;
+      this.#root.routeMouse(board, board.row, board.col);
+      return;
+    }
     const selecting = this.#selection !== undefined || this.#selectionCandidate !== undefined;
     const selectingMotion = selecting && event.button === "left" && board.motion;
     // Bare hover and unowned button-held reports paint nothing. Selection starts from a press;
@@ -2915,9 +3198,12 @@ export class BoardView {
       this.#scrollDrag === undefined &&
       this.#todoDrag === undefined
     ) {
+      this.#framePress = undefined;
+      this.#lastFrameClick = undefined;
       return;
     }
     this.#deps.onActivity?.();
+    if (this.#frameResetMouse(board)) return;
     const stripHit = this.#inputStripHit(board);
     if (stripHit !== undefined) {
       this.#inputStripMouse(board, stripHit);
@@ -2992,6 +3278,7 @@ export class BoardView {
 
   /** Pointer handling on the TODO pane: row hits, header/hint hits, task drag with insertion bar. */
   #todoMouse(event: BoardMouseEvent): boolean {
+    if (this.#newThread !== undefined) return true;
     if (event.wheel !== null) return false;
     const thread = this.#thread();
     if (thread?.kind !== "todo" || !this.#todoEditorActive()) return false;
@@ -3213,9 +3500,9 @@ export class BoardView {
     return facts;
   }
 
-  /** A card's owner activity: Oversight the session's, a mirror its own cheap seam or cached facts. */
+  /** A card's owner activity: Oversight and plans the session's, a mirror its own cheap seam or cached facts. */
   #threadActivityFor(thread: Thread, mirrorVersion?: string): string | undefined {
-    if (thread.kind === "oversight") return this.#status().working;
+    if (thread.kind === "oversight" || thread.kind === "plan") return this.#status().working;
     if (thread.kind !== "irc") return undefined;
     if (this.#activityFrame.has(thread.id)) return this.#activityFrame.get(thread.id);
     let activity: string | undefined;
@@ -3394,12 +3681,19 @@ export class BoardView {
     const target = id === undefined ? undefined : this.#threads().find(thread => thread.id === id);
     if (target !== undefined && target.kind !== "todo") this.#deps.markSeen?.(target.id, target.messages.length);
     this.#flushDraft();
+    this.#persistShape(false);
+    this.#drag = undefined;
+    this.#dragMoved = false;
+    this.#framePress = undefined;
+    this.#lastFrameClick = undefined;
+    this.#swallowRelease = false;
     this.#selected = id;
     this.#todoEditor.resetForSelection();
     this.#todoEditor.sync(this.#todoPhases());
     this.#todoPromptKey = undefined;
     this.#todoBudgetKey = undefined;
     this.#threadsCache = undefined;
+    this.#loadThreadShape(id);
     this.#conversationCache = undefined;
     this.#notice = undefined;
     this.#autoFocusForm = false;
@@ -3652,29 +3946,97 @@ export class BoardView {
     this.#deps.host.requestRender();
   }
 
-  #openTitlePrompt(mode: "topic" | "plan"): void {
-    const create = mode === "plan" ? this.#deps.createPlanThread : this.#deps.createThread;
-    if (this.#titlePrompt || !create) return;
+  /** The creatable thread kinds, in menu order: Topic unless only Plan can be created. */
+  #availableNewThreadKinds(): NewThreadKind[] {
+    const kinds: NewThreadKind[] = [];
+    if (this.#deps.createThread !== undefined) kinds.push("topic");
+    if (this.#deps.createPlanThread !== undefined) kinds.push("plan");
+    return kinds;
+  }
+
+  #openNewThreadMenu(): void {
+    if (this.#newThread !== undefined) return;
+    const kinds = this.#availableNewThreadKinds();
+    if (kinds.length === 0) return;
     this.#titleFocus = this.#focus;
-    this.#titlePrompt = mode;
+    this.#newThread = { step: "kind", kind: kinds.includes("topic") ? "topic" : kinds[0]!, kinds };
     this.#autoFocusForm = false;
     this.#titleError = undefined;
+    this.#newThreadHits = [];
     // `clearDraft` empties the text too; a half-typed title is not a draft.
     this.#titleEditor.clearDraft();
     this.#deps.host.requestRender();
   }
 
-  #closeTitlePrompt(): void {
-    this.#titlePrompt = false;
+  #advanceNewThreadStep(): void {
+    const state = this.#newThread;
+    if (state?.step !== "kind") return;
+    state.step = "title";
+    this.#titleError = undefined;
+  }
+
+  #backNewThreadStep(): void {
+    const state = this.#newThread;
+    if (state?.step !== "title") return;
+    state.step = "kind";
+    this.#titleError = undefined;
+  }
+
+  #closeNewThreadMenu(restoreFocus = true): void {
+    if (this.#newThread === undefined) return;
+    this.#newThread = undefined;
+    this.#newThreadHits = [];
     this.#titleError = undefined;
     this.#titleEditor.clearDraft();
-    if (this.#titleFocus !== undefined) this.#focus = this.#titleFocus;
+    if (restoreFocus && this.#titleFocus !== undefined) this.#focus = this.#titleFocus;
     this.#titleFocus = undefined;
   }
 
+  #moveNewThreadKind(step: number): void {
+    const state = this.#newThread;
+    if (state?.step !== "kind" || state.kinds.length === 0) return;
+    const at = state.kinds.indexOf(state.kind);
+    const next = (at + step + state.kinds.length) % state.kinds.length;
+    state.kind = state.kinds[next]!;
+  }
+
+  #newThreadKey(key: KeyEvent): void {
+    const state = this.#newThread;
+    if (state === undefined) return;
+    if (state.step === "kind") {
+      if (key.id === "up" || key.id === "k") this.#moveNewThreadKind(-1);
+      else if (key.id === "down" || key.id === "j") this.#moveNewThreadKind(1);
+      else if (key.id === "enter") this.#advanceNewThreadStep();
+      else if (key.id === "escape") this.#closeNewThreadMenu();
+      return;
+    }
+    if (key.id === "escape") {
+      this.#backNewThreadStep();
+      return;
+    }
+    this.#titleEditor.handleKey(key);
+  }
+
+  #newThreadMouse(event: BoardMouseEvent, line: number, _col: number, _width: number): boolean {
+    const state = this.#newThread;
+    if (state === undefined) return false;
+    // The menu is modal over the Stream pane: wheel, scrollbar and focus clicks cannot leak past it.
+    if (event.wheel !== null) return true;
+    if (event.leftClick && state.step === "kind") {
+      const hit = this.#newThreadHits.find(candidate => candidate.line === line);
+      if (hit !== undefined) {
+        state.kind = hit.kind;
+        this.#advanceNewThreadStep();
+        this.#deps.host.requestRender();
+      }
+    }
+    return true;
+  }
+
   #submitTitle(text: string): void {
-    if (this.#titlePrompt === false) return;
-    const create = this.#titlePrompt === "plan" ? this.#deps.createPlanThread : this.#deps.createThread;
+    const state = this.#newThread;
+    if (state?.step !== "title") return;
+    const create = state.kind === "plan" ? this.#deps.createPlanThread : this.#deps.createThread;
     if (!create) return;
     const result = create(text);
     if (!result.ok) {
@@ -3682,19 +4044,33 @@ export class BoardView {
       this.#deps.host.requestRender();
       return;
     }
-    this.#closeTitlePrompt();
+    this.#closeNewThreadMenu(false);
     this.#select(result.id);
     this.#focus = "input";
     this.#notice = undefined;
     this.#deps.host.requestRender();
   }
 
-  #renderTitlePrompt(width: number): readonly string[] {
-    // The Stream pane has no title row, so the prompt names itself on its first line.
-    const name = this.#style("accent", this.#titlePrompt === "plan" ? "New plan" : "New thread");
+  #renderNewThreadMenu(width: number): readonly string[] {
+    this.#newThreadHits = [];
+    const state = this.#newThread;
+    if (state === undefined) return [];
+    // The Stream pane has no title row, so the menu names itself on its first line.
+    if (state.step === "kind") {
+      const lines = [this.#style("accent", "New thread"), this.#style("muted", "Thread kind:")];
+      for (const kind of state.kinds) {
+        const selected = kind === state.kind;
+        const marker = selected ? this.#style("accent", "▌ ") : "  ";
+        lines.push(`${marker}${kind === "plan" ? "Plan" : "Topic"}`);
+        this.#newThreadHits.push({ line: lines.length - 1, kind });
+      }
+      lines.push(this.#style("muted", "↑/↓ choose · Enter next · Esc cancel"));
+      return lines;
+    }
+    const name = this.#style("accent", state.kind === "plan" ? "New plan" : "New thread");
     const lines = [name, this.#style("muted", "Thread title:"), ...this.#titleEditor.render(width, this.#paint)];
     if (this.#titleError !== undefined) lines.push(this.#style("error", this.#titleError));
-    lines.push(this.#style("muted", "Enter to create · Esc to cancel"));
+    lines.push(this.#style("muted", "Enter to create · Esc back"));
     return lines;
   }
 
@@ -3718,6 +4094,8 @@ export class BoardView {
     this.#formRoot?.();
     this.#formRoot = undefined;
     this.#form = undefined;
+    this.#questionLinksForm = undefined;
+    this.#questionLinksKey = "";
   }
 
   #syncForm(): void {
@@ -3731,7 +4109,10 @@ export class BoardView {
       this.#autoFocusForm = false;
       return;
     }
-    if (this.#form && this.#formThreadId === thread.id && this.#formMessage === message) return;
+    if (this.#form && this.#formThreadId === thread.id && this.#formMessage === message) {
+      this.#syncQuestionLinks(thread, message);
+      return;
+    }
     // The replaced form goes now, but the operator's form focus stays for the new one.
     this.#releaseForm();
     this.#formThreadId = thread.id;
@@ -3762,6 +4143,17 @@ export class BoardView {
             this.#leaveForm();
             this.#deps.host.requestRender();
           },
+          onAsk: info => this.#askField(info),
+          onOpenQuestion: questionId => this.#openQuestion(questionId),
+          onBlockedSubmit: ids => {
+            const first = ids[0];
+            if (first === undefined) return;
+            this.#showNotice(
+              `ViBoard: Submit waits for [${first}] QUESTION to close before this form can be sent.`,
+              thread.id,
+            );
+            this.#deps.host.requestRender();
+          },
         });
       });
     } catch {
@@ -3774,12 +4166,97 @@ export class BoardView {
     }
     this.#form = form;
     this.#formVisible = true;
+    this.#syncQuestionLinks(thread, message);
     // Auto-open must not steal focus from an operator already typing a reply or a title,
     // but a form landing after our own submit is this thread's next turn.
-    if (!this.#titlePrompt && (this.#autoFocusForm || (this.#focus !== "input" && this.#focus !== "form"))) {
+    if (this.#newThread === undefined && (this.#autoFocusForm || (this.#focus !== "input" && this.#focus !== "form"))) {
       this.#focus = "form";
     }
     this.#autoFocusForm = false;
+  }
+
+  #mapQuestionLinks(state: BoardState, parentId: string): FormQuestionLink[] {
+    return questionLinksFor(state, parentId).map(link => ({
+      id: link.id,
+      field: link.field,
+      fieldKind: link.fieldKind,
+      label: link.label,
+      placeholder: link.status === "open" ? questionLockText(link.id) : "",
+      answer: link.answer,
+      clipped: link.clipped,
+      status: link.status,
+    }));
+  }
+
+  #linksKey(links: readonly FormQuestionLink[], stamp: string): string {
+    return `${stamp}\n${links
+      .map(link => `${link.id}|${link.status}|${link.clipped ? "1" : "0"}|${link.answer ?? ""}`)
+      .join("\n")}`;
+  }
+
+  /** Apply direct child QUESTION locks/answers to the current form whenever the link set changes. */
+  #syncQuestionLinks(thread: Thread, message: Message): void {
+    const form = this.#form;
+    if (form === undefined || this.#formThreadId !== thread.id || this.#formMessage !== message) return;
+    const links = this.#mapQuestionLinks(this.#boardFrame(), thread.id);
+    const stamp = `${message.at}|${thread.messages.length}`;
+    const key = this.#linksKey(links, stamp);
+    if (this.#questionLinksForm === form && this.#questionLinksKey === key) return;
+    this.#questionLinksForm = form;
+    this.#questionLinksKey = key;
+    const failure = form.applyQuestionLinks(links);
+    if (failure !== undefined) {
+      const noticeKey = `${key}\n${failure}`;
+      if (this.#questionLinkNoticeKey !== noticeKey) {
+        this.#questionLinkNoticeKey = noticeKey;
+        this.#showNotice(failure, thread.id);
+      }
+    }
+  }
+
+  /** Ctrl-D or a top-edge discuss click: move the field's typed text into a new QUESTION thread. */
+  #askField(info: AskInfo): void {
+    if (this.#busy || !this.#formVisible || this.#form === undefined || this.#deps.openQuestion === undefined) return;
+    if (this.#formMessage?.answered === true || this.#formAnswered === this.#formMessage) return;
+    const thread = this.#thread();
+    if (!thread) return;
+    const result = this.#deps.openQuestion({
+      parentId: thread.id,
+      field: info.field,
+      fieldKind: info.fieldKind,
+      label: info.label,
+      text: info.text,
+    });
+    if (!result.ok) {
+      this.#showNotice(result.error, thread.id);
+      this.#deps.host.requestRender();
+      return;
+    }
+    this.#formAnswers.delete(thread.id);
+    const links = this.#mapQuestionLinks(this.#deps.board(), thread.id);
+    const form = this.#form;
+    if (form !== undefined) {
+      form.applyQuestionLinks(links);
+      this.#questionLinksForm = form;
+      this.#questionLinksKey = this.#linksKey(
+        links,
+        `${this.#formMessage?.at ?? 0}|${thread.messages.length}`,
+      );
+    }
+    this.#select(result.id);
+    this.#focus = "input";
+    this.#notice = undefined;
+    this.#deps.host.requestRender();
+  }
+
+  /** A lock placeholder click: reveal the linked QUESTION thread and focus its composer. */
+  #openQuestion(questionId: string): void {
+    const target = this.#deps.board().threads.get(questionId);
+    if (target === undefined || target.kind !== "question") return;
+    this.#select(questionId);
+    this.#focus = "input";
+    this.#notice = undefined;
+    this.#deps.host.requestRender();
   }
 
   async #submitForm(data: HtmlFormData): Promise<void> {
@@ -4132,6 +4609,7 @@ export class BoardView {
   }
 
   #threadsMouse(event: BoardMouseEvent, line: number, col: number, width: number): boolean {
+    if (this.#newThread !== undefined) return true;
     if (event.wheel !== null) {
       this.#selectIndex(Math.max(0, this.#indexOfSelected()) + event.wheel);
       return true;
@@ -4170,8 +4648,6 @@ export class BoardView {
       this.#deps.host.requestRender();
       return true;
     }
-    // The title prompt replaces the stream body, so the bar it would hit is not drawn.
-    if (this.#titlePrompt) return false;
     // A running compaction's key owns the stream body's top rows; the bar's own rows sit below it.
     const offset = view === this.#streamView ? this.#streamLegendRows : 0;
     if (line < offset) return false;
@@ -4185,6 +4661,7 @@ export class BoardView {
   }
 
   #conversationMouse(event: BoardMouseEvent, line: number, col: number, width: number): boolean {
+    if (this.#newThread !== undefined) return true;
     if (event.wheel !== null) {
       this.#conversationView.scroll(event.wheel * 3);
       this.#deps.host.requestRender();
@@ -4519,10 +4996,12 @@ export class BoardView {
       const activity = this.#threadActivityFor(thread, mirrorVersion);
       const delay = countdowns.get(thread.id);
       const wait = typeof delay === "number" && Number.isFinite(delay) ? nextUpdateLabel(delay) : "";
+      const planStage = thread.planStage ?? "drafting";
       if (
         !liveCard &&
         ((thread.kind === "oversight" || thread.kind === "irc") && (activity ?? "").trim() !== "" ||
-          (thread.kind === "plan" && (thread.planStage ?? "drafting") === "drafting"))
+          (thread.kind === "plan" &&
+            (planStage === "drafting" || (planStage === "approved" && (activity ?? "").trim() !== ""))))
       ) {
         liveCard = true;
       }
@@ -5479,10 +5958,15 @@ export class BoardView {
    */
   #inputStripHit(event: BoardMouseEvent): number | undefined {
     if (!event.leftClick) return undefined;
+    return this.#inputStripCell(event.row, event.col);
+  }
+
+  /** The interactive gauge/shrink cell on the Input strip, independent of the pointer action. */
+  #inputStripCell(row: number, col: number): number | undefined {
     const rightRow = this.#right.childRect(1)?.row;
-    if (rightRow === undefined || event.row !== rightRow + 1) return undefined;
+    if (rightRow === undefined || row !== rightRow + 1) return undefined;
     const divider = this.#split.measure(Math.max(1, this.#lastWidth - 2)).dividerCol + 1;
-    const local = event.col - divider - 1;
+    const local = col - divider - 1;
     if (local < 0) return undefined;
     const hits = this.#stripHits;
     if (hits.shrinkCol >= 0 && local === hits.shrinkCol) return local;
@@ -5978,6 +6462,7 @@ export class BoardView {
   }
 
   #resize(event: BoardMouseEvent): void {
+    const before = [this.#leftRatio, this.#threadsRatio, this.#conversationRatio];
     const innerWidth = Math.max(1, this.#lastWidth - 2);
     // The split owns the body rows, above the separator or the compact border.
     const innerHeight = Math.max(1, this.#bodyHeight());
@@ -5997,6 +6482,14 @@ export class BoardView {
         else this.#conversationRatio = paneHeight / available;
       }
     }
+    if (
+      before[0] !== this.#leftRatio ||
+      before[1] !== this.#threadsRatio ||
+      before[2] !== this.#conversationRatio
+    ) {
+      this.#shapeDirty = true;
+      this.#dragMoved = true;
+    }
     this.#applyLayout();
   }
 
@@ -6004,6 +6497,8 @@ export class BoardView {
     if (this.#drag !== undefined) {
       if (event.release) {
         this.#drag = undefined;
+        this.#dragMoved = false;
+        if (this.#shapeDirty) this.#persistShape(false);
         return true;
       }
       if (event.motion) {
@@ -6016,6 +6511,7 @@ export class BoardView {
     const hit = this.#dividerAt(event);
     if (hit === undefined) return false;
     this.#drag = hit;
+    this.#dragMoved = false;
     return true;
   }
 
@@ -6394,8 +6890,7 @@ export class BoardView {
     const actions: string[] = [];
     if (this.#reviewable()) actions.push(REVIEW_ACTION);
     if (this.#deps.compact !== undefined) actions.push(COMPACT_ACTION);
-    if (this.#deps.createPlanThread !== undefined) actions.push(PLAN_ACTION);
-    if (this.#deps.createThread !== undefined) actions.push(NEW_ACTION);
+    if (this.#deps.createThread !== undefined || this.#deps.createPlanThread !== undefined) actions.push(NEW_ACTION);
     const timer = this.#deadlineAction();
     if (timer !== "") actions.push(timer);
     // Navigation first (the pane's arrows and Tab), then the pane's primary action, then the
@@ -6409,7 +6904,7 @@ export class BoardView {
         : this.#focus === "conversation" || this.#focus === "stream"
           ? ["↑/↓/pg/home/end scroll", "tab pane", update, ...actions, "esc exit"]
           : this.#focus === "form"
-            ? ["↑/↓ move", "tab fields", update, "enter submit", ...actions, "esc back", "space pick"]
+            ? ["↑/↓ move", "tab fields", update, "enter submit", "C-d discuss", ...actions, "esc back", "space pick"]
             : ["tab pane", update, ...actions, "esc exit"];
     const kept = parts.filter(part => part !== "");
     if (this.#selection !== undefined) kept.unshift("alt+c copy", "esc clear");

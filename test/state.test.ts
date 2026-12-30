@@ -2,14 +2,23 @@ import { describe, expect, test } from "bun:test";
 import {
   DRAFT_TYPE,
   EVENT_TYPE,
+  KIND_RANK,
   MAX_HTML,
   MAX_MESSAGE,
+  MAX_PROPOSED_ANSWER,
+  MAX_QUESTION_ANSWER,
+  MAX_QUESTION_FIELD,
+  MAX_QUESTION_LABEL,
   MAX_READ_CHARS,
   MAX_PLAN_PARTS,
   MAX_QUERY_LENGTH,
   MAX_RUN_ID,
   MAX_SLUG,
   MAX_TITLE,
+  PANE_PERCENT_MAX,
+  PANE_PERCENT_MIN,
+  PANE_SHAPE_MIRROR_KEY,
+  PANE_SHAPE_TYPE,
   PLAN_URL,
   ADVISOR_LABEL,
   COMPACTION_LABEL,
@@ -41,10 +50,13 @@ import {
   buildDraftEvent,
   buildOpenEvent,
   buildOversightThreadEvent,
+  buildPaneShapeEvent,
   buildPostEvent,
   buildPruneEvent,
   buildProposeEvent,
   buildPromoteEvent,
+  buildQuestionCloseRequestEvent,
+  buildQuestionEvent,
   buildRecallEvent,
   buildReplyEvent,
   buildSplitEvent,
@@ -73,6 +85,13 @@ import {
   formatPlanOpenResult,
   formatPostResult,
   formatProposeResult,
+  formatQuestionCloseRequestResult,
+  openQuestionThreadsFor,
+  questionCloseHtml,
+  questionLinksFor,
+  questionLockText,
+  questionTitle,
+  QUESTION_CLOSE_REQUEST_TEXT,
   formatReadThread,
   formatReplyMessage,
   formatWidgetLines,
@@ -97,6 +116,7 @@ import {
   operatorRequestedClose,
   parseDraftEvent,
   parseEvent,
+  parsePaneShapeEvent,
   parseQueueMarker,
   planClosedThreadPrune,
   planThreadTrim,
@@ -104,6 +124,7 @@ import {
   queueCounts,
   rebuildBoard,
   rebuildDrafts,
+  rebuildPaneShapes,
   REVIEW_REQUEST,
   REVIEW_ROW,
   sanitizeFormData,
@@ -1016,6 +1037,98 @@ describe("drafts", () => {
       "junk",
     ]);
     expect([...drafts.entries()]).toEqual([["t1", "second"]]);
+  });
+});
+
+describe("pane shapes", () => {
+  const shape = { leftColumnPercent: 40, threadsPercent: 55.556, conversationPercent: 70 };
+
+  test("build and parse round-trip a pane shape with two-decimal rounding", () => {
+    const built = buildPaneShapeEvent("t1", shape, 5);
+    expect(built).toEqual({
+      v: 1,
+      id: "t1",
+      shape: { leftColumnPercent: 40, threadsPercent: 55.56, conversationPercent: 70 },
+      at: 5,
+    });
+    expect(parsePaneShapeEvent(built)).toEqual(built);
+  });
+
+  test("build clamps percentages to the supported 20..80 band", () => {
+    expect([PANE_PERCENT_MIN, PANE_PERCENT_MAX]).toEqual([20, 80]);
+    expect(
+      buildPaneShapeEvent("t1", { leftColumnPercent: 5, threadsPercent: 95, conversationPercent: 33.333 }, 5).shape,
+    ).toEqual({ leftColumnPercent: 20, threadsPercent: 80, conversationPercent: 33.33 });
+  });
+
+  test("build and parse accept the shared mirror sentinel and a null clear", () => {
+    const cleared = buildPaneShapeEvent(PANE_SHAPE_MIRROR_KEY, null, 9);
+    expect(cleared).toEqual({ v: 1, id: "__worker__", shape: null, at: 9 });
+    expect(parsePaneShapeEvent(cleared)).toEqual(cleared);
+    expect(parsePaneShapeEvent(buildPaneShapeEvent(PANE_SHAPE_MIRROR_KEY, shape, 9))).toEqual(
+      buildPaneShapeEvent(PANE_SHAPE_MIRROR_KEY, shape, 9),
+    );
+  });
+
+  test("parsePaneShapeEvent rejects malformed or foreign ids and shapes", () => {
+    for (const id of ["", "x1", "t", "t1x", "__workers__", 7, null]) {
+      expect(parsePaneShapeEvent({ v: 1, id, shape, at: 1 })).toBeUndefined();
+    }
+    for (const value of [
+      undefined,
+      null,
+      [],
+      "junk",
+      { v: 2, id: "t1", shape, at: 1 },
+      { v: 1, id: "t1", shape, at: Number.NaN },
+      { v: 1, id: "t1", shape, at: "5" },
+      { v: 1, id: "t1", shape: "wide", at: 1 },
+      { v: 1, id: "t1", shape: [40, 50, 60], at: 1 },
+      { v: 1, id: "t1", shape: { leftColumnPercent: 40, threadsPercent: 50 }, at: 1 },
+      { v: 1, id: "t1", shape: { leftColumnPercent: 19.99, threadsPercent: 50, conversationPercent: 60 }, at: 1 },
+      { v: 1, id: "t1", shape: { leftColumnPercent: 40, threadsPercent: 80.01, conversationPercent: 60 }, at: 1 },
+      { v: 1, id: "t1", shape: { leftColumnPercent: Number.NaN, threadsPercent: 50, conversationPercent: 60 }, at: 1 },
+      { v: 1, id: "t1", shape: { leftColumnPercent: "40", threadsPercent: 50, conversationPercent: 60 }, at: 1 },
+    ]) {
+      expect(parsePaneShapeEvent(value)).toBeUndefined();
+    }
+  });
+
+  test("rebuildPaneShapes keeps the last entry, clears on null, and ignores other entries", () => {
+    const shapes = rebuildPaneShapes([
+      { type: "custom", customType: PANE_SHAPE_TYPE, data: { v: 1, id: "t1", shape, at: 1 } },
+      {
+        type: "custom",
+        customType: PANE_SHAPE_TYPE,
+        data: { v: 1, id: "t1", shape: { leftColumnPercent: 45, threadsPercent: 50, conversationPercent: 60 }, at: 2 },
+      },
+      { type: "custom", customType: PANE_SHAPE_TYPE, data: { v: 1, id: "t2", shape, at: 3 } },
+      { type: "custom", customType: PANE_SHAPE_TYPE, data: { v: 1, id: "t2", shape: null, at: 4 } },
+      {
+        type: "custom",
+        customType: PANE_SHAPE_TYPE,
+        data: {
+          v: 1,
+          id: PANE_SHAPE_MIRROR_KEY,
+          shape: { leftColumnPercent: 30, threadsPercent: 60, conversationPercent: 70 },
+          at: 5,
+        },
+      },
+      { type: "custom", customType: PANE_SHAPE_TYPE, data: { v: 1, id: "bad", shape, at: 6 } },
+      { type: "custom", customType: DRAFT_TYPE, data: { v: 1, id: "t1", text: "half", at: 7 } },
+      {
+        type: "custom",
+        customType: EVENT_TYPE,
+        data: { v: 1, kind: "open", id: "t3", title: "x", text: "y", at: 8 },
+      },
+      { type: "message", message: { role: "user", content: [] } },
+      null,
+      "junk",
+    ]);
+    expect([...shapes.entries()]).toEqual([
+      ["t1", { leftColumnPercent: 45, threadsPercent: 50, conversationPercent: 60 }],
+      [PANE_SHAPE_MIRROR_KEY, { leftColumnPercent: 30, threadsPercent: 60, conversationPercent: 70 }],
+    ]);
   });
 });
 
@@ -2838,5 +2951,366 @@ describe("todo thread events, rank and task budgets", () => {
     const read = formatReadThread(todo, { todo: "TODO · Fix build · 0/1 done" });
     expect(read).toContain('Thread t1 "TODO" (open, todo, 1 message):');
     expect(read).toContain("TODO · Fix build · 0/1 done");
+  });
+});
+
+describe("QUESTION threads", () => {
+  const FORM = '<form><p>Which database?</p><label><input type="radio" name="db" value="sqlite"> SQLite</label><label><input type="radio" name="db" value="postgres"> Postgres</label></form>';
+  const TEXT_FORM = '<form><label>Notes <textarea name="notes"></textarea></label></form>';
+  const closeQuestion = (state: BoardState, id: string, answer: string | undefined, at: number) => {
+    expect(applyEvent(state, buildCloseEvent(id, at, answer))).toBe(true);
+  };
+
+  test("builds, parses and applies a question linked to a parent form field", () => {
+    const state = createBoard();
+    open(state, "Topic", "first", 10, FORM);
+    expect(questionTitle("db", "  Which   database? ")).toBe("Which database?");
+    expect(questionTitle("db", "   ")).toBe("db");
+    expect(questionTitle("db", "x".repeat(MAX_TITLE + 10)).length).toBe(MAX_TITLE);
+    expect(questionLockText("t2")).toBe("[t2] QUESTION opened to generate an answer. Discuss there.");
+    const event = buildQuestionEvent(state, "t1", "db", "choice", "Which database?", 20);
+    expect(event).toEqual({
+      v: 1,
+      kind: "question",
+      id: "t2",
+      title: "Which database?",
+      parentId: "t1",
+      field: "db",
+      fieldKind: "choice",
+      label: "Which database?",
+      at: 20,
+    });
+    expect(parseEvent(event)).toEqual(event);
+    expect(applyEvent(state, event)).toBe(true);
+    const thread = state.threads.get("t2")!;
+    expect(thread).toMatchObject({
+      id: "t2",
+      title: "Which database?",
+      kind: "question",
+      status: "open",
+      createdAt: 20,
+      questionLink: { parentId: "t1", field: "db", fieldKind: "choice", label: "Which database?" },
+      messages: [{ author: "operator", text: "Which database?", at: 20 }],
+    });
+    expect(state.seq).toBe(2);
+    // The title echo stays hidden from the director until the operator writes.
+    expect(formatList(state)).not.toContain("t2");
+    applyEvent(state, buildReplyEvent("t2", "why?", 30));
+    expect(formatList(state)).toContain("t2 [question]");
+    expect(formatReadThread(thread)).toContain('Thread t2 "Which database?" (open, question for t1 field db, 2 messages):');
+  });
+
+  test("question event parsing and application reject malformed links", () => {
+    const base = {
+      v: 1 as const,
+      kind: "question" as const,
+      id: "t2",
+      title: "Which?",
+      parentId: "t1",
+      field: "db",
+      fieldKind: "choice" as const,
+      label: "Which?",
+      at: 20,
+    };
+    expect(parseEvent(base)).toEqual(base);
+    for (const bad of [
+      { ...base, title: "" },
+      { ...base, title: "x".repeat(MAX_TITLE + 1) },
+      { ...base, parentId: "nope" },
+      { ...base, parentId: "t2" },
+      { ...base, field: "   " },
+      { ...base, field: "x".repeat(MAX_QUESTION_FIELD + 1) },
+      { ...base, fieldKind: "select" },
+      { ...base, label: 3 },
+      { ...base, label: "x".repeat(MAX_QUESTION_LABEL + 1) },
+    ]) {
+      expect(parseEvent(bad)).toBeUndefined();
+    }
+  });
+
+  test("parent eligibility requires an open topic, plan or QUESTION with an active form; IRC and permanent threads refuse", () => {
+    const noForm = createBoard();
+    open(noForm, "No form", "first", 10);
+    expect(applyEvent(noForm, buildQuestionEvent(noForm, "t1", "db", "choice", "Which?", 20))).toBe(false);
+
+    const oversight = createBoard();
+    applyEvent(oversight, buildOversightThreadEvent(oversight, 10));
+    applyEvent(oversight, buildPostEvent("t1", "form", FORM, 20));
+    expect(activeFormMessage(oversight.threads.get("t1")!)).toBeDefined();
+    expect(
+      applyEvent(oversight, {
+        ...buildQuestionEvent(oversight, "t1", "db", "choice", "Which?", 30),
+        id: "t9",
+      }),
+    ).toBe(false);
+
+    const todo = createBoard();
+    applyEvent(todo, buildTodoThreadEvent(todo, 10, "t0"));
+    applyEvent(todo, buildPostEvent("t0", "form", FORM, 20));
+    expect(activeFormMessage(todo.threads.get("t0")!)).toBeDefined();
+    expect(
+      applyEvent(todo, {
+        ...buildQuestionEvent(todo, "t0", "db", "choice", "Which?", 30),
+        id: "t9",
+      }),
+    ).toBe(false);
+
+    const irc = createBoard();
+    irc.threads.set("t9", {
+      id: "t9",
+      title: "Worker",
+      status: "open",
+      createdAt: 1,
+      kind: "irc",
+      messages: [{ author: "director", text: "form", html: FORM, at: 2 }],
+    });
+    expect(
+      applyEvent(irc, {
+        ...buildQuestionEvent(irc, "t9", "db", "choice", "Which?", 30),
+        id: "t10",
+      }),
+    ).toBe(false);
+
+    const plan = createBoard();
+    applyEvent(plan, buildCreateEvent(plan, "Plan", 10, { path: "local://x-plan.md" }));
+    applyEvent(plan, buildPostEvent("t1", "form", FORM, 20));
+    expect(applyEvent(plan, buildQuestionEvent(plan, "t1", "db", "choice", "Which?", 30))).toBe(true);
+  });
+
+  test("nested QUESTION parents work, duplicate open parent+field refuses, and ids stay acyclic", () => {
+    const state = createBoard();
+    open(state, "Topic", "first", 10, FORM);
+    const q1 = buildQuestionEvent(state, "t1", "db", "choice", "Which database?", 20);
+    expect(applyEvent(state, q1)).toBe(true);
+    expect(applyEvent(state, buildQuestionEvent(state, "t1", "db", "choice", "Which database?", 30))).toBe(false);
+    // A QUESTION with an active director form is a parent candidate.
+    applyEvent(state, buildPostEvent("t2", "form", TEXT_FORM, 30));
+    const q2 = buildQuestionEvent(state, "t2", "notes", "text", "Notes", 40);
+    expect(q2.id).toBe("t3");
+    expect(applyEvent(state, q2)).toBe(true);
+    expect(state.threads.get("t3")!.questionLink).toEqual({
+      parentId: "t2",
+      field: "notes",
+      fieldKind: "text",
+      label: "Notes",
+    });
+    // Children never take an id at or below their parent's, which keeps links acyclic.
+    expect(
+      applyEvent(state, {
+        ...buildQuestionEvent(state, "t1", "other", "text", "Other", 50),
+        id: "t1",
+      }),
+    ).toBe(false);
+    expect(
+      applyEvent(state, {
+        ...buildQuestionEvent(state, "t3", "field", "text", "Field", 50),
+        id: "t2",
+      }),
+    ).toBe(false);
+    // Closing the open QUESTION frees its parent field for a later question.
+    closeQuestion(state, "t2", "postgres", 60);
+    expect(applyEvent(state, buildQuestionEvent(state, "t1", "db", "choice", "Which database?", 70))).toBe(true);
+  });
+
+  test("proposedAnswer and closeAnswer validate, trim, sanitize and stay kind-scoped", () => {
+    const validPost = {
+      v: 1 as const,
+      kind: "post" as const,
+      id: "t1",
+      text: "propose",
+      html: questionCloseHtml("yes"),
+      closeRequest: true as const,
+      proposedAnswer: "  yes \n ",
+      at: 10,
+    };
+    expect(parseEvent(validPost)).toEqual({ ...validPost, proposedAnswer: "yes" });
+    for (const bad of [
+      { ...validPost, proposedAnswer: "   " },
+      { ...validPost, proposedAnswer: "x".repeat(MAX_PROPOSED_ANSWER + 1) },
+      { ...validPost, proposedAnswer: 4 },
+      { ...validPost, closeRequest: false },
+      { ...validPost, closeRequest: undefined },
+    ]) {
+      expect(parseEvent(bad)).toBeUndefined();
+    }
+    const validClose = { v: 1 as const, kind: "close" as const, id: "t2", closeAnswer: "  sqlite \n", at: 20 };
+    expect(parseEvent(validClose)).toEqual({ ...validClose, closeAnswer: "sqlite" });
+    for (const bad of [
+      { ...validClose, closeAnswer: "  " },
+      { ...validClose, closeAnswer: "x".repeat(MAX_QUESTION_ANSWER + 1) },
+      { ...validClose, closeAnswer: 3 },
+    ]) {
+      expect(parseEvent(bad)).toBeUndefined();
+    }
+
+    const state = createBoard();
+    open(state, "Topic", "first", 10, FORM);
+    const q = buildQuestionEvent(state, "t1", "db", "choice", "Which?", 20);
+    applyEvent(state, q);
+    // A non-question close-request post rejects a proposedAnswer; a question one requires it.
+    expect(
+      applyEvent(state, {
+        v: 1,
+        kind: "post",
+        id: "t1",
+        text: "close",
+        html: questionCloseHtml("x"),
+        closeRequest: true,
+        proposedAnswer: "x",
+        at: 30,
+      }),
+    ).toBe(false);
+    expect(
+      applyEvent(state, {
+        v: 1,
+        kind: "post",
+        id: "t2",
+        text: "close",
+        html: questionCloseHtml("x"),
+        closeRequest: true,
+        at: 30,
+      }),
+    ).toBe(false);
+    // A closeAnswer on a non-question close refuses; a question close stores it.
+    expect(applyEvent(state, buildCloseEvent("t1", 30, "sqlite"))).toBe(false);
+    expect(state.threads.get("t1")!.status).toBe("open");
+    const request = buildQuestionCloseRequestEvent("t2", "  <sqlite & \"yes\"> 'quoted'  ", 40);
+    expect(parseEvent(request)).toEqual(request);
+    expect(request).toMatchObject({
+      kind: "post",
+      id: "t2",
+      text: QUESTION_CLOSE_REQUEST_TEXT,
+      closeRequest: true,
+      proposedAnswer: '<sqlite & "yes"> \'quoted\'',
+    });
+    expect(request.html!).toContain("&lt;sqlite &amp; &quot;yes&quot;&gt; &#39;quoted&#39;");
+    expect(request.html!).toContain("<pre>");
+    expect(request.html!).toContain('name="close_request"');
+    expect(request.html!).toContain('value="keep" checked');
+    expect(request.html!).toContain('name="clarification"');
+    expect(request.html!).not.toContain("<button");
+    expect(request.html!).not.toContain("<script");
+    expect(request.html!).not.toContain("<style");
+    expect(request.html!.length).toBeLessThanOrEqual(MAX_HTML);
+    expect(applyEvent(state, request)).toBe(true);
+    expect(activeFormMessage(state.threads.get("t2")!)).toMatchObject({
+      closeRequest: true,
+      proposedAnswer: '<sqlite & "yes"> \'quoted\'',
+    });
+    closeQuestion(state, "t2", '  <sqlite & "yes"> \'quoted\' ', 50);
+    expect(state.threads.get("t2")!.closeAnswer).toBe('<sqlite & "yes"> \'quoted\'');
+    expect(formatQuestionCloseRequestResult("t2")).toBe(
+      "Close request posted on ViBoard QUESTION thread t2; proposed answer recorded; pending the operator's accept or reject.",
+    );
+  });
+
+  test("questionLinksFor and openQuestionThreadsFor walk direct children oldest-first with explicit answers only", () => {
+    const state = createBoard();
+    open(state, "Topic", "first", 10, FORM);
+    const q1 = buildQuestionEvent(state, "t1", "db", "choice", "Which database?", 20);
+    applyEvent(state, q1);
+    const q2 = buildQuestionEvent(state, "t1", "notes", "text", "Notes", 25);
+    applyEvent(state, q2);
+    // No prose fallback: an open question's messages never become an answer.
+    applyEvent(state, buildReplyEvent("t2", "sqlite", 26));
+    applyEvent(state, buildPostEvent("t2", "the answer is postgres", undefined, 27));
+    // A rejected (kept-open) close request also never becomes an answer.
+    applyEvent(state, buildQuestionCloseRequestEvent("t2", "postgres", 28));
+    applyEvent(state, buildReplyEvent("t2", "Rejected the proposed answer: still unsure", 29, { close_request: "keep" }));
+    let links = questionLinksFor(state, "t1");
+    expect(links.map(link => [link.id, link.status, link.answer])).toEqual([
+      ["t2", "open", undefined],
+      ["t3", "open", undefined],
+    ]);
+    expect(openQuestionThreadsFor(state, "t1").map(thread => thread.id)).toEqual(["t2", "t3"]);
+    // A QUESTION with an active form is itself a parent; nested links stay direct.
+    expect(applyEvent(state, buildQuestionCloseRequestEvent("t2", "postgres", 30))).toBe(true);
+    const nested = buildQuestionEvent(state, "t2", "clarification", "text", "clarification", 31);
+    expect(applyEvent(state, nested)).toBe(true);
+    expect(questionLinksFor(state, "t2").map(link => link.id)).toEqual([nested.id]);
+    expect(questionLinksFor(state, "t1").map(link => link.id)).toEqual(["t2", "t3"]);
+    // Accepted close gives the only fill answer; a close without closeAnswer gives none.
+    closeQuestion(state, "t2", "postgres", 32);
+    closeQuestion(state, "t3", undefined, 33);
+    links = questionLinksFor(state, "t1");
+    expect(links.map(link => [link.id, link.status, link.answer, link.clipped])).toEqual([
+      ["t2", "closed", "postgres", false],
+      ["t3", "closed", undefined, false],
+    ]);
+    expect(openQuestionThreadsFor(state, "t1")).toEqual([]);
+    expect(openQuestionThreadsFor(state, "t2").map(thread => thread.id)).toEqual([nested.id]);
+    const long = "x".repeat(MAX_QUESTION_ANSWER + 5);
+    state.threads.get("t3")!.closeAnswer = long;
+    links = questionLinksFor(state, "t1");
+    expect(links[1]!.answer).toHaveLength(MAX_QUESTION_ANSWER);
+    expect(links[1]!.clipped).toBe(true);
+  });
+
+  test("KIND_RANK orders QUESTION between plan and IRC", () => {
+    expect(KIND_RANK).toEqual({ oversight: 0, todo: 1, topic: 2, plan: 3, question: 4, irc: 5 });
+    const state = createBoard();
+    applyEvent(state, buildOversightThreadEvent(state, 1));
+    applyEvent(state, buildTodoThreadEvent(state, 2, "t0"));
+    open(state, "Topic", "first", 3);
+    applyEvent(state, buildCreateEvent(state, "Plan", 4, { path: "local://p-plan.md" }));
+    open(state, "Question parent", "form", 5, FORM);
+    applyEvent(state, buildQuestionEvent(state, "t4", "db", "choice", "Which?", 6));
+    state.threads.set("t9", {
+      id: "t9",
+      title: "Worker",
+      status: "open",
+      createdAt: 1,
+      kind: "irc",
+      messages: [{ author: "operator", text: "Worker", at: 1 }],
+    });
+    expect(orderedThreads([...state.threads.values()], "created").map(thread => thread.id)).toEqual([
+      "t1",
+      "t0",
+      "t2",
+      "t4",
+      "t3",
+      "t5",
+      "t9",
+    ]);
+  });
+
+  test("prune, trim and replay retain a closed QUESTION answer and prune closed questions", () => {
+    const state = createBoard();
+    const events: BoardEvent[] = [];
+    const push = (event: BoardEvent) => {
+      events.push(event);
+      expect(applyEvent(state, event)).toBe(true);
+    };
+    push(buildOpenEvent(state, "Topic", "first", FORM, 10));
+    push(buildQuestionEvent(state, "t1", "db", "choice", "Which database?", 20));
+    for (let n = 0; n < 6; n += 1) {
+      push(buildPostEvent("t2", `row ${n}`, undefined, 30 + n));
+    }
+    // Trim drops old rows but never loses the thread's fields.
+    push(buildTrimEvent("t2", 2, 40));
+    expect(state.threads.get("t2")!.messages).toHaveLength(5);
+    push(buildQuestionCloseRequestEvent("t2", "postgres", 50));
+    push(buildCloseEvent("t2", 60, "postgres"));
+    expect(state.threads.get("t2")!.closeAnswer).toBe("postgres");
+    const rebuilt = rebuildBoard(events.map(entry));
+    expect(rebuilt.threads.get("t2")).toMatchObject({
+      kind: "question",
+      status: "closed",
+      closeAnswer: "postgres",
+      questionLink: { parentId: "t1", field: "db", fieldKind: "choice", label: "Which database?" },
+    });
+    expect(questionLinksFor(rebuilt, "t1")[0]).toMatchObject({
+      id: "t2",
+      answer: "postgres",
+      clipped: false,
+    });
+    // A closed question is eligible for retention pruning and its closeAnswer survives until then.
+    const prune = planClosedThreadPrune(state, { now: 2_000, retentionSeconds: 1, retentionMax: 0 });
+    expect(prune.ids).toEqual(["t2"]);
+    expect(applyEvent(state, prune.event!)).toBe(true);
+    expect(state.threads.has("t2")).toBe(false);
+    const prunedRebuild = rebuildBoard([...events, prune.event!].map(entry));
+    expect(prunedRebuild.threads.has("t2")).toBe(false);
+    expect(prunedRebuild.seq).toBe(2);
   });
 });

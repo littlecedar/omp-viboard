@@ -90,7 +90,10 @@ export const VIBOARD_ARG_SPECS: Readonly<Record<string, ToolArgSpec>> = {
   },
   viboard_close: {
     tool: "viboard_close",
-    fields: [{ name: "thread", kind: "string", required: true, aliases: ["thread_id", "threadId", "id", "tid"] }],
+    fields: [
+      { name: "thread", kind: "string", required: true, aliases: ["thread_id", "threadId", "id", "tid"] },
+      { name: "answer", kind: "string", aliases: ["proposed_answer", "proposedAnswer"] },
+    ],
   },
   viboard_plan: {
     tool: "viboard_plan",

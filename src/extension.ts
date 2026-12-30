@@ -164,10 +164,16 @@ import {
   MAX_BUDGET_SECONDS,
   MAX_BUDGET_TOKENS,
   MAX_MESSAGE,
+  MAX_CLARIFY,
+  MAX_PROPOSED_ANSWER,
+  MAX_QUESTION_FIELD,
+  MAX_QUESTION_LABEL,
   MAX_QUERY_ANSWER,
   MAX_QUERY_FEEDBACK,
   MAX_READ_CHARS,
   MAX_SLUG,
+  PANE_SHAPE_MIRROR_KEY,
+  PANE_SHAPE_TYPE,
   activeFormMessage,
   advisorNotesOf,
   applyEvent,
@@ -188,9 +194,12 @@ import {
   buildDraftEvent,
   buildOpenEvent,
   buildOversightThreadEvent,
+  buildPaneShapeEvent,
   buildPostEvent,
   buildProposeEvent,
   buildPromoteEvent,
+  buildQuestionCloseRequestEvent,
+  buildQuestionEvent,
   buildReplyEvent,
   buildSplitEvent,
   buildTodoActorEvent,
@@ -214,6 +223,7 @@ import {
   formatPlanOpenResult,
   formatPostResult,
   formatProposeResult,
+  formatQuestionCloseRequestResult,
   formatReadThread,
   formatReplyMessage,
   formatWidgetLines,
@@ -232,12 +242,14 @@ import {
   normalizeMessage,
   normalizePlanText,
   normalizeTitle,
+  openQuestionThreadsFor,
   openThreads,
   operatorRequestedClose,
   orderedOpenThreads,
   queueCounts,
   rebuildBoard,
   rebuildDrafts,
+  rebuildPaneShapes,
   sanitizeFormData,
   splitThreadSpend,
   takeQueued,
@@ -248,6 +260,7 @@ import {
   type BudgetSnapshot,
   type BudgetState,
   type CostSource,
+  type PaneShape,
   type PlanDecision,
   type PlanMeta,
   type PlanStage,
@@ -386,7 +399,7 @@ export const VIBOARD_RULES_MARKER = "ViBoard rules:";
 
 /** Byte-stable rules for vibe mode. Never embed turn state or terminal dimensions here. */
 export const VIBOARD_RULES = `<system-reminder>
-${VIBOARD_RULES_MARKER} threaded conversations with the operator. Each thread is one topic; open one per topic, never bundle unrelated questions, and keep working — replies arrive as user messages, so never wait or poll. Put status and questions in the thread that owns the topic; when a thread is settled call viboard_close — after a ctrl-r review request it closes directly, otherwise it asks the operator to agree and stays open until they do; when asked to review a thread, ask to close it if settled, otherwise post the remaining question. Use viboard_threads/read to reorient. Write plainly for a non-expert: short sentences, no jargon, file paths, or tool chatter; state the question, options, and next step. Free prose belongs only in your final assistant message (General); a turn that posts to General (a form or a status) is not mirrored.
+${VIBOARD_RULES_MARKER} threaded conversations with the operator. Each thread is one topic; open one per topic, never bundle unrelated questions, and keep working — replies arrive as user messages, so never wait or poll. Put status and questions in the thread that owns the topic; when a thread is settled call viboard_close — ctrl-r closes directly, else operator agrees; QUESTION needs a proposed answer and never direct-closes; when asked to review a thread, ask to close it if settled, otherwise post the remaining question. Use viboard_threads/read to reorient. Write plainly for a non-expert: short sentences, no jargon, file paths, or tool chatter; state the question, options, and next step. Free prose belongs only in your final assistant message (General); a turn that posts to General (a form or a status) is not mirrored.
 
 Forms: one <form> per message: named radio/checkbox groups, <select>, text inputs, <textarea>; checked/selected preselect; no button/script/style; choice groups get a free-text "Other" row. The latest form renders in the Input pane; keep it short. If the operator replies while a form is open, update it with viboard_post plus html when the answer changes a question.
 
@@ -971,6 +984,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   pi.setLabel("ViBoard");
   let board: BoardState = createBoard();
   let drafts = new Map<string, string>();
+  let paneShapes = new Map<string, PaneShape>();
   /** Canonical todo cache: live tracker with a local handle, branch snapshot on reload. */
   let todoPhases: TodoPhase[] = [];
   /** Deterministic ledger rebuilt from branch entries alongside the cache. */
@@ -5374,6 +5388,34 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
   };
 
+  const persistPaneShape = (key: string, shape: PaneShape | undefined): void => {
+    const current = paneShapes.get(key);
+    if (shape === undefined) {
+      if (current === undefined) return;
+      paneShapes.delete(key);
+      try {
+        pi.appendEntry(PANE_SHAPE_TYPE, buildPaneShapeEvent(key, null, Date.now()));
+      } catch (error) {
+        pi.logger.warn(`ViBoard: could not save the pane shape: ${messageOf(error)}`);
+      }
+      return;
+    }
+    if (
+      current !== undefined &&
+      current.leftColumnPercent === shape.leftColumnPercent &&
+      current.threadsPercent === shape.threadsPercent &&
+      current.conversationPercent === shape.conversationPercent
+    ) {
+      return;
+    }
+    paneShapes.set(key, shape);
+    try {
+      pi.appendEntry(PANE_SHAPE_TYPE, buildPaneShapeEvent(key, shape, Date.now()));
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not save the pane shape: ${messageOf(error)}`);
+    }
+  };
+
   /** True while the director works: a turn is open and the host does not report itself idle. */
   const inFlight = (ctx: ExtensionContext): boolean =>
     ctx.agent.kind === "main" && turnStartedAt !== undefined && !idleHost(ctx);
@@ -5402,12 +5444,16 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     ctx: ExtensionContext,
     threadId: string,
     reason: "save" | "close-request",
+    acceptedAnswer?: string,
   ): void => {
     const thread = board.threads.get(threadId);
     if (thread?.status !== "open") return;
     const closeAt = Date.now();
     if (thread.budget !== undefined) flushBudgetThread(threadId, closeAt);
-    const close = buildCloseEvent(threadId, closeAt);
+    const close =
+      thread.kind === "question" && acceptedAnswer !== undefined
+        ? buildCloseEvent(threadId, closeAt, acceptedAnswer)
+        : buildCloseEvent(threadId, closeAt);
     try {
       pi.appendEntry(EVENT_TYPE, close);
       if (!applyEvent(board, close)) return;
@@ -5455,7 +5501,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       if (decision === "save") closeCommittedThread(ctx, item.threadId, "save");
     } else if (item.closeRequest === "close") {
       // The reply above stored the operator's answer first, so the close cannot lose it.
-      closeCommittedThread(ctx, item.threadId, "close-request");
+      closeCommittedThread(ctx, item.threadId, "close-request", item.closeAnswer);
     } else pendingAckThreadId = item.threadId;
     syncPlanGate(ctx);
   };
@@ -5885,6 +5931,57 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     return { ok: true };
   };
 
+  /**
+   * Open a QUESTION thread from a parent form field: validate the parent form and field, append
+   * and apply the question event, and keep the typed text as the new thread's draft.
+   */
+  const openQuestionThread = (
+    ctx: ExtensionContext,
+    input: { parentId: string; field: string; fieldKind: "text" | "choice"; label: string; text: string },
+  ): { ok: true; id: string } | { ok: false; error: string } => {
+    const parent = board.threads.get(input.parentId);
+    if (!parent || parent.status !== "open") {
+      return { ok: false, error: `ViBoard: thread ${input.parentId} is not open; cannot discuss a field here.` };
+    }
+    if (parent.kind !== "topic" && parent.kind !== "plan" && parent.kind !== "question") {
+      return { ok: false, error: "ViBoard: this thread cannot open a QUESTION thread." };
+    }
+    if (activeFormMessage(parent) === undefined) {
+      return { ok: false, error: `ViBoard: thread ${input.parentId} has no active form to discuss.` };
+    }
+    const field = sanitizeText(String(input.field ?? "")).trim();
+    if (field === "" || field.length > MAX_QUESTION_FIELD) {
+      return { ok: false, error: `ViBoard: the field name must be 1-${MAX_QUESTION_FIELD} characters.` };
+    }
+    if (input.fieldKind !== "text" && input.fieldKind !== "choice") {
+      return { ok: false, error: "ViBoard: the field kind must be text or choice." };
+    }
+    const label = sanitizeText(String(input.label ?? "")).trim();
+    if (label.length > MAX_QUESTION_LABEL) {
+      return { ok: false, error: `ViBoard: the field label is too long (${label.length} > ${MAX_QUESTION_LABEL} characters).` };
+    }
+    const text = typeof input.text === "string" ? input.text.replace(/\r\n?/g, "\n") : "";
+    if (text.length > MAX_MESSAGE) {
+      return { ok: false, error: `ViBoard: the discussed text is too long (${text.length} > ${MAX_MESSAGE} characters).` };
+    }
+    const duplicate = openQuestionThreadsFor(board, parent.id).find(child => child.questionLink?.field === field);
+    if (duplicate) {
+      return { ok: false, error: `ViBoard: [${duplicate.id}] QUESTION is already open for field "${field}"; discuss there.` };
+    }
+    const event = buildQuestionEvent(board, parent.id, field, input.fieldKind, label, Date.now());
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      return { ok: false, error: `ViBoard: could not open the QUESTION thread (${messageOf(error)}); nothing changed.` };
+    }
+    if (!applyEvent(board, event)) {
+      return { ok: false, error: "ViBoard: could not open the QUESTION thread; nothing changed." };
+    }
+    if (text !== "") persistDraft(event.id, text);
+    afterBoardChange(ctx);
+    return { ok: true, id: event.id };
+  };
+
   const sendFormToThread = async (
     ctx: ExtensionContext,
     threadId: string,
@@ -5895,6 +5992,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     noteOperatorActivity();
     const active = activeFormMessage(thread);
     if (!active) return { ok: false, error: "ViBoard: this thread has no active form." };
+    const openChild = openQuestionThreadsFor(board, threadId)[0];
+    if (openChild !== undefined) {
+      return { ok: false, error: `ViBoard: wait for [${openChild.id}] QUESTION to close before submitting this form.` };
+    }
     const data = sanitizeFormData(incoming);
     if (Object.keys(data).length === 0) return { ok: false, error: "ViBoard: form has no named answers; thread kept open." };
     // The board's own plan offer: `move` promotes this thread in place, before the answer is stored.
@@ -5924,6 +6025,47 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       return { ok: false, error: "ViBoard: pick execute, refine, or save." };
     }
     const isCloseRequest = active.closeRequest === true;
+    if (isCloseRequest && thread.kind === "question") {
+      const choice = closeRequestChoice(data);
+      if (choice === undefined) return { ok: false, error: "ViBoard: pick close or keep." };
+      const rawClarify = data.clarification;
+      const clarification = typeof rawClarify === "string" ? rawClarify.trim() : "";
+      if (choice === "keep" && clarification === "") {
+        return { ok: false, error: "ViBoard: keep needs a clarification; explain what is still open." };
+      }
+      if (clarification.length > MAX_CLARIFY) {
+        return {
+          ok: false,
+          error: `ViBoard: clarification is too long (${clarification.length} > ${MAX_CLARIFY} characters); shorten it.`,
+        };
+      }
+      const proposed = active.proposedAnswer ?? "";
+      if (choice === "close" && proposed === "") {
+        return { ok: false, error: "ViBoard: the close request has no proposed answer to accept." };
+      }
+      const replyText =
+        choice === "close" ? "Accepted the proposed answer." : `Rejected the proposed answer: ${clarification}`;
+      const normalized = normalizeMessage(replyText);
+      if (!normalized.ok) return { ok: false, error: normalized.error };
+      const latest = board.threads.get(threadId);
+      if (!latest || latest.status !== "open") return { ok: false, error: `ViBoard: thread ${threadId} is closed.` };
+      const message = formatReplyMessage(latest, normalized.text);
+      markFormAnswered(latest, active);
+      const item: QueuedInput = {
+        message,
+        oversight: latest.kind === "oversight",
+        threadId,
+        front: true,
+        rowText: normalized.text,
+        data,
+        closeRequest: choice,
+        ...(choice === "close" ? { closeAnswer: proposed } : {}),
+      };
+      refreshWidget(ctx);
+      bump();
+      enqueueInput(ctx, item, "ViBoard: form answer saved locally but could not be delivered");
+      return { ok: true };
+    }
     const closeRequest = isCloseRequest ? closeRequestChoice(data) : undefined;
     if (isCloseRequest && closeRequest === undefined) {
       return { ok: false, error: "ViBoard: pick close or keep." };
@@ -6030,37 +6172,38 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
 
   const openParameters = z.object({
-    title: z.string().describe("Topic (max 120 characters)"),
-    text: z.string().describe("First message (may be empty with html; max 20000 characters)"),
-    html: z.string().optional().describe("One <form> (max 20000 characters)"),
+    title: z.string().describe("Topic (max 120)"),
+    text: z.string().describe("First message (empty with html; max 20000)"),
+    html: z.string().optional().describe("One <form> (max 20000)"),
   });
   const postParameters = z.object({
-    text: z.string().describe("Follow-up (may be empty with html; max 20000 characters)"),
-    thread: z.string().optional().describe("Thread id; defaults to the last the operator wrote in or the only open thread"),
-    html: z.string().optional().describe("One <form> replacing the current form (max 20000 characters)"),
+    text: z.string().describe("Follow-up (empty with html; max 20000)"),
+    thread: z.string().optional().describe("Thread id; defaults to operator's last or only open"),
+    html: z.string().optional().describe("One <form> replacing current (max 20000)"),
   });
   const listParameters = z.object({});
   const readParameters = z.object({
-    thread: z.string().optional().describe("Thread id (default: the last the operator wrote in)"),
+    thread: z.string().optional().describe("Thread id (default: operator's last)"),
   });
   const closeParameters = z.object({
     thread: z.string().describe("Thread id (required)"),
+    answer: z.string().optional().describe("QUESTION thread: proposed answer (max 2000 characters)"),
   });
   const planParameters = z.object({
-    title: z.string().describe("Topic (max 120 characters)"),
-    text: z.string().describe("Plan brief: scope and constraints (max 20000 characters)"),
+    title: z.string().describe("Topic (max 120)"),
+    text: z.string().describe("Plan brief: scope and constraints (max 20000)"),
     slug: z.string().optional().describe("Slug (letters, digits, _ or -; max 64)"),
   });
   const proposeParameters = z.object({
     thread: z.string().describe("Plan thread id"),
-    query: z.array(z.string()).optional().describe("Open questions, max 6 of 500 characters each, self-contained for a reader new to the transcript"),
-    text: z.string().optional().describe("Markdown override; omit to post the plan file as it stands"),
+    query: z.array(z.string()).optional().describe("Open questions, max 6 of 500 chars, self-contained"),
+    text: z.string().optional().describe("Markdown override; omit to post plan file"),
   });
   const budgetParameters = z.object({
     thread: z.string().describe("Thread id to budget"),
-    tokens: z.number().optional().describe("Token cap (0 clears it)"),
-    cost: z.number().optional().describe("USD cost cap (0 clears it)"),
-    seconds: z.number().optional().describe("Active wallclock cap in seconds (0 clears it)"),
+    tokens: z.number().optional().describe("Token cap (0 clears)"),
+    cost: z.number().optional().describe("USD cost cap (0 clears)"),
+    seconds: z.number().optional().describe("Active wallclock seconds cap (0 clears)"),
   });
   const spawnParameters = z.object({
     task: z.string().describe("Worker task brief"),
@@ -6080,6 +6223,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     title?: string;
     text?: string;
     thread?: string;
+    answer?: string;
     slug?: string;
     html?: string;
     query?: string[];
@@ -6665,6 +6809,61 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
             { action: "close", id: threadId, error: "pending", open: openThreads(board).length },
           );
         }
+        // A QUESTION thread never direct-closes: ctrl-r is only a review trigger, and the close
+        // always goes through a proposed answer the operator accepts or rejects on the form.
+        if (thread.kind === "question") {
+          if (queued.some(item => item.threadId === threadId)) {
+            return textResult(
+              `ViBoard: the operator has queued input on thread ${threadId} that has not been delivered yet; wait for queued input to commit before closing.`,
+              { action: "close", id: threadId, error: "pending", open: openThreads(board).length },
+            );
+          }
+          if (active?.closeRequest === true) {
+            return textResult(
+              `ViBoard: thread ${threadId} already has a pending close request; it is waiting on the operator's answer. Do not post another.`,
+              { action: "close", id: threadId, error: "pending", open: openThreads(board).length },
+            );
+          }
+          const rawAnswer = typeof params.answer === "string" ? params.answer.replace(/\r\n?/g, "\n") : "";
+          const answer = sanitizeText(rawAnswer).trim();
+          if (answer === "" || answer.length > MAX_PROPOSED_ANSWER) {
+            return textResult(
+              "ViBoard: a QUESTION thread close request needs answer: the proposed answer for the linked field.",
+              { action: "close", id: threadId, error: "answer required", open: openThreads(board).length },
+            );
+          }
+          if (active !== undefined && !operatorRequestedClose(thread)) {
+            return textResult(
+              `ViBoard: thread ${threadId} has an open form; wait for the operator's answer before asking to close.`,
+              { action: "close", id: threadId, error: "form open", open: openThreads(board).length },
+            );
+          }
+          const questionEvent = buildQuestionCloseRequestEvent(threadId, answer, Date.now());
+          try {
+            pi.appendEntry(EVENT_TYPE, questionEvent);
+          } catch (error) {
+            return textResult(`ViBoard: could not post the close request (${messageOf(error)}); thread unchanged.`, {
+              action: "close",
+              id: threadId,
+              error: "append failed",
+              open: openThreads(board).length,
+            });
+          }
+          if (!applyEvent(board, questionEvent)) {
+            return textResult(`ViBoard: could not post the close request on thread ${threadId}; thread unchanged.`, {
+              action: "close",
+              id: threadId,
+              error: "apply failed",
+              open: openThreads(board).length,
+            });
+          }
+          afterBoardChange(ctx);
+          return textResult(formatQuestionCloseRequestResult(threadId), {
+            action: "close",
+            id: threadId,
+            open: openThreads(board).length,
+          });
+        }
         // The operator's ctrl-r review request is their consent to close when the director agrees:
         // close directly even while a form is open or a close request is pending, unless newer
         // operator input for this thread is still queued and has not committed yet.
@@ -6877,7 +7076,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   pi.registerTool<typeof openParameters, ViboardDetails>({
     name: VIBOARD_TOOL_NAMES.open,
     label: "ViBoard open",
-    description: "Open a ViBoard thread: one topic per thread, returns immediately; the operator replies as a user message when free.",
+    description: "Open a ViBoard thread: one topic per thread, returns immediately; operator replies as a user message.",
     ...toolFlags,
     renderCall: renderTool("open"),
     parameters: openParameters,
@@ -6895,7 +7094,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   pi.registerTool<typeof listParameters, ViboardDetails>({
     name: VIBOARD_TOOL_NAMES.list,
     label: "ViBoard list",
-    description: "List open ViBoard threads with id, title, message count, and last message.",
+    description: "List open ViBoard threads: id, title, message count, last message.",
     ...toolFlags,
     renderCall: renderTool("list"),
     parameters: listParameters,
@@ -6905,7 +7104,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     name: VIBOARD_TOOL_NAMES.read,
     label: "ViBoard read",
     description:
-      "Read one ViBoard thread's transcript, with [form] markers; long threads keep opening and newest messages, full text in local://.",
+      "Read one ViBoard thread's transcript, with [form] markers; long threads keep opening and newest, full text in local://.",
     ...toolFlags,
     renderCall: renderTool("read"),
     parameters: readParameters,
@@ -6914,7 +7113,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   pi.registerTool<typeof closeParameters, ViboardDetails>({
     name: VIBOARD_TOOL_NAMES.close,
     label: "ViBoard close",
-    description: "Close a settled ViBoard thread by id; a ctrl-r request closes directly, otherwise the operator confirms on a form.",
+    description: "Close a ViBoard thread; QUESTION needs answer (proposed field answer), never direct-closes; else operator confirms.",
     ...toolFlags,
     renderCall: renderTool("close"),
     parameters: closeParameters,
@@ -6923,7 +7122,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   pi.registerTool<typeof planParameters, ViboardDetails>({
     name: VIBOARD_TOOL_NAMES.plan,
     label: "ViBoard plan",
-    description: "Start a ViBoard planning thread whose plan file is local://<slug>-plan.md.",
+    description: "Start a ViBoard plan thread with local://<slug>-plan.md.",
     ...toolFlags,
     renderCall: renderTool("plan"),
     parameters: planParameters,
@@ -6932,7 +7131,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   pi.registerTool<typeof proposeParameters, ViboardDetails>({
     name: VIBOARD_TOOL_NAMES.propose,
     label: "ViBoard propose",
-    description: "Post a plan for the operator's decision; reads the plan file when text is omitted.",
+    description: "Post a plan for the operator's decision; reads the plan file if text omitted.",
     ...toolFlags,
     renderCall: renderTool("propose"),
     parameters: proposeParameters,
@@ -6941,7 +7140,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   pi.registerTool<typeof budgetParameters, ViboardDetails>({
     name: VIBOARD_TOOL_NAMES.budget,
     label: "ViBoard budget",
-    description: "Set a thread's token, cost, or active-clock budget caps; omit or zero clears one, all unset removes it.",
+    description: "Set thread token, cost, or active-clock caps; omit/zero clears one, all unset removes.",
     ...toolFlags,
     renderCall: renderTool("budget"),
     parameters: budgetParameters,
@@ -7349,6 +7548,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
   const forgetPrunedThread = (id: string): void => {
     forgetClosedThread(id);
     drafts.delete(id);
+    if (id !== PANE_SHAPE_MIRROR_KEY) paneShapes.delete(id);
     seen.delete(id);
     planRevealed.delete(id);
     turnTouched.delete(id);
@@ -8037,8 +8237,10 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               },
               threadSort: knobs.threadSort,
               drafts: () => drafts,
+              paneShapes: () => paneShapes,
               stream: () => feed.cachedSnapshot(),
               saveDraft: persistDraft,
+              savePaneShape: persistPaneShape,
               copyText: async (text: string) => {
                 try {
                   return await (options.copyClipboard ?? copyTextToClipboard)(text);
@@ -8058,6 +8260,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
               sendReply: (id, text, deferred) => sendReplyToThread(ctx, id, text, deferred),
               sendIrcSteer: (id, text) => sendIrcSteer(ctx, id, text),
               sendForm: (id, data) => sendFormToThread(ctx, id, data),
+              openQuestion: info => openQuestionThread(ctx, info),
               queueCounts: () => queueCounts(queued),
               queuedReplies: id => queued.filter(item => item.threadId === id).length,
               queuedRepliesByThread: () => {
@@ -8339,6 +8542,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // Reload is a task-time checkpoint: flush the outgoing branch's active task anchors.
     if (todoThreadId() !== undefined && todoTaskAnchors.size > 0) flushTodoTaskAnchors(now, todoPhases, false);
     const branch = ctx.sessionManager.getBranch();
+    // A live board's unsaved pane shape belongs to the outgoing branch: flush it before the rebuild.
+    openView?.flushPaneShape();
     board = rebuildBoard(branch);
     // The permanent TODO thread reseeds when an older build/session lacked it; the cache comes
     // from the branch on reload, with active task anchors starting at the reload clock.
@@ -8366,6 +8571,13 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     drafts = rebuildDrafts(branch);
     // A pruned thread is gone from the board; its draft must not outlive it on this branch.
     for (const id of [...drafts.keys()]) if (!board.threads.has(id)) drafts.delete(id);
+    paneShapes = rebuildPaneShapes(branch);
+    // Pruned/missing threads drop their shapes; the shared Worker mirror shape stays.
+    for (const key of [...paneShapes.keys()]) {
+      if (key === PANE_SHAPE_MIRROR_KEY) continue;
+      if (!board.threads.has(key)) paneShapes.delete(key);
+    }
+    openView?.reloadPaneShapes();
     if (lastSelectedId !== undefined && !board.threads.has(lastSelectedId)) lastSelectedId = undefined;
     // Marks and the warning record live with the session transcript: a reload or resume keeps them.
     contextMarks = rebuildMarks(branch);
@@ -8900,6 +9112,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       flushAllBudgets();
       evaluateBudgets(ctx);
       armBudgetTimer(ctx);
+      // Keep the Director's working/idle indicator current even with shimmer/motion disabled.
+      bump();
       if (advisorFollowUpArmed && sideTurnScope.getStore() !== true) scheduleAdvisorHandoff(ctx);
       returnAfterHandoff(ctx);
     }

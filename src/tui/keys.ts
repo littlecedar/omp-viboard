@@ -10,6 +10,7 @@ export interface BoardMouseEvent {
   col: number;
   leftClick: boolean;
   release: boolean;
+  leftRelease: boolean;
   wheel: number | null;
   motion: boolean;
 }
@@ -20,6 +21,7 @@ export function toBoardMouse(event: MouseEvent): BoardMouseEvent {
     col: event.col,
     leftClick: event.button === "left" && event.action === "press",
     release: event.action === "release",
+    leftRelease: event.button === "left" && event.action === "release",
     wheel: event.button === "wheel-up" ? -1 : event.button === "wheel-down" ? 1 : null,
     motion: event.action === "move" || event.action === "drag",
   };
