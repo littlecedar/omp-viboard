@@ -1391,8 +1391,8 @@ describe("board view", () => {
       const divider = dividerColumn(lines);
       const strip = stripRows(lines)[0]!;
       const body = plain(inner(lines)[strip]!);
-      // No model, no form, no rate: idle is the only content, with one breathing cell before the fill.
-      expect(body.slice(0, divider)).toBe(`├─ idle ${"─".repeat(divider - 8)}`);
+      // No model, no form, no rate: the strip is only its rule run.
+      expect(body.slice(0, divider)).toBe(`├─ ${"─".repeat(divider - 3)}`);
       expect(body[divider - 1]).toBe("─");
       expect(body[divider]).toBe("┼");
     }
@@ -1413,8 +1413,7 @@ describe("board view", () => {
         initialThreadId: t1,
         initialFocus: "input",
       }).view.render(width);
-      // The markers are content, so they keep one breathing cell before the fill, and no more.
-      expect(stripLeft(form)).toMatch(/^├─ ● ask form > idle ─+$/);
+      expect(stripLeft(form)).toMatch(/^├─ ● ask form ─+$/);
       expect(stripLeft(form)).not.toContain("  ");
     }
     const plainBoard = createBoard();
@@ -1426,8 +1425,8 @@ describe("board view", () => {
       initialFocus: "input",
       stream: () => ({ blocks: [], active: true, updatedAt: 1, rate: 12.3 }),
     }).view.render(120);
-    // The absent model leaves no trailing separator; the Director state sits before the rule.
-    expect(stripLeft(rate)).toMatch(/^├─ idle ─+┤ 12\.3 t\/s ├─$/);
+    // The absent model leaves no trailing separator; the rule fills the strip.
+    expect(stripLeft(rate)).toMatch(/^├─ ─+┤ 12\.3 t\/s ├─$/);
     expect(stripLeft(rate)).not.toContain("  ");
   });
 
@@ -3716,7 +3715,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(footerText(live)).toContain("tab pane");
   });
 
-  test("the Stream strip shows Director working and idle with shimmer off across selections", () => {
+  test("the Stream strip shows the model, never activity, with shimmer off across selections", () => {
     const board = createBoard();
     const ids = Array.from({ length: 8 }, (_, index) => open(board, `Thread ${index}`, `body ${index}`, 10 + index));
     let working: string | undefined;
@@ -3724,6 +3723,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
       board,
       shimmer: () => undefined,
       status: () => ({ cwd: "/tmp/viboard", model: "m", working }),
+      stream: () => ({ blocks: [], active: true, updatedAt: 1, rate: 12.3 }),
       initialThreadId: ids[0],
     });
     const stripText = (lines: readonly string[]): string => {
@@ -3731,22 +3731,34 @@ test("row 0 puts path in the right segment after muted counts", () => {
       return leftText(lines).split("\n")[row]!;
     };
     const idle = h.view.render(120);
-    expect(stripText(idle)).toContain("idle");
+    expect(stripText(idle)).toContain("m");
+    expect(stripText(idle)).toContain("12.3 t/s");
+    expect(stripText(idle)).not.toContain("idle");
     expect(stripText(idle)).not.toContain("Working…");
+    expect(stripText(idle)).not.toContain("waiting for worker…");
+    expect(stripText(idle)).not.toContain("worker result pending");
 
-    working = "Working…";
+    working = "Waiting for palette worker to finish";
     const live = h.view.render(120);
-    expect(stripText(live)).toContain("Working…");
+    expect(stripText(live)).toContain("m");
+    expect(stripText(live)).toContain("12.3 t/s");
+    expect(stripText(live)).not.toContain("Waiting for palette worker to finish");
+    expect(stripText(live)).not.toContain("Working…");
     expect(stripText(live)).not.toContain("idle");
+    expect(stripText(live)).not.toContain("waiting for worker…");
+    expect(stripText(live)).not.toContain("worker result pending");
     // Shimmer is off, so repeated frames are byte-identical and never depend on an animation tick.
     expect(stripText(h.view.render(120))).toBe(stripText(live));
-    // Changing the selected thread keeps the Director state on the strip.
+    // Changing the selected thread keeps the model and rate on the strip.
     h.view.reveal(ids.at(-1)!, "threads");
-    expect(stripText(h.view.render(120))).toContain("Working…");
+    expect(stripText(h.view.render(120))).toContain("m");
+    expect(stripText(h.view.render(120))).toContain("12.3 t/s");
+    expect(stripText(h.view.render(120))).not.toContain("Waiting for palette worker to finish");
 
     working = undefined;
     const settled = h.view.render(120);
-    expect(stripText(settled)).toContain("idle");
+    expect(stripText(settled)).toContain("m");
+    expect(stripText(settled)).not.toContain("idle");
     expect(stripText(settled)).not.toContain("Working…");
   });
 
@@ -3796,7 +3808,13 @@ test("row 0 puts path in the right segment after muted counts", () => {
         `\x1b[38;5;${
           tokens?.includes("warning") ? "202" : tokens?.includes("accent") ? "33" : tokens?.includes("text") ? "250" : "244"
         }m${text}\x1b[39m`;
-      const statusTheme = fakeTheme({ style: paint, fg: paint });
+      const statusTheme = fakeTheme({
+        style: paint,
+        fg: paint,
+        has: (key: string) => ["borderAccent", "success", "warning", "text"].includes(key),
+        hex: (key: string) =>
+          ({ borderAccent: "#4ca1ff", success: "#89d281", warning: "#e1d22a", text: "#ffffff" })[key]!,
+      });
       // The review card is selected: the highlight overrides its selected `text` row paint.
       const h = harness({ board, theme: statusTheme, initialThreadId: "t2" });
       const frames = (word: string): string[] => {
@@ -3822,6 +3840,76 @@ test("row 0 puts path in the right segment after muted counts", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test("live status rows paint their state hue in truecolor, statically when shimmer is off", () => {
+    const board = createBoard();
+    applyEvent(board, buildCreateEvent(board, "General", 10, undefined, true));
+    const paint = (tokens: string | undefined, text: string) =>
+      `\x1b[38;5;${
+        tokens?.includes("warning") ? "202" : tokens?.includes("success") ? "42" : tokens?.includes("accent") ? "33" : tokens?.includes("text") ? "250" : "244"
+      }m${text}\x1b[39m`;
+    const hexTheme = fakeTheme({
+      style: paint,
+      fg: paint,
+      has: (key: string) => ["borderAccent", "success", "warning", "text"].includes(key),
+      hex: (key: string) =>
+        ({ borderAccent: "#4ca1ff", success: "#89d281", warning: "#e1d22a", text: "#ffffff" })[key]!,
+    });
+    let working: string | undefined;
+    const h = harness({ board, theme: hexTheme, status: () => ({ cwd: "/tmp/viboard", working }), initialThreadId: "t1" });
+    const row = (lines: readonly string[], word: string): string => lines.find(line => plain(line).includes(word))!;
+    // The shimmer sweeps three blends of the state's hex toward the text colour,
+    // so assert the hue by the first painted cell's blend of that state's hex.
+    const hueOf = (text: string): string => {
+      working = text;
+      const liveRow = row(h.view.render(120), text);
+      return sgrAt(liveRow, plain(liveRow).indexOf(text));
+    };
+    expect(["137;210;129", "178;226;173", "220;242;217"]).toContain(hueOf("waiting for worker…").slice(7, -1));
+    expect(["225;210;42", "236;226;117", "246;242;191"]).toContain(hueOf("worker result pending").slice(7, -1));
+    expect(["76;161;255", "139;194;255", "201;227;255"]).toContain(hueOf("Working…").slice(7, -1));
+    for (const text of ["waiting for worker…", "worker result pending", "Working…"]) {
+      working = text;
+      const liveRow = row(h.view.render(120), text);
+      // The status text itself paints in the state hue; border chrome keeps its muted 244.
+      const at = plain(liveRow).indexOf(text);
+      expect(sgrAt(liveRow, at)).toMatch(/^\x1b\[38;2;[\d;]+m$/);
+      expect(labelSgrs(liveRow, text).every(sgr => /^\x1b\[38;2;[\d;]+m$/.test(sgr))).toBe(true);
+    }
+    const still = harness({
+      board,
+      theme: hexTheme,
+      shimmer: () => undefined,
+      status: () => ({ cwd: "/tmp/viboard", working: "waiting for worker…" }),
+      initialThreadId: "t1",
+    });
+    expect(row(still.view.render(120), "waiting for worker…")).toContain("\x1b[38;5;42m");
+    expect(row(still.view.render(120), "waiting for worker…")).not.toContain("\x1b[38;2;");
+  });
+
+  test("a narrow Oversight card clips a pending status but keeps its warning hue", () => {
+    const board = createBoard();
+    applyEvent(board, buildCreateEvent(board, "General", 10, undefined, true));
+    const hexTheme = fakeTheme({
+      has: key => ["borderAccent", "success", "warning", "text"].includes(key),
+      hex: key =>
+        ({ borderAccent: "#4ca1ff", success: "#89d281", warning: "#e1d22a", text: "#ffffff" })[key as string]!,
+    });
+    const h = harness({
+      board,
+      theme: hexTheme,
+      shimmer: () => "classic",
+      status: () => ({ cwd: "/tmp/viboard", working: "worker result pending" }),
+      initialThreadId: "t1",
+    });
+    // The 34% left column at width 64 leaves the status row clipped mid-word.
+    const row = h.view.render(64).find(line => plain(line).includes("worker result"))!;
+    const clipped = plain(row).slice(plain(row).indexOf("worker result"));
+    expect(clipped.startsWith("worker result pend")).toBe(true);
+    expect(clipped).not.toContain("worker result pending");
+    expect(["225;210;42", "236;226;117", "246;242;191"]).toContain(sgrAt(row, plain(row).indexOf("worker result")).slice(7, -1));
+    expect(row).not.toContain("\x1b[38;2;76;161;255m");
   });
 
   test("the bottom border runs unbroken under each pane's scrollbar", () => {
@@ -5630,14 +5718,13 @@ test("the input pane leads with context then the large prompt pip; the stream st
         status: () => ({ cwd: "/tmp/viboard", model: long }),
       }).view.render(120);
     const truncated = leftText(render(12.3)).split("\n").find(row => row.includes("t/s"))!;
-    expect(truncated).toContain("idle");
+    expect(truncated).not.toContain("idle");
     expect(truncated).toContain("─┤ 12.3 t/s ├─");
     expect(truncated).toContain("a-very-long");
-    expect(truncated).not.toContain(long);
     for (const line of inner(render(12.3))) expect(visibleWidth(line)).toBe(120);
     // A rate wide enough leaves the model under twelve cells: the rate wins and the model goes.
-    const dropped = leftText(render(123456789)).split("\n").find(row => row.includes("t/s"))!;
-    expect(dropped).toContain("123456789.0 t/s");
+    const dropped = leftText(render(1234567890123)).split("\n").find(row => row.includes("t/s"))!;
+    expect(dropped).toContain("1234567890123.0 t/s");
     expect(dropped).not.toContain("a-very");
   });
 
@@ -12037,7 +12124,7 @@ describe("frame paint cache", () => {
       hash ^= char.codePointAt(0)!;
       hash = Math.imul(hash, 0x01000193) >>> 0;
     }
-    expect(hash.toString(16)).toBe("7a6010b6");
+    expect(hash.toString(16)).toBe("db169227");
     expect(lines.every(line => visibleWidth(line) === 64)).toBe(true);
     expect(lines.map(line => plain(line))).toEqual([
       "\u256d\u2500 ViBoard > 1 open \u2500\u2500\u2500\u2500\u2500\u252c\u2500 Fix context rows \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e",
@@ -12046,7 +12133,7 @@ describe("frame paint cache", () => {
       "\u2502\u258c   \u2500\u2500\u2500\u2500 wide \u6f22 and\u2026  \u2588\u2502 Operator \u00b7 1970-01-01              \u2588\u2502",
       "\u2502\u258c   waiting for agent  \u2502\u2502   reply \u2500\u2500\u2500\u2500 wide \u6f22 and more      \u2588\u2502",
       "\u2502                        \u2502                                     \u2502",
-      "\u251c\u2500 idle \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524",
+      "├─ ──────────────────────┼─────────────────────────────────────┤",
       "\u2502  no output yet         \u2502 \u276f              Reply to this thread \u2502",
       "\u2502                        \u2502 budget  tokens 0/∞  cost $0.00/∞  t \u2502",
       "\u251c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524",

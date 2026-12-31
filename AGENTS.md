@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1833 pass / 0
-fail / 21,714 expect() calls across 28 files, Bun 1.4.5; measured 2026-12-29).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1848 pass / 0
+fail / 21,876 expect() calls across 28 files, Bun 1.4.5; measured 2026-12-31).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,7 +15,7 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.68.1`.
+  repository), AGPL-3.0-only, version `0.69.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 36 source files (23 in `src/`, 13 in `src/tui/`), about 36.2k lines; 28 `bun:test` files plus one
@@ -145,7 +145,8 @@ whose state is not `dead`), it offers `viboard_send`, `viboard_kill`, `viboard_l
 Without the capability probe, worker tools stay inactive, no host tool is masked, and the host's own
 tools remain usable. `workerRuntimeFor` lazily builds the runtime from
 `options.workerHost?.(ctx) ?? createWorkerHost(pi, ctx)` and calls `hydrate()`;
-`resetWorkerRuntime` shuts it down and clears it on session reload/shutdown. `runWorkerTool`
+`resetWorkerRuntime` shuts it down and clears it on session reload/shutdown. On reload, `reload()`
+re-creates the runtime and re-hydrates it on a worker-capable host (`if (workerCapability(ctx)) workerRuntimeFor(ctx)`, right after `refreshAgents` and before `syncTool`), so persisted workers and pending result delivery show immediately without waiting for the next worker call. `runWorkerTool`
 refuses subagents (`error: "subagent"`), non-TUI hosts (`no ui`), spawn outside vibe (`not vibe`),
 non-spawn calls outside vibe with no tracked workers (`not vibe`), and a missing host seam
 (`unavailable`).
@@ -214,6 +215,20 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   warn and fail open. The extension's `workerDeliveryPending()` wraps it to gate
   `trackedHostFollowUpsClear`, `scheduleWaitFlush` (arming the 100 ms retry), and `armQueueRetry`,
   so queued operator replies cannot ship ahead of a pending worker result.
+- An otherwise idle Director keeps its activity row out of bare `idle`: `statusFacts` reports
+  `waiting for worker…` while any tracked worker is `running`/`settling` and `worker result pending`
+  while `workerDeliveryPending()` holds. The Oversight/approved-PLAN activity rows read that
+  same `working` text, with hue by state: cyan (`borderAccent`) for agent/drafting/approved
+  work, green (`success`) for waiting on a worker, warning for a pending result. One contained
+  250 ms probe timer (no animation clock) repaints only when the pending label changes, stops
+  and clears as soon as pending clears or a turn starts, and is cleared on board close, reload, and
+  `session_shutdown`. A reload re-creates and re-hydrates the worker runtime on a worker-capable
+  host before the final `armPendingTimer(ctx)`, so persisted workers and pending delivery re-arm
+  the probe immediately instead of waiting for the next worker call.
+  On host 19.9.0 the queued async-result idle wake path is wired end to end
+  (`YieldQueue.#enqueue` -> `scheduleIdleFlush` ->
+  `#openIdleDeliveryWindow` -> `#closeIdleDeliveryWindow` -> `injectIdle` -> `agent.prompt`), so
+  ViBoard does not send a nudge prompt.
 
 ### Event-sourced board
 
@@ -448,7 +463,11 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   `message_end`, `agent_start`/`agent_end`, and before each fire. A thread qualifies only when open,
   non-Worker, not `deadlineMuted`, with no active form, not budget-exhausted, and after at least one operator reply beyond the
   opening message. A director-last thread is live only while its turn runs (host idle oracle first,
-  then `at >= turnStartedAt`).
+  then `at >= turnStartedAt`). Session notices (compaction, gate, error, Budget) and advisor rows
+  never count as the last reply, so they neither settle a thread nor suppress its countdown.
+  An explicit `ctrl-t` unmute after a settled director reply records `deadlineUnmutedAt`: it starts a
+  fresh initial wait from the unmute gesture until a newer director reply or mute clears it, so
+  `ctrl-t` on visibly starts the countdown even on a restarted Oversight thread.
 - `initialReplyDeadlineSeconds` (30) starts the clock after the first operator reply;
   `successiveReplyDeadlineSeconds` (300) separates later reminders; `hardUpdateDeadlineSeconds` (600)
   is the ceiling. Modes are `nudge` (one aside naming every due thread) or `turn` (a
@@ -457,7 +476,10 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   retired by a generation counter; delivery restarts both clocks. `ctrl-u` appends an `update` notice
   row, sends an aside, re-anchors, and restarts both clocks. `ctrl-t` toggles a board thread's
   persisted `deadlineMuted` flag: off drops its anchor and any latched turn deadline block naming it
-  and suppresses countdown/reminders; on re-arms them. Worker mirrors ignore it.
+  and suppresses countdown/reminders; on re-arms them (and records `deadlineUnmutedAt` when the
+  thread is director-last). Worker mirrors ignore it. Unmuting a thread that still has no eligible
+  wait (no operator reply, open form, exhausted budget, TODO, settled director without a re-arm) says
+  `no countdown is due` rather than claiming a timer is running.
 - Closing a thread forgets every obligation it owns: a pending acknowledgment, an ack or deadline
   block already materialized on the turn's tail, and its deadline anchor. A later request in the
   same turn carries none of them, so a closed thread is never named again.
@@ -807,12 +829,11 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   A reply still held in the delivery queue reads `1 response queued` / `N responses queued` and
   outranks every waiting word (including a review plan and the `idle` fallback); a Worker mirror is
   steered, never queued, and keeps its activity row.
-- Stream strip: form marker (`● ask form` / `● plan review`), the persistent Director state (the
-  host working text while a main run is in flight, `Working…` when none, static `idle` otherwise;
-  independent of shimmer/motion and clipped last when narrow), model with the compact effort glyph,
-  advisor icon when configured, thinking-level word, preset extras, and the live `t/s` segment at
-  the right edge. Cost is never drawn. Input strip: the context reading (host gauge ladder, with
-  `×N` compactions, the queued-compaction shrink mark and dotted cut share, and armed/running
+- Stream strip: form marker (`● ask form` / `● plan review`), model with the compact effort
+  glyph, advisor icon when configured, thinking-level word, preset extras, and the live `t/s`
+  segment at the right edge. Director activity never appears here — it lives only on the
+  Oversight/approved-PLAN card rows. Cost is never drawn. Input strip: the context reading (host gauge ladder,
+  with `×N` compactions, the queued-compaction shrink mark and dotted cut share, and armed/running
   speculation tones), the shimmering compaction phase to its right while a run paints, and the
   held-input indicator (`─┤ 1 oversight  3 queued ├─`). Clicking the shrink mark cancels the
   viewed agent's queued compaction; clicking the gauge toggles the Context detail overlay. Both
@@ -1034,7 +1055,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.68.1  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.69.0  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1243,8 +1264,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-29 with Bun 1.4.5: **1833 pass / 0 fail / 21,714 expect() calls across 28
-  files** (6.00 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-31 with Bun 1.4.5: **1848 pass / 0 fail / 21,876 expect() calls across 28
+  files** (6.47 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
   `src/<module>.ts` for 21 of them, including `worker-runtime`, `host-worker`, `host-contract`,
@@ -1329,7 +1350,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.68.1`; newest tag `v0.68.1` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.69.0`; newest tag `v0.69.0` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

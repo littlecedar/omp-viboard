@@ -123,6 +123,9 @@ export interface Thread {
   closedAt?: number;
   /** `ctrl+t` muted this thread's automatic update countdown and deadline reminders. */
   deadlineMuted?: true;
+  /** Timestamp of the operator's last `ctrl+t` unmute; a settled director-last thread counts down
+   *  from this gesture until a newer director reply supersedes it. */
+  deadlineUnmutedAt?: number;
   /** Per-thread budget; absent means none. `anchorAt` is runtime-only accrual start. */
   budget?: ThreadBudget;
 }
@@ -1280,8 +1283,13 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
     return true;
   }
   if (event.kind === "deadline") {
-    if (event.muted) thread.deadlineMuted = true;
-    else delete thread.deadlineMuted;
+    if (event.muted) {
+      thread.deadlineMuted = true;
+      delete thread.deadlineUnmutedAt;
+    } else {
+      delete thread.deadlineMuted;
+      thread.deadlineUnmutedAt = event.at;
+    }
     return true;
   }
   // A topic promotes in place: same id, history and queue; only the plan contract changes. The
@@ -1318,12 +1326,13 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       choice: "plan",
       ...(event.query === undefined ? {} : { query: event.query }),
     });
+    delete thread.deadlineUnmutedAt;
     return true;
   }
   if (event.kind === "post") {
     if (event.proposedAnswer !== undefined && (event.closeRequest !== true || thread.kind !== "question")) return false;
     if (event.closeRequest === true && thread.kind === "question" && event.proposedAnswer === undefined) return false;
-    thread.messages.push({
+    const message: Message = {
       author: "director",
       text: event.text,
       at: event.at,
@@ -1332,7 +1341,11 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       ...(event.notice === undefined ? {} : { notice: event.notice }),
       ...(event.closeRequest === true ? { closeRequest: true as const } : {}),
       ...(event.proposedAnswer === undefined ? {} : { proposedAnswer: event.proposedAnswer }),
-    });
+    };
+    thread.messages.push(message);
+    // A director's prose reply is the newer side-speaking row its unmute gesture waited for; notices
+    // such as Budget or compaction keep the gesture alive because they speak for neither side.
+    if (!isSessionNotice(message)) delete thread.deadlineUnmutedAt;
     return true;
   }
   if (event.kind === "advisor") {
@@ -2326,22 +2339,21 @@ export function lastAuthor(thread: Thread): Author {
   return lastMessage(thread).author;
 }
 
+/** A session notice records host/system state and speaks for neither side; operator gestures do. */
+function isSessionNotice(message: Message): boolean {
+  if (message.label === COMPACTION_LABEL) return true;
+  return message.notice !== undefined && message.notice !== "update" && message.notice !== "review";
+}
+
 /**
- * Newest message that is not a session notice or an advisor note; a compaction, gate or error row
- * marks the session and an advisor row speaks for no side, so neither decides who moves next.
- * Update and review rows are operator gestures and do count.
+ * Newest message that is not a session notice or an advisor note; a compaction, gate, error or
+ * Budget row marks the session and an advisor row speaks for no side, so neither decides who moves
+ * next. Update and review rows are operator gestures and do count.
  */
 export function lastReplyMessage(thread: Thread): Message {
   for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
     const message = thread.messages[i];
-    if (
-      message.notice === "compaction" ||
-      message.notice === "gate" ||
-      message.notice === "error" ||
-      message.label === COMPACTION_LABEL
-    )
-      continue;
-    if (message.author === "advisor") continue;
+    if (isSessionNotice(message) || message.author === "advisor") continue;
     return message;
   }
   return thread.messages[0];
@@ -2682,13 +2694,7 @@ export const REVIEW_ROW = "review requested";
 export function operatorRequestedClose(thread: Thread): boolean {
   for (let index = thread.messages.length - 1; index >= 0; index -= 1) {
     const message = thread.messages[index]!;
-    if (message.author === "advisor") continue;
-    if (
-      message.notice === "compaction" ||
-      message.notice === "gate" ||
-      message.notice === "error" ||
-      message.label === COMPACTION_LABEL
-    ) continue;
+    if (message.author === "advisor" || isSessionNotice(message)) continue;
     if (message.author !== "operator") continue;
     return message.notice === "review";
   }

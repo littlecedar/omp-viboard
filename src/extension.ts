@@ -143,6 +143,8 @@ import { composerAutocomplete, DEFAULT_COMPOSER_SETTINGS, readComposerSettings, 
 import {
   DEFAULT_STATUS_SETTINGS,
   readStatusSettings,
+  WORKER_PENDING_LABEL,
+  WORKER_RUNNING_LABEL,
   type BoardGit,
   type BoardStatusFacts,
   type StatusSettings,
@@ -774,6 +776,8 @@ const MAX_SESSION_TITLE = 80;
 
 /** The host's own working-message fallback, shared by the session and mirror activity lines. */
 const WORKING_LABEL = "Working…";
+/** Pending-indicator probe cadence: a state probe, not a repaint animation clock. */
+const PENDING_PROBE_MS = 250;
 
 /**
  * First non-empty reply line with everything before its first letter or digit dropped, then trailing
@@ -1422,7 +1426,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       advisor: advisorFor(),
       // The host's live intent sentence while a turn streams; its default label when there is none.
       // Its idle oracle wins over a stale run flag: the host can miss a run's `agent_end`.
-      working: !idleHost(ctx) && feed.active ? (activityNow() ?? WORKING_LABEL) : undefined,
+      // Otherwise a tracked worker or a pending result delivery keeps the activity row out of bare idle.
+      working: !idleHost(ctx) && feed.active ? (activityNow() ?? WORKING_LABEL) : workerPendingLabel(),
     };
   };
   const bump = (): void => {
@@ -1479,24 +1484,35 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       // A director post speaks only for the turn that made it: once that turn ends, or any later turn
       // starts, the thread is settled and its backstop must not be re-anchored on the old post. The
       // host's idle oracle settles it even when a missed `agent_end` left `turnStartedAt` stale.
+      // An explicit ctrl+t unmute after that post is a fresh operator request: it arms an initial
+      // wait from the unmute gesture until a newer director reply supersedes it.
+      let anchorAt = last.at;
+      let initialWait = last.author === "operator";
       if (last.author === "director") {
-        if (typeof deadlineCtx?.isIdle === "function" && deadlineCtx.isIdle()) continue;
-        if (!(turnStartedAt !== undefined && last.at >= turnStartedAt)) continue;
+        const settled =
+          (typeof deadlineCtx?.isIdle === "function" && deadlineCtx.isIdle()) ||
+          !(turnStartedAt !== undefined && last.at >= turnStartedAt);
+        if (settled) {
+          const unmutedAt = thread.deadlineUnmutedAt;
+          if (unmutedAt === undefined) continue;
+          anchorAt = unmutedAt;
+          initialWait = true;
+        }
       }
       let state = deadlineState.get(thread.id);
-      if (state?.anchorAt !== last.at) {
-        const ms = last.author === "operator" && config.initialMs > 0 ? config.initialMs : config.successiveMs;
+      if (state?.anchorAt !== anchorAt) {
+        const ms = initialWait && config.initialMs > 0 ? config.initialMs : config.successiveMs;
         state = {
-          anchorAt: last.at,
-          nextAt: ms > 0 ? last.at + ms : Number.POSITIVE_INFINITY,
-          // The backstop counts from the last thing said in the thread, like the normal deadline.
-          hardAt: config.hardMs > 0 ? last.at + config.hardMs : Number.POSITIVE_INFINITY,
+          anchorAt,
+          nextAt: ms > 0 ? anchorAt + ms : Number.POSITIVE_INFINITY,
+          // The backstop counts from the anchor, like the normal deadline.
+          hardAt: config.hardMs > 0 ? anchorAt + config.hardMs : Number.POSITIVE_INFINITY,
           reminded: false,
         };
         deadlineState.set(thread.id, state);
       }
       seen.add(thread.id);
-      const initial = last.author === "operator" && config.initialMs > 0 && !state.reminded;
+      const initial = initialWait && config.initialMs > 0 && !state.reminded;
       waits.push({ thread, state, mode: initial ? config.initialMode : config.successiveMode });
     }
     for (const id of deadlineState.keys()) if (!seen.has(id)) deadlineState.delete(id);
@@ -5067,6 +5083,49 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   // 15 fps cap (host's loader runs 33 ms); every tick is a whole-board render.
   const SHIMMER_REPAINT_MS = 66;
   let shimmerTimer: { timer: Timer; ctx: ExtensionContext } | undefined;
+  /**
+   * One contained probe timer while the idle main session shows a worker pending state. Worker
+   * lifecycle/delivery changes have no extension hook, so the probe refreshes the indicator until
+   * the pending state clears, a turn starts, the board closes, or the session shuts down.
+   */
+  let pendingTimer: { timer: Timer; ctx: ExtensionContext } | undefined;
+  let pendingCtx: ExtensionContext | undefined;
+  let pendingLabelShown: string | undefined;
+  const clearPendingTimer = (): void => {
+    if (pendingTimer !== undefined) pendingTimer.ctx.clearTimer(pendingTimer.timer);
+    pendingTimer = undefined;
+    pendingLabelShown = undefined;
+  };
+  const pendingWatchActive = (ctx: ExtensionContext): boolean =>
+    openView !== undefined &&
+    !(!idleHost(ctx) && feed.active) &&
+    workerPendingLabel() !== undefined;
+  /** Repaint and reschedule only while the pending state is active; a cleared state leaves no timer. */
+  const firePendingProbe = (): void => {
+    pendingTimer = undefined;
+    const ctx = pendingCtx;
+    if (ctx === undefined) {
+      pendingLabelShown = undefined;
+      return;
+    }
+    const label = pendingWatchActive(ctx) ? workerPendingLabel() : undefined;
+    if (label !== pendingLabelShown) {
+      pendingLabelShown = label;
+      bump();
+    }
+    armPendingTimer(ctx);
+  };
+  const armPendingTimer = (ctx: ExtensionContext): void => {
+    pendingCtx = ctx;
+    const label = pendingWatchActive(ctx) ? workerPendingLabel() : undefined;
+    if (label === undefined) {
+      clearPendingTimer();
+      return;
+    }
+    pendingLabelShown = label;
+    if (pendingTimer !== undefined) return;
+    pendingTimer = { timer: ctx.setTimeout(firePendingProbe, PENDING_PROBE_MS), ctx };
+  };
   let shimmerCtx: ExtensionContext | undefined;
   /** The board's shimmer style for this open board; undefined paints the rows statically. */
   let shimmerMode: ShimmerMode | undefined;
@@ -5801,6 +5860,16 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    *  remains pending while present in the host follow-up queue or its follow-up delivering list;
    *  absent handles are pruned by object identity. Unavailable host state fails open. */
   const workerDeliveryPending = (): boolean => workerRuntime !== undefined && workerRuntime.pendingDelivery();
+
+  /** The idle main session's pending worker state, or undefined when no worker is active or awaiting delivery. */
+  const workerPendingLabel = (): string | undefined => {
+    if (workerRuntime === undefined) return undefined;
+    if (workerDeliveryPending()) return WORKER_PENDING_LABEL;
+    const workers = workerRuntime.workers();
+    return workers.some(worker => worker.state === "running" || worker.state === "settling")
+      ? WORKER_RUNNING_LABEL
+      : undefined;
+  };
 
   const trackedHostFollowUpsClear = (): boolean => {
     if (workerDeliveryPending()) return false;
@@ -8354,6 +8423,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
             armMeterTimer(ctx);
             // A card's countdown needs a frame each second; the clock is board-gated for deadlines.
             armClock(ctx);
+            armPendingTimer(ctx);
             return view.node;
           },
           { overlay: true, fullscreen: true },
@@ -8385,6 +8455,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
         shimmerMode = undefined;
         clearShimmerTimer();
         shimmerCtx = undefined;
+        clearPendingTimer();
+        pendingCtx = undefined;
       }
   };
 
@@ -8678,6 +8750,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     compactPromptLatched = undefined;
     subagentCompact = undefined;
     // Held input belongs to the old session: it is never replayed into a branch.
+    clearPendingTimer();
     resetWorkerRuntime();
     queued.length = 0;
     resetQueueRetry();
@@ -8729,6 +8802,9 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     }
     styleSettings = await styleFor(ctx);
     await refreshAgents(ctx);
+    // Re-create the worker runtime after resetWorkerRuntime() so persisted workers and pending
+    // result delivery are visible to syncTool and the final armPendingTimer without a worker call.
+    if (workerCapability(ctx)) workerRuntimeFor(ctx);
     refreshWidget(ctx);
     await syncTool(ctx);
     void refreshGit(ctx);
@@ -8742,6 +8818,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     // The queue emptied above; no queued age needs frames on the new branch.
     armClock(ctx);
     await runRetention(ctx, reloadKnobs);
+    armPendingTimer(ctx);
   };
 
   const builtinHostFor = (agentId: string): BuiltinHostSession | undefined => {
@@ -9052,6 +9129,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     feed.turnBegin(now);
     bump();
     armShimmer(ctx);
+    armPendingTimer(ctx);
   });
 
   pi.on("message_start", event => {
@@ -9234,6 +9312,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     void renameWhenDue(ctx, meaningful);
     bump();
     armShimmer(ctx);
+    armPendingTimer(ctx);
     void refreshGit(ctx);
     // The tool's compaction owns the end of the turn that asked; a continuation keeps it queued.
     if (main && event.willContinue !== true && pendingContextCompact !== undefined) {
@@ -9559,6 +9638,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     disarmHandoff();
     clearMeterTimer();
     clearShimmerTimer();
+    clearPendingTimer();
+    pendingCtx = undefined;
     shimmerCtx = undefined;
     if (ircTimer !== undefined && ircCtx !== undefined) ircCtx.clearTimer(ircTimer);
     ircTimer = undefined;

@@ -71,8 +71,13 @@ instead of being sent without a row.
 
 `Ctrl-T` toggles the selected board thread's automatic update countdown. Off hides its countdown and
 suppresses nudges, turn-mode blocks, and the hard backstop for that thread only; on re-arms the normal
-rules from its last reply. The choice is stored as a thread event, so a reload keeps it. Worker cards
-ignore the key; plan and Oversight threads accept it.
+rules from its last reply. If the thread is a settled Director reply (including a restarted Oversight
+thread whose last row is mirrored Director prose), unmuting starts a fresh initial wait from that
+keypress until a newer Director reply supersedes it. Session notices (compaction, gate, error, Budget)
+and advisor notes never count as the last reply, so they neither settle the thread nor stop its
+countdown. Unmuting a thread that still has no eligible wait (no operator reply, an open form, an
+exhausted budget) says no countdown is due instead of claiming one started. The choice is stored as a
+thread event, so a reload keeps it. Worker cards ignore the key; plan and Oversight threads accept it.
 
 ### Retention
 
@@ -387,12 +392,16 @@ a mapped middle-click). Paste the tmux paste buffer with `prefix + ]` (`paste-bu
 - `WORKER` — a read-only subagent mirror, runtime only.
 - `OVERSIGHT` — the permanent cross-cutting thread, displayed as `General`.
 
-The Stream strip carries the Director's state at all times: the host's live working sentence (the
-same text Oversight shows, or `Working…` when none) from `agent_start` to `agent_end` — tool
-execution and waits included — and a static `idle` otherwise. It does not depend on shimmer or
-motion, stays visible regardless of the selected thread or Thread list scroll, and clips last when
-the strip narrows. An approved `PLAN` card shows that same live activity row while the director
-works and returns to `approved` once idle.
+The Stream strip carries no Director state: it is form, model, effort, advisor, thinking level,
+preset extras and `t/s` only. Director activity lives on the Oversight and approved `PLAN`
+activity rows. When the Director is otherwise idle but a tracked worker is still running or
+settling, or the host still holds a finished worker's result for delivery, those rows show
+`waiting for worker…` or `worker result pending` instead of `idle`, then settle back as soon as
+delivery lands or a turn starts. The rows are hue-coded: cyan (`borderAccent`) for agent,
+drafting and approved work, green (`success`) for waiting on a worker, warning for a pending
+result. They do not depend on shimmer or motion, and the strip stays visible regardless of the
+selected thread or Thread list scroll. An approved `PLAN` card shows that same live activity row
+while the director works and returns to `approved` once idle.
 
 When the director reads a very long thread, `viboard_read` keeps its opening and newest messages,
 marks the omitted middle range, and links the full transcript as a `local://` file the director

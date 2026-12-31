@@ -14,6 +14,7 @@ import {
   statusSessionNameText,
   statusSettingsFrom,
   statusStripLine,
+  statusTone,
   streamStatusText,
   stripBodyRoom,
   type BoardStatusFacts,
@@ -182,6 +183,13 @@ describe("status settings", () => {
 });
 
 describe("status strips", () => {
+  test("statusTone hues live activity by state", () => {
+    expect(statusTone("waiting for worker…")).toBe("success");
+    expect(statusTone("worker result pending")).toBe("warning");
+    expect(statusTone("Working…")).toBe("borderAccent");
+    expect(statusTone("drafting plan")).toBe("borderAccent");
+    expect(statusTone(undefined)).toBe("borderAccent");
+  });
   test("default stream strip shows model without cost or context", () => {
     const text = streamText({
       model: "demo-model",
@@ -190,29 +198,28 @@ describe("status strips", () => {
       contextWindow: 200_000,
       usage: usage({ cost: 0.42 }),
     });
-    expect(text).toBe("idle > demo-model");
+    expect(text).toBe("demo-model");
     expect(text).not.toContain("$");
     expect(text).not.toContain("42.0%");
   });
 
-  test("the stream strip carries no rate; form marker leads before Director state", () => {
-    expect(streamText({ model: "demo-model" })).toBe("idle > demo-model");
-    expect(streamText({}, { form: true, formKind: "ask" })).toBe("● ask form > idle");
+  test("the stream strip carries no rate; form marker leads before the model", () => {
+    expect(streamText({ model: "demo-model" })).toBe("demo-model");
+    expect(streamText({}, { form: true, formKind: "ask" })).toBe("● ask form");
   });
 
-  test("a form names a plan review and idle is shown statically", () => {
-    expect(streamText({}, { form: true, formKind: "plan" })).toBe("● plan review > idle");
-    expect(streamText({}, { form: false, formKind: "plan" })).toBe("idle");
-    expect(streamText({}, { form: false })).toBe("idle");
+  test("a form names a plan review", () => {
+    expect(streamText({}, { form: true, formKind: "plan" })).toBe("● plan review");
+    expect(streamText({}, { form: false, formKind: "plan" })).toBe("");
+    expect(streamText({}, { form: false })).toBe("");
   });
 
-  test("the Director state shows the host working text and static idle without shimmer", () => {
-    expect(streamText({})).toBe("idle");
-    expect(streamText({ working: "Working…" })).toBe("Working…");
-    expect(streamText({ model: "m", working: "Backing off" })).toBe("Backing off > m");
-    // An empty or blank working fact reads idle, never a blank segment.
-    expect(streamText({ working: "   " })).toBe("idle");
-    expect(streamText({ model: "m", working: undefined })).toBe("idle > m");
+  test("activity text never reaches the strip, idle or live", () => {
+    expect(streamText({})).toBe("");
+    expect(streamText({ working: "Working…" })).toBe("");
+    expect(streamText({ model: "m", working: "Backing off" })).toBe("m");
+    expect(streamText({ model: "m", working: "waiting for worker…" })).toBe("m");
+    expect(streamText({ model: "m", working: "worker result pending" })).toBe("m");
   });
 
   test("a narrow strip clips the tail and never prints a rate", () => {
@@ -226,9 +233,10 @@ describe("status strips", () => {
     expect(visibleWidth(line)).toBe(30);
   });
 
-  test("unknown context is omitted while the Director state remains", () => {
-    expect(streamText({})).toBe("idle");
-    expect(streamText({ working: "Working…" })).toBe("Working…");
+  test("unknown context is omitted and activity stays off the strip", () => {
+    expect(streamText({})).toBe("");
+    expect(streamText({ working: "Working…" })).toBe("");
+    expect(streamText({ model: "m", working: "Working…" })).toBe("m");
   });
 
   test("the model segment leads with the effort glyph and drops the level text", () => {
@@ -236,12 +244,12 @@ describe("status strips", () => {
     const levels = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
     for (const level of levels) {
       const glyph = presetSymbols("unicode")[`thinking.${level}`]!.split(" ")[0];
-      expect(streamText({ model: "m", thinkingLevel: level })).toBe(`idle > ${glyph} m`);
+      expect(streamText({ model: "m", thinkingLevel: level })).toBe(`${glyph} m`);
     }
-    expect(streamText({ model: "m", thinkingLevel: "off" })).toBe("idle > ⦸ m");
-    expect(streamText({ model: "m", thinkingLevel: "auto" })).toBe("idle > ⟳ m");
-    expect(streamText({ model: "m" })).toBe("idle > m");
-    expect(streamText({ model: "m", thinkingLevel: "bogus" })).toBe("idle > m");
+    expect(streamText({ model: "m", thinkingLevel: "off" })).toBe("⦸ m");
+    expect(streamText({ model: "m", thinkingLevel: "auto" })).toBe("⟳ m");
+    expect(streamText({ model: "m" })).toBe("m");
+    expect(streamText({ model: "m", thinkingLevel: "bogus" })).toBe("m");
   });
 
   test("each host symbol preset drives the effort glyph and the advisor icon", () => {
@@ -254,21 +262,20 @@ describe("status strips", () => {
           form: false,
           theme: presetTheme(preset),
           style,
-        });
+      });
       const glyph = (display: string) => display.split(" ")[0];
-      const sep = statusSeparator(DEFAULT_STATUS_SETTINGS, presetTheme(preset), style);
-      expect(text({ model: "m", thinkingLevel: "high" })).toBe(`idle${sep}${glyph(symbols["thinking.high"])} m`);
-      expect(text({ model: "m", thinkingLevel: "off" })).toBe(`idle${sep}${glyph(symbols["status.disabled"])} m`);
-      expect(text({ model: "m", thinkingLevel: "auto" })).toBe(`idle${sep}${glyph(symbols["thinking.autoPending"])} m`);
-      expect(text({ model: "m", advisor: true })).toBe(`idle${sep}m ${symbols["icon.advisor"]}`);
+      expect(text({ model: "m", thinkingLevel: "high" })).toBe(`${glyph(symbols["thinking.high"])} m`);
+      expect(text({ model: "m", thinkingLevel: "off" })).toBe(`${glyph(symbols["status.disabled"])} m`);
+      expect(text({ model: "m", thinkingLevel: "auto" })).toBe(`${glyph(symbols["thinking.autoPending"])} m`);
+      expect(text({ model: "m", advisor: true })).toBe(`m ${symbols["icon.advisor"]}`);
     }
   });
 
   test("non-compact settings keep the host tail instead of the leading glyph", () => {
     const settings = { ...DEFAULT_STATUS_SETTINGS, compactThinkingLevel: false };
-    expect(streamText({ model: "m", thinkingLevel: "high" }, { settings })).toBe("idle > m · ◒ high");
-    expect(streamText({ model: "m", thinkingLevel: "off" }, { settings })).toBe("idle > m · ⦸ off");
-    expect(streamText({ model: "m", thinkingLevel: "auto" }, { settings })).toBe("idle > m · ⟳ auto");
+    expect(streamText({ model: "m", thinkingLevel: "high" }, { settings })).toBe("m · ◒ high");
+    expect(streamText({ model: "m", thinkingLevel: "off" }, { settings })).toBe("m · ⦸ off");
+    expect(streamText({ model: "m", thinkingLevel: "auto" }, { settings })).toBe("m · ⟳ auto");
   });
 
   test("the effort glyph is painted in the model's own token", () => {
@@ -283,38 +290,38 @@ describe("status strips", () => {
         return value;
       },
     });
-    expect(text).toBe("idle > ◒ m");
+    expect(text).toBe("◒ m");
     expect(paints).toContainEqual(["statusLineModel", "◒ m"]);
-    expect(paints[0]).toEqual(["muted", "idle"]);
+    expect(paints).toHaveLength(2);
   });
 
   test("a live thinking level change reaches the next strip", () => {
     const facts = { model: "m", thinkingLevel: "low" };
-    expect(streamText(facts)).toBe("idle > ◔ m");
-    expect(streamText({ ...facts, thinkingLevel: "max" })).toBe("idle > ◉ m");
+    expect(streamText(facts)).toBe("◔ m");
+    expect(streamText({ ...facts, thinkingLevel: "max" })).toBe("◉ m");
   });
 
   test("a configured advisor keeps its icon after the model name", () => {
-    expect(streamText({ model: "m", advisor: true, thinkingLevel: "high" })).toBe("idle > ◒ m 👁");
+    expect(streamText({ model: "m", advisor: true, thinkingLevel: "high" })).toBe("◒ m 👁");
     // Presence only: no level keeps the icon alone, after the name.
-    expect(streamText({ model: "m", advisor: true })).toBe("idle > m 👁");
+    expect(streamText({ model: "m", advisor: true })).toBe("m 👁");
   });
 
   test("no configured advisor reads exactly as before", () => {
-    expect(streamText({ model: "m", advisor: false, thinkingLevel: "high" })).toBe("idle > ◒ m");
-    expect(streamText({ model: "m", thinkingLevel: "off" })).toBe("idle > ⦸ m");
-    expect(streamText({ model: "m" })).toBe("idle > m");
+    expect(streamText({ model: "m", advisor: false, thinkingLevel: "high" })).toBe("◒ m");
+    expect(streamText({ model: "m", thinkingLevel: "off" })).toBe("⦸ m");
+    expect(streamText({ model: "m" })).toBe("m");
   });
 
   test("the advisor icon follows the facts between renders", () => {
     const facts = { model: "m", thinkingLevel: "high", advisor: true };
-    expect(streamText(facts)).toBe("idle > ◒ m 👁");
-    expect(streamText({ ...facts, advisor: false })).toBe("idle > ◒ m");
+    expect(streamText(facts)).toBe("◒ m 👁");
+    expect(streamText({ ...facts, advisor: false })).toBe("◒ m");
   });
 
   test("host model.showThinkingLevel=false hides the effort glyph", () => {
     const settings = { ...DEFAULT_STATUS_SETTINGS, showThinkingLevel: false };
-    expect(streamText({ model: "m", thinkingLevel: "high" }, { settings })).toBe("idle > m");
+    expect(streamText({ model: "m", thinkingLevel: "high" }, { settings })).toBe("m");
   });
 
   test("inline context draws the host embedded gauge with preset glyphs", () => {
@@ -446,15 +453,9 @@ expect(inline(80, "off")).toBe("");
         theme: presetTheme(preset),
         style,
       });
-    expect(total("unicode")).toBe(
-      `idle${statusSeparator(DEFAULT_STATUS_SETTINGS, presetTheme("unicode"), style)}🪣 200K`,
-    );
-    expect(total("nerd")).toBe(
-      `idle${statusSeparator(DEFAULT_STATUS_SETTINGS, presetTheme("nerd"), style)}󰨾 200K`,
-    );
-    expect(total("ascii")).toBe(
-      `idle${statusSeparator(DEFAULT_STATUS_SETTINGS, presetTheme("ascii"), style)}ctx: 200K`,
-    );
+    expect(total("unicode")).toBe("🪣 200K");
+    expect(total("nerd")).toBe("󰨾 200K");
+    expect(total("ascii")).toBe("ctx: 200K");
   });
 
   test("inline context is empty without a reading", () => {
@@ -560,7 +561,7 @@ expect(inline(80, "off")).toBe("");
       theme,
       style,
     });
-    expect(text).toBe("idle │ demo-model │ 🪙 1.2K");
+    expect(text).toBe("demo-model │ 🪙 1.2K");
   });
 
   test("an empty separator glyph joins segments with a single space", () => {
@@ -572,7 +573,7 @@ expect(inline(80, "off")).toBe("");
       theme,
       style,
     });
-    expect(text).toBe("idle demo-model");
+    expect(text).toBe("demo-model");
   });
 
   test("strip line fills exactly the requested width", () => {
@@ -613,7 +614,7 @@ expect(inline(80, "off")).toBe("");
     const settings = { ...DEFAULT_STATUS_SETTINGS, stream: ["token_in"] as const };
     const input = { facts, settings, form: true, theme, style };
     const full = streamStatusText(input);
-    expect(full).toBe("● ask form > idle > demo-model > ⤵ 1.2K");
+    expect(full).toBe("● ask form > demo-model > ⤵ 1.2K");
     // Room for form, state and model only: the preset's extra goes first.
     const bare = { ...input, settings: { ...DEFAULT_STATUS_SETTINGS, stream: [] as const } };
     expect(streamStatusText(input, visibleWidth(streamStatusText(bare)))).toBe(streamStatusText(bare));
@@ -627,11 +628,11 @@ expect(inline(80, "off")).toBe("");
     const input = { facts, settings: DEFAULT_STATUS_SETTINGS, form: false, theme, style };
     const cut = streamStatusText(input, 20);
     expect(visibleWidth(cut)).toBe(20);
-    // `idle > ` keeps its seven cells and the model takes the remaining thirteen.
-    expect(cut).toBe(`idle > ${"a".repeat(13)}`);
-    // Under twelve cells the model goes whole; the Director state alone remains.
-    expect(streamStatusText(input, 11)).toBe("idle");
-    // When even the Director state cannot fit it clips rather than leaking past the room.
+    // The model fills the room whole.
+    expect(cut).toBe(`${"a".repeat(20)}`);
+    // Under twelve cells the model goes whole.
+    expect(streamStatusText(input, 11)).toBe("");
+    // A room below the model minimum keeps it empty rather than leaking past the room.
     expect(visibleWidth(streamStatusText(input, 2))).toBeLessThanOrEqual(2);
   });
 
@@ -750,7 +751,7 @@ expect(inline(80, "off")).toBe("");
         theme: presetTheme("unicode"),
         style: paint,
       });
-    expect(plain(total(2))).toBe("idle > 🪣 200K ×2");
+    expect(plain(total(2))).toBe("🪣 200K ×2");
     expect(total(0)).toBe(total(undefined));
     const painted = total(2, tokenStyle);
     expect(sgrAt(painted, plain(painted).indexOf("×"))).toBe(sgrAt(tokenStyle("dim", "x"), 0));

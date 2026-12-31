@@ -303,6 +303,9 @@ describe("events", () => {
     expect(parseEvent(failed)).toEqual(failed);
     applyEvent(state, parseEvent(failed)!);
     expect(lastReplyMessage(state.threads.get("t1")!).text).toBe("status update requested");
+    // A Budget warning is a session record too, not the director's reply.
+    applyEvent(state, buildPostEvent("t1", "budget warning · 90% · 9/10 tokens", undefined, 70, "Budget", "budget"));
+    expect(lastReplyMessage(state.threads.get("t1")!).text).toBe("status update requested");
   });
 
   test("tool text labels a notice Notice, never a side", () => {
@@ -1706,6 +1709,31 @@ describe("plan threads", () => {
     expect(state.threads.get("t1")!.deadlineMuted).toBeUndefined();
     applyEvent(state, buildCloseEvent("t1", 30));
     expect(applyEvent(state, buildDeadlineEvent("t1", true, 40))).toBe(false);
+  });
+
+  test("an unmute re-arm marker survives notices and clears on the next director reply or mute", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    expect(applyEvent(state, buildDeadlineEvent("t1", false, 20))).toBe(true);
+    expect(state.threads.get("t1")!.deadlineUnmutedAt).toBe(20);
+    // Replay derives the marker from the persisted unmute event.
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 }),
+      entry(buildDeadlineEvent("t1", false, 20)),
+    ]);
+    expect(rebuilt.threads.get("t1")!.deadlineUnmutedAt).toBe(20);
+    // Session notices and advisor notes speak for neither side, so they keep the operator gesture.
+    applyEvent(state, buildPostEvent("t1", "budget warning", undefined, 25, "Budget", "budget"));
+    applyEvent(state, buildAdvisorEvent("t1", "note", 28));
+    expect(state.threads.get("t1")!.deadlineUnmutedAt).toBe(20);
+    // The director's own prose reply supersedes it; a later mute clears it as well.
+    applyEvent(state, buildPostEvent("t1", "On it.", undefined, 30));
+    expect(state.threads.get("t1")!.deadlineUnmutedAt).toBeUndefined();
+    applyEvent(state, buildDeadlineEvent("t1", false, 40));
+    expect(state.threads.get("t1")!.deadlineUnmutedAt).toBe(40);
+    applyEvent(state, buildDeadlineEvent("t1", true, 50));
+    expect(state.threads.get("t1")!.deadlineUnmutedAt).toBeUndefined();
+    expect(state.threads.get("t1")!.deadlineMuted).toBe(true);
   });
 
   test("promote turns an open topic into a drafting plan with the same messages", () => {

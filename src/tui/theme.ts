@@ -1,5 +1,6 @@
 /** What the board needs from a theme: colors, hex stops and the resolved symbol set. */
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { FG_DEFAULT, fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { ShimmerTiers } from "@oh-my-pi/pi-tui/text/shimmer";
 
 export type BoardTheme = Theme;
@@ -44,5 +45,28 @@ export function shimmerTiers(theme: Theme): ShimmerTiers {
     low: text => theme.style("muted", text),
     mid: text => theme.style("text", text),
     high: text => theme.style("accent", text),
+  };
+}
+
+/** Shimmer stops tinted from one theme token: the base colour, then two blends toward the theme's text colour. */
+export function tintedShimmerTiers(theme: Theme, token: string): ShimmerTiers {
+  const solid = (text: string) => theme.style(token, text);
+  let base: string | undefined;
+  let toward: string | undefined;
+  try {
+    base = themeHex(theme, token);
+    toward = themeHex(theme, "text");
+  } catch {
+    base = undefined;
+  }
+  if (base === undefined || parseHex(base) === undefined) {
+    return { low: solid, mid: solid, high: solid };
+  }
+  toward = toward ?? (theme.dark ? "#ffffff" : "#000000");
+  const paint = (hex: string) => (text: string) => `${fgSgr(hex, theme.depth)}${text}${FG_DEFAULT}`;
+  return {
+    low: paint(base),
+    mid: paint(blendHex(base, toward, 0.35) ?? base),
+    high: paint(blendHex(base, toward, 0.7) ?? base),
   };
 }

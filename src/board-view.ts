@@ -48,7 +48,7 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from "./tui/text";
-import { shimmerTiers, blendHex, themeHex, type ThemeColor } from "./tui/theme";
+import { shimmerTiers, tintedShimmerTiers, blendHex, themeHex, type ThemeColor } from "./tui/theme";
 import { Viewport } from "./tui/viewport";
 import {
   COMPACT_CASCADE_STEP_MS,
@@ -138,6 +138,7 @@ import {
   statusStripLine,
   streamStatusText,
   stripBodyRoom,
+  statusTone,
   type BoardStatusFacts,
   type StatusSettings,
   type StyleFn,
@@ -820,15 +821,16 @@ function statusRowLine(
   status: ThreadStatus,
   width: number,
   style: StyleFn,
-  paintLive: ((text: string) => string) | undefined,
+  paintLive: ((fullText: string, text: string) => string) | undefined,
   prefix: string,
   bodyCol: number,
   staticPaint: ThemeColor = "muted",
 ): string {
-  const text = truncateToWidth(collapse(status.text), Math.max(1, width - bodyCol));
+  const full = collapse(status.text);
+  const text = truncateToWidth(full, Math.max(1, width - bodyCol));
   const painted =
     status.live && paintLive !== undefined
-      ? paintLive(text)
+      ? paintLive(full, text)
       : style(status.highlight === true ? "warning" : staticPaint, text);
   return truncateToWidth(`${prefix}${painted}`, Math.max(1, width));
 }
@@ -859,7 +861,7 @@ export function cardLines(
   cost = "",
   countdown = "",
   status?: ThreadStatus,
-  paintLive?: (text: string) => string,
+  paintLive?: (fullText: string, text: string) => string,
   theme?: Theme,
   focused = true,
   unread = false,
@@ -974,17 +976,18 @@ function todoStatusRowLine(
   status: ThreadStatus,
   width: number,
   style: StyleFn,
-  paintLive: ((text: string) => string) | undefined,
+  paintLive: ((fullText: string, text: string) => string) | undefined,
   gutter: string | undefined,
   staticPaint: ThemeColor,
 ): string {
   const suffix = " · ledger";
   const lead = `${gutter ?? " "}   `;
   const room = Math.max(1, width - visibleWidth(lead) - visibleWidth(suffix));
-  const text = truncateToWidth(collapse(status.text), room);
+  const full = collapse(status.text);
+  const text = truncateToWidth(full, room);
   const painted =
     status.live && paintLive !== undefined
-      ? paintLive(text)
+      ? paintLive(full, text)
       : style(status.highlight === true ? "warning" : staticPaint, text);
   const suffixPainted = visibleWidth(lead) + visibleWidth(text) + visibleWidth(suffix) <= width ? style("dim", suffix) : "";
   return truncateToWidth(`${lead}${painted}${suffixPainted}`, Math.max(1, width));
@@ -2439,7 +2442,7 @@ export class BoardView {
     cursor: { readonly row: number; readonly col: number } | undefined,
   ): readonly string[] {
     if (this.#deps.shimmer?.() === undefined) return rows;
-    const marker = this.#workingText(QUEUE_MARKER);
+    const marker = this.#workingText(QUEUE_MARKER, QUEUE_MARKER);
     return rows.map((row, index) => {
       if (!plainText(row).startsWith(QUEUE_MARKER)) return row;
       if (cursor !== undefined && cursor.row === index && cursor.col < QUEUE_MARKER.length) return row;
@@ -2806,7 +2809,14 @@ export class BoardView {
       if (thread && thread.kind !== "irc" && this.#deps.toggleDeadlines !== undefined) {
         const muted = this.#deps.toggleDeadlines(thread.id);
         if (muted !== undefined) {
-          this.#showNotice(`ViBoard: update countdown ${muted ? "off" : "on"} for ${thread.id}.`, thread.id);
+          const noCountdown =
+            !muted && this.#deps.updateCountdown !== undefined && this.#deps.updateCountdown(thread.id) === undefined;
+          this.#showNotice(
+            noCountdown
+              ? `ViBoard: update countdown on for ${thread.id}; no countdown is due.`
+              : `ViBoard: update countdown ${muted ? "off" : "on"} for ${thread.id}.`,
+            thread.id,
+          );
         }
         this.#deps.host.requestRender();
       }
@@ -5296,7 +5306,7 @@ export class BoardView {
               costText,
               countdown,
               status,
-              text => this.#workingText(text),
+              (full, text) => this.#workingText(full, text),
               this.#deps.theme,
               threadsFocus,
               unread,
@@ -7042,11 +7052,12 @@ export class BoardView {
     return kept;
   }
 
-  /** The host's shimmer over the working text; a disabled style keeps it a static muted word. */
-  #workingText(text: string): string {
+  /** Shimmer the live status row in its state's hue; a disabled style keeps the hue as a solid paint. */
+  #workingText(fullText: string, text: string): string {
     const mode = this.#deps.shimmer?.();
-    if (mode === undefined) return this.#style("muted", text);
-    return shimmerText(text, Date.now(), mode, shimmerTiers(this.#deps.theme));
+    const tone = statusTone(fullText);
+    if (mode === undefined) return this.#style(tone, text);
+    return shimmerText(text, Date.now(), mode, tintedShimmerTiers(this.#deps.theme, tone));
   }
   /** Key hints, highest priority first: the fitter keeps the head and drops the whole tail. */
   #footerHints(): string[] {
