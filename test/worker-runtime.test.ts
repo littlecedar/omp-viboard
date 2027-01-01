@@ -139,6 +139,8 @@ describe("WorkerRuntime.resolveAgent", () => {
     expect(WorkerRuntime.resolveAgent("   ")).toBe("task");
     expect(WorkerRuntime.resolveAgent("fast")).toBe("sonic");
     expect(WorkerRuntime.resolveAgent(" good ")).toBe("task");
+    expect(WorkerRuntime.resolveAgent("plan-drafter")).toBe("plan-drafter");
+    expect(WorkerRuntime.resolveAgent(" plan-scouter ")).toBe("plan-scouter");
     expect(WorkerRuntime.resolveAgent("reviewer")).toBe("reviewer");
     expect(WorkerRuntime.resolveAgent("constructor")).toBe("constructor");
   });

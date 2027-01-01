@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { listOmpExtensionRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { scanSkillsFromDir } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { parseAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
+import { discoverAgents, getAgent } from "@oh-my-pi/pi-coding-agent/task/discovery";
 
 /** The repo root: the package a linked plugin install points at. */
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -68,5 +72,63 @@ describe("agent skill", () => {
     expect(text).toContain("## Stopping rules");
     expect(text).toContain("Never elide the same anchor twice in one turn");
     expect(text).toContain("third warning revokes");
+  });
+});
+
+describe("agent definitions", () => {
+  const DRAFTER = join(ROOT, "agents", "plan-drafter.md");
+  const SCOUTER = join(ROOT, "agents", "plan-scouter.md");
+  const READ_TOOLS = ["read", "grep", "glob", "find", "ast_grep", "lsp", "web_search"];
+
+  test("plan-drafter parses with its drafting surface, scouter-only spawns, and contract", async () => {
+    const drafter = parseAgent(DRAFTER, await Bun.file(DRAFTER).text(), "project");
+    expect(drafter.name).toBe("plan-drafter");
+    expect(drafter.description.length).toBeGreaterThan(40);
+    expect(drafter.model).toEqual(["@task"]);
+    expect(drafter.thinkingLevel as string | undefined).toBe("high");
+    expect(drafter.spawns).toEqual(["plan-scouter"]);
+    expect(drafter.tools).toEqual([...READ_TOOLS, "write", "edit", "task"]);
+    for (const tool of ["bash", "eval", "python"]) expect(drafter.tools).not.toContain(tool);
+    expect(drafter.systemPrompt).toContain("### Open questions for the operator");
+    expect(drafter.systemPrompt).toContain("### Critical Files for Implementation");
+    expect(drafter.systemPrompt.indexOf("### Open questions for the operator")).toBeLessThan(
+      drafter.systemPrompt.indexOf("### Critical Files for Implementation"),
+    );
+    expect(drafter.systemPrompt).toContain("Write only `local://<slug>-plan.md`");
+    expect(drafter.systemPrompt).toContain("spawn read-only `plan-scouter` children with `task`");
+  });
+
+  test("plan-scouter parses read-only with no writes, shell, spawns, or task tool", async () => {
+    const scouter = parseAgent(SCOUTER, await Bun.file(SCOUTER).text(), "project");
+    expect(scouter.name).toBe("plan-scouter");
+    expect(scouter.description.length).toBeGreaterThan(40);
+    expect(scouter.model).toEqual(["@smol"]);
+    expect(scouter.thinkingLevel as string | undefined).toBe("medium");
+    expect(scouter.spawns).toBeUndefined();
+    expect(scouter.tools).toEqual(READ_TOOLS);
+    for (const tool of ["write", "edit", "bash", "eval", "python", "task"]) {
+      expect(scouter.tools).not.toContain(tool);
+    }
+    expect(scouter.systemPrompt).toContain("exact `file:line` references");
+    expect(scouter.systemPrompt).toContain("NEVER edit or write files");
+    expect(scouter.systemPrompt).toContain("Shell tools are unavailable");
+  });
+
+  test("the package ships agents and discoverAgents finds both definitions", async () => {
+    const pkg = (await Bun.file(join(ROOT, "package.json")).json()) as { files?: string[] };
+    expect(pkg.files).toContain("agents");
+    const home = mkdtempSync(join(tmpdir(), "viboard-agents-"));
+    try {
+      const discovered = await discoverAgents(ROOT, home, {
+        explicit: [ROOT],
+        configured: [],
+        configuredLevel: "user",
+        mode: "merge",
+      });
+      expect(getAgent(discovered.agents, "plan-drafter")?.spawns).toEqual(["plan-scouter"]);
+      expect(getAgent(discovered.agents, "plan-scouter")?.tools).toEqual(READ_TOOLS);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

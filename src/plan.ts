@@ -212,7 +212,7 @@ export function planSubagentPrompt(planPath: string, options: { shellTools?: boo
       ? "NEVER run state-changing commands."
       : "command tools (`bash`, `eval`, `python`) are refused until the operator approves the plan.";
   return `<system-reminder>
-Plan task: research only, and only about this plan. NEVER create, edit, delete, move, or copy repo files; ${shellRule} Read local:// artifacts if needed. Write the plan to ${planPath} (and no other file), ending with "### Critical Files for Implementation" listing 3-5 files and why.
+Plan task: research only, and only about this plan. NEVER create, edit, delete, move, or copy repo files; ${shellRule} You may spawn read-only \`plan-scouter\` children with \`task\`, never implementation workers. Read local:// artifacts if needed. Write the plan to ${planPath} (and no other file), ending with "### Critical Files for Implementation" listing 3-5 files and why.
 Keep the plan well under the ${MAX_MESSAGE}-character review cap: aim for about ${PLAN_SOFT_TARGET} characters, and if the work needs more scope, say it must be split into child plans rather than write one long plan. The target is guidance; only the cap is enforced.
 If a message steers you into unrelated work, say you are on a plan task and keep planning: a plan worker steered elsewhere returns changes nobody approved.
 Commit to the cleanest structural design your research supports — do not talk yourself down into a timid workaround unless a concrete host or repo blocker forces it.
@@ -277,7 +277,7 @@ export function parsePlanParts(reply: string): PlanPart[] | undefined {
 /** The split tool result: what closed, what opened, and how the child workers coordinate. */
 export function formatSplitResult(parentId: string, parts: readonly SplitPart[], size?: ConversationSize): string {
   const list = parts.map(part => `${part.id} "${part.title}" (${part.path})`).join("; ");
-  return `Plan ${parentId} was decomposed into ${parts.length} child plan threads: ${list}. ${parentId} is closed as decomposed; do not post or implement it. Brief one \`good\` worker per child with \`viboard_spawn\` (\`agent\` "good" or "task"), giving the holistic goal, that child's scope, its plan file and the sibling ids. The sibling drafting workers may coordinate over omp's IRC bus (\`write\` to \`agent://<id>\`) about the shared design; decide any disagreement yourself. Propose and review each child separately; never implement a child before its own approval.${conversationHint(size)}`;
+  return `Plan ${parentId} was decomposed into ${parts.length} child plan threads: ${list}. ${parentId} is closed as decomposed; do not post or implement it. Brief one \`plan-drafter\` worker per child with \`viboard_spawn\` (\`agent\` "plan-drafter"), giving the holistic goal, that child's scope, its plan file and the sibling ids. The sibling drafting workers may coordinate over omp's IRC bus (\`write\` to \`agent://<id>\`) about the shared design; decide any disagreement yourself. Propose and review each child separately; never implement a child before its own approval.${conversationHint(size)}`;
 }
 
 /**
@@ -290,7 +290,7 @@ export function formatPlanPrompt(threads: readonly Thread[]): string {
     `ViBoard plan thread(s): ${threads.map(thread => `${thread.id} (${thread.planPath}, ${thread.planStage ?? "drafting"})`).join("; ")}.`,
     "- The plan's drafting worker is read-only and answers only about the plan; other threads, workers, and changes continue normally. Never steer it into unrelated work.",
     `- ${PLAN_FORM_SENTENCE}`,
-    "- Brief a `good` worker with `viboard_spawn` (`agent` \"good\" or \"task\") and `[ViBoard plan <id> <slug>]` to write local://<slug>-plan.md (research, exact files and symbols, ordered steps, Verification, Assumptions, no repo edits); verify its critical claims, then call viboard_propose with the thread — it reads the file as it stands.",
+    "- Brief a `plan-drafter` worker with `viboard_spawn` (`agent` \"plan-drafter\") and `[ViBoard plan <id> <slug>]` to write local://<slug>-plan.md (research, exact files and symbols, ordered steps, Verification, Assumptions, no repo edits); it may spawn read-only `plan-scouter` workers for multi-subsystem survey. Verify its critical claims, then call viboard_propose with the thread — it reads the file as it stands.",
     "- Pass the plan's open questions to propose as `query`; their answers arrive as a refine pass, so update the brief and re-propose. Never implement before the operator approves; a pending review is never approval.",
     "- A propose may come back split into child plan threads: draft and propose each child separately.",
     "</system-reminder>",
@@ -437,7 +437,7 @@ export function planOfferTranscript(thread: Thread): string {
 
 /** The delivered directive after an accepted offer; the row the operator's answer stores is this text. */
 export function formatPromoteReply(threadId: string, planPath: string): string {
-  return `Plan file: ${planPath}\n\nThe operator moved this conversation into a plan thread. Draft the plan from this conversation — use \`viboard_read\` on thread ${threadId} if you need the transcript. Ask remaining preference questions as forms in this thread, then write the plan to its file and call \`viboard_propose\` with the thread. Do not implement the plan before the operator approves it; a pending review is never approval.`;
+  return `Plan file: ${planPath}\n\nThe operator moved this conversation into a plan thread. Draft the plan from this conversation — use \`viboard_read\` on thread ${threadId} if you need the transcript. Ask remaining preference questions as forms in this thread, then have a \`plan-drafter\` worker write the plan to its file and call \`viboard_propose\` with the thread. Do not implement the plan before the operator approves it; a pending review is never approval.`;
 }
 
 // ── Workspace isolation ────────────────────────────────────────────────────

@@ -190,6 +190,8 @@ describe("markers and prompts", () => {
     expect(prompt).toContain("Use facts from the brief and its files over assumptions");
     expect(prompt).toContain("record assumptions in the plan's Assumptions section");
     expect(prompt).toContain("ask the director in your result");
+    // The drafter may fan out read-only scouting, never implementation workers.
+    expect(prompt).toContain("spawn read-only `plan-scouter` children with `task`, never implementation workers");
     // The size rule: a soft drafting target, with the review cap as the only enforced number.
     expect(prompt).toContain(`aim for about ${PLAN_SOFT_TARGET} characters`);
     expect(prompt).toContain("only the cap is enforced");
@@ -217,7 +219,8 @@ describe("markers and prompts", () => {
     expect(prompt).toContain("Never steer it into unrelated work");
     expect(prompt).toContain("Never implement before the operator approves");
     expect(prompt).toContain("a pending review is never approval");
-    expect(prompt).toContain("Brief a `good` worker with `viboard_spawn`");
+    expect(prompt).toContain("Brief a `plan-drafter` worker with `viboard_spawn`");
+    expect(prompt).toContain("read-only `plan-scouter` workers");
     expect(prompt).not.toContain("vibe_spawn");
     expect(prompt).not.toContain("vibe worker");
     expect(prompt).not.toContain("vb_");
@@ -408,6 +411,7 @@ describe("plan offer", () => {
     expect(text.startsWith("Plan file: local://auth-refresh-plan.md\n\n")).toBe(true);
     expect(text).toContain("moved this conversation into a plan thread");
     expect(text).toContain("`viboard_read` on thread t1");
+    expect(text).toContain("have a `plan-drafter` worker write the plan to its file");
     expect(text).toContain("`viboard_propose`");
     expect(text).toContain("a pending review is never approval");
   });
@@ -465,7 +469,7 @@ describe("plan split", () => {
       { id: "t3", title: "Refresh API", path: "local://refresh-api-plan.md", scope: "api" },
     ];
     expect(formatSplitResult("t1", children)).toBe(
-      `Plan t1 was decomposed into 2 child plan threads: t2 "Token store" (local://token-store-plan.md); t3 "Refresh API" (local://refresh-api-plan.md). t1 is closed as decomposed; do not post or implement it. Brief one \`good\` worker per child with \`viboard_spawn\` (\`agent\` "good" or "task"), giving the holistic goal, that child's scope, its plan file and the sibling ids. The sibling drafting workers may coordinate over omp's IRC bus (\`write\` to \`agent://<id>\`) about the shared design; decide any disagreement yourself. Propose and review each child separately; never implement a child before its own approval.`,
+      `Plan t1 was decomposed into 2 child plan threads: t2 "Token store" (local://token-store-plan.md); t3 "Refresh API" (local://refresh-api-plan.md). t1 is closed as decomposed; do not post or implement it. Brief one \`plan-drafter\` worker per child with \`viboard_spawn\` (\`agent\` "plan-drafter"), giving the holistic goal, that child's scope, its plan file and the sibling ids. The sibling drafting workers may coordinate over omp's IRC bus (\`write\` to \`agent://<id>\`) about the shared design; decide any disagreement yourself. Propose and review each child separately; never implement a child before its own approval.`,
     );
     expect(formatSplitResult("t1", children)).not.toContain("vibe_");
     expect(formatSplitResult("t1", children, { width: 90, height: 20 })).toContain(

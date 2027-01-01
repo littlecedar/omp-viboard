@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1866 pass / 0
-fail / 21,978 expect() calls across 28 files, Bun 1.4.5; measured 2027-01-01).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1871 pass / 0
+fail / 22,029 expect() calls across 28 files, Bun 1.4.5; measured 2027-01-01).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,7 +15,7 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.70.1`.
+  repository), AGPL-3.0-only, version `0.71.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 36 source files (23 in `src/`, 13 in `src/tui/`), about 36.2k lines; 28 `bun:test` files plus one
@@ -199,8 +199,12 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   `task` and maps `fast` -> `sonic`, `good` -> `task`, passing unknown names through to
   `createWorkerHost` for definition validation. `createWorkerHost.spawn` resolves the agent through
   `discoverAgents` plus session agents (bundled `task`/`sonic`/`reviewer`/`scout`/`security-reviewer`,
-  user `~/.omp/agent/agents/*.md`, project `.omp/agents/*.md`, plugin agents), reserves a
-  structured subagent id, and registers a keep-alive detached run on `AsyncJobManager`.
+  ViBoard's shipped `plan-drafter`/`plan-scouter`, user `~/.omp/agent/agents/*.md`, project
+  `.omp/agents/*.md`, plugin agents), reserves a structured subagent id, and registers a
+  keep-alive detached run on `AsyncJobManager`. `viboard_spawn` refuses a `plan-drafter` brief
+  without `[ViBoard plan <id> <slug>]` (the plan gate binding); `plan-drafter` spawns only
+  read-only `plan-scouter` children, and marker-bound `plan-scouter` prompts skip the injected
+  drafting contract. Plan prompts select `plan-drafter` while `good` still resolves to `task`.
 - `send` routes by worker state: `running` steers through the host (`mode: "steer"`); `settling`
   queues the message (`mode: "queued"`) and the job-event drain sends it as a follow-up turn once
   the worker settles; `idle` checks liveness (`ensureLive`) and starts a follow-up turn
@@ -1067,7 +1071,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.70.1  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.71.0  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1288,7 +1292,7 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2027-01-01 with Bun 1.4.5: **1866 pass / 0 fail / 21,978 expect() calls across 28
+- Measured on 2027-01-01 with Bun 1.4.5: **1871 pass / 0 fail / 22,029 expect() calls across 28
   files** (5.83 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
@@ -1380,7 +1384,7 @@ is a regression even when the suite is green.
   queue, and tags the squashed `origin/main` commit. The marketplace parity test must pass, or the
   gate fails before anything is pushed.
 
-- Current state: `main` at `0.70.1`; newest tag `v0.70.1` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.71.0`; newest tag `v0.71.0` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

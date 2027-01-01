@@ -137,10 +137,12 @@ brief allows it, under the peer rules; `/model` and `/effort` subpaths stay gate
 working-tree edit is refused before it runs. By default command tools (`bash`, `eval`, `python`)
 are also refused before approval; `planGateShellTools: false` allows them while edits stay
 refused. Explore enough to be concrete, ask
-the preference questions that block drafting with forms, and have a strong worker draft the
-detailed plan while you keep working.
+the preference questions that block drafting with forms, and have a `plan-drafter` worker draft the
+detailed plan (it may spawn read-only `plan-scouter` workers for parallel survey) while you keep
+working. Brief the `plan-drafter` with `[ViBoard plan <id> <slug>]`; `viboard_spawn` refuses a
+`plan-drafter` brief without the marker so the plan gate binds it.
 
-The drafting worker writes the plan to `local://<slug>-plan.md`. Verify its critical claims with
+The `plan-drafter` worker writes the plan to `local://<slug>-plan.md`. Verify its critical claims with
 `read`, then call `viboard_propose` with the thread; it reads the file as it stands. Aim well under
 the 20,000-character review cap — about 15,000 — and open child plan threads with `viboard_plan`
 rather than approach it; the target is guidance, the cap is enforced. If the plan carries open
@@ -195,9 +197,11 @@ In vibe mode the board offers four worker tools alongside the thread tools; the 
 takes a `task` brief, an optional `agent` definition (default `task`; `fast` resolves to
 `sonic`, `good` to `task`), and an optional display `name` of at most 48 characters. Any
 discovered agent definition works: the bundled `task`, `sonic`, `reviewer`, `scout`, and
-`security-reviewer`, user definitions in `~/.omp/agent/agents/*.md`, project definitions in
-`.omp/agents/*.md`, and plugin agents. `viboard_list` lists your tracked workers and the
-available definitions.
+`security-reviewer`, ViBoard's `plan-drafter` and `plan-scouter`, user definitions in
+`~/.omp/agent/agents/*.md`, project definitions in `.omp/agents/*.md`, and plugin agents.
+Plan drafting uses `agent` `"plan-drafter"` (a marker-bearing brief, which may spawn read-only
+`plan-scouter` children); you may also spawn `plan-scouter` directly with the plan marker for
+fact-finding. `viboard_list` lists your tracked workers and the available definitions.
 
 `viboard_send` takes a `worker` id and a `message`: it steers a running worker, queues the
 message while the worker is settling, and starts a follow-up turn when it is idle.

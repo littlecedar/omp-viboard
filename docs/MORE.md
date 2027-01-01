@@ -483,7 +483,9 @@ can close it directly. An unanswered form (including a form with an open child `
 blocks a proposal; a `QUESTION` itself always closes through an accepted proposed answer. The
 drafting worker writes the plan to a file; the director checks that file, then posts
 it whole for your decision. A plan too large for one review is refused, not shortened, and must be
-split into child plans.
+split into child plans. The read-only planning worker (`plan-drafter`) has no shell tools, may spawn
+read-only `plan-scouter` scouts for parallel survey, and requires the plan marker in its brief so
+the gate binds it.
 
 A proposal can bring its open questions with it. When it does, the form asks them instead of
 offering execute, refine, and save; submitting your answers is a refine, and the next draft settles
