@@ -57,12 +57,10 @@ export type Author = "director" | "operator" | "advisor";
 /** A row that marks the session or records an operator gesture; it never speaks for a side. */
 export type NoticeKind = "compaction" | "update" | "review" | "gate" | "error" | "budget";
 export type ThreadKind = "topic" | "plan" | "question" | "irc" | "oversight" | "todo";
-export type QuestionFieldKind = "text" | "choice";
 /** A QUESTION thread's link back to the parent field it was opened to generate an answer for. */
 export interface QuestionLink {
   parentId: string;
   field: string;
-  fieldKind: QuestionFieldKind;
   label: string;
 }
 export type TodoActorSource = "operator-editor" | "prose" | "operator-command" | "operator-retention";
@@ -125,6 +123,9 @@ export interface Thread {
   closedAt?: number;
   /** `ctrl+t` muted this thread's automatic update countdown and deadline reminders. */
   deadlineMuted?: true;
+  /** Timestamp of the operator's last `ctrl+t` unmute; a settled director-last thread counts down
+   *  from this gesture until a newer director reply supersedes it. */
+  deadlineUnmutedAt?: number;
   /** Per-thread budget; absent means none. `anchorAt` is runtime-only accrual start. */
   budget?: ThreadBudget;
 }
@@ -236,7 +237,6 @@ export interface QuestionEvent {
   title: string;
   parentId: string;
   field: string;
-  fieldKind: QuestionFieldKind;
   label: string;
   at: number;
 }
@@ -921,10 +921,9 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       if (typeof value.field !== "string") return undefined;
       const field = value.field.trim();
       if (field === "" || field.length > MAX_QUESTION_FIELD) return undefined;
-      if (value.fieldKind !== "text" && value.fieldKind !== "choice") return undefined;
       if (typeof value.label !== "string") return undefined;
       const label = value.label.trim();
-      if (label.length > MAX_QUESTION_LABEL) return undefined;
+      if (label === "" || label.length > MAX_QUESTION_LABEL) return undefined;
       return {
         v: EVENT_VERSION,
         kind: "question",
@@ -932,7 +931,6 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
         title: value.title,
         parentId: value.parentId,
         field,
-        fieldKind: value.fieldKind,
         label,
         at,
       };
@@ -1145,6 +1143,8 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
   }
   if (event.kind === "question") {
     if (state.threads.has(event.id)) return false;
+    const label = event.label.trim();
+    if (label === "" || label.length > MAX_QUESTION_LABEL) return false;
     const parent = state.threads.get(event.parentId);
     if (!parent || parent.status !== "open") return false;
     if (parent.kind !== "topic" && parent.kind !== "plan" && parent.kind !== "question") return false;
@@ -1167,13 +1167,14 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       title: event.title,
       status: "open",
       createdAt: event.at,
-      messages: [{ author: "operator", text: event.title, at: event.at }],
+      // The opening row carries the complete field question for the director; the operator's typed
+      // text stays only in the persisted draft until they send it.
+      messages: [{ author: "director", text: label, at: event.at }],
       kind: "question",
       questionLink: {
         parentId: event.parentId,
         field: event.field,
-        fieldKind: event.fieldKind,
-        label: event.label,
+        label,
       },
     });
     return true;
@@ -1261,6 +1262,7 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
   // A split closes its unapproved parent and opens one drafting plan per child.
   if (event.kind === "split") {
     if (thread.kind !== "plan") return false;
+    if (openQuestionChildIds(state, thread.id).length > 0) return false;
     // Children must be new: a replayed or forged split cannot overwrite an existing thread.
     for (const part of event.parts) if (state.threads.has(part.id)) return false;
     thread.status = "closed";
@@ -1281,8 +1283,13 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
     return true;
   }
   if (event.kind === "deadline") {
-    if (event.muted) thread.deadlineMuted = true;
-    else delete thread.deadlineMuted;
+    if (event.muted) {
+      thread.deadlineMuted = true;
+      delete thread.deadlineUnmutedAt;
+    } else {
+      delete thread.deadlineMuted;
+      thread.deadlineUnmutedAt = event.at;
+    }
     return true;
   }
   // A topic promotes in place: same id, history and queue; only the plan contract changes. The
@@ -1299,8 +1306,13 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
   if (event.kind === "close" && (thread.kind === "oversight" || thread.kind === "todo")) return false;
   // A plan thread closes only after the operator's decision, so a replayed close cannot drop an unapproved plan.
   if (event.kind === "close" && thread.kind === "plan" && thread.planStage !== "approved") return false;
+  // A thread with open direct QUESTION children never closes: the child would be orphaned along
+  // with its pending answer backfill.
+  if (event.kind === "close" && openQuestionChildIds(state, thread.id).length > 0) return false;
   // Only a QUESTION thread carries an accepted answer on its close; other kinds keep the old shape.
   if (event.kind === "close" && event.closeAnswer !== undefined && thread.kind !== "question") return false;
+  // A QUESTION closes only with its accepted answer; there is no answerless fallback.
+  if (event.kind === "close" && thread.kind === "question" && event.closeAnswer === undefined) return false;
 
   if (event.kind === "propose") {
     if (thread.kind !== "plan") return false;
@@ -1314,12 +1326,13 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       choice: "plan",
       ...(event.query === undefined ? {} : { query: event.query }),
     });
+    delete thread.deadlineUnmutedAt;
     return true;
   }
   if (event.kind === "post") {
     if (event.proposedAnswer !== undefined && (event.closeRequest !== true || thread.kind !== "question")) return false;
     if (event.closeRequest === true && thread.kind === "question" && event.proposedAnswer === undefined) return false;
-    thread.messages.push({
+    const message: Message = {
       author: "director",
       text: event.text,
       at: event.at,
@@ -1328,7 +1341,11 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       ...(event.notice === undefined ? {} : { notice: event.notice }),
       ...(event.closeRequest === true ? { closeRequest: true as const } : {}),
       ...(event.proposedAnswer === undefined ? {} : { proposedAnswer: event.proposedAnswer }),
-    });
+    };
+    thread.messages.push(message);
+    // A director's prose reply is the newer side-speaking row its unmute gesture waited for; notices
+    // such as Budget or compaction keep the gesture alive because they speak for neither side.
+    if (!isSessionNotice(message)) delete thread.deadlineUnmutedAt;
     return true;
   }
   if (event.kind === "advisor") {
@@ -1392,6 +1409,12 @@ function scanPrunedThreads(events: readonly BoardEvent[]): { skip: Set<string>; 
   const splitParents = new Set<string>();
   let maxSeq = 0;
   let hasTodo = false;
+  const hasOpenQuestionChild = (parentId: string): boolean => {
+    for (const thread of live.values()) {
+      if (thread.status === "open" && thread.kind === "question" && thread.questionParent === parentId) return true;
+    }
+    return false;
+  };
   for (const event of events) {
     if (event.kind === "prune") {
       maxSeq = Math.max(maxSeq, event.seq);
@@ -1461,6 +1484,7 @@ function scanPrunedThreads(events: readonly BoardEvent[]): { skip: Set<string>; 
     if (event.kind === "split") {
       const parent = live.get(id);
       if (!parent || parent.status !== "open" || parent.kind !== "plan") continue;
+      if (hasOpenQuestionChild(id)) continue;
       if (event.parts.some(part => live.has(part.id))) continue;
       parent.status = "closed";
       splitParents.add(id);
@@ -1489,6 +1513,9 @@ function scanPrunedThreads(events: readonly BoardEvent[]): { skip: Set<string>; 
     if (event.kind === "close") {
       if (thread.kind === "oversight" || thread.kind === "todo") continue;
       if (thread.kind === "plan" && thread.planStage !== "approved") continue;
+      if (hasOpenQuestionChild(id)) continue;
+      if (event.closeAnswer !== undefined && thread.kind !== "question") continue;
+      if (thread.kind === "question" && event.closeAnswer === undefined) continue;
       thread.status = "closed";
       continue;
     }
@@ -1506,6 +1533,8 @@ function scanPrunedThreads(events: readonly BoardEvent[]): { skip: Set<string>; 
       continue;
     }
     if (event.kind === "post") {
+      if (event.proposedAnswer !== undefined && (event.closeRequest !== true || thread.kind !== "question")) continue;
+      if (event.closeRequest === true && thread.kind === "question" && event.proposedAnswer === undefined) continue;
       if (acceptedDirectorForm(event.html, event.text)) thread.formKind = "other";
       continue;
     }
@@ -1740,7 +1769,6 @@ export function buildQuestionEvent(
   state: BoardState,
   parentId: string,
   field: string,
-  fieldKind: QuestionFieldKind,
   label: string,
   now: number,
 ): QuestionEvent {
@@ -1753,7 +1781,6 @@ export function buildQuestionEvent(
     title: questionTitle(cleanField, cleanLabel),
     parentId,
     field: cleanField,
-    fieldKind,
     label: cleanLabel,
     at: now,
   };
@@ -2000,7 +2027,6 @@ export interface QuestionLinkView {
   id: string;
   parentId: string;
   field: string;
-  fieldKind: QuestionFieldKind;
   label: string;
   status: Thread["status"];
   /** A closed QUESTION thread's accepted answer clipped to MAX_QUESTION_ANSWER, else undefined. */
@@ -2010,15 +2036,17 @@ export interface QuestionLinkView {
 
 /** Direct QUESTION children of one parent, oldest first; only explicit closeAnswer fills an answer. */
 export function questionLinksFor(state: BoardState, parentId: string): QuestionLinkView[] {
-  const children: Thread[] = [];
+  const children: Array<{ thread: Thread; link: QuestionLink }> = [];
   for (const thread of state.threads.values()) {
-    if (thread.kind === "question" && thread.questionLink?.parentId === parentId) children.push(thread);
+    const link = thread.questionLink;
+    if (thread.kind === "question" && link !== undefined && link.parentId === parentId) {
+      children.push({ thread, link });
+    }
   }
   children.sort(
-    (a, b) => a.createdAt - b.createdAt || Number(a.id.slice(1)) - Number(b.id.slice(1)),
+    (a, b) => a.thread.createdAt - b.thread.createdAt || Number(a.thread.id.slice(1)) - Number(b.thread.id.slice(1)),
   );
-  return children.map(thread => {
-    const link = thread.questionLink!;
+  return children.map(({ thread, link }) => {
     let answer: string | undefined;
     let clipped = false;
     if (thread.status === "closed" && thread.closeAnswer !== undefined) {
@@ -2031,7 +2059,6 @@ export function questionLinksFor(state: BoardState, parentId: string): QuestionL
       id: thread.id,
       parentId: link.parentId,
       field: link.field,
-      fieldKind: link.fieldKind,
       label: link.label,
       status: thread.status,
       answer,
@@ -2050,15 +2077,23 @@ export function openQuestionThreadsFor(state: BoardState, parentId: string): Thr
     .sort((a, b) => a.createdAt - b.createdAt || Number(a.id.slice(1)) - Number(b.id.slice(1)));
 }
 
+/** Ids of one parent's direct open QUESTION children, oldest first. */
+export function openQuestionChildIds(state: BoardState, parentId: string): string[] {
+  return openQuestionThreadsFor(state, parentId).map(thread => thread.id);
+}
+
 /**
  * A thread the operator opened but has not written in yet: its only row is the title echo the
- * create event produces (`applyEvent` opens a `create` on its title). The agent must not see such
- * a draft until the operator sends the first message; the operator still sees it on the board.
+ * create event produces (`applyEvent` opens a `create` on its title), or for a QUESTION the
+ * Director-authored opening row carrying the field question. The agent must not see such a draft
+ * until the operator sends the first message; the operator still sees it on the board.
  */
 export function awaitingOperator(thread: Thread): boolean {
   if (thread.kind === "oversight" || thread.kind === "todo") return false;
   const only = thread.messages[0];
-  return thread.messages.length === 1 && only.author === "operator" && only.text === thread.title;
+  if (thread.messages.length !== 1 || only === undefined) return false;
+  if (thread.kind === "question") return only.author === "director";
+  return only.author === "operator" && only.text === thread.title;
 }
 
 export interface ClosedThreadPruneOptions {
@@ -2090,6 +2125,20 @@ function isPrunableClosedThread(thread: Thread): boolean {
   return thread.kind !== "oversight" && thread.kind !== "todo" && thread.kind !== "irc";
 }
 
+/**
+ * A closed QUESTION whose accepted answer still has an open parent form to backfill: pruning it
+ * would lose the answer before the operator submits the parent. Once the parent is answered
+ * (no active form) or closed, the question prunes normally.
+ */
+function holdsPendingBackfill(state: BoardState, thread: Thread): boolean {
+  if (thread.kind !== "question" || thread.closeAnswer === undefined) return false;
+  const parentId = thread.questionLink?.parentId;
+  if (parentId === undefined) return false;
+  const parent = state.threads.get(parentId);
+  if (parent === undefined || parent.status !== "open") return false;
+  return activeFormMessage(parent) !== undefined;
+}
+
 /** Plan the closed-thread prune: aged threads first, then the newest-count cap as a backstop. */
 export function planClosedThreadPrune(
   state: BoardState,
@@ -2097,7 +2146,10 @@ export function planClosedThreadPrune(
 ): ClosedThreadPrunePlan {
   const protectedIds = options.protectedIds;
   const closed = [...state.threads.values()].filter(
-    thread => isPrunableClosedThread(thread) && !protectedIds?.has(thread.id),
+    thread =>
+      isPrunableClosedThread(thread) &&
+      !protectedIds?.has(thread.id) &&
+      !holdsPendingBackfill(state, thread),
   );
   const selected = new Set<string>();
   if (options.retentionSeconds > 0) {
@@ -2202,7 +2254,7 @@ export function planThreadTrim(thread: Thread, options: ThreadTrimOptions): Trim
 
 export type ThreadSort = "created" | "activity";
 
-/** Fixed group order: OVERSIGHT, TODO, topic, plan, QUESTION, IRC. */
+/** Fixed group order: OVERSIGHT, TODO, topic, plan, QUESTION (plan-linked ones nest under their plan), IRC. */
 export const KIND_RANK: Record<Thread["kind"], number> = {
   oversight: 0,
   todo: 1,
@@ -2214,10 +2266,12 @@ export const KIND_RANK: Record<Thread["kind"], number> = {
 
 /**
  * Group by kind (oversight, TODO, topic, plan, IRC), then within a group either oldest-created first
- * (`created`) or last activity first (`activity`); id breaks ties.
+ * (`created`) or last activity first (`activity`); id breaks ties. Plan-linked QUESTIONs follow
+ * their plan depth-first (siblings sorted, nested children after their parent); QUESTIONs rooted at
+ * a topic, an absent or closed parent, or a malformed cycle stay in the flattened QUESTION group.
  */
 export function orderedThreads(threads: readonly Thread[], sort: ThreadSort = "activity"): Thread[] {
-  return [...threads].sort((a, b) => {
+  const compare = (a: Thread, b: Thread): number => {
     const group = KIND_RANK[a.kind] - KIND_RANK[b.kind];
     if (group !== 0) return group;
     if (sort === "created") {
@@ -2228,7 +2282,49 @@ export function orderedThreads(threads: readonly Thread[], sort: ThreadSort = "a
       if (delta !== 0) return delta;
     }
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-  });
+  };
+  const byId = new Map(threads.map(thread => [thread.id, thread]));
+  const childrenOf = new Map<string, Thread[]>();
+  for (const thread of threads) {
+    if (thread.kind !== "question") continue;
+    const parentId = thread.questionLink?.parentId;
+    if (parentId === undefined) continue;
+    const parent = byId.get(parentId);
+    if (parent === undefined || parent.status !== "open") continue;
+    const list = childrenOf.get(parentId) ?? [];
+    list.push(thread);
+    childrenOf.set(parentId, list);
+  }
+  for (const list of childrenOf.values()) list.sort(compare);
+  const out: Thread[] = [];
+  const visited = new Set<string>();
+  const emitQuestion = (thread: Thread): void => {
+    if (visited.has(thread.id)) return;
+    visited.add(thread.id);
+    out.push(thread);
+    for (const child of childrenOf.get(thread.id) ?? []) emitQuestion(child);
+  };
+  const roots = threads.filter(thread => thread.kind !== "question").sort(compare);
+  const beforeQuestionRank = roots.filter(thread => KIND_RANK[thread.kind] <= KIND_RANK.question);
+  const afterQuestionRank = roots.filter(thread => KIND_RANK[thread.kind] > KIND_RANK.question);
+  for (const root of beforeQuestionRank) {
+    if (visited.has(root.id)) continue;
+    visited.add(root.id);
+    out.push(root);
+    if (root.kind === "plan") for (const child of childrenOf.get(root.id) ?? []) emitQuestion(child);
+  }
+  // Topic-rooted, orphaned, closed-parent and cyclic QUESTIONs keep the flattened rank-4 group.
+  for (const question of threads.filter(thread => thread.kind === "question").sort(compare)) {
+    if (visited.has(question.id)) continue;
+    visited.add(question.id);
+    out.push(question);
+  }
+  for (const root of afterQuestionRank) {
+    if (visited.has(root.id)) continue;
+    visited.add(root.id);
+    out.push(root);
+  }
+  return out;
 }
 
 export function orderedOpenThreads(state: BoardState, sort: ThreadSort = "activity"): Thread[] {
@@ -2243,22 +2339,21 @@ export function lastAuthor(thread: Thread): Author {
   return lastMessage(thread).author;
 }
 
+/** A session notice records host/system state and speaks for neither side; operator gestures do. */
+function isSessionNotice(message: Message): boolean {
+  if (message.label === COMPACTION_LABEL) return true;
+  return message.notice !== undefined && message.notice !== "update" && message.notice !== "review";
+}
+
 /**
- * Newest message that is not a session notice or an advisor note; a compaction, gate or error row
- * marks the session and an advisor row speaks for no side, so neither decides who moves next.
- * Update and review rows are operator gestures and do count.
+ * Newest message that is not a session notice or an advisor note; a compaction, gate, error or
+ * Budget row marks the session and an advisor row speaks for no side, so neither decides who moves
+ * next. Update and review rows are operator gestures and do count.
  */
 export function lastReplyMessage(thread: Thread): Message {
   for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
     const message = thread.messages[i];
-    if (
-      message.notice === "compaction" ||
-      message.notice === "gate" ||
-      message.notice === "error" ||
-      message.label === COMPACTION_LABEL
-    )
-      continue;
-    if (message.author === "advisor") continue;
+    if (isSessionNotice(message) || message.author === "advisor") continue;
     return message;
   }
   return thread.messages[0];
@@ -2599,13 +2694,7 @@ export const REVIEW_ROW = "review requested";
 export function operatorRequestedClose(thread: Thread): boolean {
   for (let index = thread.messages.length - 1; index >= 0; index -= 1) {
     const message = thread.messages[index]!;
-    if (message.author === "advisor") continue;
-    if (
-      message.notice === "compaction" ||
-      message.notice === "gate" ||
-      message.notice === "error" ||
-      message.label === COMPACTION_LABEL
-    ) continue;
+    if (message.author === "advisor" || isSessionNotice(message)) continue;
     if (message.author !== "operator") continue;
     return message.notice === "review";
   }
@@ -2901,6 +2990,7 @@ export function questionCloseHtml(answer: string): string {
   return `<form>
   <p>Proposed answer:</p>
   <pre>${safe}</pre>
+  <p>Close with this answer or keep it open.</p>
   <label><input type="radio" name="${CLOSE_REQUEST_FIELD}" value="close"> Close with this answer</label>
   <label><input type="radio" name="${CLOSE_REQUEST_FIELD}" value="keep" checked> Keep open</label>
   <textarea name="clarification" placeholder="Clarification (needed when keeping open)" maxlength="${MAX_CLARIFY}"></textarea>

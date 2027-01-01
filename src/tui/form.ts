@@ -167,7 +167,6 @@ export interface FormAnswers {
 /** What Ctrl-D or a top-edge discuss click hands to the board for one active field. */
 export interface AskInfo {
   field: string;
-  fieldKind: "text" | "choice";
   label: string;
   /** The typed editor text, or the Other text for a choice group; closed-set choices start empty. */
   text: string;
@@ -177,7 +176,6 @@ export interface AskInfo {
 export interface FormQuestionLink {
   id: string;
   field: string;
-  fieldKind: "text" | "choice";
   label: string;
   /** The exact lock placeholder painted while this QUESTION is open. */
   placeholder: string;
@@ -198,6 +196,8 @@ export interface BoardFormOptions {
   onOpenQuestion?: (questionId: string) => void;
   /** Submit was pressed while these linked QUESTION threads are still open. */
   onBlockedSubmit?: (openIds: readonly string[]) => void;
+  /** Whether fields offer the discuss button and Ctrl-D (default true); close requests omit it. */
+  showAsk?: boolean;
   theme: BoardTheme;
   /** The frame's session accent ramp for this render; undefined keeps the flat tokens. */
   accent?: () => SessionAccentStops | undefined;
@@ -241,6 +241,8 @@ interface Row {
   option?: number;
   /** The Submit row: a click submits, it never selects a field. */
   submit?: true;
+  /** The Submit row is disabled while linked QUESTION threads stay open. */
+  disabled?: true;
   /** The active editor's caret row: the one the pane scrolls to keep visible. */
   caret?: boolean;
   /** A locked field's placeholder row opens its QUESTION thread on click. */
@@ -442,6 +444,7 @@ export class BoardForm {
       if (hit.questionId !== undefined) this.#options.onOpenQuestion?.(hit.questionId);
       return;
     }
+    if (hit.submit === true && this.#submitDisabled()) return;
     if (this.#locked.has(hit.field)) return;
     const field = this.#form.fields[Math.min(hit.field, Math.max(0, this.#form.fields.length - 1))];
     // A disabled option is no cursor target: a click on it changes nothing.
@@ -469,7 +472,7 @@ export class BoardForm {
       return true;
     }
     if (key.id === "ctrl+enter") {
-      this.#submit();
+      if (!this.#submitDisabled()) this.#submit();
       return true;
     }
     const field = this.#form.fields[this.#field];
@@ -944,7 +947,7 @@ export class BoardForm {
     const counter = `${index + 1}/${this.#form.fields.length}`;
     // A group whose question is just its lone option's label draws the label once, as the option.
     const repeatsOption = field.kind === "choice" && field.options.some(option => spansText(option.label) === question);
-    const askable = field.name !== "" && locked === undefined;
+    const askable = this.#options.showAsk !== false && field.name !== "" && locked === undefined;
     const button = this.#buttonSpec(width, askable);
     const buttonRoom = button === undefined ? 0 : button.width + button.lead;
     // A question the edge would cut moves inside the block, so every word stays readable.
@@ -1102,16 +1105,21 @@ export class BoardForm {
       }
     }
     blank();
+    const submitDisabled = this.#submitDisabled();
     content.push({
-      text: this.#onSubmitRow
-        ? this.#options.theme.style("strong", cursorChrome("❯ Submit"))
-        : secondaryText("  Submit"),
+      text:
+        submitDisabled || !this.#onSubmitRow
+          ? secondaryText("  Submit")
+          : this.#options.theme.style("strong", cursorChrome("❯ Submit")),
       submit: true,
       field: Math.max(0, this.#field),
+      ...(submitDisabled ? { disabled: true as const } : {}),
     });
-    content.push({
-      text: secondaryText("enter choose/advance · tab next · C-d discuss · C+enter submit · esc cancel"),
-    });
+    const hint =
+      this.#options.showAsk === false
+        ? "enter choose/advance · tab next · C+enter submit · esc cancel"
+        : "enter choose/advance · tab next · C-d discuss · C+enter submit · esc cancel";
+    content.push({ text: secondaryText(hint) });
     return content;
   }
 
@@ -1131,7 +1139,7 @@ export class BoardForm {
 
   #activate(confirm: boolean): void {
     if (this.#onSubmitRow) {
-      this.#submit();
+      if (!this.#submitDisabled()) this.#submit();
       return;
     }
     const field = this.#form.fields[this.#field];
@@ -1242,13 +1250,13 @@ export class BoardForm {
   }
 
   #askInfoForField(index: number): AskInfo | undefined {
+    if (this.#options.showAsk === false) return undefined;
     const field = this.#form.fields[index];
     if (field === undefined || field.name === "" || this.#locked.has(index)) return undefined;
     const state = this.#state[index]!;
     const text = field.kind === "text" ? (state.text?.text() ?? "") : field.other ? state.other.text() : "";
     return {
       field: field.name,
-      fieldKind: field.kind,
       label: this.#labelForField(field),
       text,
     };
@@ -1322,15 +1330,18 @@ export class BoardForm {
             : fields.filter(
                 entry => entry.field.name !== "" && normalize(this.#labelForField(entry.field)) === target,
               );
-        if (matches.length === 1) index = matches[0]!.index;
-        else if (matches.length > 1) {
+        const hint =
+          link.status === "open" ? "close it before submitting this form" : "answer it directly";
+        if (matches.length === 1 && matches[0] !== undefined) {
+          index = matches[0].index;
+        } else if (matches.length > 1) {
           fail(
-            `ViBoard: [${link.id}] QUESTION field "${link.field}" matches more than one field on this form; answer it directly.`,
+            `ViBoard: [${link.id}] QUESTION field "${link.field}" matches more than one field on this form; ${hint}.`,
           );
           continue;
         } else {
           fail(
-            `ViBoard: [${link.id}] QUESTION field "${link.field}" is no longer on this form; answer it directly.`,
+            `ViBoard: [${link.id}] QUESTION field "${link.field}" is no longer on this form; ${hint}.`,
           );
           continue;
         }
@@ -1357,7 +1368,8 @@ export class BoardForm {
         );
         continue;
       }
-      const field = this.#form.fields[index]!;
+      const field = this.#form.fields[index];
+      if (field === undefined) continue;
       const failure = this.#fillAnswer(field, index, link.answer, link.id);
       if (failure !== undefined) fail(failure);
       if (link.clipped) {
@@ -1431,8 +1443,13 @@ export class BoardForm {
     return `ViBoard: [${questionId}] QUESTION answer for "${field.name}" does not match any option on this form; answer it directly.`;
   }
 
+  /** Submit stays disabled while any linked QUESTION thread is still open. */
+  #submitDisabled(): boolean {
+    return this.#openQuestions.size > 0;
+  }
+
   #submit(): void {
-    if (this.#openQuestions.size > 0) {
+    if (this.#submitDisabled()) {
       this.#options.onBlockedSubmit?.([...this.#openQuestions]);
       return;
     }

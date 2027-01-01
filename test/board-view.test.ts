@@ -1391,8 +1391,8 @@ describe("board view", () => {
       const divider = dividerColumn(lines);
       const strip = stripRows(lines)[0]!;
       const body = plain(inner(lines)[strip]!);
-      // No model, no form, no rate: idle is the only content, with one breathing cell before the fill.
-      expect(body.slice(0, divider)).toBe(`├─ idle ${"─".repeat(divider - 8)}`);
+      // No model, no form, no rate: the strip is only its rule run.
+      expect(body.slice(0, divider)).toBe(`├─ ${"─".repeat(divider - 3)}`);
       expect(body[divider - 1]).toBe("─");
       expect(body[divider]).toBe("┼");
     }
@@ -1413,8 +1413,7 @@ describe("board view", () => {
         initialThreadId: t1,
         initialFocus: "input",
       }).view.render(width);
-      // The markers are content, so they keep one breathing cell before the fill, and no more.
-      expect(stripLeft(form)).toMatch(/^├─ ● ask form > idle ─+$/);
+      expect(stripLeft(form)).toMatch(/^├─ ● ask form ─+$/);
       expect(stripLeft(form)).not.toContain("  ");
     }
     const plainBoard = createBoard();
@@ -1426,8 +1425,8 @@ describe("board view", () => {
       initialFocus: "input",
       stream: () => ({ blocks: [], active: true, updatedAt: 1, rate: 12.3 }),
     }).view.render(120);
-    // The absent model leaves no trailing separator; the Director state sits before the rule.
-    expect(stripLeft(rate)).toMatch(/^├─ idle ─+┤ 12\.3 t\/s ├─$/);
+    // The absent model leaves no trailing separator; the rule fills the strip.
+    expect(stripLeft(rate)).toMatch(/^├─ ─+┤ 12\.3 t\/s ├─$/);
     expect(stripLeft(rate)).not.toContain("  ");
   });
 
@@ -3716,7 +3715,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
     expect(footerText(live)).toContain("tab pane");
   });
 
-  test("the Stream strip shows Director working and idle with shimmer off across selections", () => {
+  test("the Stream strip shows the model, never activity, with shimmer off across selections", () => {
     const board = createBoard();
     const ids = Array.from({ length: 8 }, (_, index) => open(board, `Thread ${index}`, `body ${index}`, 10 + index));
     let working: string | undefined;
@@ -3724,6 +3723,7 @@ test("row 0 puts path in the right segment after muted counts", () => {
       board,
       shimmer: () => undefined,
       status: () => ({ cwd: "/tmp/viboard", model: "m", working }),
+      stream: () => ({ blocks: [], active: true, updatedAt: 1, rate: 12.3 }),
       initialThreadId: ids[0],
     });
     const stripText = (lines: readonly string[]): string => {
@@ -3731,22 +3731,34 @@ test("row 0 puts path in the right segment after muted counts", () => {
       return leftText(lines).split("\n")[row]!;
     };
     const idle = h.view.render(120);
-    expect(stripText(idle)).toContain("idle");
+    expect(stripText(idle)).toContain("m");
+    expect(stripText(idle)).toContain("12.3 t/s");
+    expect(stripText(idle)).not.toContain("idle");
     expect(stripText(idle)).not.toContain("Working…");
+    expect(stripText(idle)).not.toContain("waiting for worker…");
+    expect(stripText(idle)).not.toContain("worker result pending");
 
-    working = "Working…";
+    working = "Waiting for palette worker to finish";
     const live = h.view.render(120);
-    expect(stripText(live)).toContain("Working…");
+    expect(stripText(live)).toContain("m");
+    expect(stripText(live)).toContain("12.3 t/s");
+    expect(stripText(live)).not.toContain("Waiting for palette worker to finish");
+    expect(stripText(live)).not.toContain("Working…");
     expect(stripText(live)).not.toContain("idle");
+    expect(stripText(live)).not.toContain("waiting for worker…");
+    expect(stripText(live)).not.toContain("worker result pending");
     // Shimmer is off, so repeated frames are byte-identical and never depend on an animation tick.
     expect(stripText(h.view.render(120))).toBe(stripText(live));
-    // Changing the selected thread keeps the Director state on the strip.
+    // Changing the selected thread keeps the model and rate on the strip.
     h.view.reveal(ids.at(-1)!, "threads");
-    expect(stripText(h.view.render(120))).toContain("Working…");
+    expect(stripText(h.view.render(120))).toContain("m");
+    expect(stripText(h.view.render(120))).toContain("12.3 t/s");
+    expect(stripText(h.view.render(120))).not.toContain("Waiting for palette worker to finish");
 
     working = undefined;
     const settled = h.view.render(120);
-    expect(stripText(settled)).toContain("idle");
+    expect(stripText(settled)).toContain("m");
+    expect(stripText(settled)).not.toContain("idle");
     expect(stripText(settled)).not.toContain("Working…");
   });
 
@@ -3796,7 +3808,13 @@ test("row 0 puts path in the right segment after muted counts", () => {
         `\x1b[38;5;${
           tokens?.includes("warning") ? "202" : tokens?.includes("accent") ? "33" : tokens?.includes("text") ? "250" : "244"
         }m${text}\x1b[39m`;
-      const statusTheme = fakeTheme({ style: paint, fg: paint });
+      const statusTheme = fakeTheme({
+        style: paint,
+        fg: paint,
+        has: (key: string) => ["borderAccent", "success", "warning", "text"].includes(key),
+        hex: (key: string) =>
+          ({ borderAccent: "#4ca1ff", success: "#89d281", warning: "#e1d22a", text: "#ffffff" })[key]!,
+      });
       // The review card is selected: the highlight overrides its selected `text` row paint.
       const h = harness({ board, theme: statusTheme, initialThreadId: "t2" });
       const frames = (word: string): string[] => {
@@ -3822,6 +3840,76 @@ test("row 0 puts path in the right segment after muted counts", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test("live status rows paint their state hue in truecolor, statically when shimmer is off", () => {
+    const board = createBoard();
+    applyEvent(board, buildCreateEvent(board, "General", 10, undefined, true));
+    const paint = (tokens: string | undefined, text: string) =>
+      `\x1b[38;5;${
+        tokens?.includes("warning") ? "202" : tokens?.includes("success") ? "42" : tokens?.includes("accent") ? "33" : tokens?.includes("text") ? "250" : "244"
+      }m${text}\x1b[39m`;
+    const hexTheme = fakeTheme({
+      style: paint,
+      fg: paint,
+      has: (key: string) => ["borderAccent", "success", "warning", "text"].includes(key),
+      hex: (key: string) =>
+        ({ borderAccent: "#4ca1ff", success: "#89d281", warning: "#e1d22a", text: "#ffffff" })[key]!,
+    });
+    let working: string | undefined;
+    const h = harness({ board, theme: hexTheme, status: () => ({ cwd: "/tmp/viboard", working }), initialThreadId: "t1" });
+    const row = (lines: readonly string[], word: string): string => lines.find(line => plain(line).includes(word))!;
+    // The shimmer sweeps three blends of the state's hex toward the text colour,
+    // so assert the hue by the first painted cell's blend of that state's hex.
+    const hueOf = (text: string): string => {
+      working = text;
+      const liveRow = row(h.view.render(120), text);
+      return sgrAt(liveRow, plain(liveRow).indexOf(text));
+    };
+    expect(["137;210;129", "178;226;173", "220;242;217"]).toContain(hueOf("waiting for worker…").slice(7, -1));
+    expect(["225;210;42", "236;226;117", "246;242;191"]).toContain(hueOf("worker result pending").slice(7, -1));
+    expect(["76;161;255", "139;194;255", "201;227;255"]).toContain(hueOf("Working…").slice(7, -1));
+    for (const text of ["waiting for worker…", "worker result pending", "Working…"]) {
+      working = text;
+      const liveRow = row(h.view.render(120), text);
+      // The status text itself paints in the state hue; border chrome keeps its muted 244.
+      const at = plain(liveRow).indexOf(text);
+      expect(sgrAt(liveRow, at)).toMatch(/^\x1b\[38;2;[\d;]+m$/);
+      expect(labelSgrs(liveRow, text).every(sgr => /^\x1b\[38;2;[\d;]+m$/.test(sgr))).toBe(true);
+    }
+    const still = harness({
+      board,
+      theme: hexTheme,
+      shimmer: () => undefined,
+      status: () => ({ cwd: "/tmp/viboard", working: "waiting for worker…" }),
+      initialThreadId: "t1",
+    });
+    expect(row(still.view.render(120), "waiting for worker…")).toContain("\x1b[38;5;42m");
+    expect(row(still.view.render(120), "waiting for worker…")).not.toContain("\x1b[38;2;");
+  });
+
+  test("a narrow Oversight card clips a pending status but keeps its warning hue", () => {
+    const board = createBoard();
+    applyEvent(board, buildCreateEvent(board, "General", 10, undefined, true));
+    const hexTheme = fakeTheme({
+      has: key => ["borderAccent", "success", "warning", "text"].includes(key),
+      hex: key =>
+        ({ borderAccent: "#4ca1ff", success: "#89d281", warning: "#e1d22a", text: "#ffffff" })[key as string]!,
+    });
+    const h = harness({
+      board,
+      theme: hexTheme,
+      shimmer: () => "classic",
+      status: () => ({ cwd: "/tmp/viboard", working: "worker result pending" }),
+      initialThreadId: "t1",
+    });
+    // The 34% left column at width 64 leaves the status row clipped mid-word.
+    const row = h.view.render(64).find(line => plain(line).includes("worker result"))!;
+    const clipped = plain(row).slice(plain(row).indexOf("worker result"));
+    expect(clipped.startsWith("worker result pend")).toBe(true);
+    expect(clipped).not.toContain("worker result pending");
+    expect(["225;210;42", "236;226;117", "246;242;191"]).toContain(sgrAt(row, plain(row).indexOf("worker result")).slice(7, -1));
+    expect(row).not.toContain("\x1b[38;2;76;161;255m");
   });
 
   test("the bottom border runs unbroken under each pane's scrollbar", () => {
@@ -5630,14 +5718,13 @@ test("the input pane leads with context then the large prompt pip; the stream st
         status: () => ({ cwd: "/tmp/viboard", model: long }),
       }).view.render(120);
     const truncated = leftText(render(12.3)).split("\n").find(row => row.includes("t/s"))!;
-    expect(truncated).toContain("idle");
+    expect(truncated).not.toContain("idle");
     expect(truncated).toContain("─┤ 12.3 t/s ├─");
     expect(truncated).toContain("a-very-long");
-    expect(truncated).not.toContain(long);
     for (const line of inner(render(12.3))) expect(visibleWidth(line)).toBe(120);
     // A rate wide enough leaves the model under twelve cells: the rate wins and the model goes.
-    const dropped = leftText(render(123456789)).split("\n").find(row => row.includes("t/s"))!;
-    expect(dropped).toContain("123456789.0 t/s");
+    const dropped = leftText(render(1234567890123)).split("\n").find(row => row.includes("t/s"))!;
+    expect(dropped).toContain("1234567890123.0 t/s");
     expect(dropped).not.toContain("a-very");
   });
 
@@ -12037,7 +12124,7 @@ describe("frame paint cache", () => {
       hash ^= char.codePointAt(0)!;
       hash = Math.imul(hash, 0x01000193) >>> 0;
     }
-    expect(hash.toString(16)).toBe("7a6010b6");
+    expect(hash.toString(16)).toBe("db169227");
     expect(lines.every(line => visibleWidth(line) === 64)).toBe(true);
     expect(lines.map(line => plain(line))).toEqual([
       "\u256d\u2500 ViBoard > 1 open \u2500\u2500\u2500\u2500\u2500\u252c\u2500 Fix context rows \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u256e",
@@ -12046,7 +12133,7 @@ describe("frame paint cache", () => {
       "\u2502\u258c   \u2500\u2500\u2500\u2500 wide \u6f22 and\u2026  \u2588\u2502 Operator \u00b7 1970-01-01              \u2588\u2502",
       "\u2502\u258c   waiting for agent  \u2502\u2502   reply \u2500\u2500\u2500\u2500 wide \u6f22 and more      \u2588\u2502",
       "\u2502                        \u2502                                     \u2502",
-      "\u251c\u2500 idle \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u253c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524",
+      "├─ ──────────────────────┼─────────────────────────────────────┤",
       "\u2502  no output yet         \u2502 \u276f              Reply to this thread \u2502",
       "\u2502                        \u2502 budget  tokens 0/∞  cost $0.00/∞  t \u2502",
       "\u251c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2534\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2524",
@@ -14328,7 +14415,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     let at = 10_000;
     return info => {
       calls?.push(info);
-      const event = buildQuestionEvent(board, info.parentId, info.field, info.fieldKind, info.label, at++);
+      const event = buildQuestionEvent(board, info.parentId, info.field, info.label, at++);
       if (!applyEvent(board, event)) return { ok: false, error: "ViBoard: could not open the QUESTION thread." };
       if (info.text !== "") drafts.set(event.id, info.text);
       return { ok: true, id: event.id };
@@ -14411,7 +14498,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     h.view.render(120);
     clickDiscuss(h.view, "First?");
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ parentId: t1, field: "first", fieldKind: "choice", label: "First?", text: "" });
+    expect(calls[0]).toMatchObject({ parentId: t1, field: "first", label: "First?", text: "" });
     expect(h.view.selectedThreadId).toBe("t2");
     expect(h.view.focus).toBe("input");
 
@@ -14458,7 +14545,6 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     expect(calls[0]).toMatchObject({
       parentId: t1,
       field: "notes",
-      fieldKind: "text",
       label: "Notes",
       text: "why",
     });
@@ -14473,7 +14559,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     expect(parent).not.toContain("┤ discuss ├");
   });
 
-  test("choice-only fields start empty even with a checked option, and board forms all offer discuss", () => {
+  test("choice-only fields start empty even with a checked option, and only non-close-request forms offer discuss", () => {
     const checked = [
       "<form><p>Pick</p>",
       '<label><input type="radio" name="pick" value="a" checked> Alpha</label>',
@@ -14494,7 +14580,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     });
     h.view.render(120);
     h.view.handleInput("\x04");
-    expect(calls[0]).toMatchObject({ field: "pick", fieldKind: "choice", label: "Pick", text: "" });
+    expect(calls[0]).toMatchObject({ field: "pick", label: "Pick", text: "" });
 
     const planBoard = createBoard();
     const planId = open(planBoard, "Plan", "Plan", 10, planChoiceHtml());
@@ -14513,7 +14599,6 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     plan.view.handleInput("\x04");
     expect(planCalls[0]).toMatchObject({
       field: "decision",
-      fieldKind: "choice",
       label: "Execute the plan now / Refine the plan / Save the plan and stop",
       text: "",
     });
@@ -14522,7 +14607,6 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     plan.view.handleInput("\x04");
     expect(planCalls[1]).toMatchObject({
       field: "feedback",
-      fieldKind: "text",
       label: "Feedback for refine",
       text: "",
     });
@@ -14561,11 +14645,12 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     });
     offer.view.render(120);
     offer.view.handleInput("\x04");
-    expect(offerCalls[0]).toMatchObject({ field: "plan_offer", fieldKind: "choice", text: "" });
+    expect(offerCalls[0]).toMatchObject({ field: "plan_offer", text: "" });
     expect(offerCalls[0]!.label).toContain("Move");
 
     const closeBoard = createBoard();
-    const closeId = open(closeBoard, "Close", "Settled", 10, closeRequestHtml());
+    const closeId = open(closeBoard, "Close", "Settled", 10);
+    applyEvent(closeBoard, buildCloseRequestEvent(closeId, 20));
     const closeDrafts = new Map<string, string>();
     const closeCalls: OpenQuestionInfo[] = [];
     const close = harness({
@@ -14576,13 +14661,20 @@ describe("QUESTION threads and the top-edge discuss button", () => {
       initialFocus: "form",
       openQuestion: questionDep(closeBoard, closeDrafts, closeCalls),
     });
-    close.view.render(120);
+    const closeText = rightText(close.view.render(120));
+    expect(closeText).toContain("Close thread");
+    expect(closeText).toContain("Close this thread?");
+    expect(closeText).not.toContain("close_request");
+    expect(closeText).not.toContain("┤ discuss ├");
+    expect(closeText).not.toContain("C-d discuss");
+    expect(closeText).toContain("Close the thread");
+    expect(closeText).toContain("Keep it open");
+    expect(closeText).toContain("Submit");
     close.view.handleInput("\x04");
-    expect(closeCalls[0]).toMatchObject({ field: "close_request", fieldKind: "choice", text: "" });
-    expect(closeCalls[0]!.label).toContain("Close");
+    expect(closeCalls).toHaveLength(0);
   });
 
-  test("an open link locks to the placeholder, omits data, skips cursor and blocks Submit", () => {
+  test("an open link locks to the placeholder, omits data, skips cursor and disables Submit", () => {
     const html = [
       "<form><p>Which database?</p>",
       '<label><input type="radio" name="db" value="sqlite" checked> SQLite</label>',
@@ -14591,7 +14683,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     ].join("");
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, html);
-    const question = buildQuestionEvent(board, t1, "db", "choice", "Which database?", 20);
+    const question = buildQuestionEvent(board, t1, "db", "Which database?", 20);
     applyEvent(board, question);
     const other = open(board, "Other", "Keep", 5);
     const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "form" });
@@ -14601,14 +14693,24 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     expect(text).not.toContain("Postgres");
     expect(text).not.toContain("┤ discuss ├");
     expect(text).toContain("0 of 1 answered");
+    expect(text).toContain("  Submit");
+    expect(text).not.toContain("❯ Submit");
+    // Enter on the disabled Submit row and Ctrl+Enter both do nothing and raise no notice.
+    h.view.handleInput("\r");
     h.view.handleInput("\x1b[13;5u");
     expect(h.sentForms).toEqual([]);
-    text = rightText(h.view.render(120))
-      .replace(/[─│█]+/g, " ")
-      .replace(/\s+/g, " ");
-    expect(text).toContain(
-      `ViBoard: Submit waits for [${question.id}] QUESTION to close before this form can be sent.`,
-    );
+    const clickSubmit = (): void => {
+      const lines = h.view.render(120);
+      const row = lines.findIndex(line => plain(line).includes("Submit"));
+      expect(row).toBeGreaterThan(0);
+      const col = plain(lines[row]!).indexOf("Submit");
+      h.view.handleInput(`\x1b[<0;${col + 1};${row + 1}M`);
+    };
+    clickSubmit();
+    expect(h.sentForms).toEqual([]);
+    text = rightText(h.view.render(120));
+    expect(text).not.toContain("Submit waits");
+    expect(text).not.toContain("❯ Submit");
     // Switching away and back never restores the old checked prefill under the lock.
     h.view.reveal(other, "form");
     h.view.render(120);
@@ -14616,13 +14718,67 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     text = rightText(h.view.render(120));
     expect(text).toContain(questionLockText(question.id));
     expect(text).not.toContain("◉ SQLite");
+    expect(text).not.toContain("❯ Submit");
+    expect(text).toContain("  Submit");
+  });
+
+  test("Submit stays disabled until every linked QUESTION closes, then re-enables and submits", async () => {
+    const html = [
+      "<form><p>First?</p>",
+      '<label><input type="radio" name="a" value="one"> One</label>',
+      "<p>Second?</p>",
+      '<label><input type="radio" name="b" value="two"> Two</label>',
+      "</form>",
+    ].join("");
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, html);
+    const first = buildQuestionEvent(board, t1, "a", "First?", 20);
+    applyEvent(board, first);
+    const second = buildQuestionEvent(board, t1, "b", "Second?", 25);
+    applyEvent(board, second);
+    const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "form" });
+    let text = rightText(h.view.render(120));
+    expect(text).toContain("  Submit");
+    expect(text).not.toContain("❯ Submit");
+    const clickSubmit = async (): Promise<void> => {
+      const lines = h.view.render(120);
+      const row = lines.findIndex(line => plain(line).includes("Submit"));
+      expect(row).toBeGreaterThan(0);
+      const col = plain(lines[row]!).indexOf("Submit");
+      h.view.handleInput(`\x1b[<0;${col + 1};${row + 1}M`);
+      await Promise.resolve();
+    };
+    await clickSubmit();
+    h.view.handleInput("\r");
+    h.view.handleInput("\x1b[13;5u");
+    expect(h.sentForms).toEqual([]);
+    // Closing one child backfills its field but the second open link keeps Submit disabled.
+    applyEvent(board, buildCloseEvent(first.id, 30, "one"));
+    text = rightText(h.view.render(120));
+    expect(text).toContain("◉ One");
+    expect(text).toContain(questionLockText(second.id));
+    expect(text).toContain("  Submit");
+    expect(text).not.toContain("❯ Submit");
+    await clickSubmit();
+    h.view.handleInput("\r");
+    h.view.handleInput("\x1b[13;5u");
+    expect(h.sentForms).toEqual([]);
+    // Closing the last child flips Submit enabled; Ctrl+Enter sends without reopening the form.
+    applyEvent(board, buildCloseEvent(second.id, 40, "two"));
+    text = rightText(h.view.render(120));
+    expect(text).toContain("◉ Two");
     expect(text).toContain("❯ Submit");
+    expect(text).not.toContain("Submit waits");
+    h.view.handleInput("\x1b[13;5u");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentForms).toEqual([[t1, { a: "one", b: "two" }]]);
   });
 
   test("a QUESTION close form shows the escaped proposed answer and clarification; keep fills nothing", () => {
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, DB_FORM);
-    applyEvent(board, buildQuestionEvent(board, t1, "db", "choice", "Which database?", 20));
+    applyEvent(board, buildQuestionEvent(board, t1, "db", "Which database?", 20));
     const answer = '  SQLite & <b>"x"</b> \'quoted\'  ';
     applyEvent(board, buildQuestionCloseRequestEvent("t2", answer, 30));
     const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "form" });
@@ -14632,10 +14788,16 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     expect(form).toContain("Close thread");
     expect(form).toContain("Proposed answer:");
     expect(form).toContain('SQLite & <b>"x"</b> \'quoted\'');
+    expect(form).toContain("Close with this answer or keep it open.");
+    expect(form).not.toContain("close_request");
     expect(form).toContain("Close with this answer");
     expect(form).toContain("Keep open");
     expect(form).toContain("Clarification (needed when keeping open)");
-    expect(form).toContain("┤ discuss ├");
+    expect(form).toContain("Submit");
+    expect(form).not.toContain("┤ discuss ├");
+    expect(form).not.toContain("C-d discuss");
+    h.view.handleInput("\x04");
+    expect(rightText(h.view.render(120))).not.toContain("┤ discuss ├");
     // Keeping the thread open forwards the clarification and never fills the parent field.
     applyEvent(
       board,
@@ -14653,7 +14815,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
   test("accepting a closed answer fills the field, adapts to renamed or retyped fields, and submits", async () => {
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, DB_FORM);
-    applyEvent(board, buildQuestionEvent(board, t1, "db", "choice", "Which database?", 20));
+    applyEvent(board, buildQuestionEvent(board, t1, "db", "Which database?", 20));
     applyEvent(board, buildCloseEvent("t2", 30, "Postgres"));
     const h = harness({ board, rows: 63, initialThreadId: t1, initialFocus: "form" });
     let text = rightText(h.view.render(120));
@@ -14667,7 +14829,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     const renamed = createBoard();
     const renamedHtml = '<form><p>Which database?</p><label><input type="radio" name="database" value="postgres"> Postgres</label></form>';
     const r1 = open(renamed, "Renamed", "Which?", 10, renamedHtml);
-    applyEvent(renamed, buildQuestionEvent(renamed, r1, "db", "choice", "Which database?", 20));
+    applyEvent(renamed, buildQuestionEvent(renamed, r1, "db", "Which database?", 20));
     applyEvent(renamed, buildCloseEvent("t2", 30, "postgres"));
     const rh = harness({ board: renamed, rows: 63, initialThreadId: r1, initialFocus: "form" });
     expect(rightText(rh.view.render(120))).toContain("◉ Postgres");
@@ -14678,7 +14840,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     const retyped = createBoard();
     const retypedHtml = '<form><p>Notes</p><label><input type="radio" name="notes" value="hello"> Hello</label></form>';
     const y1 = open(retyped, "Retyped", "Which?", 10, retypedHtml);
-    applyEvent(retyped, buildQuestionEvent(retyped, y1, "notes", "text", "Notes", 20));
+    applyEvent(retyped, buildQuestionEvent(retyped, y1, "notes", "Notes", 20));
     applyEvent(retyped, buildCloseEvent("t2", 30, "HELLO"));
     const yh = harness({ board: retyped, rows: 63, initialThreadId: y1, initialFocus: "form" });
     expect(rightText(yh.view.render(120))).toContain("◉ Hello");
@@ -14688,7 +14850,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     const textAdapt = createBoard();
     const textHtml = '<form><p>Notes</p><label><input type="text" name="notes"></label></form>';
     const z1 = open(textAdapt, "Text", "Which?", 10, textHtml);
-    applyEvent(textAdapt, buildQuestionEvent(textAdapt, z1, "notes", "choice", "Notes", 20));
+    applyEvent(textAdapt, buildQuestionEvent(textAdapt, z1, "notes", "Notes", 20));
     applyEvent(textAdapt, buildCloseEvent("t2", 30, "custom answer"));
     const zh = harness({ board: textAdapt, rows: 63, initialThreadId: z1, initialFocus: "form" });
     expect(rightText(zh.view.render(120))).toContain("custom answer");
@@ -14699,7 +14861,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
   test("removed, ambiguous, unrepresentable and clipped answers notice without locking or clobbering", () => {
     const removed = createBoard();
     const t1 = open(removed, "One", "Which?", 10, DB_FORM);
-    applyEvent(removed, buildQuestionEvent(removed, t1, "missing", "text", "Gone", 20));
+    applyEvent(removed, buildQuestionEvent(removed, t1, "missing", "Gone", 20));
     applyEvent(removed, buildCloseEvent("t2", 30, "x"));
     const rh = harness({ board: removed, rows: 63, initialThreadId: t1, initialFocus: "form" });
     let text = rightText(rh.view.render(120));
@@ -14714,7 +14876,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
       "</form>",
     ].join("");
     const a1 = open(ambiguous, "Amb", "Which?", 10, ambiguousHtml);
-    applyEvent(ambiguous, buildQuestionEvent(ambiguous, a1, "old", "text", "Which?", 20));
+    applyEvent(ambiguous, buildQuestionEvent(ambiguous, a1, "old", "Which?", 20));
     applyEvent(ambiguous, buildCloseEvent("t2", 30, "x"));
     const ah = harness({ board: ambiguous, rows: 63, initialThreadId: a1, initialFocus: "form" });
     expect(rightText(ah.view.render(120))).toContain('[t2] QUESTION field "old" matches more than one field');
@@ -14722,7 +14884,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     const unrep = createBoard();
     const unrepHtml = '<form><p>Pick</p><label><input type="radio" name="db" value="sqlite"> SQLite</label></form>';
     const u1 = open(unrep, "Unrep", "Pick", 10, unrepHtml);
-    applyEvent(unrep, buildQuestionEvent(unrep, u1, "db", "choice", "Pick", 20));
+    applyEvent(unrep, buildQuestionEvent(unrep, u1, "db", "Pick", 20));
     applyEvent(unrep, buildCloseEvent("t2", 30, "mysql"));
     const uh = harness({ board: unrep, rows: 63, initialThreadId: u1, initialFocus: "form" });
     text = rightText(uh.view.render(120));
@@ -14732,17 +14894,27 @@ describe("QUESTION threads and the top-edge discuss button", () => {
 
     const clipped = createBoard();
     const c1 = open(clipped, "Clip", "Notes?", 10, TEXT_FORM);
-    applyEvent(clipped, buildQuestionEvent(clipped, c1, "notes", "text", "Notes", 20));
+    applyEvent(clipped, buildQuestionEvent(clipped, c1, "notes", "Notes", 20));
     applyEvent(clipped, buildCloseEvent("t2", 30, "x"));
     clipped.threads.get("t2")!.closeAnswer = "y".repeat(MAX_QUESTION_ANSWER + 5);
     const ch = harness({ board: clipped, rows: 63, initialThreadId: c1, initialFocus: "form" });
     expect(rightText(ch.view.render(120))).toContain('[t2] QUESTION answer for "notes" was clipped');
+
+    // An open link whose field left the form asks to close the question, and Submit stays disabled.
+    const openRemoved = createBoard();
+    const o1 = open(openRemoved, "OpenRemoved", "Which?", 10, DB_FORM);
+    applyEvent(openRemoved, buildQuestionEvent(openRemoved, o1, "missing", "Gone", 20));
+    const oh = harness({ board: openRemoved, rows: 63, initialThreadId: o1, initialFocus: "form" });
+    const openText = rightText(oh.view.render(120));
+    expect(openText).toContain('[t2] QUESTION field "missing" is no longer on this form');
+    expect(openText).toContain("close it before submitting this form");
+    expect(openText).not.toContain("❯ Submit");
   });
 
   test("user edits survive sync, the newest closed answer wins, and rebuild/trim keeps the answer", async () => {
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, DB_FORM);
-    const question = buildQuestionEvent(board, t1, "db", "choice", "Which database?", 20);
+    const question = buildQuestionEvent(board, t1, "db", "Which database?", 20);
     applyEvent(board, question);
     applyEvent(board, buildCloseEvent(question.id, 30, "sqlite"));
     const other = open(board, "Other", "Keep", 5);
@@ -14762,9 +14934,9 @@ describe("QUESTION threads and the top-edge discuss button", () => {
 
     const newest = createBoard();
     const n1 = open(newest, "Newest", "Which?", 10, DB_FORM);
-    applyEvent(newest, buildQuestionEvent(newest, n1, "db", "choice", "Which database?", 20));
+    applyEvent(newest, buildQuestionEvent(newest, n1, "db", "Which database?", 20));
     applyEvent(newest, buildCloseEvent("t2", 30, "sqlite"));
-    applyEvent(newest, buildQuestionEvent(newest, n1, "db", "choice", "Which database?", 40));
+    applyEvent(newest, buildQuestionEvent(newest, n1, "db", "Which database?", 40));
     applyEvent(newest, buildCloseEvent("t3", 50, "postgres"));
     const nh = harness({ board: newest, rows: 63, initialThreadId: n1, initialFocus: "form" });
     expect(rightText(nh.view.render(120))).toContain("◉ Postgres");
@@ -14776,7 +14948,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
       events.push({ type: "custom", customType: "omp-viboard", data: event });
     };
     push(buildOpenEvent(staged, "Reloaded", "Which?", DB_FORM, 10));
-    push(buildQuestionEvent(staged, "t1", "db", "choice", "Which database?", 20));
+    push(buildQuestionEvent(staged, "t1", "db", "Which database?", 20));
     for (let n = 0; n < 5; n += 1) push(buildPostEvent("t2", `row ${n}`, undefined, 30 + n));
     push(buildTrimEvent("t2", 3, 40));
     push(buildQuestionCloseRequestEvent("t2", "postgres", 50));
@@ -14805,53 +14977,174 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     h.view.handleInput("\x04");
     expect(h.view.selectedThreadId).toBe("t2");
     expect(calls[0]).toMatchObject({ parentId: t1, field: "db" });
-    // The parent's own Submit is blocked while its QUESTION is open.
+    // The parent's own Submit is disabled while its QUESTION is open.
     h.view.reveal(t1, "form");
-    h.view.render(120);
+    const parentText = rightText(h.view.render(120));
+    expect(parentText).toContain("  Submit");
+    expect(parentText).not.toContain("❯ Submit");
+    h.view.handleInput("\r");
     h.view.handleInput("\x1b[13;5u");
     expect(h.sentForms).toEqual([]);
-    expect(rightText(h.view.render(120))).toContain("ViBoard: Submit waits for [t2] QUESTION to close");
+    expect(rightText(h.view.render(120))).not.toContain("Submit waits");
 
-    // The QUESTION's close form is itself a parent: open a nested QUESTION on its close_request.
-    applyEvent(board, buildQuestionCloseRequestEvent("t2", "close", 200));
+    // The QUESTION accepts a director form: open a nested QUESTION from that form.
+    applyEvent(board, buildPostEvent("t2", "Notes?", TEXT_FORM, 200));
     h.view.reveal("t2", "form");
     const qForm = rightText(h.view.render(120));
-    expect(qForm).toContain("Close with this answer");
+    expect(qForm).toContain("┤ discuss ├");
+    expect(qForm).toContain("Notes");
     h.view.handleInput("\x04");
     expect(calls[1]).toMatchObject({
       parentId: "t2",
-      field: "close_request",
-      fieldKind: "choice",
-      label: "Close with this answer / Keep open",
+      field: "notes",
+      label: "Notes",
       text: "",
     });
     expect(h.view.selectedThreadId).toBe("t3");
     h.view.reveal("t2", "form");
-    h.view.render(120);
+    const lockedParent = rightText(h.view.render(120));
+    expect(lockedParent).toContain(questionLockText("t3"));
+    expect(lockedParent).not.toContain("❯ Submit");
     h.view.handleInput("\x1b[13;5u");
     expect(h.sentForms).toEqual([]);
-    expect(rightText(h.view.render(120))).toContain("ViBoard: Submit waits for [t3] QUESTION to close");
-    // Closing the nested QUESTION backfills close_request; the parent form then sends.
-    applyEvent(board, buildCloseEvent("t3", 300, "close"));
+    // Closing the nested QUESTION backfills the notes field; the parent form then sends.
+    applyEvent(board, buildCloseEvent("t3", 300, "detail note"));
     h.view.reveal("t2", "form");
-    expect(rightText(h.view.render(120))).toContain("◉ Close with this answer");
+    const unlockedForm = rightText(h.view.render(120));
+    expect(unlockedForm).toContain("detail note");
+    expect(unlockedForm).toContain("❯ Submit");
     await submitForm(h.view);
-    expect(h.sentForms).toEqual([["t2", { close_request: "close", clarification: "" }]]);
+    expect(h.sentForms).toEqual([["t2", { notes: "detail note" }]]);
     // Closing t2 with an accepted answer backfills t1's field, and t1 submits.
     applyEvent(board, buildCloseEvent("t2", 400, "postgres"));
     h.view.reveal(t1, "form");
     expect(rightText(h.view.render(120))).toContain("◉ Postgres");
     await submitForm(h.view);
     expect(h.sentForms).toEqual([
-      ["t2", { close_request: "close", clarification: "" }],
+      ["t2", { notes: "detail note" }],
       [t1, { db: "postgres" }],
     ]);
+  });
+
+  test("plan-linked QUESTIONs render in plan order with a curvy connector", () => {
+    const board = createBoard();
+    applyEvent(board, buildCreateEvent(board, "Plan", 1, { path: "local://p-plan.md" }));
+    applyEvent(board, buildPostEvent("t1", "form", DB_FORM, 2));
+    applyEvent(board, buildQuestionEvent(board, "t1", "db", "Which database?", 3));
+    applyEvent(board, buildPostEvent("t2", "form", TEXT_FORM, 4));
+    applyEvent(board, buildQuestionEvent(board, "t2", "notes", "Notes", 5));
+    applyEvent(board, buildQuestionEvent(board, "t1", "other", "Other?", 6));
+    const theme = fakeTheme({ symbols: new ThemeSymbols({ preset: "unicode" }) });
+    const h = harness({ board, rows: 63, initialThreadId: "t2", initialFocus: "threads", theme });
+    const lines = h.view.render(120);
+    expect(cardIds(lines)).toEqual(["t1", "t2", "t3", "t4"]);
+    const rows = leftText(lines).split("\n");
+    const rowOf = (id: string): number => rows.findIndex(row => row.includes(`[${id}]`));
+    const sym = presetSymbols("unicode");
+    const vertical = sym["boxRound.vertical"]!;
+    const tee = sym["boxSharp.teeRight"]!;
+    const bottom = sym["boxRound.bottomLeft"]!;
+    const horizontal = sym["boxRound.horizontal"]!;
+    const planTitle = rowOf("t1");
+    expect(planTitle).toBeGreaterThanOrEqual(0);
+    expect(rows[planTitle]!.slice(0, 2)).toBe("  ");
+    expect(rows[planTitle + 1]!.charAt(1)).toBe(vertical);
+    expect(rows[planTitle + 4]!.charAt(1)).toBe(vertical);
+    const first = rowOf("t2");
+    expect(first).toBe(planTitle + 5);
+    expect(rows[first]!.charAt(0)).toBe("▌");
+    expect(rows[first]!.charAt(1)).toBe(tee);
+    expect(rows[first]!.charAt(2)).toBe(horizontal);
+    expect(rows[first]!.charAt(4)).toBe("[");
+    expect(rows[first + 1]!.charAt(0)).toBe("▌");
+    expect(rows[first + 1]!.charAt(1)).toBe(vertical);
+    expect(rows[first + 1]!.charAt(4)).toBe(vertical);
+    expect(rows[first + 4]!.charAt(1)).toBe(vertical);
+    expect(rows[first + 4]!.charAt(4)).toBe(vertical);
+    const nested = rowOf("t3");
+    expect(nested).toBe(first + 5);
+    expect(rows[nested]!.charAt(1)).toBe(vertical);
+    expect(rows[nested]!.charAt(4)).toBe(bottom);
+    expect(rows[nested]!.charAt(5)).toBe(horizontal);
+    expect(rows[nested]!.charAt(7)).toBe("[");
+    expect(rows[nested + 1]!.charAt(1)).toBe(vertical);
+    expect(rows[nested + 1]!.charAt(4)).toBe(" ");
+    const second = rowOf("t4");
+    expect(second).toBe(nested + 5);
+    expect(rows[second]!.charAt(1)).toBe(bottom);
+    expect(rows[second]!.charAt(2)).toBe(horizontal);
+    expect(rows[second]!.charAt(4)).toBe("[");
+    // Selection moves the bar at column 0 without changing connector columns.
+    h.view.reveal("t3", "threads");
+    const selectedRows = leftText(h.view.render(120)).split("\n");
+    const selectedNested = selectedRows.findIndex(row => row.includes("[t3]"));
+    const selectedFirst = selectedRows.findIndex(row => row.includes("[t2]"));
+    expect(selectedRows[selectedNested]!.charAt(0)).toBe("▌");
+    expect(selectedRows[selectedNested]!.charAt(1)).toBe(vertical);
+    expect(selectedRows[selectedNested]!.charAt(4)).toBe(bottom);
+    expect(selectedRows[selectedFirst]!.charAt(0)).toBe(" ");
+    expect(selectedRows[selectedFirst]!.charAt(1)).toBe(tee);
+    // A depth that would leave no title room drops its connector cleanly.
+    const narrow = cardLines(
+      board.threads.get("t3")!,
+      false,
+      15,
+      identityTheme.fg,
+      30,
+      "",
+      "",
+      undefined,
+      undefined,
+      identityTheme,
+      true,
+      false,
+      undefined,
+      { depth: 4, hasChildren: false, continues: [true, false, false, false] },
+    );
+    expect(narrow[0]).toContain("[t3]");
+    expect(narrow[0]).not.toContain(bottom);
+    expect(narrow[0]).not.toContain(vertical);
+  });
+
+  test("a scrolled Threads pane keeps child connector rails entering from the top edge", () => {
+    const board = createBoard();
+    const topic = open(board, "Intro", "plain", 1);
+    applyEvent(board, buildCreateEvent(board, "Plan", 2, { path: "local://p-plan.md" }));
+    applyEvent(board, buildPostEvent("t2", "form", DB_FORM, 3));
+    applyEvent(board, buildQuestionEvent(board, "t2", "db", "Which database?", 4));
+    applyEvent(board, buildPostEvent("t3", "form", TEXT_FORM, 5));
+    applyEvent(board, buildQuestionEvent(board, "t3", "notes", "Notes", 6));
+    applyEvent(board, buildQuestionEvent(board, "t2", "other", "Other?", 7));
+    const sym = presetSymbols("unicode");
+    const vertical = sym["boxRound.vertical"]!;
+    const bottom = sym["boxRound.bottomLeft"]!;
+    const h = harness({ board, rows: 20, initialThreadId: topic, initialFocus: "threads" });
+    h.view.render(120);
+    expect(h.view.focus).toBe("threads");
+    let found: string | undefined;
+    for (let step = 0; step < 10; step += 1) {
+      h.view.handleInput("\x1b[6~");
+      const lines = h.view.render(120);
+      const left = leftText(lines);
+      if (!left.includes("[t2]") && left.includes("[t4]")) {
+        found = left;
+        break;
+      }
+    }
+    expect(found).toBeDefined();
+    const rows = found!.split("\n");
+    // The top visible row already carries the rail/hook cells entering from the top edge.
+    expect(rows[0]!.charAt(1)).toBe(vertical);
+    const nestedRow = rows.find(row => row.includes("[t4]"))!;
+    expect(nestedRow).toBeDefined();
+    expect(nestedRow.charAt(1)).toBe(vertical);
+    expect(nestedRow.charAt(4)).toBe(bottom);
   });
 
   test("C-n new never lists QUESTION", () => {
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, DB_FORM);
-    applyEvent(board, buildQuestionEvent(board, t1, "db", "choice", "Which database?", 20));
+    applyEvent(board, buildQuestionEvent(board, t1, "db", "Which database?", 20));
     const h = harness({
       board,
       rows: 63,

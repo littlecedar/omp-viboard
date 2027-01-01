@@ -71,8 +71,13 @@ instead of being sent without a row.
 
 `Ctrl-T` toggles the selected board thread's automatic update countdown. Off hides its countdown and
 suppresses nudges, turn-mode blocks, and the hard backstop for that thread only; on re-arms the normal
-rules from its last reply. The choice is stored as a thread event, so a reload keeps it. Worker cards
-ignore the key; plan and Oversight threads accept it.
+rules from its last reply. If the thread is a settled Director reply (including a restarted Oversight
+thread whose last row is mirrored Director prose), unmuting starts a fresh initial wait from that
+keypress until a newer Director reply supersedes it. Session notices (compaction, gate, error, Budget)
+and advisor notes never count as the last reply, so they neither settle the thread nor stop its
+countdown. Unmuting a thread that still has no eligible wait (no operator reply, an open form, an
+exhausted budget) says no countdown is due instead of claiming one started. The choice is stored as a
+thread event, so a reload keeps it. Worker cards ignore the key; plan and Oversight threads accept it.
 
 ### Retention
 
@@ -387,12 +392,16 @@ a mapped middle-click). Paste the tmux paste buffer with `prefix + ]` (`paste-bu
 - `WORKER` — a read-only subagent mirror, runtime only.
 - `OVERSIGHT` — the permanent cross-cutting thread, displayed as `General`.
 
-The Stream strip carries the Director's state at all times: the host's live working sentence (the
-same text Oversight shows, or `Working…` when none) from `agent_start` to `agent_end` — tool
-execution and waits included — and a static `idle` otherwise. It does not depend on shimmer or
-motion, stays visible regardless of the selected thread or Thread list scroll, and clips last when
-the strip narrows. An approved `PLAN` card shows that same live activity row while the director
-works and returns to `approved` once idle.
+The Stream strip carries no Director state: it is form, model, effort, advisor, thinking level,
+preset extras and `t/s` only. Director activity lives on the Oversight and approved `PLAN`
+activity rows. When the Director is otherwise idle but a tracked worker is still running or
+settling, or the host still holds a finished worker's result for delivery, those rows show
+`waiting for worker…` or `worker result pending` instead of `idle`, then settle back as soon as
+delivery lands or a turn starts. The rows are hue-coded: cyan (`borderAccent`) for agent,
+drafting and approved work, green (`success`) for waiting on a worker, warning for a pending
+result. They do not depend on shimmer or motion, and the strip stays visible regardless of the
+selected thread or Thread list scroll. An approved `PLAN` card shows that same live activity row
+while the director works and returns to `approved` once idle.
 
 When the director reads a very long thread, `viboard_read` keeps its opening and newest messages,
 marks the omitted middle range, and links the full transcript as a `local://` file the director
@@ -401,19 +410,28 @@ can read with line selectors. The board's Conversation pane still shows every me
 ### Question threads
 
 Press `Ctrl+D` on a form field (or click its discuss affordance) to move the field's typed text into
-a linked `QUESTION` thread and focus its Input pane. The field locks in the parent form with a
+a linked `QUESTION` thread and focus its Input pane. The thread opens with the complete field
+question as its Director-authored opening row (its list title stays capped at 120 characters), while
+the typed text lives only in the draft until you send it. The field locks in the parent form with a
 placeholder naming that thread; clicking the placeholder reveals it. Only a topic, plan, or
-`QUESTION` parent with an active form can open one, one open `QUESTION` per field, and a `QUESTION`
-can open child `QUESTION`s from its own forms. The parent form cannot be submitted while any direct
-child `QUESTION` is open, and a prose question is refused as on any other thread.
+`QUESTION` parent with an active form can open one (field label 1-2,000 characters), one open
+`QUESTION` per field, and a `QUESTION` can open child `QUESTION`s from its own forms. The parent
+form's Submit stays muted and inert while any direct child `QUESTION` is open, the parent cannot be
+closed or split with open children (`viboard_close` returns `error: "open children"` naming them),
+and a prose question is refused as on any other thread. Plan-linked `QUESTION` cards render under
+their plan with a curvy connector; topic-rooted or orphaned questions stay in the regular question
+group.
 
 A `QUESTION` never closes directly, even after `Ctrl+R`. The director's `viboard_close` must supply
 `answer` (the proposed answer for the linked field, up to 2,000 characters) and posts a close-request
-form that shows it, preselects `keep`, and takes an optional clarification. Choosing `close` stores
-the reply, closes the thread, and backfills the answer into the parent form field; choosing `keep`
-requires a clarification, stays open, and delivers it to the director. A pending close request
-blocks another request, and queued operator input blocks closing until it commits. Reload and replay
-rebuild the links, locks, accepted answers, and close request from the session entries.
+form that shows it, preselects `keep`, keeps a human caption above the radio group, offers no
+discuss control, and takes an optional clarification. Choosing `close` stores the reply, closes the
+thread with `closeAnswer`, and backfills the answer into the parent form field; choosing `keep`
+requires a clarification, stays open, and delivers it to the director. An answerless QUESTION close
+is refused, a pending close request blocks another request, and queued operator input blocks closing
+until it commits. A closed QUESTION awaiting its parent form's backfill is retained even past
+closed-thread retention until the parent is answered or closed. Reload and replay rebuild the links,
+locks, accepted answers, and close request from the session entries.
 
 ### Tool Results
 

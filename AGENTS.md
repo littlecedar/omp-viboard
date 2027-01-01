@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1820 pass / 0
-fail / 21,517 expect() calls across 28 files, Bun 1.4.5; measured 2026-12-29).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1848 pass / 0
+fail / 21,876 expect() calls across 28 files, Bun 1.4.5; measured 2026-12-31).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,7 +15,7 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.68.1`.
+  repository), AGPL-3.0-only, version `0.69.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 36 source files (23 in `src/`, 13 in `src/tui/`), about 36.2k lines; 28 `bun:test` files plus one
@@ -145,7 +145,8 @@ whose state is not `dead`), it offers `viboard_send`, `viboard_kill`, `viboard_l
 Without the capability probe, worker tools stay inactive, no host tool is masked, and the host's own
 tools remain usable. `workerRuntimeFor` lazily builds the runtime from
 `options.workerHost?.(ctx) ?? createWorkerHost(pi, ctx)` and calls `hydrate()`;
-`resetWorkerRuntime` shuts it down and clears it on session reload/shutdown. `runWorkerTool`
+`resetWorkerRuntime` shuts it down and clears it on session reload/shutdown. On reload, `reload()`
+re-creates the runtime and re-hydrates it on a worker-capable host (`if (workerCapability(ctx)) workerRuntimeFor(ctx)`, right after `refreshAgents` and before `syncTool`), so persisted workers and pending result delivery show immediately without waiting for the next worker call. `runWorkerTool`
 refuses subagents (`error: "subagent"`), non-TUI hosts (`no ui`), spawn outside vibe (`not vibe`),
 non-spawn calls outside vibe with no tracked workers (`not vibe`), and a missing host seam
 (`unavailable`).
@@ -214,12 +215,26 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   warn and fail open. The extension's `workerDeliveryPending()` wraps it to gate
   `trackedHostFollowUpsClear`, `scheduleWaitFlush` (arming the 100 ms retry), and `armQueueRetry`,
   so queued operator replies cannot ship ahead of a pending worker result.
+- An otherwise idle Director keeps its activity row out of bare `idle`: `statusFacts` reports
+  `waiting for worker…` while any tracked worker is `running`/`settling` and `worker result pending`
+  while `workerDeliveryPending()` holds. The Oversight/approved-PLAN activity rows read that
+  same `working` text, with hue by state: cyan (`borderAccent`) for agent/drafting/approved
+  work, green (`success`) for waiting on a worker, warning for a pending result. One contained
+  250 ms probe timer (no animation clock) repaints only when the pending label changes, stops
+  and clears as soon as pending clears or a turn starts, and is cleared on board close, reload, and
+  `session_shutdown`. A reload re-creates and re-hydrates the worker runtime on a worker-capable
+  host before the final `armPendingTimer(ctx)`, so persisted workers and pending delivery re-arm
+  the probe immediately instead of waiting for the next worker call.
+  On host 19.9.0 the queued async-result idle wake path is wired end to end
+  (`YieldQueue.#enqueue` -> `scheduleIdleFlush` ->
+  `#openIdleDeliveryWindow` -> `#closeIdleDeliveryWindow` -> `injectIdle` -> `agent.prompt`), so
+  ViBoard does not send a nudge prompt.
 
 ### Event-sourced board
 
 - Session entries are `{type:"custom", customType:"omp-viboard", data:<BoardEvent>}` with
   `EVENT_VERSION = 1`. Events: `create`, `open`, `post`, `reply`, `advisor`, `close`, `question`
-  (linked to one parent form field: `title`, `parentId`, `field`, `fieldKind`, `label`), `propose`,
+  (linked to one parent form field: `title`, `parentId`, `field`, `label`), `propose`,
   `promote`, `split`, `recall` (legacy; a recall now leaves no row and writes nothing — the replay
   branch stays for old sessions), `cost` (optional `tokens` and `source: director|task|spawn`; absent
   `legacy`), `deadline` (per-thread countdown/reminder mute), `budget` (nullable token/cost/seconds
@@ -252,7 +267,9 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   in-memory board in place; the board is not re-replayed on every event.
 - Bounded retention (`runRetention`): `planClosedThreadPrune` prunes explicitly closed non-`oversight`/
   non-`todo`/non-IRC threads past `closedThreadRetentionSeconds` (default 900), then caps the newest
-  closed threads at `closedThreadRetentionMax` (default 100); protected queued-input thread ids stay.
+  closed threads at `closedThreadRetentionMax` (default 100); protected queued-input thread ids stay,
+  and a closed QUESTION with `closeAnswer` whose open parent still has an active form stays until
+  the parent form is answered or the parent closes (pending backfill).
   `planThreadTrim` trims an over-limit open thread (default `threadMessageRetention` 100) to 80% of the
   limit, never while an active form, undecided plan review, pending close request, or queued input
   holds it, and preserves the newest row, latest director proposal/form, and newest operator row.
@@ -264,11 +281,16 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   and not compacting or handing off, and `/viboard prune [closed|messages|all]`; never side turns or
   subagents, no timer. `rebuildBoard` applies both kinds in order and pre-scans prune ids to skip
   their replay while keeping `seq`, splits, cost, and trim cutoffs exact. Old builds skip unknown kinds.
-- Thread ordering (`KIND_RANK`) groups oversight -> todo -> topic -> plan -> irc (topic is the
-  catch-all rank), then sorts within a group oldest-created or newest-activity first, with an id
-  tiebreak. The board's list merges board threads with live Worker mirrors through
-  `orderedThreads([...board, ...mirrors], sort)`. `awaitingOperator` is false for oversight and TODO
-  threads, so they never count as waiting for the operator.
+- Thread ordering (`KIND_RANK`) groups oversight -> todo -> topic -> plan -> QUESTION -> irc (topic
+  is the catch-all rank), then sorts within a group oldest-created or newest-activity first, with an
+  id tiebreak. Plan-linked QUESTIONs follow their plan depth-first (siblings sorted, nested children
+  after their parent); QUESTIONs rooted at a topic, an absent/closed parent, or a malformed cycle
+  stay in the flattened QUESTION group. The board's list merges board threads with live Worker
+  mirrors through `orderedThreads([...board, ...mirrors], sort)`. `awaitingOperator` is false for
+  oversight and TODO threads; a QUESTION with only its seeded Director opening row is also waiting
+  on the operator until they write. The Threads pane draws the plan-rooted QUESTION connector
+  (three columns per depth, selection bar at column 0, `theme.symbols.box` glyphs, rails retained
+  when scrolled off the top).
 - Drafts are a second entry family (`omp-viboard-draft`): per-thread composer text is saved when
   the composer closes, the thread switches, or a turn boundary arrives, and is replayed with the
   board; a send or recall clears it. The old `draftSaveDelaySeconds` key is accepted but ignored.
@@ -283,24 +305,32 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   requires a plan parent, unique child ids, and 2..6 parts; a review-form reply moves the stage
   (`refine` -> drafting, otherwise approved); `promote` requires an open topic with no plan path and
   a valid, unused plan URL, then keeps id and messages while setting kind/plan path/drafting.
-  `question` requires an open topic/plan/question parent with an active form and no other open
-  child for the same field (field 1-200, label 1-2,000); child QUESTIONs may nest, an open direct
-  child blocks submitting the parent form, and only an explicit `closeAnswer` closes a QUESTION with
-  its accepted answer (clipped to 4,000 for backfill). An older build skips the unknown kind and
-  replays a promoted thread as a topic.
+  `question` requires an open topic/plan/question parent with an active form, a non-empty label
+  (field 1-200, label 1-2,000) and no other open child for the same field; the opening row is
+  Director-authored with the complete field question (title stays capped at 120) and the operator's
+  typed text stays only in the persisted draft. Child QUESTIONs may nest, an open direct child blocks
+  submitting the parent form and blocks closing or splitting the parent (`error: "open children"`
+  from `viboard_close`, naming every open child), and only an explicit `closeAnswer` closes a
+  QUESTION with its accepted answer (clipped to 4,000 for backfill); an answerless QUESTION close or
+  a `closeAnswer` on a non-QUESTION close is refused in replay and the prune pre-scan alike. An
+  older build skips the unknown kind and replays a promoted thread as a topic.
 - Closing needs both sides: `viboard_close` closes directly only after the operator's `ctrl-r`
   review request (below); otherwise it posts a board-authored close-request `post` event
   (`closeRequest: true`, carrying `<form>` with radio `close_request`
-  values `close`/`keep`, `keep` preselected) and refuses while another form is open
-  (`error: "form open"`) or a close request is already pending (`error: "pending"`). A QUESTION
-  never closes directly: `viboard_close` requires `answer` (1-2,000 characters) and posts the same
-  close-request form carrying `proposedAnswer`, preselecting `keep` with an optional clarification;
-  accepting stores the reply, closes with `closeAnswer`, and backfills the parent form field,
-  while keeping requires a clarification and delivers it. The durable `closeRequest` message marker
-  — not answer data or prose — is what lets only that form's `close` answer close the thread; a
-  normal form carrying a `close_request` field cannot close it. Oversight still refuses
-  `permanent`, an undecided plan still refuses `undecided`, and a legacy raw `close` event still
-  close-replays through `applyEvent`.
+  values `close`/`keep`, `keep` preselected, a human caption immediately before the radio group)
+  and refuses while another form is open (`error: "form open"`), a close request is already pending
+  (`error: "pending"`), or open direct QUESTION children exist (`error: "open children"`). A
+  QUESTION never closes directly: `viboard_close` requires `answer` (1-2,000 characters) and posts
+  the same close-request form carrying `proposedAnswer`, preselecting `keep` with an optional
+  clarification; accepting stores the reply, closes with `closeAnswer`, and backfills the parent
+  form field, while keeping requires a clarification and delivers it. `closeCommittedThread` rechecks
+  open children and requires a sanitized non-empty accepted answer for QUESTION closes (no
+  answerless fallback). Close-request forms (plain and QUESTION) offer no discuss button or `C-d`,
+  and a form whose linked QUESTIONs are open paints Submit muted and disables Enter/Ctrl+Enter/click
+  until the last child closes. The durable `closeRequest` message marker — not answer data or prose
+  — is what lets only that form's `close` answer close the thread; a normal form carrying a
+  `close_request` field cannot close it. Oversight still refuses `permanent`, an undecided plan
+  still refuses `undecided`, and a legacy raw `close` event still close-replays through `applyEvent`.
 - The operator's `ctrl-r` review request is durable consent to close. `operatorRequestedClose`
   reads the newest operator row, skipping director/advisor rows and session notices (compaction,
   gate, error): `notice === "review"` means the request is pending. A later operator reply, form
@@ -318,7 +348,7 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   Reply and form-answer paths apply even when the append throws (warning only), so a delivered answer
   is not lost.
 - Limits: title 120, message 20,000, form 20,000, slug 64, plan parts 6, run id 200, question field
-  200, question label 2,000, proposed answer 2,000, clarification 4,000; a plan body is refused
+  200, question label 1-2,000, proposed answer 2,000, clarification 4,000; a plan body is refused
   above the review cap, never truncated.
 
 ### Operator input queue
@@ -433,7 +463,11 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   `message_end`, `agent_start`/`agent_end`, and before each fire. A thread qualifies only when open,
   non-Worker, not `deadlineMuted`, with no active form, not budget-exhausted, and after at least one operator reply beyond the
   opening message. A director-last thread is live only while its turn runs (host idle oracle first,
-  then `at >= turnStartedAt`).
+  then `at >= turnStartedAt`). Session notices (compaction, gate, error, Budget) and advisor rows
+  never count as the last reply, so they neither settle a thread nor suppress its countdown.
+  An explicit `ctrl-t` unmute after a settled director reply records `deadlineUnmutedAt`: it starts a
+  fresh initial wait from the unmute gesture until a newer director reply or mute clears it, so
+  `ctrl-t` on visibly starts the countdown even on a restarted Oversight thread.
 - `initialReplyDeadlineSeconds` (30) starts the clock after the first operator reply;
   `successiveReplyDeadlineSeconds` (300) separates later reminders; `hardUpdateDeadlineSeconds` (600)
   is the ceiling. Modes are `nudge` (one aside naming every due thread) or `turn` (a
@@ -442,7 +476,10 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   retired by a generation counter; delivery restarts both clocks. `ctrl-u` appends an `update` notice
   row, sends an aside, re-anchors, and restarts both clocks. `ctrl-t` toggles a board thread's
   persisted `deadlineMuted` flag: off drops its anchor and any latched turn deadline block naming it
-  and suppresses countdown/reminders; on re-arms them. Worker mirrors ignore it.
+  and suppresses countdown/reminders; on re-arms them (and records `deadlineUnmutedAt` when the
+  thread is director-last). Worker mirrors ignore it. Unmuting a thread that still has no eligible
+  wait (no operator reply, open form, exhausted budget, TODO, settled director without a re-arm) says
+  `no countdown is due` rather than claiming a timer is running.
 - Closing a thread forgets every obligation it owns: a pending acknowledgment, an ack or deadline
   block already materialized on the turn's tail, and its deadline anchor. A later request in the
   same turn carries none of them, so a closed thread is never named again.
@@ -792,12 +829,11 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   A reply still held in the delivery queue reads `1 response queued` / `N responses queued` and
   outranks every waiting word (including a review plan and the `idle` fallback); a Worker mirror is
   steered, never queued, and keeps its activity row.
-- Stream strip: form marker (`● ask form` / `● plan review`), the persistent Director state (the
-  host working text while a main run is in flight, `Working…` when none, static `idle` otherwise;
-  independent of shimmer/motion and clipped last when narrow), model with the compact effort glyph,
-  advisor icon when configured, thinking-level word, preset extras, and the live `t/s` segment at
-  the right edge. Cost is never drawn. Input strip: the context reading (host gauge ladder, with
-  `×N` compactions, the queued-compaction shrink mark and dotted cut share, and armed/running
+- Stream strip: form marker (`● ask form` / `● plan review`), model with the compact effort
+  glyph, advisor icon when configured, thinking-level word, preset extras, and the live `t/s`
+  segment at the right edge. Director activity never appears here — it lives only on the
+  Oversight/approved-PLAN card rows. Cost is never drawn. Input strip: the context reading (host gauge ladder,
+  with `×N` compactions, the queued-compaction shrink mark and dotted cut share, and armed/running
   speculation tones), the shimmering compaction phase to its right while a run paints, and the
   held-input indicator (`─┤ 1 oversight  3 queued ├─`). Clicking the shrink mark cancels the
   viewed agent's queued compaction; clicking the gauge toggles the Context detail overlay. Both
@@ -1019,7 +1055,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.68.1  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.69.0  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1228,8 +1264,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2026-12-29 with Bun 1.4.5: **1820 pass / 0 fail / 21,517 expect() calls across 28
-  files** (6.20 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2026-12-31 with Bun 1.4.5: **1848 pass / 0 fail / 21,876 expect() calls across 28
+  files** (6.47 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
   `src/<module>.ts` for 21 of them, including `worker-runtime`, `host-worker`, `host-contract`,
@@ -1276,11 +1312,13 @@ is a regression even when the suite is green.
   `todo`/`todo-actor`/`todo-task-budget`/`todo-task-time` event validation, task tags/migration,
   and `/todo` verbs,
   `questionFormError` naming the matched
-  `ASK_PHRASES` entry, `error: "form required"`, `error: "undecided"`, QUESTION links (field lock,
-  one open per field, nested children, parent Submit refused until children close, accepted answer
-  backfill), QUESTION close protocol (`answer` required, `proposedAnswer` + durable `closeRequest`
-  marker, acceptance closes with `closeAnswer`, keep needs clarification, never direct-closes on
-  `ctrl-r`, reload/replay), the two-step close agreement
+  `ASK_PHRASES` entry, `error: "form required"`, `error: "undecided"`, `error: "open children"`,
+  QUESTION links (field lock, one open per field, nested children, parent Submit disabled while any
+  child is open, accepted answer backfill), QUESTION opening row/draft, plan-linked Threads
+  ordering and connector glyphs/indent/selection/scroll, QUESTION close protocol (`answer`
+  required, `proposedAnswer` + durable `closeRequest` marker, acceptance closes with `closeAnswer`,
+  keep needs clarification, never direct-closes on `ctrl-r`, answerless close refused, reload/replay),
+  close-request forms without discuss/`C-d` and with a human caption, the two-step close agreement
   (`error: "pending"` / `"form open"`, durable `closeRequest` marker, operator row before the close
   event), the `ctrl-r` review-row close predicate and direct close, manifest parity, and skill
   packaging.
@@ -1312,7 +1350,7 @@ is a regression even when the suite is green.
   squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
   must pass, or the gate fails before anything is pushed.
 
-- Current state: `main` at `0.68.1`; newest tag `v0.68.1` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.69.0`; newest tag `v0.69.0` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -1340,6 +1378,13 @@ Facts an operator or support reader relies on; they have no better home.
   updates supersede it; queued requests do not count), `viboard_close` closes directly and names
   the operator's request as the agreement, even while another form or close request is pending. A
   `ctrl-r` request alone never closes the thread; if the director does not agree, nothing closes.
+- A `QUESTION` opens from a parent form field (label 1-2,000) with the complete field question as
+  its Director-authored opening row while the operator's typed text stays only in the draft. A
+  thread with open direct `QUESTION` children refuses closing and plan split (`viboard_close`
+  returns `error: "open children"` naming every open child) and refuses answerless QUESTION closes.
+  Close-request forms (plain and QUESTION) have no discuss button or `C-d`, show a human caption
+  before their `close_request` radio group, and a form with open linked `QUESTION`s paints Submit
+  muted with no `❯` cursor: Enter, Ctrl+Enter and click do nothing until the last child closes.
 - Subagents never open threads; the board is top-level TUI only, and the director relays worker
   questions.
 - Only the newest active director form in a thread is rendered; answered or replaced forms never

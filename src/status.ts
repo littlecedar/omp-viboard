@@ -37,9 +37,19 @@ import {
 
 export type { StyleFn };
 
+/** Shown while the main session is otherwise idle but tracked workers still run or settle. */
+export const WORKER_RUNNING_LABEL = "waiting for worker…";
+/** Shown while the host holds a finished worker's result delivery for the main session. */
+export const WORKER_PENDING_LABEL = "worker result pending";
+/** Live status hue: cyan for agent activity, green for a running worker, warning for a pending result. */
+export function statusTone(text: string | undefined): string {
+  if (text === WORKER_PENDING_LABEL) return "warning";
+  if (text === WORKER_RUNNING_LABEL) return "success";
+  return "borderAccent";
+}
+
 export type StripSegmentId =
   | "form"
-  | "working"
   | "model"
   | "context_pct"
   | "context_total"
@@ -151,7 +161,7 @@ export const DEFAULT_STATUS_SETTINGS: StatusSettings = {
   git: { enabled: true, showBranch: true, showStaged: true, showUnstaged: true, showUntracked: true },
 };
 
-const STREAM_BASE: readonly StripSegmentId[] = ["form", "working", "model"];
+const STREAM_BASE: readonly StripSegmentId[] = ["form", "model"];
 const STREAM_EXTRAS: Partial<Record<StripSegmentId, true>> = {
   context_total: true,
   token_in: true,
@@ -305,14 +315,6 @@ function segment(id: StripSegmentId, input: StatusTextInput, contextLine: Contex
     case "form": {
       if (!input.form) return undefined;
       return style("accent", input.formKind === "plan" ? "● plan review" : "● ask form");
-    }
-    case "working": {
-      const text = (facts.working ?? "")
-        .replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")
-        .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
-        .replace(/\s+/g, " ")
-        .trim();
-      return text === "" ? style("muted", "idle") : style("accent", text);
     }
     case "model": {
       if (!facts.model) return undefined;
@@ -477,26 +479,20 @@ export function streamStatusText(input: StatusTextInput, room?: number): string 
     parts.filter((text): text is string => text !== undefined && text !== "").join(sep);
   const fits = (text: string): boolean => visibleWidth(text) <= room;
   let form = segment("form", input, contextLine);
-  let working = segment("working", input, contextLine);
   let model = segment("model", input, contextLine);
   const extras = input.settings.stream
     .map(id => segment(id, input, contextLine))
     .filter((text): text is string => text !== undefined && text !== "");
-  while (extras.length > 0 && !fits(join([form, working, model, ...extras]))) extras.pop();
-  if (!fits(join([form, working, model, ...extras]))) form = undefined;
-  if (!fits(join([form, working, model, ...extras]))) {
-    const withoutModel = join([form, working, ...extras]);
+  while (extras.length > 0 && !fits(join([form, model, ...extras]))) extras.pop();
+  if (!fits(join([form, model, ...extras]))) form = undefined;
+  if (!fits(join([form, model, ...extras]))) {
+    const withoutModel = join([form, ...extras]);
     const modelRoom = room - visibleWidth(withoutModel) - (withoutModel === "" ? 0 : visibleWidth(sep));
     model = model !== undefined && modelRoom >= MODEL_MIN_CELLS ? truncateToWidth(model, modelRoom, Ellipsis.Omit) : undefined;
   }
-  // The Director's state is global chrome: clip it last rather than dropping it off the strip.
-  if (working !== undefined && !fits(join([form, working, model, ...extras]))) {
-    working = truncateToWidth(working, room, Ellipsis.Omit);
-  }
-  return join([form, working, model, ...extras]);
+  return join([form, model, ...extras]);
 }
 
-/** Prefix cells for the host-style gauge; the old reading used the same footprint and text keeps the rest. */
 const CONTEXT_GAUGE_CELLS = 40;
 /** Host marker guard (`component.ts` ≈3440): no boundary ticks below eight cells. */
 const CONTEXT_GAUGE_MIN_CELLS = 8;

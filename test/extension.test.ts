@@ -85,7 +85,9 @@ import {
   EVENT_TYPE,
   MAX_MESSAGE,
   MAX_PROPOSED_ANSWER,
+  MAX_QUESTION_LABEL,
   MAX_READ_CHARS,
+  MAX_TITLE,
   PANE_SHAPE_MIRROR_KEY,
   PANE_SHAPE_TYPE,
   QUESTION_CLOSE_REQUEST_TEXT,
@@ -933,7 +935,7 @@ function setup(options: FakeCtxOptions = {}) {
     advisor: options.advisor,
     activity: options.activity,
     agents: async () => options.agents ?? [],
-    awaitJudge: options.awaitJudge,
+    awaitJudge: options.awaitJudge ?? (async () => undefined),
     planJudge: options.planJudge,
     telegraphicJudge: options.telegraphicJudge,
     planCandidateJudge: options.planCandidateJudge,
@@ -1083,7 +1085,7 @@ class FakeWorkerHost implements WorkerHost {
   /** Toggleable answer for the host's pending-result-delivery probes. */
   deliveryPending = false;
   /** Records returned by `persisted()`. */
-  persistedRecords: Array<{ id: string; agent: string; name?: string }> = [];
+  persistedRecords: Array<{ id: string; agent: string; name?: string; jobId?: string }> = [];
   /** How many times a `subscribe()` unsubscribe closure ran. */
   unsubscribeCalls = 0;
   #listeners = new Set<(event: WorkerEvent) => void>();
@@ -6381,6 +6383,126 @@ describe("command", () => {
     expect(animations).toBeGreaterThan(0);
   });
 
+  test("an idle Director shows a running worker and clears the pending indicator when a turn starts", async () => {
+    vi.useFakeTimers();
+    try {
+      const workers = new FakeWorkerHost();
+      const { pi, fake, deps, view, close } = await openBoard({
+        shimmer: async () => undefined,
+        workerHost: () => workers,
+      });
+      const base = fake.timers.size;
+      await workerTool(pi, "viboard_spawn").execute("s1", { task: "build" }, undefined, undefined, fake.ctx);
+      fake.idle = true;
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      const frame = plain(view.render(120).join("\n"));
+      expect(frame).toContain("waiting for worker…");
+      expect(deps.status!().working).toBe("waiting for worker…");
+      expect(fake.timers.size).toBe(base + 1);
+      fake.idle = false;
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      expect(deps.status!().working).toBe("Working…");
+      expect(fake.timers.size).toBe(base);
+      await close();
+      expect(fake.timers.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("the pending indicator follows a worker to result delivery and stops its timer when cleared", async () => {
+    vi.useFakeTimers();
+    try {
+      const workers = new FakeWorkerHost();
+      const { pi, fake, deps, view, close } = await openBoard({
+        shimmer: async () => undefined,
+        workerHost: () => workers,
+      });
+      const base = fake.timers.size;
+      await workerTool(pi, "viboard_spawn").execute("s1", { task: "build" }, undefined, undefined, fake.ctx);
+      fake.idle = true;
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      view.render(120);
+      expect(deps.status!().working).toBe("waiting for worker…");
+      expect(fake.timers.size).toBe(base + 1);
+      workers.emit({ jobId: "job-1", state: "completed" });
+      await flushMicrotasks();
+      workers.deliveryPending = true;
+      vi.advanceTimersByTime(250);
+      expect(deps.status!().working).toBe("worker result pending");
+      expect(plain(view.render(120).join("\n"))).toContain("worker result pending");
+      expect(fake.timers.size).toBe(base + 1);
+      workers.deliveryPending = false;
+      vi.advanceTimersByTime(250);
+      expect(deps.status!().working).toBeUndefined();
+      expect(plain(view.render(120).join("\n"))).toContain("idle");
+      expect(fake.timers.size).toBe(base);
+      await close();
+      expect(fake.timers.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a reload re-creates the worker runtime empty when nothing is persisted, so no old probe survives", async () => {
+    vi.useFakeTimers();
+    try {
+      const workers = new FakeWorkerHost();
+      const { pi, fake, deps, view, close } = await openBoard({
+        shimmer: async () => undefined,
+        workerHost: () => workers,
+      });
+      const base = fake.timers.size;
+      await workerTool(pi, "viboard_spawn").execute("s1", { task: "build" }, undefined, undefined, fake.ctx);
+      fake.idle = true;
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      view.render(120);
+      workers.emit({ jobId: "job-1", state: "completed" });
+      await flushMicrotasks();
+      workers.deliveryPending = true;
+      vi.advanceTimersByTime(250);
+      expect(deps.status!().working).toBe("worker result pending");
+      expect(fake.timers.size).toBe(base + 1);
+      await pi.handlers.get("session_switch")!({}, fake.ctx);
+      // Reload re-creates the runtime and hydrates it empty (no persisted workers), so the old
+      // probe timer is cleared and the final arm finds nothing pending to arm.
+      expect(fake.timers.size).toBe(base);
+      expect(deps.status!().working).toBeUndefined();
+      expect(plain(view.render(120).join("\n"))).toContain("idle");
+      vi.advanceTimersByTime(250);
+      expect(fake.timers.size).toBe(base);
+      await close();
+      expect(fake.timers.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a reload re-hydrates a persisted worker with pending delivery and arms the pending probe", async () => {
+    vi.useFakeTimers();
+    try {
+      const workers = new FakeWorkerHost();
+      workers.persistedRecords = [{ id: "w-1", agent: "task", jobId: "job-1" }];
+      workers.deliveryPending = true;
+      const { pi, fake, deps, view, close } = await openBoard({
+        shimmer: async () => undefined,
+        workerHost: () => workers,
+      });
+      const base = fake.timers.size;
+      fake.idle = true;
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      view.render(120);
+      await pi.handlers.get("session_switch")!({}, fake.ctx);
+      expect(deps.status!().working).toBe("worker result pending");
+      expect(plain(view.render(120).join("\n"))).toContain("worker result pending");
+      expect(fake.timers.size).toBe(base + 1);
+      await close();
+      expect(fake.timers.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("the advisor probe tolerates every missing host surface", () => {
     const configured = (value: boolean) => ({
       session: { getAdvisorStatusOverview: () => ({ configured: value, advisors: [] }) },
@@ -8699,6 +8821,50 @@ describe("deadline", () => {
     await pi.handlers.get("session_start")!({}, fake.ctx);
   }
 
+  /** Unmute `id`, prove its card counts down and its deadline fires, then prove muting stops it. */
+  async function expectUnmuteCountdown(
+    options: FakeCtxOptions & { seed: (pi: FakePi, fake: FakeCtx) => Promise<void> },
+    id: string,
+    kindLabel: string,
+  ): Promise<void> {
+    const { pi, deps, view, close } = await openBoard(options);
+    try {
+      view.reveal(id, "input");
+      view.render(160);
+      expect(deps.updateCountdown?.(id)).toBe(30_000);
+      view.handleInput("\x14");
+      expect(plain(view.render(160).join("\n"))).toContain(`ViBoard: update countdown off for ${id}.`);
+      expect(deps.board().threads.get(id)!.deadlineMuted).toBe(true);
+      expect(deps.updateCountdown?.(id)).toBeUndefined();
+      expect(plain(view.render(160).join("\n"))).not.toMatch(new RegExp(`\\[${id}\\] 00:\\d\\d`));
+      view.handleInput("\x14");
+      const unmuted = plain(view.render(160).join("\n"));
+      expect(unmuted).toContain(`ViBoard: update countdown on for ${id}.`);
+      expect(deps.board().threads.get(id)!.deadlineMuted).toBeUndefined();
+      expect(deps.updateCountdown?.(id)).toBeLessThanOrEqual(30_000);
+      expect(deps.updateCountdown?.(id)).toBeGreaterThan(29_000);
+      expect(unmuted).toContain(`[${id}] 00:30 ${kindLabel}`);
+      // The 1 s countdown clock is armed: the card repaints one second down.
+      await tick(1_000);
+      expect(deps.updateCountdown?.(id)).toBeLessThanOrEqual(29_000);
+      expect(deps.updateCountdown?.(id)).toBeGreaterThan(28_000);
+      expect(plain(view.render(160).join("\n"))).toContain(`[${id}] 00:29 ${kindLabel}`);
+      // The deadline timer is armed: the initial 30 s nudge fires.
+      await tick(29_000);
+      expect(nudges(pi)).toHaveLength(1);
+      // Muting stops the countdown and cancels the later reminders, including the backstop.
+      view.handleInput("\x14");
+      expect(plain(view.render(160).join("\n"))).toContain(`ViBoard: update countdown off for ${id}.`);
+      expect(deps.board().threads.get(id)!.deadlineMuted).toBe(true);
+      expect(deps.updateCountdown?.(id)).toBeUndefined();
+      expect(plain(view.render(160).join("\n"))).not.toMatch(new RegExp(`\\[${id}\\] 00:\\d\\d`));
+      await tick(700_000);
+      expect(nudges(pi)).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  }
+
   async function deadlineBlocks(
     pi: FakePi,
     ctx: ExtensionContext,
@@ -9313,6 +9479,256 @@ describe("deadline", () => {
     await tick(1_000);
     expect(nudges(pi)).toHaveLength(1);
     await close();
+  });
+
+  test("unmuting Oversight re-arms its countdown past a Budget notice", async () => {
+    const { pi, fake, deps, view, close } = await openBoard({
+      usage: { ...ZERO_USAGE, input: 90, totalTokens: 90 },
+      seed: async (pi, fake) => {
+        const now = Date.now();
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "create", id: "t1", title: "General", oversight: true, at: now },
+        });
+        pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "status?", at: now } });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      await viboardTool(pi).execute("b1", { action: "budget", thread: "t1", tokens: 100 }, undefined, undefined, fake.ctx);
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      // The session-wide Budget warning is a notice row on Oversight, not a director reply.
+      expect(deps.board().threads.get("t1")!.messages.at(-1)).toMatchObject({ label: "Budget", notice: "budget" });
+      view.render(160);
+      expect(deps.updateCountdown?.("t1")).toBe(30_000);
+      expect(deps.toggleDeadlines?.("t1")).toBe(true);
+      expect(deps.updateCountdown?.("t1")).toBeUndefined();
+      expect(deps.toggleDeadlines?.("t1")).toBe(false);
+      expect(deps.updateCountdown?.("t1")).toBe(30_000);
+      expect(plain(view.render(160).join("\n"))).toMatch(/\[t1\] 00:30 [^\n]*OVERSIGHT/);
+      await tick(1_000);
+      expect(deps.updateCountdown?.("t1")).toBe(29_000);
+      expect(plain(view.render(160).join("\n"))).toMatch(/\[t1\] 00:29 [^\n]*OVERSIGHT/);
+      await tick(29_000);
+      expect(nudges(pi)).toHaveLength(1);
+      expect(deps.toggleDeadlines?.("t1")).toBe(true);
+      expect(deps.updateCountdown?.("t1")).toBeUndefined();
+      expect(plain(view.render(160).join("\n"))).not.toMatch(/\[t1\] 00:\d\d/);
+      await tick(700_000);
+      expect(nudges(pi)).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
+  test("unmuting a topic re-arms its countdown", async () => {
+    await expectUnmuteCountdown(
+      {
+        seed: async (pi, fake) => {
+          const now = Date.now();
+          pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "Storage", at: now } });
+          pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "status?", at: now } });
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      },
+      "t1",
+      "TOPIC",
+    );
+  });
+
+  test("unmuting a plan re-arms its countdown", async () => {
+    await expectUnmuteCountdown(
+      {
+        seed: async (pi, fake) => {
+          const now = Date.now();
+          pi.entries.push({
+            customType: EVENT_TYPE,
+            data: { v: 1, kind: "create", id: "t1", title: "Auth", plan: { path: "local://auth-plan.md" }, at: now },
+          });
+          pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t1", text: "status?", at: now } });
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      },
+      "t1",
+      "PLAN",
+    );
+  });
+
+  test("unmuting a QUESTION re-arms its countdown", async () => {
+    await expectUnmuteCountdown(
+      {
+        seed: async (pi, fake) => {
+          const now = Date.now();
+          pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "create", id: "t1", title: "Parent", at: now } });
+          pi.entries.push({
+            customType: EVENT_TYPE,
+            data: {
+              v: 1,
+              kind: "post",
+              id: "t1",
+              text: "Question",
+              html: '<form><input name="answer" /></form>',
+              at: now,
+            },
+          });
+          pi.entries.push({
+            customType: EVENT_TYPE,
+            data: { v: 1, kind: "question", id: "t2", title: "Which?", parentId: "t1", field: "answer", label: "Which?", at: now },
+          });
+          pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t2", text: "status?", at: now } });
+          await pi.handlers.get("session_start")!({}, fake.ctx);
+        },
+      },
+      "t2",
+      "QUESTION",
+    );
+  });
+
+  test("ctrl-t unmutes a restarted Oversight thread past historic forms, notices and director prose", async () => {
+    const { pi, deps, view, close } = await openBoard({
+      idle: true,
+      seed: async (pi, fake) => {
+        const now = Date.now();
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "create", id: "t1", title: "General", oversight: true, at: now - 60_000 },
+        });
+        // An answered historic form is replayed from its operator data answer, not an answered flag.
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: {
+            v: 1,
+            kind: "post",
+            id: "t1",
+            text: "Which next?",
+            html: '<form><label><input type="radio" name="next" value="diff"> diff</label></form>',
+            at: now - 50_000,
+          },
+        });
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "reply", id: "t1", text: "User answers", data: { next: "diff" }, at: now - 40_000 },
+        });
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "reply", id: "t1", text: "status?", at: now - 30_000 },
+        });
+        // The Director's mirrored prose settles the turn; notices after it speak for neither side.
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "post", id: "t1", text: "Working on it.", at: now - 20_000 },
+        });
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "advisor", id: "t1", text: "Advisor note.", at: now - 15_000 },
+        });
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: {
+            v: 1,
+            kind: "post",
+            id: "t1",
+            text: "budget warning · 24s/30s clock",
+            label: "Budget",
+            notice: "budget",
+            at: now - 10_000,
+          },
+        });
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "deadline", id: "t1", muted: true, at: now - 5_000 },
+        });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      view.reveal("t1", "input");
+      expect(deps.updateCountdown?.("t1")).toBeUndefined();
+      expect(plain(view.render(160).join("\n"))).not.toMatch(/\[t1\] 00:\d\d/);
+      view.handleInput("\x14");
+      const unmuted = plain(view.render(160).join("\n"));
+      expect(unmuted).toContain("ViBoard: update countdown on for t1.");
+      expect(deps.board().threads.get("t1")!.deadlineMuted).toBeUndefined();
+      expect(deps.updateCountdown?.("t1")).toBeLessThanOrEqual(30_000);
+      expect(deps.updateCountdown?.("t1")).toBeGreaterThan(29_000);
+      expect(unmuted).toMatch(/\[t1\] 00:30 [^\n]*OVERSIGHT/);
+      await tick(1_000);
+      expect(deps.updateCountdown?.("t1")).toBeLessThanOrEqual(29_000);
+      expect(deps.updateCountdown?.("t1")).toBeGreaterThan(28_000);
+      expect(plain(view.render(160).join("\n"))).toMatch(/\[t1\] 00:29 [^\n]*OVERSIGHT/);
+      await tick(29_000);
+      expect(nudges(pi)).toHaveLength(1);
+      expect(nudges(pi)[0]!.text).toContain('t1 "General"');
+      view.handleInput("\x14");
+      expect(plain(view.render(160).join("\n"))).toContain("ViBoard: update countdown off for t1.");
+      expect(deps.board().threads.get("t1")!.deadlineMuted).toBe(true);
+      expect(deps.updateCountdown?.("t1")).toBeUndefined();
+      expect(plain(view.render(160).join("\n"))).not.toMatch(/\[t1\] 00:\d\d/);
+      await tick(700_000);
+      expect(nudges(pi)).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a fresh director reply supersedes an unmute and settles the countdown again", async () => {
+    const { pi, fake, deps, view, close } = await openBoard({
+      idle: true,
+      seed: async (pi, fake) => {
+        const now = Date.now();
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "create", id: "t1", title: "General", oversight: true, at: now - 20_000 },
+        });
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "reply", id: "t1", text: "status?", at: now - 10_000 },
+        });
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "post", id: "t1", text: "Working on it.", at: now - 5_000 },
+        });
+        pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "deadline", id: "t1", muted: true, at: now } });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      view.reveal("t1", "input");
+      view.handleInput("\x14");
+      expect(deps.updateCountdown?.("t1")).toBeDefined();
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await viboardTool(pi).execute("p1", { action: "post", thread: "t1", text: "Done." }, undefined, undefined, fake.ctx);
+      // The operator's unmute is spent once the Director posts again; the settled thread stops counting.
+      expect(deps.board().threads.get("t1")!.deadlineUnmutedAt).toBeUndefined();
+      expect(deps.updateCountdown?.("t1")).toBeUndefined();
+    } finally {
+      await close();
+    }
+  });
+
+  test("unmuting a thread with no countdown due says so instead of claiming a timer", async () => {
+    const { deps, view, close } = await openBoard({
+      seed: async (pi, fake) => {
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "open", id: "t1", title: "Scope", text: "SATA or NVMe", at: Date.now() },
+        });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      view.reveal("t1", "input");
+      view.render(160);
+      view.handleInput("\x14");
+      expect(deps.updateCountdown?.("t1")).toBeUndefined();
+      view.handleInput("\x14");
+      const frame = plain(view.render(160).join("\n"));
+      expect(frame).toContain("ViBoard: update countdown on for t1; no countdown is due.");
+      expect(deps.board().threads.get("t1")!.deadlineMuted).toBeUndefined();
+      expect(deps.updateCountdown?.("t1")).toBeUndefined();
+    } finally {
+      await close();
+    }
   });
 
   test("a muted thread stays silent in a turn-mode deadline block", async () => {
@@ -15539,6 +15955,7 @@ describe("per-thread budgets", () => {
       vi.useRealTimers();
     }
   });
+
 });
 
 /** Conversation pane rows of a rendered board frame. */
@@ -18326,7 +18743,6 @@ describe("QUESTION threads", () => {
     const opened = deps.openQuestion!({
       parentId: "t1",
       field: "db",
-      fieldKind: "choice",
       label: "Which database?",
       text: "why",
     });
@@ -18571,7 +18987,6 @@ describe("QUESTION threads", () => {
       const nested = deps.openQuestion!({
         parentId: questionId,
         field: "notes",
-        fieldKind: "text",
         label: "Notes",
         text: "detail",
       });
@@ -18580,7 +18995,6 @@ describe("QUESTION threads", () => {
       const duplicate = deps.openQuestion!({
         parentId: questionId,
         field: "notes",
-        fieldKind: "text",
         label: "Notes",
         text: "",
       });
@@ -18615,7 +19029,6 @@ describe("QUESTION threads", () => {
       const duplicate = deps.openQuestion!({
         parentId: "t1",
         field: "db",
-        fieldKind: "choice",
         label: "Which database?",
         text: "",
       });
@@ -18632,7 +19045,6 @@ describe("QUESTION threads", () => {
       const noForm = deps.openQuestion!({
         parentId: opened.details.id!,
         field: "x",
-        fieldKind: "text",
         label: "X",
         text: "",
       });
@@ -18641,11 +19053,226 @@ describe("QUESTION threads", () => {
       const badField = deps.openQuestion!({
         parentId: "t1",
         field: "",
-        fieldKind: "text",
         label: "X",
         text: "",
       });
       expect(badField.ok).toBe(false);
+      const emptyLabel = deps.openQuestion!({
+        parentId: "t1",
+        field: "other",
+        label: "   ",
+        text: "",
+      });
+      expect(emptyLabel.ok).toBe(false);
+      if (!emptyLabel.ok) expect(emptyLabel.error).toContain(`1-${MAX_QUESTION_LABEL}`);
+      const longLabel = deps.openQuestion!({
+        parentId: "t1",
+        field: "other",
+        label: "x".repeat(MAX_QUESTION_LABEL + 1),
+        text: "",
+      });
+      expect(longLabel.ok).toBe(false);
+      if (!longLabel.ok) expect(longLabel.error).toContain(`1-${MAX_QUESTION_LABEL}`);
+    } finally {
+      await close();
+    }
+  });
+
+  test("openQuestion seeds the complete field question as the Director row and keeps typed text only as the draft", async () => {
+    const { pi, fake, deps, close, questionId } = await openQuestionBoard();
+    try {
+      const thread = deps.board().threads.get(questionId)!;
+      expect(thread.messages).toHaveLength(1);
+      expect(thread.messages[0]).toMatchObject({ author: "director", text: "Which database?" });
+      const drafts = pi.entries.filter(entry => entry.customType === DRAFT_TYPE).map(entry => entry.data);
+      expect(drafts).toContainEqual(expect.objectContaining({ id: questionId, text: "why" }));
+      expect(thread.messages.some(message => message.text === "why")).toBe(false);
+      const label = `Which database should the shared staging cluster use for the migration? ${"x".repeat(160)}`;
+      const long = deps.openQuestion!({
+        parentId: "t1",
+        field: "other",
+        label,
+        text: "",
+      });
+      expect(long.ok).toBe(true);
+      if (!long.ok) throw new Error(long.error);
+      const longThread = deps.board().threads.get(long.id)!;
+      expect(longThread.title.length).toBe(MAX_TITLE);
+      expect(longThread.messages).toEqual([{ author: "director", text: label, at: expect.any(Number) }]);
+      // A stored question event still parses without the removed fieldKind.
+      expect(pi.entries.some(entry => entry.data && (entry.data as StoredEvent).kind === "question")).toBe(true);
+      void fake;
+    } finally {
+      await close();
+    }
+  });
+
+  test("viboard_close refuses a parent with open QUESTION children and succeeds after they close", async () => {
+    const { pi, fake, deps, tool, close, questionId } = await openQuestionBoard();
+    try {
+      expect(await deps.sendReply("t1", REVIEW_REQUEST)).toEqual({ ok: true });
+      await drain();
+      const before = pi.entries.length;
+      const refused = await tool.execute("c1", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(refused.details).toMatchObject({ action: "close", id: "t1", error: "open children" });
+      expect(refused.content[0]!.text).toContain(`[${questionId}]`);
+      expect(pi.entries).toHaveLength(before);
+      // Even a ctrl-r review request does not bypass the open-child guard.
+      const stillRefused = await tool.execute("c2", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(stillRefused.details).toMatchObject({ action: "close", id: "t1", error: "open children" });
+      expect(pi.entries).toHaveLength(before);
+      await postCloseRequest(tool, fake, questionId);
+      expect(await deps.sendForm(questionId, { close_request: "close", clarification: "" })).toEqual({ ok: true });
+      await drain();
+      expect(deps.board().threads.get(questionId)!.status).toBe("closed");
+      const closed = await tool.execute("c3", { action: "close", thread: "t1" }, undefined, undefined, fake.ctx);
+      expect(closed.details.error).toBeUndefined();
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+    } finally {
+      await close();
+    }
+  });
+
+  test("a parent close-request answer is refused while a QUESTION child is open, then succeeds", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: async (pi, fake) => {
+        await viboardTool(pi).execute(
+          "s1",
+          { action: "open", title: "Settled", text: "done" },
+          undefined,
+          undefined,
+          fake.ctx,
+        );
+        const closeReq = await viboardTool(pi).execute(
+          "s2",
+          { action: "close", thread: "t1" },
+          undefined,
+          undefined,
+          fake.ctx,
+        );
+        expect(closeReq.details.error).toBeUndefined();
+      },
+    });
+    const tool = viboardTool(pi);
+    try {
+      expect(activeFormMessage(deps.board().threads.get("t1")!)?.closeRequest).toBe(true);
+      const child = deps.openQuestion!({
+        parentId: "t1",
+        field: "close_request",
+        label: "Close this thread?",
+        text: "",
+      });
+      expect(child.ok).toBe(true);
+      if (!child.ok) throw new Error(child.error);
+      const refused = await deps.sendForm("t1", { close_request: "close" });
+      expect(refused).toEqual({
+        ok: false,
+        error: `ViBoard: wait for [${child.id}] QUESTION to close before submitting this form.`,
+      });
+      const parent = deps.board().threads.get("t1")!;
+      expect(parent.status).toBe("open");
+      expect(activeFormMessage(parent)?.closeRequest).toBe(true);
+      await postCloseRequest(tool, fake, child.id, "close");
+      expect(await deps.sendForm(child.id, { close_request: "close", clarification: "" })).toEqual({ ok: true });
+      await drain();
+      expect(await deps.sendForm("t1", { close_request: "close" })).toEqual({ ok: true });
+      await drain();
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+    } finally {
+      await close();
+    }
+  });
+
+  test("a plan save is refused while a QUESTION child is open, then closes after it closes", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: async (pi, fake) => seed(pi, fake, planEvents(planChoiceHtml())),
+    });
+    const tool = viboardTool(pi);
+    try {
+      expect(deps.board().threads.get("t1")!.kind).toBe("plan");
+      expect(activeFormMessage(deps.board().threads.get("t1")!)?.choice).toBe("plan");
+      const child = deps.openQuestion!({
+        parentId: "t1",
+        field: "decision",
+        label: "Plan decision",
+        text: "",
+      });
+      expect(child.ok).toBe(true);
+      if (!child.ok) throw new Error(child.error);
+      const refused = await deps.sendForm("t1", { decision: "save" });
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) expect(refused.error).toContain(`[${child.id}]`);
+      expect(deps.board().threads.get("t1")!.status).toBe("open");
+      expect(activeFormMessage(deps.board().threads.get("t1")!)).toBeDefined();
+      await postCloseRequest(tool, fake, child.id, "save");
+      expect(await deps.sendForm(child.id, { close_request: "close", clarification: "" })).toEqual({ ok: true });
+      await drain();
+      expect(await deps.sendForm("t1", { decision: "save" })).toEqual({ ok: true });
+      await drain();
+      expect(deps.board().threads.get("t1")!.status).toBe("closed");
+    } finally {
+      await close();
+    }
+  });
+
+  test("a nested QUESTION close request refuses while its child is open and accepts after", async () => {
+    const { fake, deps, tool, close, questionId } = await openQuestionBoard();
+    try {
+      await postCloseRequest(tool, fake, questionId, "postgres");
+      const child = deps.openQuestion!({
+        parentId: questionId,
+        field: "close_request",
+        label: "Close with this answer or keep it open.",
+        text: "",
+      });
+      expect(child.ok).toBe(true);
+      if (!child.ok) throw new Error(child.error);
+      const refused = await deps.sendForm(questionId, { close_request: "close", clarification: "" });
+      expect(refused).toEqual({
+        ok: false,
+        error: `ViBoard: wait for [${child.id}] QUESTION to close before submitting this form.`,
+      });
+      expect(deps.board().threads.get(questionId)!.status).toBe("open");
+      expect(activeFormMessage(deps.board().threads.get(questionId)!)).toBeDefined();
+      await postCloseRequest(tool, fake, child.id, "close");
+      expect(await deps.sendForm(child.id, { close_request: "close", clarification: "" })).toEqual({ ok: true });
+      await drain();
+      expect(await deps.sendForm(questionId, { close_request: "close", clarification: "" })).toEqual({ ok: true });
+      await drain();
+      const thread = deps.board().threads.get(questionId)!;
+      expect(thread.status).toBe("closed");
+      expect(thread.closeAnswer).toBe("postgres");
+    } finally {
+      await close();
+    }
+  });
+
+  test("multi-child wait and close refusals list every open child id", async () => {
+    const { fake, deps, tool, close, questionId } = await openQuestionBoard();
+    try {
+      const second = deps.openQuestion!({
+        parentId: "t1",
+        field: "other",
+        label: "Other",
+        text: "",
+      });
+      expect(second.ok).toBe(true);
+      if (!second.ok) throw new Error(second.error);
+      const refused = await deps.sendForm("t1", { db: "sqlite" });
+      expect(refused).toEqual({
+        ok: false,
+        error: `ViBoard: wait for [${questionId}], [${second.id}] QUESTION threads to close before submitting this form.`,
+      });
+      const closeRefused = await tool.execute(
+        "c1",
+        { action: "close", thread: "t1" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(closeRefused.details).toMatchObject({ action: "close", id: "t1", error: "open children" });
+      expect(closeRefused.content[0]!.text).toContain(`[${questionId}]`);
+      expect(closeRefused.content[0]!.text).toContain(`[${second.id}]`);
     } finally {
       await close();
     }
