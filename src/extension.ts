@@ -106,6 +106,7 @@ import {
   planAsksQuestion,
   planChoiceHtml,
   planGate,
+  planGateMessageWrite,
   planGateRefusal,
   planGateWrites,
   planOfferCandidate,
@@ -2270,7 +2271,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (threadId === undefined) return;
     if (args !== undefined) {
       const writes = planGateWrites(toolName, args);
-      if (writes !== undefined && writesOnlyLocal(writes)) return;
+      if (writes !== undefined && (writesOnlyLocal(writes) || planGateMessageWrite(toolName, writes))) return;
     }
     noteGate(runId, threadId);
   };
@@ -8961,7 +8962,9 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       const binding = boundPlan(ctx);
       if (binding !== undefined) {
         const writes = planGateWrites(event.toolName, view.gate ?? event.input);
-        if (!(writes !== undefined && writesInsideLocal(ctx, writes))) {
+        const allowed =
+          writes !== undefined && (writesInsideLocal(ctx, writes) || planGateMessageWrite(event.toolName, writes));
+        if (!allowed) {
           try {
             pi.events.emit(PLAN_GATE_BLOCK, {
               runId: ctx.agent.id,

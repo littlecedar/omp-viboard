@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   watch:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -73,7 +73,7 @@ jobs:
             br=${ref#refs/heads/}
             pr=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
               -f state=open -f head="${GITHUB_REPOSITORY%%/*}:$br" \
-              | jq -r '.[0].number // empty')
+              | jq -r --arg repo "$GITHUB_REPOSITORY" '[.[] | select(.head.repo.full_name == $repo) | .number][0] // empty')
             [ -n "$pr" ] || continue
             bad=$(gh pr checks "$pr" --json name,state \
               --jq '[.[]|select(.state|IN("FAILURE","CANCELLED","TIMED_OUT"))|.name]|join(", ")' \

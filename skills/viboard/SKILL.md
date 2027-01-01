@@ -131,9 +131,11 @@ drafting the plan is read-only and answers only about the plan; the rest of the 
 normally, but nothing in the plan is implemented before the operator approves it, and that
 worker is never steered into unrelated work — a plan worker steered elsewhere comes back with
 changes nobody approved. The board enforces it: a worker bound to the plan may write only inside
-`local://` (its `local://<slug>-plan.md` and scratch notes); a working-tree edit is refused before
-it runs. Explore enough to be concrete, ask the preference questions that block drafting with
-forms, and have a strong worker draft the detailed plan while you keep working.
+`local://` (its `local://<slug>-plan.md` and scratch notes), though it may still message a live peer
+with `write` to `agent://<id>` (an IRC message, not a file write) when its brief allows it, under
+the peer rules; a working-tree edit is refused before it runs. Explore enough to be concrete, ask
+the preference questions that block drafting with forms, and have a strong worker draft the
+detailed plan while you keep working.
 
 The drafting worker writes the plan to `local://<slug>-plan.md`. Verify its critical claims with
 `read`, then call `viboard_propose` with the thread; it reads the file as it stands. Aim well under

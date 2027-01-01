@@ -13498,6 +13498,19 @@ describe("plan gate record", () => {
     expect(gateRows(pi)).toHaveLength(1);
   });
 
+  test("a write to an agent:// peer is a message, not a gate row", async () => {
+    const run = gateSession();
+    const { pi, fake } = setup({ ircSession: () => run.session, artifactsDir: "/tmp/viboard-artifacts" });
+    await seed(pi, fake, DRAFTING_PLAN);
+    spawnMarked(pi, fake, "0-Peer", MARKED);
+    run.send(toolStart("write", "tool-1", { path: "agent://0-Sibling", content: "hi" }));
+    expect(gateRows(pi)).toHaveLength(0);
+    run.send(toolStart("edit", "tool-2", { path: "src/auth.ts" }));
+    expect(gateRows(pi).map(row => row.text)).toEqual([
+      "worker 0-Peer made changes before the plan decision",
+    ]);
+  });
+
   test("ast_edit is a writable tool for the gate", async () => {
     const run = gateSession();
     const { pi, fake } = setup({ ircSession: () => run.session, artifactsDir: "/tmp/viboard-artifacts" });
@@ -13599,6 +13612,10 @@ describe("plan workspace isolation", () => {
     });
     expect(await callTool(worker, "write", { path: "local://auth-refresh-plan.md", content: "# Plan" })).toBeUndefined();
     expect(await callTool(worker, "write", { path: "local://notes.md", content: "# Notes" })).toBeUndefined();
+    expect(await callTool(worker, "write", { path: "agent://0-Sibling", content: "design note" })).toBeUndefined();
+    expect(
+      await callTool(worker, "edit", { path: "agent://0-Sibling", edits: [{ old_string: "a", new_string: "b" }] }),
+    ).toMatchObject({ block: true, reason: expect.stringContaining("plan t1 (auth-refresh)") });
     expect(
       await callTool(worker, "edit", { path: "local://notes.md", edits: [{ old_string: "a", new_string: "b" }] }),
     ).toBeUndefined();
@@ -13771,6 +13788,7 @@ describe("plan workspace isolation", () => {
     await seed(main.pi, main.fake, DRAFTING_PLAN);
     const worker = setup({ kind: "sub", agentId: "0-Free", parentId: "Main", artifactsDir: artifacts });
     expect(await callTool(worker, "write", { path: "src/auth.ts", content: "" })).toBeUndefined();
+    expect(await callTool(worker, "write", { path: "agent://0-Peer", content: "hi" })).toBeUndefined();
   });
 
   test("a spawn brief without a marker binds by the plan slug and publishes the run", async () => {

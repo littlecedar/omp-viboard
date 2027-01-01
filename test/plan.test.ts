@@ -31,6 +31,7 @@ import {
   planChoiceHtml,
   pathInsideLocalRoot,
   planGate,
+  planGateMessageWrite,
   planGateRefusal,
   planGateWrites,
   planOfferCandidate,
@@ -612,6 +613,24 @@ describe("plan workspace isolation", () => {
     ]);
     expect(planGateWrites("ast_edit", { ops: [{ pat: "a", out: "b" }] })).toEqual([]);
     expect(planGateWrites("read", { path: "src/a.ts" })).toBeUndefined();
+  });
+
+  test("only a write to an agent:// target is a peer message", () => {
+    expect(planGateMessageWrite("write", planGateWrites("write", { path: "agent://0-Peer", content: "hi" })!)).toBe(
+      true,
+    );
+    expect(planGateMessageWrite("write", planGateWrites("write", { path: "AGENT://0-Peer", content: "hi" })!)).toBe(
+      true,
+    );
+    expect(planGateMessageWrite("write", planGateWrites("write", { path: "src/a.ts", content: "" })!)).toBe(false);
+    expect(planGateMessageWrite("write", planGateWrites("write", { path: "local://notes.md", content: "" })!)).toBe(
+      false,
+    );
+    expect(planGateMessageWrite("write", planGateWrites("write", { content: "" })!)).toBe(false);
+    expect(planGateMessageWrite("edit", planGateWrites("edit", { path: "agent://0-Peer" })!)).toBe(false);
+    expect(
+      planGateMessageWrite("ast_edit", planGateWrites("ast_edit", { paths: ["agent://0-Peer"] })!),
+    ).toBe(false);
   });
 
   test("the local root rejects traversal and a symlink that points outside it", () => {

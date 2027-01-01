@@ -626,6 +626,20 @@ export function planGateWrites(toolName: string, input: unknown): PlanGateWrite[
   return writes;
 }
 
+/**
+ * A `write` tool call whose only target is an `agent://` peer message over omp's IRC bus.
+ * The host routes `agent://` through its protocol handler before any file write, and `edit`
+ * refuses the immutable scheme, so only `write` can carry a message. Other schemes and tools
+ * remain filesystem-gated.
+ */
+export function planGateMessageWrite(toolName: string, writes: readonly PlanGateWrite[]): boolean {
+  return (
+    toolName === "write" &&
+    writes.length > 0 &&
+    writes.every(write => write.kind === "write" && write.path.toLowerCase().startsWith("agent://"))
+  );
+}
+
 function isWithin(child: string, parent: string): boolean {
   const relative = path.relative(parent, child);
   return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
