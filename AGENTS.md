@@ -15,7 +15,7 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.70.0`.
+  repository), AGPL-3.0-only, version `0.70.1`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 36 source files (23 in `src/`, 13 in `src/tui/`), about 36.2k lines; 28 `bun:test` files plus one
@@ -1045,7 +1045,7 @@ the handler guard and `syncTool` follow this split.
 |`docs/`|Operator manual detail: `MORE.md` (settings, appearance, troubleshooting, internals, development)|
 |`.omp/`|Clone-local, never shipped: `capture.ts` (README capture pipeline), SVGs, local audit artifacts; ignored via `.git/info/exclude`, not `.gitignore`|
 |`.idea/`, `.swival/`|Local IDE/tool state, ignored via `.git/info/exclude`|
-|root|`README.md` (operator manual), `AGENTS.md` (this file), `package.json`, `.plugin/plugin.json`, `.codex-plugin/plugin.json`, `tsconfig.json`, `bun.lock`, `.gitignore`, `LICENSE`|
+|root|`README.md` (operator manual), `AGENTS.md` (this file), `package.json`, `.plugin/plugin.json`, `.codex-plugin/plugin.json`, `.claude-plugin/plugin.json`, `tsconfig.json`, `bun.lock`, `.gitignore`, `LICENSE`|
 
 ## Development Commands
 
@@ -1067,7 +1067,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.70.0  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.70.1  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1367,20 +1367,20 @@ is a regression even when the suite is green.
   (`source.ref`) and repeats that version as `plugins[0].version`; omp compares the installed
   version with the catalog version, so both fields are the update signal. The catalog intentionally
   lags `package.json` between releases.
-- `.plugin/plugin.json` (Copilot legacy manifest path) and `.codex-plugin/plugin.json` (Codex legacy
-  manifest) carry the plugin identity (`name`, `version`, `description`) and share the repository
-  `skills/` tree. Both `version` fields mirror `package.json`, and `tools/release.sh` advances them
-  with the package.
+- `.plugin/plugin.json` (Copilot legacy manifest path), `.codex-plugin/plugin.json` (Codex legacy
+  manifest) and `.claude-plugin/plugin.json` (Claude Code and Qwen Code standard manifest) carry the
+  plugin identity (`name`, `version`, `description`) and share the repository `skills/` tree. All
+  three `version` fields mirror `package.json`, and `tools/release.sh` advances them with the
+  package.
 - `.github/workflows/release.yml` runs on the self-hosted runners on every push to `main` and
   invokes `tools/release.sh --release`. With the pins already anchored it repairs a missing tag;
-  with merged pins ahead of the anchors it advances `package.json`, both plugin manifests, the
+  with merged pins ahead of the anchors it advances `package.json`, all three plugin manifests, the
   catalog (`version` and `source.ref`) and the AGENTS release anchors in one commit, gates the
-  edited tree in a throwaway
-  worktree, publishes it through a `release/vX.Y.Z` PR squashed by the queue, and tags the squashed
-  `origin/main` commit. The marketplace parity test must pass, or the gate fails before anything is
-  pushed.
+  edited tree in a throwaway worktree, publishes it through a `release/vX.Y.Z` PR squashed by the
+  queue, and tags the squashed `origin/main` commit. The marketplace parity test must pass, or the
+  gate fails before anything is pushed.
 
-- Current state: `main` at `0.70.0`; newest tag `v0.70.0` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.70.1`; newest tag `v0.70.1` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
