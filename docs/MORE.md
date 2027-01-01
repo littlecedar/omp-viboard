@@ -465,7 +465,8 @@ alone. If a rewrite fails, the original result is returned unchanged.
 An undecided plan is not approval. While drafting or in review, the director will not start or steer
 implementation workers. A worker bound to an unapproved plan may research and write its
 `local://` plan file, but working-tree edits are refused before they run; a write that still slips
-through adds a notice to the plan thread. The binding follows the spawn or task brief, a steer, the
+through adds a notice to the plan thread. A `write` to `agent://<id>` messages a peer over IRC
+instead of writing a file. The binding follows the spawn or task brief, a steer, the
 worker's opening prompt, or its read of the plan file, and it reaches that worker's descendants.
 Approving or closing the plan releases it. Undecided plans cannot close directly: ask the director
 to propose and choose **Save and stop**, or abandon the plan. Once approved, the director can ask
