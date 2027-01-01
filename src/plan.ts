@@ -627,17 +627,27 @@ export function planGateWrites(toolName: string, input: unknown): PlanGateWrite[
 }
 
 /**
- * A `write` tool call whose only target is an `agent://` peer message over omp's IRC bus.
- * The host routes `agent://` through its protocol handler before any file write, and `edit`
- * refuses the immutable scheme, so only `write` can carry a message. Other schemes and tools
- * remain filesystem-gated.
+ * A `write` tool call whose only target is a direct `agent://<id>` peer-message URL over omp's
+ * IRC bus (`?progress` allowed). The host routes those through its protocol handler before any
+ * file write, while `/model` and `/effort` control subpaths and other `/path` or `?query`
+ * suffixes stay gated. `edit` refuses the immutable scheme, so only `write` can carry a message;
+ * other schemes and tools remain filesystem-gated.
  */
 export function planGateMessageWrite(toolName: string, writes: readonly PlanGateWrite[]): boolean {
   return (
     toolName === "write" &&
     writes.length > 0 &&
-    writes.every(write => write.kind === "write" && write.path.toLowerCase().startsWith("agent://"))
+    writes.every(write => write.kind === "write" && isPeerMessageTarget(write.path))
   );
+}
+
+function isPeerMessageTarget(target: string): boolean {
+  if (!target.toLowerCase().startsWith("agent://")) return false;
+  const rest = target.slice("agent://".length);
+  const query = rest.indexOf("?");
+  const recipient = query === -1 ? rest : rest.slice(0, query);
+  if (recipient === "" || recipient.includes("/") || recipient.includes("#")) return false;
+  return query === -1 || rest.slice(query + 1) === "progress";
 }
 
 function isWithin(child: string, parent: string): boolean {
