@@ -636,6 +636,114 @@ describe("plan workspace isolation", () => {
     }
   });
 
+  test("a symlink expands before a following ..", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "viboard-gate-"));
+    try {
+      const local = path.join(root, "local");
+      const outside = path.join(root, "outside");
+      fs.mkdirSync(local);
+      fs.mkdirSync(outside);
+      fs.symlinkSync(outside, path.join(local, "escape"));
+      const sep = path.sep;
+      expect(pathInsideLocalRoot(`${local}${sep}escape${sep}..${sep}victim.md`, local)).toBe(false);
+      expect(pathInsideLocalRoot(`${local}${sep}escape${sep}..${sep}`, local)).toBe(false);
+      fs.symlinkSync(path.join(outside, "b"), path.join(local, "a"));
+      fs.symlinkSync(path.join(outside, "c"), path.join(outside, "b"));
+      expect(pathInsideLocalRoot(`${local}${sep}a${sep}x.md`, local)).toBe(false);
+      const relative = path.relative(process.cwd(), local);
+      expect(pathInsideLocalRoot(`${relative}${sep}escape${sep}..${sep}victim.md`, local)).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a missing component keeps the tail lexical after a symlink", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "viboard-gate-"));
+    try {
+      const local = path.join(root, "local");
+      const outside = path.join(root, "outside");
+      fs.mkdirSync(local);
+      fs.mkdirSync(outside);
+      fs.symlinkSync(outside, path.join(local, "escape"));
+      const sep = path.sep;
+      expect(pathInsideLocalRoot(`${local}${sep}missing${sep}..${sep}draft.md`, local)).toBe(true);
+      expect(pathInsideLocalRoot(`${local}${sep}nested${sep}draft.md`, local)).toBe(true);
+      expect(pathInsideLocalRoot(`${local}${sep}escape${sep}missing${sep}..${sep}victim.md`, local)).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a backslash-named symlink is one component on POSIX", () => {
+    if (process.platform === "win32") return;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "viboard-gate-"));
+    try {
+      const local = path.join(root, "local");
+      const outside = path.join(root, "outside");
+      fs.mkdirSync(local);
+      fs.mkdirSync(outside);
+      fs.symlinkSync(outside, path.join(local, "we\\ird"));
+      const sep = path.sep;
+      expect(pathInsideLocalRoot(`${local}${sep}we\\ird${sep}..${sep}victim.md`, local)).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("symlink loops and the hop cap fail closed", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "viboard-gate-"));
+    try {
+      const local = path.join(root, "local");
+      fs.mkdirSync(local);
+      fs.symlinkSync(path.join(local, "self"), path.join(local, "self"));
+      expect(pathInsideLocalRoot(path.join(local, "self"), local)).toBe(false);
+      fs.symlinkSync(path.join(local, "loop-b"), path.join(local, "loop-a"));
+      fs.symlinkSync(path.join(local, "loop-a"), path.join(local, "loop-b"));
+      expect(pathInsideLocalRoot(path.join(local, "loop-a"), local)).toBe(false);
+      const chain = (prefix: string, count: number): string => {
+        for (let i = 1; i <= count; i += 1) {
+          const target = i === count ? path.join(local, "draft.md") : path.join(local, `${prefix}${i + 1}`);
+          fs.symlinkSync(target, path.join(local, `${prefix}${i}`));
+        }
+        return path.join(local, `${prefix}1`);
+      };
+      expect(pathInsideLocalRoot(chain("in", 16), local)).toBe(true);
+      expect(pathInsideLocalRoot(chain("out", 17), local)).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("distinct links sharing a target resolve inside the root", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "viboard-gate-"));
+    try {
+      const local = path.join(root, "local");
+      const target = path.join(local, "t");
+      fs.mkdirSync(local);
+      fs.mkdirSync(target);
+      fs.symlinkSync(target, path.join(local, "a"));
+      fs.symlinkSync(target, path.join(target, "b"));
+      expect(pathInsideLocalRoot(path.join(local, "a", "b", "c.md"), local)).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a missing root is a lexical check and a trailing separator stays inside", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "viboard-gate-"));
+    try {
+      const local = path.join(root, "local");
+      const nope = path.join(root, "nope");
+      fs.mkdirSync(local);
+      const sep = path.sep;
+      expect(pathInsideLocalRoot(`${nope}${sep}draft.md`, nope)).toBe(true);
+      expect(pathInsideLocalRoot(`${nope}${sep}..${sep}draft.md`, nope)).toBe(false);
+      expect(pathInsideLocalRoot(`${local}${sep}`, local)).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("the refusal names the plan and keeps the worker on research", () => {
     expect(planGateRefusal(plan)).toBe(
       "ViBoard: plan t1 (auth-refresh) is not approved yet, so this worker is restricted to research and local:// plan files. Do not edit working-tree files; report back to the director to propose the plan and wait for operator approval.",

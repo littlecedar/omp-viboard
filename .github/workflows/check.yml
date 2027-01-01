@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 jobs:
   check:
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Git identity
@@ -36,7 +36,7 @@ jobs:
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: check
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
@@ -63,8 +63,10 @@ jobs:
     needs: check
     if: >-
       always() && needs.check.result == 'failure' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
       (startsWith(github.head_ref, 'bump-host-pins/') || startsWith(github.head_ref, 'release/'))
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write

@@ -633,61 +633,79 @@ function isWithin(child: string, parent: string): boolean {
 
 const MAX_SYMLINK_HOPS = 16;
 
-/**
- * The real path of `target`, including a missing leaf. A dangling symlink is resolved from its
- * own target and checked again, because `realpathSync` stops at the missing leaf and would
- * otherwise let a write follow the link out of the sandbox. Undefined means the path cannot be
- * proved safe (a loop, an unreadable component, or too many hops).
- */
-function resolvedRealPath(target: string): string | undefined {
-  let current = path.resolve(target);
-  const seen = new Set<string>();
-  for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop += 1) {
-    try {
-      return fs.realpathSync(current);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
-    }
-    let candidate = current;
-    for (;;) {
-      let stat: fs.Stats | undefined;
-      try {
-        stat = fs.lstatSync(candidate);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
-      }
-      if (stat !== undefined) {
-        if (!stat.isSymbolicLink()) {
-          try {
-            return path.resolve(fs.realpathSync(candidate), path.relative(candidate, current));
-          } catch {
-            return undefined;
-          }
-        }
-        let link: string;
-        try {
-          link = fs.readlinkSync(candidate);
-        } catch {
-          return undefined;
-        }
-        const resolved = path.resolve(path.dirname(candidate), link);
-        if (seen.has(resolved)) return undefined;
-        seen.add(resolved);
-        current = path.resolve(resolved, path.relative(candidate, current));
-        break;
-      }
-      const parent = path.dirname(candidate);
-      if (parent === candidate) return undefined;
-      candidate = parent;
-    }
-  }
-  return undefined;
+// Backslash separates components only on Windows; on POSIX it is an ordinary name character.
+function pathSeparatorPattern(): RegExp {
+  if (path.sep === "\\") return /[\\/]/;
+  return /\//;
+}
+
+const PATH_SEPARATORS = pathSeparatorPattern();
+
+function pathSegments(value: string): string[] {
+  return value.split(PATH_SEPARATORS).filter(segment => segment !== "" && segment !== ".");
 }
 
 /**
- * Whether `target` is inside `localRoot`, lexically and after resolving symlinks along the path,
- * so a link pointing out of the sandbox cannot carry a write with it. A root that does not exist
- * yet is a pure lexical check, which keeps synthetic unit-test paths cheap.
+ * The real path of `target`, including a missing leaf, resolved one component at a time so a
+ * symlink expands before any `..` that follows it: lexical normalization would let
+ * `root/link/../victim` pose as `root/victim`. A dangling symlink follows its own target so a
+ * write cannot leave the sandbox through it. Undefined means containment cannot be proved.
+ */
+function resolvedRealPath(target: string): string | undefined {
+  let absolute = target;
+  if (!path.isAbsolute(target)) absolute = `${process.cwd()}${path.sep}${target}`;
+  const root = path.parse(absolute).root;
+  if (root === "") return undefined;
+  let queue = pathSegments(absolute.slice(root.length));
+  let current = root;
+  let hops = 0;
+  while (queue.length > 0) {
+    const segment = queue.shift()!;
+    if (segment === "..") {
+      current = path.dirname(current); // clamps at the root
+      continue;
+    }
+    const next = path.join(current, segment);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(next);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+      current = next; // missing component: carry the tail lexically
+      continue;
+    }
+    if (!stat.isSymbolicLink()) {
+      current = next;
+      continue;
+    }
+    if (hops >= MAX_SYMLINK_HOPS) return undefined;
+    hops += 1;
+    let link: string;
+    try {
+      link = fs.readlinkSync(next);
+    } catch {
+      return undefined;
+    }
+    let resolved = link;
+    if (!path.isAbsolute(link)) {
+      if (current === root) resolved = `${root}${link}`;
+      else resolved = `${current}${path.sep}${link}`;
+    }
+    const linkRoot = path.parse(resolved).root;
+    if (linkRoot === "") return undefined;
+    queue = [...pathSegments(resolved.slice(linkRoot.length)), ...queue];
+    current = linkRoot;
+  }
+  return current;
+}
+
+/**
+ * Whether `target` is inside `localRoot`, lexically and after expanding symlink components one at
+ * a time before any `..` that follows them, so a link pointing out of the sandbox cannot carry a
+ * write with it. A missing tail stays lexical, and a path that cannot be resolved (a loop, too
+ * many hops, or an unreadable component) fails closed. A relative target resolves against
+ * `process.cwd()`. A root that does not exist yet is a pure lexical check, which keeps synthetic
+ * unit-test paths cheap.
  */
 export function pathInsideLocalRoot(target: string, localRoot: string): boolean {
   const root = path.resolve(localRoot);
@@ -695,7 +713,7 @@ export function pathInsideLocalRoot(target: string, localRoot: string): boolean 
   if (!isWithin(proposed, root)) return false;
   try {
     if (!fs.existsSync(root)) return true;
-    const realTarget = resolvedRealPath(proposed);
+    const realTarget = resolvedRealPath(target);
     return realTarget !== undefined && isWithin(realTarget, fs.realpathSync(root));
   } catch {
     return false;

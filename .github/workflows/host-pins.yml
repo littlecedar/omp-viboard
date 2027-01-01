@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   watch:
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -66,9 +66,15 @@ jobs:
         run: |
           set -euo pipefail
           gh auth setup-git
-          for pr in $(gh pr list --state open --json number,headRefName \
-              --jq '.[]|select(.headRefName|startswith("bump-host-pins/"))|.number'); do
-            br=$(gh pr view "$pr" --json headRefName --jq .headRefName)
+          # Candidates come from this repository's own refs and the PR lookup
+          # is restricted to a same-repository head; a fork PR named
+          # bump-host-pins/* must never reach host-pins/status.
+          for ref in $(git ls-remote --heads origin 'refs/heads/bump-host-pins/*' | cut -f2); do
+            br=${ref#refs/heads/}
+            pr=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=open -f head="${GITHUB_REPOSITORY%%/*}:$br" \
+              | jq -r '.[0].number // empty')
+            [ -n "$pr" ] || continue
             bad=$(gh pr checks "$pr" --json name,state \
               --jq '[.[]|select(.state|IN("FAILURE","CANCELLED","TIMED_OUT"))|.name]|join(", ")' \
               ) || { echo "::error::gh pr checks failed for #$pr"; exit 1; }

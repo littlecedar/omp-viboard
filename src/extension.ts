@@ -2230,6 +2230,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     bump();
   };
 
+  /** Anchor a raw tool path to `base` without lexical normalization, so the guard expands symlinks first. */
+  function gateTargetPath(base: string, raw: string): string {
+    if (path.isAbsolute(raw)) return raw;
+    return `${base}${path.sep}${raw}`;
+  }
+
   /** Resolve a write target against the published root; undefined means it could not be proved inside. */
   const planGateTarget = (raw: string): string | undefined => {
     if (planGateLocalRoot === undefined || planGateCwd === undefined) return undefined;
@@ -2244,7 +2250,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         return undefined;
       }
     }
-    return path.resolve(planGateCwd, raw);
+    return gateTargetPath(planGateCwd, raw);
   };
 
   const writesOnlyLocal = (writes: readonly PlanGateWrite[]): boolean =>
@@ -2519,7 +2525,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         return undefined;
       }
     }
-    return path.resolve(ctx.cwd, raw);
+    return gateTargetPath(ctx.cwd, raw);
   };
 
   const writesInsideLocal = (ctx: ExtensionContext, writes: readonly PlanGateWrite[]): boolean => {
