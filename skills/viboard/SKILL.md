@@ -134,7 +134,9 @@ changes nobody approved. The board enforces it: a worker bound to the plan may w
 `local://` (its `local://<slug>-plan.md` and scratch notes), though it may still message a live peer
 with `write` to a direct `agent://<id>` message target (an IRC message, not a file write) when its
 brief allows it, under the peer rules; `/model` and `/effort` subpaths stay gated, and a
-working-tree edit is refused before it runs. Explore enough to be concrete, ask
+working-tree edit is refused before it runs. By default command tools (`bash`, `eval`, `python`)
+are also refused before approval; `planGateShellTools: false` allows them while edits stay
+refused. Explore enough to be concrete, ask
 the preference questions that block drafting with forms, and have a strong worker draft the
 detailed plan while you keep working.
 

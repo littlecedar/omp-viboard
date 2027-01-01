@@ -28,7 +28,10 @@ jobs:
       - name: Install bun
         run: |
           set -euo pipefail
-          curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.5"
+          tag=$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/oven-sh/bun/releases/latest)
+          tag=${tag##*/}
+          printf '%s' "$tag" | grep -Eq '^bun-v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "unexpected Bun release tag: $tag" >&2; exit 1; }
+          curl -fsSL https://bun.sh/install | bash -s "$tag"
           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
           "$HOME/.bun/bin/bun" --version
       - name: Guards

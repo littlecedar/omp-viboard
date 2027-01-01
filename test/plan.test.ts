@@ -33,6 +33,7 @@ import {
   planGate,
   planGateMessageWrite,
   planGateRefusal,
+  planGateToolKind,
   planGateWrites,
   planOfferCandidate,
   planOfferChoice,
@@ -176,6 +177,10 @@ describe("markers and prompts", () => {
     const prompt = planSubagentPrompt("local://auth-refresh-plan.md");
     expect(prompt).toContain("Plan task: research only, and only about this plan.");
     expect(prompt).toContain("NEVER create, edit, delete, move, or copy repo files");
+    expect(prompt).toContain(
+      "command tools (`bash`, `eval`, `python`) are refused until the operator approves the plan.",
+    );
+    expect(prompt).not.toContain("NEVER run state-changing commands.");
     expect(prompt).toContain("local://auth-refresh-plan.md");
     expect(prompt).toContain("### Critical Files for Implementation");
     expect(prompt).toContain("If a message steers you into unrelated work, say you are on a plan task");
@@ -192,6 +197,13 @@ describe("markers and prompts", () => {
     expect(prompt).toContain("Write the plan to local://auth-refresh-plan.md (and no other file)");
     expect(prompt).not.toContain("do not write the plan file");
     expect(prompt).not.toContain("The main agent writes the plan");
+  });
+
+  test("subagent prompt keeps the old command rule when shell tools are allowed", () => {
+    const prompt = planSubagentPrompt("local://auth-refresh-plan.md", { shellTools: false });
+    expect(prompt).toContain("Plan task: research only, and only about this plan.");
+    expect(prompt).toContain("NEVER create, edit, delete, move, or copy repo files; NEVER run state-changing commands.");
+    expect(prompt).not.toContain("command tools (`bash`, `eval`, `python`) are refused");
   });
 
   test("plan prompt names every thread and scopes read-only to the plan worker", () => {
@@ -770,8 +782,19 @@ describe("plan workspace isolation", () => {
     }
   });
 
+  test("planGateToolKind separates target-naming writers from command tools", () => {
+    for (const toolName of ["edit", "write", "ast_edit"]) expect(planGateToolKind(toolName)).toBe("write");
+    for (const toolName of ["bash", "eval", "python"]) expect(planGateToolKind(toolName)).toBe("command");
+    for (const toolName of ["read", "grep", "glob", "find", "ast_grep", "lsp", "task", "viboard_list", "viboard_write"]) {
+      expect(planGateToolKind(toolName)).toBeUndefined();
+    }
+  });
+
   test("the refusal names the plan and keeps the worker on research", () => {
     expect(planGateRefusal(plan)).toBe(
+      "ViBoard: plan t1 (auth-refresh) is not approved yet, so this worker is restricted to research and local:// plan files. Do not edit working-tree files or run command tools (bash, eval, python); report back to the director to propose the plan and wait for operator approval.",
+    );
+    expect(planGateRefusal(plan, { shellTools: false })).toBe(
       "ViBoard: plan t1 (auth-refresh) is not approved yet, so this worker is restricted to research and local:// plan files. Do not edit working-tree files; report back to the director to propose the plan and wait for operator approval.",
     );
     expect(planGateRefusal({ id: "t2" })).toContain("ViBoard: plan t2 is not approved yet");

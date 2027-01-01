@@ -47,6 +47,8 @@ export interface ViboardKnobs extends PaneLayout {
   awaitJudgeThreshold: number;
   /** The `viboard_context` tool, its skill and its marks; off registers the tool but refuses every action. */
   contextTool: boolean;
+  /** Refuse command tools (bash, eval, python) for workers bound to an unapproved plan; off allows them while edits stay refused. */
+  planGateShellTools: boolean;
   /** Small-context compact prompt: auto trims blocks, nudges and reads at <=64k; on forces; off disables. */
   compactPrompt: CompactPrompt;
 }
@@ -71,6 +73,7 @@ export const DEFAULT_KNOBS: ViboardKnobs = {
   telegraphicNudge: true,
   awaitJudgeThreshold: 70,
   contextTool: true,
+  planGateShellTools: true,
   compactPrompt: "auto",
 };
 
@@ -138,6 +141,9 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   else if (raw.telegraphicNudge === "true" || raw.telegraphicNudge === "false") knobs.telegraphicNudge = raw.telegraphicNudge === "true";
   if (typeof raw.contextTool === "boolean") knobs.contextTool = raw.contextTool;
   else if (raw.contextTool === "true" || raw.contextTool === "false") knobs.contextTool = raw.contextTool === "true";
+  if (typeof raw.planGateShellTools === "boolean") knobs.planGateShellTools = raw.planGateShellTools;
+  else if (raw.planGateShellTools === "true" || raw.planGateShellTools === "false")
+    knobs.planGateShellTools = raw.planGateShellTools === "true";
   if (raw.compactPrompt === "auto" || raw.compactPrompt === "on" || raw.compactPrompt === "off") {
     knobs.compactPrompt = raw.compactPrompt;
   }
