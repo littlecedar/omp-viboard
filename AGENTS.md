@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1873 pass / 0
-fail / 22,050 expect() calls across 28 files, Bun 1.4.5; measured 2027-01-01).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1874 pass / 0
+fail / 22,068 expect() calls across 28 files, Bun 1.4.5; measured 2027-01-01).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,7 +15,7 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.71.2`.
+  repository), AGPL-3.0-only, version `0.71.3`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 36 source files (23 in `src/`, 13 in `src/tui/`), about 36.2k lines; 28 `bun:test` files plus one
@@ -469,9 +469,10 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   opening message. A director-last thread is live only while its turn runs (host idle oracle first,
   then `at >= turnStartedAt`). Session notices (compaction, gate, error, Budget) and advisor rows
   never count as the last reply, so they neither settle a thread nor suppress its countdown.
-  An explicit `ctrl-t` unmute after a settled director reply records `deadlineUnmutedAt`: it starts a
-  fresh initial wait from the unmute gesture until a newer director reply or mute clears it, so
-  `ctrl-t` on visibly starts the countdown even on a restarted Oversight thread.
+  An explicit `ctrl-t` unmute records `deadlineUnmutedAt`, which stays on until muted again (or the
+  thread closes): on a settled director reply it starts a fresh initial wait from the unmute gesture
+  when the unmute came after the post, and re-anchors on every later director post at successive
+  cadence, so `ctrl-t` on visibly starts the countdown even on a restarted Oversight thread.
 - `initialReplyDeadlineSeconds` (30) starts the clock after the first operator reply;
   `successiveReplyDeadlineSeconds` (300) separates later reminders; `hardUpdateDeadlineSeconds` (600)
   is the ceiling. Modes are `nudge` (one aside naming every due thread) or `turn` (a
@@ -480,9 +481,10 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   retired by a generation counter; delivery restarts both clocks. `ctrl-u` appends an `update` notice
   row, sends an aside, re-anchors, and restarts both clocks. `ctrl-t` toggles a board thread's
   persisted `deadlineMuted` flag: off drops its anchor and any latched turn deadline block naming it
-  and suppresses countdown/reminders; on re-arms them (and records `deadlineUnmutedAt` when the
-  thread is director-last). Worker mirrors ignore it. Unmuting a thread that still has no eligible
-  wait (no operator reply, open form, exhausted budget, TODO, settled director without a re-arm) says
+  and suppresses countdown/reminders; on re-arms them and records `deadlineUnmutedAt` so a settled
+  director-last wait stays on until muted again. Worker mirrors ignore it. Unmuting a thread that
+  still has no eligible wait (no operator reply, open form, exhausted budget, TODO, settled director
+  without a re-arm) says
   `no countdown is due` rather than claiming a timer is running.
 - Closing a thread forgets every obligation it owns: a pending acknowledgment, an ack or deadline
   block already materialized on the turn's tail, and its deadline anchor. A later request in the
@@ -638,8 +640,9 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 
 - `viboard_plan` opens a plan thread; `/plan` and `/viboard plan` open one the same way, the brief as
   the opening message and its first sentence as the title, but derive a free file name instead of
-  refusing a duplicate slug. A `good` vibe worker drafted through `viboard_spawn` (`agent` `"good"`
-  or `"task"`) writes the plan, briefed with `[ViBoard plan <id> <slug>]`. The worker is read-only
+  refusing a duplicate slug. A `plan-drafter` worker (only `plan-*` workers are exposed as PLAN
+  drafters) drafted through `viboard_spawn` writes the plan, briefed with `[ViBoard plan <id> <slug>]`.
+  The worker is read-only
   toward the repo but writes the plan file (`local://<slug>-plan.md`) and nothing else; the director
   verifies it, then posts it with `viboard_propose`. Plan prompts in `src/plan.ts` (decomposition
   and the plan-thread contract) name `viboard_spawn` the same way.
@@ -1073,7 +1076,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.71.2  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.71.3  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1294,8 +1297,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2027-01-01 with Bun 1.4.5: **1873 pass / 0 fail / 22,050 expect() calls across 28
-  files** (5.83 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2027-01-01 with Bun 1.4.5: **1874 pass / 0 fail / 22,068 expect() calls across 28
+  files** (5.97 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
   `src/<module>.ts` for 21 of them, including `worker-runtime`, `host-worker`, `host-contract`,
@@ -1386,7 +1389,7 @@ is a regression even when the suite is green.
   queue, and tags the squashed `origin/main` commit. The marketplace parity test must pass, or the
   gate fails before anything is pushed.
 
-- Current state: `main` at `0.71.2`; newest tag `v0.71.2` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.71.3`; newest tag `v0.71.3` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

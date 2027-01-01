@@ -9721,7 +9721,7 @@ describe("deadline", () => {
     }
   });
 
-  test("a fresh director reply supersedes an unmute and settles the countdown again", async () => {
+  test("a director post re-anchors a persistent unmute countdown at successive cadence", async () => {
     const { pi, fake, deps, view, close } = await openBoard({
       idle: true,
       seed: async (pi, fake) => {
@@ -9745,12 +9745,81 @@ describe("deadline", () => {
     try {
       view.reveal("t1", "input");
       view.handleInput("\x14");
-      expect(deps.updateCountdown?.("t1")).toBeDefined();
+      expect(deps.updateCountdown?.("t1")).toBeGreaterThan(29_000);
+      expect(deps.updateCountdown?.("t1")).toBeLessThanOrEqual(30_000);
+      await tick(1_000);
       await pi.handlers.get("agent_start")!({}, fake.ctx);
       await viboardTool(pi).execute("p1", { action: "post", thread: "t1", text: "Done." }, undefined, undefined, fake.ctx);
-      // The operator's unmute is spent once the Director posts again; the settled thread stops counting.
-      expect(deps.board().threads.get("t1")!.deadlineUnmutedAt).toBeUndefined();
+      await tick(0);
+      // The unmute stays on; the newer post re-anchors it at the successive 300 s cadence.
+      expect(deps.board().threads.get("t1")!.deadlineUnmutedAt).toBeDefined();
+      expect(deps.updateCountdown?.("t1")).toBeGreaterThan(299_000);
+      expect(deps.updateCountdown?.("t1")).toBeLessThanOrEqual(300_000);
+      // The countdown stays visible, so the 1 s clock keeps repainting the board.
+      const before = fake.renders;
+      await tick(1_000);
+      expect(fake.renders).toBeGreaterThan(before);
+      expect(deps.updateCountdown?.("t1")).toBeLessThanOrEqual(299_000);
+      expect(deps.updateCountdown?.("t1")).toBeGreaterThan(298_000);
+      // A settled wait always nudges: it fires at five minutes despite the default turn successive mode.
+      await tick(299_000);
+      expect(nudges(pi)).toHaveLength(1);
+      // Muting stops the countdown and the clock.
+      view.handleInput("\x14");
       expect(deps.updateCountdown?.("t1")).toBeUndefined();
+      const afterMute = fake.renders;
+      await tick(60_000);
+      expect(fake.renders).toBe(afterMute);
+    } finally {
+      await close();
+    }
+  });
+
+  test("an unmute countdown survives the director turn ending after a post", async () => {
+    const { pi, fake, deps, view, close } = await openBoard({
+      seed: async (pi, fake) => {
+        const now = Date.now();
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "create", id: "t1", title: "General", oversight: true, at: now - 20_000 },
+        });
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "reply", id: "t1", text: "status?", at: now - 10_000 },
+        });
+        pi.entries.push({
+          customType: EVENT_TYPE,
+          data: { v: 1, kind: "post", id: "t1", text: "Working on it.", at: now - 5_000 },
+        });
+        pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "deadline", id: "t1", muted: true, at: now } });
+        await pi.handlers.get("session_start")!({}, fake.ctx);
+      },
+    });
+    try {
+      view.reveal("t1", "input");
+      view.handleInput("\x14");
+      expect(deps.updateCountdown?.("t1")).toBeGreaterThan(29_000);
+      await tick(1_000);
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      await viboardTool(pi).execute("p1", { action: "post", thread: "t1", text: "Done." }, undefined, undefined, fake.ctx);
+      await tick(0);
+      // While the turn runs the post is live, so the thread is not settled yet.
+      expect(deps.updateCountdown?.("t1")).toBeGreaterThan(299_000);
+      expect(deps.updateCountdown?.("t1")).toBeLessThanOrEqual(300_000);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await tick(0);
+      // Ending the turn settles the thread, but the explicit unmute keeps the wait counting.
+      expect(deps.board().threads.get("t1")!.deadlineUnmutedAt).toBeDefined();
+      expect(deps.updateCountdown?.("t1")).toBeGreaterThan(299_000);
+      expect(deps.updateCountdown?.("t1")).toBeLessThanOrEqual(300_000);
+      const before = fake.renders;
+      await tick(1_000);
+      expect(fake.renders).toBeGreaterThan(before);
+      expect(deps.updateCountdown?.("t1")).toBeLessThanOrEqual(299_000);
+      expect(deps.updateCountdown?.("t1")).toBeGreaterThan(298_000);
+      // The settled wait is a nudge, not a turn block: it fires at the successive five minutes.
+      await tick(299_000);
+      expect(nudges(pi)).toHaveLength(1);
     } finally {
       await close();
     }
