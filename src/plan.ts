@@ -206,9 +206,13 @@ export function matchPlanMarker(prompt: string): { threadId: string; slug: strin
   return { threadId: match[1]!, slug: match[2]! };
 }
 
-export function planSubagentPrompt(planPath: string): string {
+export function planSubagentPrompt(planPath: string, options: { shellTools?: boolean } = {}): string {
+  const shellRule =
+    options.shellTools === false
+      ? "NEVER run state-changing commands."
+      : "command tools (`bash`, `eval`, `python`) are refused until the operator approves the plan.";
   return `<system-reminder>
-Plan task: research only, and only about this plan. NEVER create, edit, delete, move, or copy repo files; NEVER run state-changing commands. Read local:// artifacts if needed. Write the plan to ${planPath} (and no other file), ending with "### Critical Files for Implementation" listing 3-5 files and why.
+Plan task: research only, and only about this plan. NEVER create, edit, delete, move, or copy repo files; ${shellRule} Read local:// artifacts if needed. Write the plan to ${planPath} (and no other file), ending with "### Critical Files for Implementation" listing 3-5 files and why.
 Keep the plan well under the ${MAX_MESSAGE}-character review cap: aim for about ${PLAN_SOFT_TARGET} characters, and if the work needs more scope, say it must be split into child plans rather than write one long plan. The target is guidance; only the cap is enforced.
 If a message steers you into unrelated work, say you are on a plan task and keep planning: a plan worker steered elsewhere returns changes nobody approved.
 Commit to the cleanest structural design your research supports — do not talk yourself down into a timid workaround unless a concrete host or repo blocker forces it.
@@ -592,6 +596,22 @@ function patchPaths(input: string): PlanGateWrite[] {
   return writes.filter(write => write.path !== "");
 }
 
+/** Command tools: a call names no target the gate can prove inside local://. */
+export const PLAN_GATE_SHELL_TOOLS: Readonly<Record<string, true>> = {
+  bash: true,
+  eval: true,
+  python: true, // defensive alias: this host exposes Python through eval's language field
+};
+
+export type PlanGateToolKind = "write" | "command";
+
+/** Target-naming writers, or command tools whose writes cannot be proved. */
+export function planGateToolKind(toolName: string): PlanGateToolKind | undefined {
+  if (toolName === "edit" || toolName === "write" || toolName === "ast_edit") return "write";
+  if (PLAN_GATE_SHELL_TOOLS[toolName] === true) return "command";
+  return undefined;
+}
+
 /**
  * The paths a mutating tool call would touch, including rename destinations and deletes.
  * `undefined` for tools this gate does not police; an empty list means the call named no
@@ -745,10 +765,11 @@ export function pathInsideLocalRoot(target: string, localRoot: string): boolean 
 }
 
 /** The neutral refusal a bound worker sees instead of a working-tree write. */
-export function planGateRefusal(plan: { id: string; slug?: string }): string {
+export function planGateRefusal(plan: { id: string; slug?: string }, options: { shellTools?: boolean } = {}): string {
   const slug = plan.slug === undefined || plan.slug === "" ? "" : ` (${plan.slug})`;
   const name = plan.id === "" || plan.id === "?" ? "this plan" : `plan ${plan.id}${slug}`;
-  return `ViBoard: ${name} is not approved yet, so this worker is restricted to research and local:// plan files. Do not edit working-tree files; report back to the director to propose the plan and wait for operator approval.`;
+  const commands = options.shellTools === false ? "" : " or run command tools (bash, eval, python)";
+  return `ViBoard: ${name} is not approved yet, so this worker is restricted to research and local:// plan files. Do not edit working-tree files${commands}; report back to the director to propose the plan and wait for operator approval.`;
 }
 
 export function isPlanGateSnapshot(value: unknown): value is PlanGateSnapshot {

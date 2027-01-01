@@ -108,6 +108,7 @@ import {
   planGate,
   planGateMessageWrite,
   planGateRefusal,
+  planGateToolKind,
   planGateWrites,
   planOfferCandidate,
   planOfferChoice,
@@ -1164,6 +1165,8 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   let discipline: DisciplineState = INITIAL_DISCIPLINE;
   /** The effective knob, refreshed wherever settings are read; the `context` hook reads it per request. */
   let contextKnob = true;
+  /** Cached mirror of `planGateShellTools` for the synchronous gate notice watcher. */
+  let planGateShellKnob = DEFAULT_KNOBS.planGateShellTools;
   let ledger: TurnLedger = contextLedger(0);
   let ledgerTurn: number | undefined;
   /** One-shot warning paragraph for the next prompt; revocation rides the availability block. */
@@ -1197,6 +1200,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     try {
       const knobs = readKnobs(await rawSettings(ctx.cwd));
       contextKnob = knobs.contextTool;
+      planGateShellKnob = knobs.planGateShellTools;
       return knobs;
     } catch (error) {
       pi.logger.warn(`ViBoard: could not read plugin settings: ${messageOf(error)}`);
@@ -2262,13 +2266,20 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     });
 
   /**
-   * The gate's notice half: the first working-tree write from a bound run becomes one row.
-   * A plan-file write inside `local://` is drafting, not implementation, so it never counts.
+   * The gate's notice half: the first working-tree write from a bound run, or the first command
+   * run while command tools are gated, becomes one row. A plan-file write inside `local://` is
+   * drafting, not implementation, so it never counts.
    */
   const noteGateWrite = (runId: string, toolName: string, args?: unknown): void => {
-    if (toolName !== "edit" && toolName !== "write" && toolName !== "ast_edit") return;
+    const kind = planGateToolKind(toolName);
+    if (kind === undefined) return;
     const threadId = gateRuns.get(runId);
     if (threadId === undefined) return;
+    if (kind === "command") {
+      if (!planGateShellKnob) return;
+      noteGate(runId, threadId);
+      return;
+    }
     if (args !== undefined) {
       const writes = planGateWrites(toolName, args);
       if (writes !== undefined && (writesOnlyLocal(writes) || planGateMessageWrite(toolName, writes))) return;
@@ -8955,15 +8966,24 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
         bindPlanFromRead(ctx, view.gate ?? event.input);
         return revisedHookInput(view, event.input);
       }
-      if (event.toolName !== "edit" && event.toolName !== "write" && event.toolName !== "ast_edit") {
+      const kind = planGateToolKind(event.toolName);
+      if (kind === undefined) {
         if (view.block !== undefined) return view.block;
         return revisedHookInput(view, event.input);
       }
       const binding = boundPlan(ctx);
       if (binding !== undefined) {
-        const writes = planGateWrites(event.toolName, view.gate ?? event.input);
+        const { planGateShellTools: shellTools } = await knobsFor(ctx);
         const allowed =
-          writes !== undefined && (writesInsideLocal(ctx, writes) || planGateMessageWrite(event.toolName, writes));
+          kind === "command"
+            ? !shellTools
+            : (() => {
+                const writes = planGateWrites(event.toolName, view.gate ?? event.input);
+                return (
+                  writes !== undefined &&
+                  (writesInsideLocal(ctx, writes) || planGateMessageWrite(event.toolName, writes))
+                );
+              })();
         if (!allowed) {
           try {
             pi.events.emit(PLAN_GATE_BLOCK, {
@@ -8974,7 +8994,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
           } catch {
             // The refusal below still stands; main's watcher can record the same write.
           }
-          return { block: true, reason: planGateRefusal(binding) };
+          return { block: true, reason: planGateRefusal(binding, { shellTools }) };
         }
       }
       if (view.block !== undefined) return view.block;
@@ -9549,7 +9569,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
         if (!event.systemPrompt.some(block => block.includes(noteMarker))) additions.push(note);
       }
       if (marker !== undefined && !event.systemPrompt.some(block => block.includes("Plan task:"))) {
-        additions.push(planSubagentPrompt(planFileUrlForSlug(marker.slug)));
+        const { planGateShellTools: shellTools } = await knobsFor(ctx);
+        additions.push(planSubagentPrompt(planFileUrlForSlug(marker.slug), { shellTools }));
       }
       return additions.length === 0 ? undefined : { systemPrompt: [...event.systemPrompt, ...additions] };
     }

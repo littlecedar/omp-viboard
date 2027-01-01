@@ -13420,10 +13420,38 @@ describe("plan gate record", () => {
     const { pi, fake } = setup({ ircSession: () => run.session });
     await seed(pi, fake, DRAFTING_PLAN);
     spawnMarked(pi, fake, "0-Research", MARKED);
-    for (const toolName of ["read", "grep", "glob", "bash"]) run.send(toolStart(toolName));
+    for (const toolName of ["read", "grep", "glob"]) run.send(toolStart(toolName));
     expect(gateRows(pi)).toHaveLength(0);
     run.send(toolStart("edit"));
     expect(gateRows(pi)).toHaveLength(1);
+  });
+
+  test("a command tool before approval is recorded once", async () => {
+    const run = gateSession();
+    const { pi, fake } = setup({ ircSession: () => run.session });
+    await seed(pi, fake, DRAFTING_PLAN);
+    spawnMarked(pi, fake, "0-Shell", MARKED);
+    for (const toolName of ["bash", "eval", "python"]) {
+      run.send(toolStart(toolName, `tool-${toolName}`));
+      expect(gateRows(pi)).toHaveLength(1);
+    }
+    run.send(toolStart("bash", "tool-repeat"));
+    expect(gateRows(pi).map(row => row.text)).toEqual(["worker 0-Shell made changes before the plan decision"]);
+  });
+
+  test("with planGateShellTools off a command adds no row, and a later edit still does", async () => {
+    const run = gateSession();
+    const { pi, fake } = setup({
+      ircSession: () => run.session,
+      settings: async () => ({ planGateShellTools: false }),
+    });
+    await seed(pi, fake, DRAFTING_PLAN);
+    spawnMarked(pi, fake, "0-Shell", MARKED);
+    run.send(toolStart("bash", "tool-1"));
+    run.send(toolStart("eval", "tool-2"));
+    expect(gateRows(pi)).toHaveLength(0);
+    run.send(toolStart("edit", "tool-3", { path: "src/auth.ts" }));
+    expect(gateRows(pi).map(row => row.text)).toEqual(["worker 0-Shell made changes before the plan decision"]);
   });
 
   test("an approved plan and an unmarked brief are never recorded", async () => {
@@ -13641,6 +13669,51 @@ describe("plan workspace isolation", () => {
     ).toBeUndefined();
   });
 
+  test("a marker-bound worker cannot run command tools before approval", async () => {
+    const worker = setup({ kind: "sub", agentId: "0-Plan", parentId: "Main", artifactsDir: artifacts });
+    await worker.pi.handlers.get("before_agent_start")!(
+      { ...startEvent, prompt: "[ViBoard plan t1 auth-refresh] research" },
+      worker.fake.ctx,
+    );
+    for (const toolName of ["bash", "eval", "python"]) {
+      expect(await callTool(worker, toolName, { command: "touch src/auth.ts" })).toMatchObject({
+        block: true,
+        reason: expect.stringContaining("ViBoard: plan t1 (auth-refresh) is not approved yet"),
+      });
+    }
+    expect(await callTool(worker, "bash", { command: "git status" })).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("run command tools (bash, eval, python)"),
+    });
+    expect(await callTool(worker, "read", { path: "src/auth.ts" })).toBeUndefined();
+    expect(await callTool(worker, "grep", { pattern: "auth" })).toBeUndefined();
+    expect(await callTool(worker, "viboard_list", {})).toBeUndefined();
+    expect(await callTool(worker, "task", { prompt: "research" })).toBeUndefined();
+  });
+
+  test("with planGateShellTools off commands run while edits stay refused", async () => {
+    const worker = setup({
+      kind: "sub",
+      agentId: "0-Plan",
+      parentId: "Main",
+      artifactsDir: artifacts,
+      settings: async () => ({ planGateShellTools: false }),
+    });
+    await worker.pi.handlers.get("before_agent_start")!(
+      { ...startEvent, prompt: "[ViBoard plan t1 auth-refresh] research" },
+      worker.fake.ctx,
+    );
+    for (const toolName of ["bash", "eval", "python"]) {
+      expect(await callTool(worker, toolName, { command: "touch src/auth.ts" })).toBeUndefined();
+    }
+    const blocked = await callTool(worker, "write", { path: "src/auth.ts", content: "" });
+    expect(blocked).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("Do not edit working-tree files; report back"),
+    });
+    expect(await callTool(worker, "write", { path: "local://notes.md", content: "# Notes" })).toBeUndefined();
+  });
+
   test("a plan-file read binds a worker that had no snapshot yet", async () => {
     const worker = setup({ kind: "sub", agentId: "0-Reader", parentId: "Main", artifactsDir: artifacts });
     expect(await callTool(worker, "read", { path: "local://Auth-refresh-plan.md" })).toBeUndefined();
@@ -13764,6 +13837,10 @@ describe("plan workspace isolation", () => {
       block: true,
       reason: expect.stringContaining("plan t1 (Auth-refresh)"),
     });
+    expect(await callTool(worker, "bash", { command: "rm -rf src" })).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("plan t1 (Auth-refresh)"),
+    });
   });
 
   test("an approved plan never binds a marker prompt or a plan-file read", async () => {
@@ -13793,6 +13870,7 @@ describe("plan workspace isolation", () => {
     const worker = setup({ kind: "sub", agentId: "0-Free", parentId: "Main", artifactsDir: artifacts });
     expect(await callTool(worker, "write", { path: "src/auth.ts", content: "" })).toBeUndefined();
     expect(await callTool(worker, "write", { path: "agent://0-Peer", content: "hi" })).toBeUndefined();
+    expect(await callTool(worker, "bash", { command: "touch src/auth.ts" })).toBeUndefined();
   });
 
   test("a spawn brief without a marker binds by the plan slug and publishes the run", async () => {
@@ -13963,6 +14041,7 @@ describe("plan workspace isolation", () => {
       worker.fake.ctx,
     );
     expect(await callTool(worker, "write", { path: "src/auth.ts", content: "" })).toMatchObject({ block: true });
+    expect(await callTool(worker, "bash", { command: "rm -rf src" })).toMatchObject({ block: true });
     await seed(main.pi, main.fake, [
       ...DRAFTING_PLAN,
       ...planEvents(planChoiceHtml()).slice(1),
@@ -13970,6 +14049,7 @@ describe("plan workspace isolation", () => {
     ]);
     expect(snapshotRuns()).toEqual([]);
     expect(await callTool(worker, "write", { path: "src/auth.ts", content: "" })).toBeUndefined();
+    expect(await callTool(worker, "bash", { command: "rm -rf src" })).toBeUndefined();
   });
 });
 

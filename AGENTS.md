@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1857 pass / 0
-fail / 21,917 expect() calls across 28 files, Bun 1.4.5; measured 2027-01-01).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1866 pass / 0
+fail / 21,978 expect() calls across 28 files, Bun 1.4.5; measured 2027-01-01).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,7 +15,7 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.69.4`.
+  repository), AGPL-3.0-only, version `0.70.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 36 source files (23 in `src/`, 13 in `src/tui/`), about 36.2k lines; 28 `bun:test` files plus one
@@ -675,10 +675,13 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   restores `board.seq`.
 - The per-stage `planGate` tail block lists every open plan thread grouped by stage and states each
   stage's duty once (drafting not proposed, review not implementable, approved implement-then-ask-to-close);
-  `PLAN_FORM_SENTENCE` covers an open form. A bound run's first `edit`/`write`/`ast_edit` against
-  an unapproved plan appends one `notice:"gate"` row.
+  `PLAN_FORM_SENTENCE` covers an open form. A bound run's first `edit`/`write`/`ast_edit`, or
+  command-tool execution while `planGateShellTools` is on, against an unapproved plan appends one
+  `notice:"gate"` row.
 - Workspace isolation is the enforceable half: a worker bound to an unapproved plan gets a public
-  `tool_call` refusal for `edit`/`write`/`ast_edit` whose targets leave the session `local://` root.
+  `tool_call` refusal for `edit`/`write`/`ast_edit` whose targets leave the session `local://` root;
+  `bash`/`eval`/`python` (`PLAN_GATE_SHELL_TOOLS`, classified by `planGateToolKind`) are refused
+  for a bound run while `planGateShellTools` is true, and edit gating is unchanged when it is false.
   A `write` to a direct `agent://<id>` peer-message target (optionally `?progress`) is an IRC
   message, not a filesystem write: `planGateMessageWrite` exempts it from `writesInsideLocal` and
   `writesOnlyLocal` in both gate halves, while `/model` and `/effort` control subpaths and other
@@ -992,7 +995,7 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 |`hardUpdateDeadlineSeconds`|600|`contextTool`|true|
 |`compactPrompt`|`auto`|`closedThreadRetentionSeconds`|900|
 |`closedThreadRetentionMax`|100|`threadMessageRetention`|100|
-|`telegraphicNudge`|true| | |
+|`telegraphicNudge`|true|`planGateShellTools`|true|
 
 - Defaults live in three places: `package.json` `omp.settings`, `DEFAULT_KNOBS`/
   `DEFAULT_PANE_LAYOUT` in `src/settings.ts`, and the `docs/MORE.md` table.
@@ -1008,7 +1011,10 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 - Settings timing: layout and most knobs apply on the next board open; nudge/await/rename/Worker/deadline
   and retention knobs apply from the next turn or board open. `compactPrompt` is latched on the
   session's first vibe turn and clears when the session reloads or shuts down, so changing it or
-  the model takes effect in a new session or after a restart. The board snapshots status settings
+  the model takes effect in a new session or after a restart. `planGateShellTools` is read live: the
+  blocking `tool_call` half awaits `knobsFor` for each bound call, so a change applies to that
+  worker's next call without a board reopen; the synchronous gate notice watcher reads the cached
+  `planGateShellKnob` refreshed by the latest `knobsFor` read. The board snapshots status settings
   at open because the host emits no settings-change event.
 
 ### Guards
@@ -1061,7 +1067,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.69.4  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.70.0  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1211,7 +1217,7 @@ is a regression even when the suite is green.
 |`test/host-worker.test.ts`|`createWorkerHost` guarded branches: unavailable session/seams return undefined; spawn/steer/follow-up/kill/list/persisted/delivery/subscribe pure branches|
 |`test/host-contract.test.ts`|`createWorkerToolSession` and `workerHostAvailable` host-shape contract probes|
 |`test/telegraphic.test.ts`|Telegraphic detector fixtures, units, `TelegraphicGuard`, `bodyHash`/note helpers|
-|`package.json`|Manifest: `omp.extensions`, 22 settings knobs, scripts, exact dev pins, `files`|
+|`package.json`|Manifest: `omp.extensions`, 23 settings knobs, scripts, exact dev pins, `files`|
 |`tsconfig.json`|Typecheck only: ES2022, `module: "Preserve"`, `moduleResolution: "bundler"`, `noEmit`, `strict`, `isolatedModules`, `types: ["bun"]`, `include: ["src","test"]`|
 |`skills/viboard/SKILL.md`|Shipped director skill: one thread per topic, operator-only decisions, forms, plan protocol, worker tools and host `wait`, Worker relay, resume, close discipline|
 |`skills/context-control/SKILL.md`|Shipped context skill: workflow, thrash failure modes, decision table, three stopping rules|
@@ -1238,8 +1244,11 @@ is a regression even when the suite is green.
   PR). Every workflow job runs on the org self-hosted runners (`hosted in praxis.red`), and the repo
   stays in that runner group; the trust boundary is the review policy (external contributors require
   approval; CI-workflow PRs from outside the organization are rejected), since a fork PR runs its own
-  workflow definition. No lint/format
-  config, no coverage config, no `bunfig.toml`, no preload, no snapshots.
+  workflow definition. The `Install bun` step in every workflow resolves the latest stable Bun
+  release tag (strict `bun-vX.Y.Z`; canary/beta/alpha builds are rejected) and installs that exact
+  tag, so CI picks up Bun's security fixes; the "measured 1.4.5" notes are local reference
+  measurements, not a CI pin. No lint/format config, no coverage config, no `bunfig.toml`, no
+  preload, no snapshots.
 - `.gitignore` is a stock template with no project edits; it swallows `lib/`, `build/`, `dist/`,
   `out/`, `var/`, and `target/`. Do not add code under those names. `.omp/`, `.idea/`, and `.swival/`
   are excluded only by clone-local `.git/info/exclude`, so a fresh clone shows them as untracked.
@@ -1279,8 +1288,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2027-01-01 with Bun 1.4.5: **1857 pass / 0 fail / 21,917 expect() calls across 28
-  files** (5.82 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2027-01-01 with Bun 1.4.5: **1866 pass / 0 fail / 21,978 expect() calls across 28
+  files** (5.83 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
   `src/<module>.ts` for 21 of them, including `worker-runtime`, `host-worker`, `host-contract`,
@@ -1371,7 +1380,7 @@ is a regression even when the suite is green.
   `origin/main` commit. The marketplace parity test must pass, or the gate fails before anything is
   pushed.
 
-- Current state: `main` at `0.69.4`; newest tag `v0.69.4` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.70.0`; newest tag `v0.70.0` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

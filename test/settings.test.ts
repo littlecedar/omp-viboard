@@ -74,6 +74,9 @@ describe("settings", () => {
     expect(defaults.awaitJudgeThreshold).toBe(DEFAULT_KNOBS.awaitJudgeThreshold);
     expect(defaults.contextTool).toBe(DEFAULT_KNOBS.contextTool);
     expect(manifest.omp.settings.contextTool).toMatchObject({ type: "boolean", default: true });
+    expect(defaults.planGateShellTools).toBe(DEFAULT_KNOBS.planGateShellTools);
+    expect(DEFAULT_KNOBS.planGateShellTools).toBe(true);
+    expect(manifest.omp.settings.planGateShellTools).toMatchObject({ type: "boolean", default: true });
     expect(defaults.compactPrompt).toBe(DEFAULT_KNOBS.compactPrompt);
     expect(manifest.omp.settings.compactPrompt).toMatchObject({
       type: "enum",
@@ -172,7 +175,7 @@ describe("settings", () => {
 test("the manifest no longer exposes single-deadline key", () => {
     expect(manifest.omp.settings.responseDeadlineMinutes).toBeUndefined();
     expect(manifest.omp.settings.successiveReplyDeadlineMinutes).toBeUndefined();
-    expect(Object.keys(manifest.omp.settings)).toHaveLength(22);
+    expect(Object.keys(manifest.omp.settings)).toHaveLength(23);
   });
 
   test("initialReplyDeadlineSeconds floors, accepts numeric strings, and clamps", () => {
@@ -261,6 +264,16 @@ test("the manifest no longer exposes single-deadline key", () => {
     expect(readKnobs({ telegraphicNudge: "true" }).telegraphicNudge).toBe(true);
     expect(readKnobs({ telegraphicNudge: 0 }).telegraphicNudge).toBe(true);
     expect(readKnobs({ telegraphicNudge: "no" }).telegraphicNudge).toBe(true);
+  });
+
+  test("planGateShellTools defaults on and accepts booleans and boolean strings only", () => {
+    expect(readKnobs({}).planGateShellTools).toBe(true);
+    expect(readKnobs({ planGateShellTools: false }).planGateShellTools).toBe(false);
+    expect(readKnobs({ planGateShellTools: "false" }).planGateShellTools).toBe(false);
+    expect(readKnobs({ planGateShellTools: "true" }).planGateShellTools).toBe(true);
+    for (const junk of [0, "no", null, undefined, {}]) {
+      expect(readKnobs({ planGateShellTools: junk }).planGateShellTools).toBe(true);
+    }
   });
 
   test("awaitJudgeThreshold floors, accepts numeric strings, and clamps to 0-100", () => {

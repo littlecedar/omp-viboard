@@ -338,6 +338,25 @@ describe("collapseProgressLines", () => {
     expect(collapseProgressLines(overCap)).toBe(overCap);
   });
 
+  test("returns a crafted space-separated bar-run line unchanged at the cap", () => {
+    const crafted = Array(49_999).fill("###").join(" ");
+    expect(crafted.length).toBeLessThanOrEqual(PROGRESS_COLLAPSE_MAX_CHARS);
+    expect(collapseProgressLines(crafted)).toBe(crafted);
+  });
+
+  test("collapses delimited bar runs and leaves undelimited ones untouched", () => {
+    const bracketed = ["[###] 1 ok", "[###] 2 ok", "[###] 3 ok"].join("\n");
+    expect(collapseProgressLines(bracketed)).toBe(
+      ["[… 2 earlier progress lines collapsed]", "[###] 3 ok"].join("\n"),
+    );
+    const piped = ["|###| 1 ok", "|###| 2 ok", "|###| 3 ok"].join("\n");
+    expect(collapseProgressLines(piped)).toBe(
+      ["[… 2 earlier progress lines collapsed]", "|###| 3 ok"].join("\n"),
+    );
+    const undelimited = ["### 1 ok", "### 2 ok", "### 3 ok"].join("\n");
+    expect(collapseProgressLines(undelimited)).toBe(undelimited);
+  });
+
   test("is idempotent", () => {
     const input = [
       " 10%|█     | 1/5",

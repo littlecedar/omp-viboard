@@ -462,10 +462,17 @@ alone. If a rewrite fails, the original result is returned unchanged.
 
 ### Plans
 
+| Setting | Default | Description |
+| --- | ---: | --- |
+| `planGateShellTools` | `true` | Plan gate shell tools — refuse bash, eval and python for workers bound to an unapproved plan until the operator approves it. Off lets bound workers run command tools before approval; working-tree edits stay refused. |
+
 An undecided plan is not approval. While drafting or in review, the director will not start or steer
 implementation workers. A worker bound to an unapproved plan may research and write its
-`local://` plan file, but working-tree edits are refused before they run; a write that still slips
-through adds a notice to the plan thread. A `write` to a direct `agent://<id>` message target
+`local://` plan file, but working-tree edits, and by default command tools (`bash`, `eval`,
+`python`), are refused before they run; a write or, while `planGateShellTools` is on, a command
+execution that still slips through adds a notice to the plan thread. Setting
+`planGateShellTools: false` relaxes only the command refusal; working-tree edits stay refused. A
+`write` to a direct `agent://<id>` message target
 messages a peer over IRC instead of writing a file; subpaths such as `/model` and `/effort` stay
 gated. The binding follows the spawn or task brief, a steer, the worker's opening prompt, or its
 read of the plan file, and it reaches that worker's descendants.

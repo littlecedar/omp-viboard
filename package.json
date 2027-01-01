@@ -1,6 +1,6 @@
 {
   "name": "omp-viboard",
-  "version": "0.69.4",
+  "version": "0.70.0",
   "description": "Threaded, non-blocking question board with HTML forms for omp vibe mode",
   "private": true,
   "type": "module",
@@ -163,6 +163,11 @@
         "type": "boolean",
         "default": true,
         "description": "Context control — the viboard_context tool thins chosen tool output and pins facts for the next summary; off refuses every action and hides its skill."
+      },
+      "planGateShellTools": {
+        "type": "boolean",
+        "default": true,
+        "description": "Plan gate shell tools — refuse bash, eval and python for workers bound to an unapproved plan until the operator approves it. Off lets bound workers run command tools before approval; working-tree edits stay refused."
       },
       "compactPrompt": {
         "type": "enum",

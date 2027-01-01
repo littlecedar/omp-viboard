@@ -42,7 +42,6 @@ function charClassOf(chars: string): string {
 }
 
 const BAR_RUN_RE = new RegExp(`[${charClassOf(PROGRESS_BAR_CHARS)}]+`, "g");
-const BAR_MARKER_RUNS_RE = new RegExp(`[${charClassOf(PROGRESS_BAR_CHARS)}]{3,}`, "g");
 const LEADING_SPINNER_RE = new RegExp(
   `^(?:[\\u2800-\\u28FF]|[${charClassOf(PROGRESS_ASCII_SPINNER_CHARS)}](?=\\s))`,
 );
@@ -112,30 +111,52 @@ function collapseCarriageReturns(line: string): string {
   return "";
 }
 
-function barRunDelimited(line: string, start: number, end: number): boolean {
-  let open: string | undefined;
-  for (let index = start - 1; index >= 0; index -= 1) {
-    const char = line[index]!;
-    if (char === " " || char === "\t" || PROGRESS_BAR_CHARS.includes(char)) continue;
-    if (char === "[") open = "]";
-    else if (char === "|") open = "|";
-    break;
-  }
-  if (open === undefined) return false;
-  for (let index = end; index < line.length; index += 1) {
-    const char = line[index]!;
-    if (char === open) return true;
-    if (char === " " || char === "\t" || PROGRESS_BAR_CHARS.includes(char)) continue;
-    return false;
-  }
-  return false;
-}
-
+/**
+ * Reports whether the line shows a progress bar: a run of at least three bar
+ * glyphs that a percent, fraction or rate already marks as a line marker, or a
+ * bar run bracketed by the same delimiter (`[...]` or `|...|`). Ignorable
+ * characters (space, tab and bar glyphs) form regions between significant
+ * characters, and every run inside one region shares that region's opening and
+ * closing delimiter, so a single left-to-right pass tracks the delimiter that
+ * opened each region instead of rescanning the line once per run.
+ */
 function hasProgressBar(line: string, hasLineMarker: boolean): boolean {
-  const runs = [...line.matchAll(BAR_MARKER_RUNS_RE)];
-  if (runs.length === 0) return false;
-  if (hasLineMarker) return true;
-  return runs.some(run => barRunDelimited(line, run.index, run.index + run[0].length));
+  let runLength = 0;
+  let regionHasRun = false;
+  let previousDelimiter: string | undefined;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index]!;
+    if (PROGRESS_BAR_CHARS.includes(char)) {
+      runLength += 1;
+      continue;
+    }
+    const runEnded = runLength >= 3;
+    runLength = 0;
+    if (char === " " || char === "\t") {
+      if (runEnded) {
+        regionHasRun = true;
+        if (hasLineMarker) return true;
+      }
+      continue;
+    }
+    // A significant character closes the region that just ended.
+    if (runEnded) {
+      regionHasRun = true;
+      if (hasLineMarker) return true;
+    }
+    if (regionHasRun) {
+      if (
+        (previousDelimiter === "[" && char === "]") ||
+        (previousDelimiter === "|" && char === "|")
+      ) {
+        return true;
+      }
+      regionHasRun = false;
+    }
+    previousDelimiter = char;
+  }
+  // A run still open at the end of the line has no closing delimiter.
+  return runLength >= 3 && hasLineMarker;
 }
 
 function progressSkeleton(line: string): string | undefined {

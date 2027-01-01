@@ -1,5 +1,5 @@
 {
   "name": "omp-viboard",
-  "version": "0.69.4",
+  "version": "0.70.0",
   "description": "Threaded discussion style, non-blocking vibe mode for oh-my-pi"
 }
