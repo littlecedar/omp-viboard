@@ -1,6 +1,6 @@
 ---
 name: viboard
-description: Ask the operator through ViBoard threads instead of chat whenever the viboard tools are available: open one thread per topic, keep each thread current, and ask to close it once settled.
+description: "Ask the operator through ViBoard threads instead of chat whenever the viboard tools are available: open one thread per topic, keep each thread current, and ask to close it once settled."
 ---
 
 # Talking to the operator on the board

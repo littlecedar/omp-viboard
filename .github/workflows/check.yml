@@ -50,6 +50,8 @@ jobs:
           set -euo pipefail
           v="${GITHUB_REF_NAME#v}"
           test "$(jq -r .version package.json)" = "$v"
+          test "$(jq -r .version .plugin/plugin.json)" = "$v"
+          test "$(jq -r .version .codex-plugin/plugin.json)" = "$v"
           test "$(jq -r '.plugins[0].version' .omp-plugin/marketplace.json)" = "$v"
           test "$(jq -r '.plugins[0].source.ref' .omp-plugin/marketplace.json)" = "v$v"
       - name: Publish the release
