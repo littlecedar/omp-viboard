@@ -188,6 +188,7 @@ import {
   budgetState,
   budgetWallclockMs,
   buildAdvisorEvent,
+  buildAutomatedOperatorEvent,
   buildBudgetEvent,
   buildBudgetTimeEvent,
   buildCloseEvent,
@@ -239,6 +240,7 @@ import {
   parseBudgetArgs,
   planClosedThreadPrune,
   planThreadTrim,
+  QUESTION_EMPTY_PROMPT_TEXT,
   REVIEW_REQUEST,
   REVIEW_ROW,
   sanitizeText,
@@ -5609,7 +5611,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     if (thread?.status !== "open") return;
     seedTurnThread(item.threadId);
     noteOperatorActivity();
-    const event = buildReplyEvent(item.threadId, item.rowText, Date.now(), item.data, item.notice);
+    const event =
+      item.automated === true
+        ? buildAutomatedOperatorEvent(item.threadId, item.rowText, Date.now())
+        : buildReplyEvent(item.threadId, item.rowText, Date.now(), item.data, item.notice);
     try {
       pi.appendEntry(EVENT_TYPE, event);
     } catch {
@@ -5627,7 +5632,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     } else if (item.closeRequest === "close") {
       // The reply above stored the operator's answer first, so the close cannot lose it.
       closeCommittedThread(ctx, item.threadId, "close-request", item.closeAnswer);
-    } else pendingAckThreadId = item.threadId;
+    } else if (item.automated !== true) pendingAckThreadId = item.threadId;
     syncPlanGate(ctx);
   };
 
@@ -6072,7 +6077,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    */
   const openQuestionThread = (
     ctx: ExtensionContext,
-    input: { parentId: string; field: string; label: string; text: string },
+    input: { parentId: string; field: string; label: string; text: string; entered: boolean },
   ): { ok: true; id: string } | { ok: false; error: string } => {
     const parent = board.threads.get(input.parentId);
     if (!parent || parent.status !== "open") {
@@ -6110,6 +6115,19 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       return { ok: false, error: "ViBoard: could not open the QUESTION thread; nothing changed." };
     }
     if (text !== "") persistDraft(event.id, text);
+    if (!input.entered) {
+      enqueueInput(
+        ctx,
+        {
+          message: formatReplyMessage(board.threads.get(event.id)!, QUESTION_EMPTY_PROMPT_TEXT),
+          oversight: false,
+          threadId: event.id,
+          rowText: QUESTION_EMPTY_PROMPT_TEXT,
+          automated: true,
+        },
+        "ViBoard: QUESTION prompt saved locally but could not be delivered",
+      );
+    }
     afterBoardChange(ctx);
     return { ok: true, id: event.id };
   };
@@ -6292,6 +6310,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       if (awaitingOperator(thread)) continue;
       for (const [index, message] of thread.messages.entries()) {
         if (message.author !== "operator" || message.notice !== undefined) continue;
+        if (message.automated === true) continue;
         const real = !(index === 0 && message.text === thread.title);
         if (found === undefined) {
           found = { id: thread.id, at: message.at, real };

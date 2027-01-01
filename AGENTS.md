@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1874 pass / 0
-fail / 22,068 expect() calls across 28 files, Bun 1.4.5; measured 2027-01-01).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1881 pass / 0
+fail / 22,153 expect() calls across 28 files, Bun 1.4.5; measured 2027-01-01).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,7 +15,7 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.71.4`.
+  repository), AGPL-3.0-only, version `0.72.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 36 source files (23 in `src/`, 13 in `src/tui/`), about 36.2k lines; 28 `bun:test` files plus one
@@ -292,7 +292,10 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   stay in the flattened QUESTION group. The board's list merges board threads with live Worker
   mirrors through `orderedThreads([...board, ...mirrors], sort)`. `awaitingOperator` is false for
   oversight and TODO threads; a QUESTION with only its seeded Director opening row is also waiting
-  on the operator until they write. The Threads pane draws the plan-rooted QUESTION connector
+  on the operator until they write. Empty-field discuss opens a QUESTION with an automated Operator
+  prompt row asking the Director to explain the linked question and recommend an answer, so the
+  thread becomes listable; the row is not an operator answer, form answer, close consent, or
+  default thread. The Threads pane draws the plan-rooted QUESTION connector
   (three columns per depth, selection bar at column 0, `theme.symbols.box` glyphs, rails retained
   when scrolled off the top).
 - Drafts are a second entry family (`omp-viboard-draft`): per-thread composer text is saved when
@@ -312,7 +315,13 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   `question` requires an open topic/plan/question parent with an active form, a non-empty label
   (field 1-200, label 1-2,000) and no other open child for the same field; the opening row is
   Director-authored with the complete field question (title stays capped at 120) and the operator's
-  typed text stays only in the persisted draft. Child QUESTIONs may nest, an open direct child blocks
+  typed text stays only in the persisted draft. Discussing a field with no operator-entered text
+  (non-whitespace typed or `Other` text; untouched prefills and picks alone do not count) queues a
+  durable automated Operator prompt (`automated: true` on the reply, valid only on a QUESTION with
+  no `data`/`notice`) asking the Director to explain the linked question and recommend an answer;
+  it counts as an operator move for deadlines and `lastReplyMessage`, but never as an operator
+  answer, close consent, ack, recall/ship, default-thread target, or backfill (older builds read it
+  as a plain Operator reply). Child QUESTIONs may nest, an open direct child blocks
   submitting the parent form and blocks closing or splitting the parent (`error: "open children"`
   from `viboard_close`, naming every open child), and only an explicit `closeAnswer` closes a
   QUESTION with its accepted answer (clipped to 4,000 for backfill); an answerless QUESTION close or
@@ -325,9 +334,10 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   and refuses while another form is open (`error: "form open"`), a close request is already pending
   (`error: "pending"`), or open direct QUESTION children exist (`error: "open children"`). A
   QUESTION never closes directly: `viboard_close` requires `answer` (1-2,000 characters) and posts
-  the same close-request form carrying `proposedAnswer`, preselecting `keep` with an optional
-  clarification; accepting stores the reply, closes with `closeAnswer`, and backfills the parent
-  form field, while keeping requires a clarification and delivers it. `closeCommittedThread` rechecks
+  the same close-request form carrying `proposedAnswer`, preselecting `close` (accept; plain close
+  forms still preselect `keep`) with an optional clarification; accepting stores the reply, closes
+  with `closeAnswer`, and backfills the parent form field, while keeping requires a clarification
+  and delivers it. `closeCommittedThread` rechecks
   open children and requires a sanitized non-empty accepted answer for QUESTION closes (no
   answerless fallback). Close-request forms (plain and QUESTION) offer no discuss button or `C-d`,
   and a form whose linked QUESTIONs are open paints Submit muted and disables Enter/Ctrl+Enter/click
@@ -1076,7 +1086,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.71.4  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.72.0  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1389,7 +1399,7 @@ is a regression even when the suite is green.
   queue, and tags the squashed `origin/main` commit. The marketplace parity test must pass, or the
   gate fails before anything is pushed.
 
-- Current state: `main` at `0.71.4`; newest tag `v0.71.4` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.72.0`; newest tag `v0.72.0` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -1418,7 +1428,9 @@ Facts an operator or support reader relies on; they have no better home.
   the operator's request as the agreement, even while another form or close request is pending. A
   `ctrl-r` request alone never closes the thread; if the director does not agree, nothing closes.
 - A `QUESTION` opens from a parent form field (label 1-2,000) with the complete field question as
-  its Director-authored opening row while the operator's typed text stays only in the draft. A
+  its Director-authored opening row while the operator's typed text stays only in the draft; an
+  empty-field discuss instead queues an automated Operator prompt for the Director to explain and
+  recommend an answer. A
   thread with open direct `QUESTION` children refuses closing and plan split (`viboard_close`
   returns `error: "open children"` naming every open child) and refuses answerless QUESTION closes.
   Close-request forms (plain and QUESTION) have no discuss button or `C-d`, show a human caption

@@ -91,10 +91,12 @@ import {
   PANE_SHAPE_MIRROR_KEY,
   PANE_SHAPE_TYPE,
   QUESTION_CLOSE_REQUEST_TEXT,
+  QUESTION_EMPTY_PROMPT_TEXT,
   REVIEW_REQUEST,
   REVIEW_ROW,
   TODO_TASK_GLOBAL_KEY,
   activeFormMessage,
+  awaitingOperator,
   buildProposeEvent,
   closeRequestHtml,
   formatCloseByOperatorRequestResult,
@@ -1757,6 +1759,21 @@ describe("tool actions", () => {
     const result = await tool.execute("3", { action: "post", text: "third" }, undefined, undefined, fake.ctx);
     expect(result.details).toMatchObject({ action: "post", id: "t1" });
     expect(result.content[0].text).toBe("Posted to ViBoard thread t1.");
+  });
+
+  test("post without a thread skips an automated Operator prompt on a QUESTION", async () => {
+    const { pi, tool, fake } = setup();
+    const now = Date.now();
+    const form = '<form><p>Which database?</p><label><input type="radio" name="db" value="sqlite"> SQLite</label></form>';
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t1", title: "One", text: "Which?", html: form, at: now - 4 } });
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "question", id: "t2", title: "Which database?", parentId: "t1", field: "db", label: "Which database?", at: now - 3 } });
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t2", text: QUESTION_EMPTY_PROMPT_TEXT, automated: true, at: now } });
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t3", title: "Two", text: "second", at: now - 2 } });
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t3", text: "answer", at: now - 1 } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    const result = await tool.execute("1", { action: "post", text: "third" }, undefined, undefined, fake.ctx);
+    expect(result.details).toMatchObject({ action: "post", id: "t3" });
+    expect(result.content[0].text).toBe("Posted to ViBoard thread t3.");
   });
 
   test("read without a thread reads the operator's last thread, but close refuses", async () => {
@@ -8979,6 +8996,21 @@ describe("deadline", () => {
     await tick(0);
     await tick(30_000);
     expect(nudges(pi)).toHaveLength(1);
+  });
+
+  test("an automated Operator prompt anchors the initial deadline on its QUESTION", async () => {
+    const { pi, fake } = setup();
+    const now = Date.now();
+    const form = '<form><p>Which database?</p><label><input type="radio" name="db" value="sqlite"> SQLite</label></form>';
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "open", id: "t1", title: "Which?", text: "first", html: form, at: now - 2 } });
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "question", id: "t2", title: "Which database?", parentId: "t1", field: "db", label: "Which database?", at: now - 1 } });
+    pi.entries.push({ customType: EVENT_TYPE, data: { v: 1, kind: "reply", id: "t2", text: QUESTION_EMPTY_PROMPT_TEXT, automated: true, at: now } });
+    await pi.handlers.get("session_start")!({}, fake.ctx);
+    await tick(29_000);
+    expect(nudges(pi)).toHaveLength(0);
+    await tick(1_000);
+    expect(nudges(pi)).toHaveLength(1);
+    expect(nudges(pi)[0]!.text).toContain('t2 "Which database?" (waiting 30s)');
   });
 
   test("an event arriving with another context leaves one deadline timer, not two", async () => {
@@ -19082,6 +19114,7 @@ describe("QUESTION threads", () => {
       field: "db",
       label: "Which database?",
       text: "why",
+      entered: true,
     });
     expect(opened.ok).toBe(true);
     if (!opened.ok) throw new Error(opened.error);
@@ -19097,6 +19130,156 @@ describe("QUESTION threads", () => {
     expect(result.details.error).toBeUndefined();
     expect(result.content[0]!.text).toBe(formatQuestionCloseRequestResult(id));
   };
+
+  test("empty-field discuss queues an automated Operator prompt the Director answers", async () => {
+    const { pi, fake, deps, close } = await openBoard({
+      seed: async (pi, fake) => {
+        await viboardTool(pi).execute(
+          "open",
+          { action: "open", title: "Storage", text: "Which?", html: QUESTION_FORM },
+          undefined,
+          undefined,
+          fake.ctx,
+        );
+      },
+    });
+    const tool = viboardTool(pi);
+    try {
+      // A plain Director run holds the queued prompt until its next yield.
+      await pi.handlers.get("agent_start")!({}, fake.ctx);
+      const opened = deps.openQuestion!({
+        parentId: "t1",
+        field: "db",
+        label: "Which database?",
+        text: "",
+        entered: false,
+      });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) throw new Error(opened.error);
+      const thread = deps.board().threads.get(opened.id)!;
+      expect(thread.messages).toEqual([{ author: "director", text: "Which database?", at: expect.any(Number) }]);
+      expect(awaitingOperator(thread)).toBe(true);
+      // The prompt is queued, not committed: recall/ship skip it and close waits.
+      expect(deps.queueHint!(opened.id)).toBeUndefined();
+      expect(deps.recallQueued!(opened.id)).toBeUndefined();
+      expect(await deps.shipQueued!(opened.id)).toBeUndefined();
+      const refused = await tool.execute(
+        "c1",
+        { action: "close", thread: opened.id, answer: "postgres" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(refused.details).toMatchObject({ action: "close", id: opened.id, error: "pending" });
+      expect(refused.content[0]!.text).toContain("queued input");
+      // A second discuss on the same field still refuses as already open without another prompt.
+      const duplicate = deps.openQuestion!({
+        parentId: "t1",
+        field: "db",
+        label: "Which database?",
+        text: "",
+        entered: false,
+      });
+      expect(duplicate.ok).toBe(false);
+      if (!duplicate.ok) expect(duplicate.error).toContain("already open");
+      expect(pi.sent.filter(entry => entry.text.includes(QUESTION_EMPTY_PROMPT_TEXT))).toEqual([]);
+      await pi.handlers.get("agent_end")!({}, fake.ctx);
+      await drain();
+      expect(thread.messages).toHaveLength(2);
+      const prompt = thread.messages[1]!;
+      expect(prompt).toMatchObject({
+        author: "operator",
+        text: QUESTION_EMPTY_PROMPT_TEXT,
+        automated: true,
+      });
+      expect(prompt.data).toBeUndefined();
+      expect(prompt.notice).toBeUndefined();
+      expect(awaitingOperator(thread)).toBe(false);
+      expect(lastReplyMessage(thread)).toBe(prompt);
+      expect(pi.sent.filter(entry => entry.text.includes(QUESTION_EMPTY_PROMPT_TEXT))).toEqual([
+        expect.objectContaining({ text: formatReplyMessage(thread, QUESTION_EMPTY_PROMPT_TEXT) }),
+      ]);
+      expect(pi.sent.at(-1)!.text).toContain(`[ViBoard thread ${opened.id}]`);
+      expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE)).toEqual([]);
+      expect(eventsOf(pi).at(-1)).toMatchObject({
+        kind: "reply",
+        id: opened.id,
+        text: QUESTION_EMPTY_PROMPT_TEXT,
+        automated: true,
+      });
+      expect(eventsOf(pi).at(-1)).not.toHaveProperty("data");
+      expect(eventsOf(pi).at(-1)).not.toHaveProperty("notice");
+      const rebuilt = rebuildBoard(fake.ctx.sessionManager.getBranch());
+      expect(rebuilt.threads.get(opened.id)!.messages[1]).toMatchObject({
+        author: "operator",
+        text: QUESTION_EMPTY_PROMPT_TEXT,
+        automated: true,
+      });
+      // The automated row arms no operator acknowledgment prompt.
+      await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, fake.ctx);
+      const tail = (await pi.handlers.get("context")!({ type: "context", messages: [] }, fake.ctx)) as
+        | { messages: Array<{ content?: unknown }> }
+        | undefined;
+      expect((tail?.messages.at(-1)?.content as string | undefined) ?? "").not.toContain(VIBOARD_ACK_PROMPT_MARKER);
+      // Once delivered, the director can post its close request.
+      const posted = await tool.execute(
+        "c2",
+        { action: "close", thread: opened.id, answer: "postgres" },
+        undefined,
+        undefined,
+        fake.ctx,
+      );
+      expect(posted.details.error).toBeUndefined();
+      expect(posted.content[0]!.text).toBe(formatQuestionCloseRequestResult(opened.id));
+    } finally {
+      await close();
+    }
+  });
+
+  test("prefilled field text still prompts when the operator entered nothing and keeps the draft", async () => {
+    const form = [
+      "<form><p>Notes</p>",
+      '<label>Notes <input type="text" name="notes" value="prefilled"></label>',
+      "</form>",
+    ].join("");
+    const { pi, fake, deps, close } = await openBoard({
+      seed: async (pi, fake) => {
+        await viboardTool(pi).execute(
+          "open",
+          { action: "open", title: "Notes", text: "Which?", html: form },
+          undefined,
+          undefined,
+          fake.ctx,
+        );
+      },
+    });
+    try {
+      const opened = deps.openQuestion!({
+        parentId: "t1",
+        field: "notes",
+        label: "Notes",
+        text: "prefilled",
+        entered: false,
+      });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) throw new Error(opened.error);
+      await drain();
+      const thread = deps.board().threads.get(opened.id)!;
+      expect(thread.messages).toMatchObject([
+        { author: "director", text: "Notes" },
+        { author: "operator", text: QUESTION_EMPTY_PROMPT_TEXT, automated: true },
+      ]);
+      expect(thread.messages).toHaveLength(2);
+      expect(pi.entries.filter(entry => entry.customType === DRAFT_TYPE).map(entry => entry.data)).toContainEqual(
+        expect.objectContaining({ id: opened.id, text: "prefilled" }),
+      );
+      expect(pi.sent.some(entry => entry.text === formatReplyMessage(thread, QUESTION_EMPTY_PROMPT_TEXT))).toBe(
+        true,
+      );
+    } finally {
+      await close();
+    }
+  });
 
   test("viboard_close on a QUESTION needs a proposed answer and posts a close request, never a close", async () => {
     const { pi, fake, deps, tool, close, questionId } = await openQuestionBoard();
@@ -19326,6 +19509,7 @@ describe("QUESTION threads", () => {
         field: "notes",
         label: "Notes",
         text: "detail",
+        entered: true,
       });
       expect(nested.ok).toBe(true);
       if (!nested.ok) throw new Error(nested.error);
@@ -19334,6 +19518,7 @@ describe("QUESTION threads", () => {
         field: "notes",
         label: "Notes",
         text: "",
+        entered: false,
       });
       expect(duplicate.ok).toBe(false);
       if (!duplicate.ok) expect(duplicate.error).toContain("already open");
@@ -19368,6 +19553,7 @@ describe("QUESTION threads", () => {
         field: "db",
         label: "Which database?",
         text: "",
+        entered: false,
       });
       expect(duplicate.ok).toBe(false);
       if (!duplicate.ok) expect(duplicate.error).toContain("already open");
@@ -19384,6 +19570,7 @@ describe("QUESTION threads", () => {
         field: "x",
         label: "X",
         text: "",
+        entered: false,
       });
       expect(noForm.ok).toBe(false);
       if (!noForm.ok) expect(noForm.error).toContain("no active form");
@@ -19392,6 +19579,7 @@ describe("QUESTION threads", () => {
         field: "",
         label: "X",
         text: "",
+        entered: false,
       });
       expect(badField.ok).toBe(false);
       const emptyLabel = deps.openQuestion!({
@@ -19399,6 +19587,7 @@ describe("QUESTION threads", () => {
         field: "other",
         label: "   ",
         text: "",
+        entered: false,
       });
       expect(emptyLabel.ok).toBe(false);
       if (!emptyLabel.ok) expect(emptyLabel.error).toContain(`1-${MAX_QUESTION_LABEL}`);
@@ -19407,6 +19596,7 @@ describe("QUESTION threads", () => {
         field: "other",
         label: "x".repeat(MAX_QUESTION_LABEL + 1),
         text: "",
+        entered: false,
       });
       expect(longLabel.ok).toBe(false);
       if (!longLabel.ok) expect(longLabel.error).toContain(`1-${MAX_QUESTION_LABEL}`);
@@ -19430,12 +19620,18 @@ describe("QUESTION threads", () => {
         field: "other",
         label,
         text: "",
+        entered: false,
       });
       expect(long.ok).toBe(true);
       if (!long.ok) throw new Error(long.error);
+      await drain();
       const longThread = deps.board().threads.get(long.id)!;
       expect(longThread.title.length).toBe(MAX_TITLE);
-      expect(longThread.messages).toEqual([{ author: "director", text: label, at: expect.any(Number) }]);
+      expect(longThread.messages).toMatchObject([
+        { author: "director", text: label, at: expect.any(Number) },
+        { author: "operator", text: QUESTION_EMPTY_PROMPT_TEXT, automated: true, at: expect.any(Number) },
+      ]);
+      expect(longThread.messages).toHaveLength(2);
       // A stored question event still parses without the removed fieldKind.
       expect(pi.entries.some(entry => entry.data && (entry.data as StoredEvent).kind === "question")).toBe(true);
       void fake;
@@ -19498,9 +19694,11 @@ describe("QUESTION threads", () => {
         field: "close_request",
         label: "Close this thread?",
         text: "",
+        entered: false,
       });
       expect(child.ok).toBe(true);
       if (!child.ok) throw new Error(child.error);
+      await drain();
       const refused = await deps.sendForm("t1", { close_request: "close" });
       expect(refused).toEqual({
         ok: false,
@@ -19533,9 +19731,11 @@ describe("QUESTION threads", () => {
         field: "decision",
         label: "Plan decision",
         text: "",
+        entered: false,
       });
       expect(child.ok).toBe(true);
       if (!child.ok) throw new Error(child.error);
+      await drain();
       const refused = await deps.sendForm("t1", { decision: "save" });
       expect(refused.ok).toBe(false);
       if (!refused.ok) expect(refused.error).toContain(`[${child.id}]`);
@@ -19561,9 +19761,11 @@ describe("QUESTION threads", () => {
         field: "close_request",
         label: "Close with this answer or keep it open.",
         text: "",
+        entered: false,
       });
       expect(child.ok).toBe(true);
       if (!child.ok) throw new Error(child.error);
+      await drain();
       const refused = await deps.sendForm(questionId, { close_request: "close", clarification: "" });
       expect(refused).toEqual({
         ok: false,
@@ -19592,6 +19794,7 @@ describe("QUESTION threads", () => {
         field: "other",
         label: "Other",
         text: "",
+        entered: false,
       });
       expect(second.ok).toBe(true);
       if (!second.ok) throw new Error(second.error);

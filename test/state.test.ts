@@ -43,6 +43,7 @@ import {
   awaitingOperator,
   awaitsOperator,
   buildAdvisorEvent,
+  buildAutomatedOperatorEvent,
   buildCloseEvent,
   buildCloseRequestEvent,
   buildCostEvent,
@@ -94,6 +95,8 @@ import {
   questionLockText,
   questionTitle,
   QUESTION_CLOSE_REQUEST_TEXT,
+  QUESTION_EMPTY_PROMPT_TEXT,
+
   formatReadThread,
   formatReplyMessage,
   formatWidgetLines,
@@ -131,6 +134,7 @@ import {
   REVIEW_ROW,
   sanitizeFormData,
   sanitizeText,
+  speakerWord,
   splitComposer,
   takeQueued,
   textSimilarity,
@@ -306,6 +310,13 @@ describe("events", () => {
     // A Budget warning is a session record too, not the director's reply.
     applyEvent(state, buildPostEvent("t1", "budget warning · 90% · 9/10 tokens", undefined, 70, "Budget", "budget"));
     expect(lastReplyMessage(state.threads.get("t1")!).text).toBe("status update requested");
+    // An automated Operator prompt on a QUESTION is the newest reply, not a session notice.
+    const question = createBoard();
+    open(question, "Which?", "first", 10, '<form><input name="db"></form>');
+    applyEvent(question, buildQuestionEvent(question, "t1", "db", "Which database?", 20));
+    applyEvent(question, buildAutomatedOperatorEvent("t2", QUESTION_EMPTY_PROMPT_TEXT, 30));
+    const prompt = lastReplyMessage(question.threads.get("t2")!);
+    expect(prompt).toMatchObject({ author: "operator", automated: true, text: QUESTION_EMPTY_PROMPT_TEXT });
   });
 
   test("tool text labels a notice Notice, never a side", () => {
@@ -1656,6 +1667,15 @@ describe("plan threads", () => {
       entry(buildPostEvent("t1", "director follow-up", undefined, 25)),
     ]);
     expect(operatorRequestedClose(rebuilt.threads.get("t1")!)).toBe(true);
+    // An automated Operator prompt never speaks for close consent; an earlier review row stays.
+    const question = createBoard();
+    open(question, "Which?", "first", 10, '<form><input name="db"></form>');
+    applyEvent(question, buildQuestionEvent(question, "t1", "db", "Which database?", 20));
+    const qthread = question.threads.get("t2")!;
+    applyEvent(question, buildReplyEvent("t2", REVIEW_ROW, 30, undefined, "review"));
+    expect(operatorRequestedClose(qthread)).toBe(true);
+    applyEvent(question, buildAutomatedOperatorEvent("t2", QUESTION_EMPTY_PROMPT_TEXT, 40));
+    expect(operatorRequestedClose(qthread)).toBe(true);
   });
 
   test("an agreeing reply leaves the close to the close event, and a closed thread ignores late events", () => {
@@ -3259,7 +3279,10 @@ describe("QUESTION threads", () => {
     expect(request.html!).toContain("<pre>");
     expect(request.html!).toContain("</pre>\n  <p>Close with this answer or keep it open.</p>\n  <label>");
     expect(request.html!).toContain('name="close_request"');
-    expect(request.html!).toContain('value="keep" checked');
+    expect(request.html!).toContain('value="close" checked');
+    expect(request.html!).not.toContain('value="keep" checked');
+    expect(closeRequestHtml()).toContain('value="keep" checked');
+    expect(closeRequestHtml()).not.toContain('value="close" checked');
     expect(request.html!).toContain('name="clarification"');
     expect(request.html!).not.toContain("<button");
     expect(request.html!).not.toContain("<script");
@@ -3275,6 +3298,83 @@ describe("QUESTION threads", () => {
     expect(formatQuestionCloseRequestResult("t2")).toBe(
       "Close request posted on ViBoard QUESTION thread t2; proposed answer recorded; pending the operator's accept or reject.",
     );
+  });
+
+  test("automated Operator prompt rows validate, stay QUESTION-scoped, and replay durably", () => {
+    const raw = {
+      v: 1 as const,
+      kind: "reply" as const,
+      id: "t2",
+      text: QUESTION_EMPTY_PROMPT_TEXT,
+      automated: true as const,
+      at: 30,
+    };
+    expect(parseEvent(raw)).toEqual(raw);
+    expect(parseEvent({ ...raw, automated: undefined })).toEqual({
+      v: 1,
+      kind: "reply",
+      id: "t2",
+      text: QUESTION_EMPTY_PROMPT_TEXT,
+      at: 30,
+    });
+    for (const bad of [
+      { ...raw, automated: false },
+      { ...raw, automated: "true" },
+      { ...raw, automated: 1 },
+      { ...raw, automated: null },
+    ]) {
+      expect(parseEvent(bad)).toBeUndefined();
+    }
+
+    const state = createBoard();
+    open(state, "Topic", "Which?", 10, FORM);
+    const q = buildQuestionEvent(state, "t1", "db", "Which database?", 20);
+    expect(applyEvent(state, q)).toBe(true);
+    const thread = state.threads.get("t2")!;
+    expect(awaitingOperator(thread)).toBe(true);
+    // Rejected off a QUESTION, and with data or notice even on one.
+    expect(applyEvent(state, { ...raw, id: "t1" })).toBe(false);
+    expect(applyEvent(state, { ...raw, data: { db: "sqlite" } })).toBe(false);
+    expect(applyEvent(state, { ...raw, notice: "review" })).toBe(false);
+    expect(thread.messages).toHaveLength(1);
+    const event = buildAutomatedOperatorEvent("t2", QUESTION_EMPTY_PROMPT_TEXT, 30);
+    expect(parseEvent(event)).toEqual(event);
+    expect(applyEvent(state, event)).toBe(true);
+    const row = thread.messages[1]!;
+    expect(row).toMatchObject({ author: "operator", text: QUESTION_EMPTY_PROMPT_TEXT, automated: true, at: 30 });
+    expect(row.data).toBeUndefined();
+    expect(row.notice).toBeUndefined();
+    expect(speakerWord(row)).toBe("Operator");
+    expect(awaitingOperator(thread)).toBe(false);
+    expect(lastReplyMessage(thread)).toBe(row);
+    expect(awaitsOperator(thread)).toBe(false);
+    expect(operatorRequestedClose(thread)).toBe(false);
+    expect(questionLinksFor(state, "t1")[0]!.answer).toBeUndefined();
+
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "open", id: "t1", title: "Topic", text: "Which?", html: FORM, at: 10 }),
+      entry({
+        v: 1,
+        kind: "question",
+        id: "t2",
+        title: "Which database?",
+        parentId: "t1",
+        field: "db",
+        label: "Which database?",
+        at: 20,
+      }),
+      entry(event),
+      // Invalid automated shapes are refused on replay exactly as in `applyEvent`.
+      entry({ ...raw, data: { db: "sqlite" }, at: 40 }),
+      entry({ ...raw, notice: "review", at: 50 }),
+      entry({ ...raw, id: "t1", at: 60 }),
+    ]);
+    const replayed = rebuilt.threads.get("t2")!;
+    expect(replayed.messages).toMatchObject([
+      { author: "director", text: "Which database?" },
+      { author: "operator", text: QUESTION_EMPTY_PROMPT_TEXT, automated: true, at: 30 },
+    ]);
+    expect(replayed.messages).toHaveLength(2);
   });
 
   test("questionLinksFor and openQuestionThreadsFor walk direct children oldest-first with explicit answers only", () => {

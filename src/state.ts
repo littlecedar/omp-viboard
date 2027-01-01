@@ -98,6 +98,8 @@ export interface Message {
   closeRequest?: true;
   /** QUESTION close request: the proposed field answer the operator accepts or rejects. */
   proposedAnswer?: string;
+  /** Board-authored Operator prompt (empty-field QUESTION discuss); never an operator answer. */
+  automated?: true;
 }
 
 export interface Thread {
@@ -208,6 +210,8 @@ export interface ReplyEvent {
   text: string;
   data?: Record<string, unknown>;
   notice?: NoticeKind;
+  /** Durable board-authored Operator prompt; valid only on a QUESTION with no `data`/`notice`. */
+  automated?: true;
   at: number;
 }
 
@@ -891,6 +895,8 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       const data = optionalData(value.data);
       if (data === false) return undefined;
       const notice = optionalNotice(value.notice);
+      if (value.automated !== undefined && value.automated !== true) return undefined;
+      const automated = value.automated === true ? true : undefined;
       return {
         v: EVENT_VERSION,
         kind: "reply",
@@ -899,6 +905,7 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
         at,
         ...(data === undefined ? {} : { data }),
         ...(notice === undefined ? {} : { notice }),
+        ...(automated === undefined ? {} : { automated }),
       };
     }
     case "advisor": {
@@ -1349,6 +1356,12 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
     return true;
   }
   if (event.kind === "reply") {
+    if (
+      event.automated === true &&
+      (thread.kind !== "question" || event.data !== undefined || event.notice !== undefined)
+    ) {
+      return false;
+    }
     const choiceOpen = thread.kind === "plan" && thread.planStage === "review" && activeFormMessage(thread)?.choice === "plan";
     thread.messages.push({
       author: "operator",
@@ -1356,6 +1369,7 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       at: event.at,
       ...(event.data ? { data: event.data } : {}),
       ...(event.notice === undefined ? {} : { notice: event.notice }),
+      ...(event.automated === true ? { automated: true as const } : {}),
     });
     const decision = event.data?.decision;
     if (choiceOpen && (isPlanDecision(decision) || decision === LEGACY_PLAN_DECISION)) {
@@ -1535,6 +1549,9 @@ function scanPrunedThreads(events: readonly BoardEvent[]): { skip: Set<string>; 
       continue;
     }
     if (event.kind === "reply") {
+      // An automated Operator prompt is valid only on a QUESTION and carries no `data`/`notice`;
+      // `applyEvent` rejects any other shape, and neither formKind nor the plan stage moves here.
+      if (event.automated === true) continue;
       const choiceOpen = thread.kind === "plan" && thread.planStage === "review" && thread.formKind === "propose";
       const data = event.data;
       if (data && Object.keys(data).length > 0) thread.formKind = undefined;
@@ -1711,6 +1728,11 @@ export function buildReplyEvent(
     ...(data ? { data } : {}),
     ...(notice === undefined ? {} : { notice }),
   };
+}
+
+/** The board's automated Operator prompt for an empty-field QUESTION discuss; never an answer. */
+export function buildAutomatedOperatorEvent(id: string, text: string, now: number): ReplyEvent {
+  return { v: EVENT_VERSION, kind: "reply", id, text, automated: true, at: now };
 }
 
 export function buildRecallEvent(id: string, rowAt: number, text: string, now: number): RecallEvent {
@@ -2691,6 +2713,7 @@ export function operatorRequestedClose(thread: Thread): boolean {
   for (let index = thread.messages.length - 1; index >= 0; index -= 1) {
     const message = thread.messages[index]!;
     if (message.author === "advisor" || isSessionNotice(message)) continue;
+    if (message.automated === true) continue;
     if (message.author !== "operator") continue;
     return message.notice === "review";
   }
@@ -2958,6 +2981,9 @@ export const CLOSE_REQUEST_TEXT =
   "Close this thread? The director thinks it is settled; agree to close it, or keep it open.";
 export const QUESTION_CLOSE_REQUEST_TEXT =
   "QUESTION close request: accept the proposed answer or keep it open.";
+/** The automated Operator prompt posted when discuss opens a QUESTION from an empty field. */
+export const QUESTION_EMPTY_PROMPT_TEXT =
+  "The operator opened this QUESTION without entering text in the linked field. Explain the linked question and recommend the answer to enter there; then propose it with viboard_close so the operator can accept it.";
 
 /** One radio group; `keep` is preselected so Enter never closes a thread by accident. */
 export function closeRequestHtml(): string {
@@ -2979,7 +3005,8 @@ function escapeQuestionHtml(text: string): string {
 
 /**
  * A QUESTION thread's close form: the proposed answer as read-only escaped prose, an
- * accept/keep radio pair (keep preselected), and the clarification textarea keep requires.
+ * accept/keep radio pair (accept preselected, unlike plain close requests which keep `keep`),
+ * and the clarification textarea keep requires.
  */
 export function questionCloseHtml(answer: string): string {
   const safe = escapeQuestionHtml(sanitizeText(answer.replace(/\r\n?/g, "\n")));
@@ -2987,8 +3014,8 @@ export function questionCloseHtml(answer: string): string {
   <p>Proposed answer:</p>
   <pre>${safe}</pre>
   <p>Close with this answer or keep it open.</p>
-  <label><input type="radio" name="${CLOSE_REQUEST_FIELD}" value="close"> Close with this answer</label>
-  <label><input type="radio" name="${CLOSE_REQUEST_FIELD}" value="keep" checked> Keep open</label>
+  <label><input type="radio" name="${CLOSE_REQUEST_FIELD}" value="close" checked> Close with this answer</label>
+  <label><input type="radio" name="${CLOSE_REQUEST_FIELD}" value="keep"> Keep open</label>
   <textarea name="clarification" placeholder="Clarification (needed when keeping open)" maxlength="${MAX_CLARIFY}"></textarea>
 </form>`;
 }
@@ -3090,6 +3117,8 @@ export interface QueuedInput {
   data?: Record<string, unknown>;
   /** The row's notice kind (`review`); committed at delivery. */
   notice?: NoticeKind;
+  /** The row is a board-authored Operator prompt; committed with `automated: true`, never acked. */
+  automated?: true;
   /** A close-request form answer; `close` closes the thread at commit after the reply row. */
   closeRequest?: CloseRequestChoice;
   /** A QUESTION close acceptance: the proposed answer becomes the thread's durable closeAnswer. */
