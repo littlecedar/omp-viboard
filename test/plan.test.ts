@@ -616,12 +616,19 @@ describe("plan workspace isolation", () => {
   });
 
   test("only a write to an agent:// target is a peer message", () => {
-    expect(planGateMessageWrite("write", planGateWrites("write", { path: "agent://0-Peer", content: "hi" })!)).toBe(
-      true,
-    );
-    expect(planGateMessageWrite("write", planGateWrites("write", { path: "AGENT://0-Peer", content: "hi" })!)).toBe(
-      true,
-    );
+    const messageWrite = (target: string): boolean =>
+      planGateMessageWrite("write", planGateWrites("write", { path: target, content: "hi" })!);
+    expect(messageWrite("agent://0-Peer")).toBe(true);
+    expect(messageWrite("AGENT://0-Peer")).toBe(true);
+    expect(messageWrite("agent://0-Peer?progress")).toBe(true);
+    expect(messageWrite("AGENT://0-Peer?progress")).toBe(true);
+    expect(messageWrite("agent://0-Peer/model")).toBe(false);
+    expect(messageWrite("agent://0-Peer/effort")).toBe(false);
+    expect(messageWrite("agent://0-Peer/notes")).toBe(false);
+    expect(messageWrite("agent://0-Peer?json")).toBe(false);
+    expect(messageWrite("agent://0-Peer?progress=1")).toBe(false);
+    expect(messageWrite("agent://0-Peer#frag")).toBe(false);
+    expect(messageWrite("agent://")).toBe(false);
     expect(planGateMessageWrite("write", planGateWrites("write", { path: "src/a.ts", content: "" })!)).toBe(false);
     expect(planGateMessageWrite("write", planGateWrites("write", { path: "local://notes.md", content: "" })!)).toBe(
       false,

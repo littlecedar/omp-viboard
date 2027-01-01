@@ -13613,6 +13613,10 @@ describe("plan workspace isolation", () => {
     expect(await callTool(worker, "write", { path: "local://auth-refresh-plan.md", content: "# Plan" })).toBeUndefined();
     expect(await callTool(worker, "write", { path: "local://notes.md", content: "# Notes" })).toBeUndefined();
     expect(await callTool(worker, "write", { path: "agent://0-Sibling", content: "design note" })).toBeUndefined();
+    expect(await callTool(worker, "write", { path: "agent://0-Sibling/model", content: "gpt" })).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("plan t1 (auth-refresh)"),
+    });
     expect(
       await callTool(worker, "edit", { path: "agent://0-Sibling", edits: [{ old_string: "a", new_string: "b" }] }),
     ).toMatchObject({ block: true, reason: expect.stringContaining("plan t1 (auth-refresh)") });
