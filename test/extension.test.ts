@@ -13743,6 +13743,64 @@ describe("plan workspace isolation", () => {
     ).toBeUndefined();
   });
 
+  test("an unbound plan-drafter worker writes only inside local://", async () => {
+    const worker = setup({
+      kind: "sub",
+      agentId: "0-Draft",
+      agentName: "plan-drafter",
+      parentId: "Main",
+      artifactsDir: artifacts,
+    });
+    for (const [toolName, input] of [
+      ["write", { path: "src/auth.ts", content: "" }],
+      ["edit", { path: "src/auth.ts", edits: [{ old_string: "a", new_string: "b" }] }],
+      ["ast_edit", { ops: [{ pat: "a", out: "b" }], paths: ["src/auth.ts"] }],
+      ["write", { path: "local://../src/auth.ts", content: "" }],
+    ] as const) {
+      expect(await callTool(worker, toolName, input)).toMatchObject({
+        block: true,
+        reason: expect.stringContaining("plan-drafter worker may write only inside the session local:// root"),
+      });
+    }
+    expect(await callTool(worker, "write", { path: "local://plan.md", content: "# Plan" })).toBeUndefined();
+    expect(
+      await callTool(worker, "edit", { path: "local://notes.md", edits: [{ old_string: "a", new_string: "b" }] }),
+    ).toBeUndefined();
+    expect(await callTool(worker, "write", { path: "agent://0-Sibling", content: "design note" })).toBeUndefined();
+
+    // An ordinary unbound task or sonic worker is unaffected.
+    for (const agentName of ["task", "sonic"]) {
+      const ordinary = setup({
+        kind: "sub",
+        agentId: `0-${agentName}`,
+        agentName,
+        parentId: "Main",
+        artifactsDir: artifacts,
+      });
+      expect(await callTool(ordinary, "write", { path: "src/auth.ts", content: "" })).toBeUndefined();
+    }
+
+    // A marker-bound plan-drafter keeps the plan-bound gate and its wording.
+    const bound = setup({
+      kind: "sub",
+      agentId: "0-Bound",
+      agentName: "plan-drafter",
+      parentId: "Main",
+      artifactsDir: artifacts,
+    });
+    await bound.pi.handlers.get("before_agent_start")!(
+      { ...startEvent, prompt: "[ViBoard plan t1 auth-refresh] research" },
+      bound.fake.ctx,
+    );
+    expect(await callTool(bound, "write", { path: "src/auth.ts", content: "" })).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("ViBoard: plan t1 (auth-refresh) is not approved yet"),
+    });
+    expect(
+      await callTool(bound, "write", { path: "local://auth-refresh-plan.md", content: "# Plan" }),
+    ).toBeUndefined();
+  });
+
   test("a marker-bound worker cannot run command tools before approval", async () => {
     const worker = setup({ kind: "sub", agentId: "0-Plan", parentId: "Main", artifactsDir: artifacts });
     await worker.pi.handlers.get("before_agent_start")!(
