@@ -384,6 +384,8 @@ type CustomAction = BoardViewResult | undefined | ((driven: Driven) => Promise<B
 interface FakeCtxOptions {
   kind?: "main" | "sub";
   agentId?: string;
+  /** Lowercased definition name; defaults to the kind (`main`/`sub`). */
+  agentName?: string;
   parentId?: string;
   hasUI?: boolean;
   mode?: "tui" | "rpc";
@@ -623,6 +625,8 @@ function fakeCtx(pi: FakePi, options: FakeCtxOptions = {}): FakeCtx {
     agent: {
       kind: options.kind ?? "main",
       id: options.agentId ?? "Main",
+      name: options.agentName ?? options.kind ?? "main",
+      depth: 0,
       ...(options.parentId === undefined ? {} : { parentId: options.parentId }),
     },
     hasUI: options.hasUI ?? true,
@@ -1173,6 +1177,52 @@ describe("worker tools", () => {
     expect(second.content[0]!.text).toBe("ViBoard: worker run-2 (task) started; job job-2.");
     expect(workers.spawnCalls[1]).toEqual({ agent: "task", task: "alias task", toolCallId: "s2" });
     expect(hostCalls).toBe(1);
+  });
+
+  test("plan-drafter requires a plan marker, while plan-scouter and good pass through", async () => {
+    const workers = new FakeWorkerHost();
+    const { pi, fake } = setup({ workerHost: () => workers });
+    const spawn = workerTool(pi, "viboard_spawn");
+    const refused = await spawn.execute(
+      "s1",
+      { task: "draft the plan", agent: "plan-drafter" },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(refused.content[0]!.text).toBe(
+      "ViBoard: plan-drafter requires a [ViBoard plan <id> <slug>] marker in the brief so the plan gate binds it.",
+    );
+    expect(refused.details).toEqual({
+      action: "spawn",
+      error: "plan-drafter requires a [ViBoard plan <id> <slug>] marker in the brief so the plan gate binds it.",
+    });
+    expect(workers.spawnCalls).toHaveLength(0);
+
+    const draftBrief = "draft it [ViBoard plan t1 auth]";
+    const drafted = await spawn.execute(
+      "s2",
+      { task: draftBrief, agent: "plan-drafter" },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(drafted.content[0]!.text).toBe("ViBoard: worker run-1 (plan-drafter) started; job job-1.");
+    expect(workers.spawnCalls[0]).toEqual({ agent: "plan-drafter", task: draftBrief, toolCallId: "s2" });
+
+    const scoutBrief = "survey auth [ViBoard plan t1 auth]";
+    const scouted = await spawn.execute(
+      "s3",
+      { task: scoutBrief, agent: "plan-scouter" },
+      undefined,
+      undefined,
+      fake.ctx,
+    );
+    expect(scouted.content[0]!.text).toBe("ViBoard: worker run-2 (plan-scouter) started; job job-2.");
+    expect(workers.spawnCalls[1]).toEqual({ agent: "plan-scouter", task: scoutBrief, toolCallId: "s3" });
+
+    await spawn.execute("s4", { task: "build it", agent: "good" }, undefined, undefined, fake.ctx);
+    expect(workers.spawnCalls[2]).toEqual({ agent: "task", task: "build it", toolCallId: "s4" });
   });
 
   test("send reports steer, queued, and followUp by worker state", async () => {
@@ -11670,6 +11720,8 @@ describe("thread spend", () => {
     expect(VIBOARD_RULES).toContain("[ViBoard thread <id>]");
     expect(VIBOARD_RULES).toContain("[ViBoard plan <id> <slug>]");
     expect(VIBOARD_RULES).toContain("so spend lands on the card");
+    expect(VIBOARD_RULES).toContain("`plan-drafter` worker");
+    expect(VIBOARD_COMPACT_RULES).toContain("`plan-drafter` worker");
   });
 });
 
@@ -12799,6 +12851,28 @@ describe("planning threads", () => {
     } | undefined;
     expect(JSON.stringify(plain ?? [])).not.toContain("Plan task:");
     expect(JSON.stringify(plain ?? [])).not.toContain(VIBE_WORKER_NOTE_MARKER);
+  });
+
+  test("a plan-scouter marker prompt skips the drafting contract while plan-drafter gets it", async () => {
+    const { pi } = setup();
+    const handler = pi.handlers.get("before_agent_start")!;
+    const scouter = fakeCtx(pi, { kind: "sub", agentName: "plan-scouter" });
+    const scouted = (await handler(
+      { prompt: "survey auth [ViBoard plan t3 auth-refresh]", systemPrompt: ["base"] },
+      scouter.ctx,
+    )) as { systemPrompt?: string[] } | undefined;
+    const scoutedText = (scouted?.systemPrompt ?? []).join("\n");
+    expect(scoutedText).not.toContain("Plan task:");
+    expect(scoutedText).not.toContain("Write the plan to");
+
+    const drafter = fakeCtx(pi, { kind: "sub", agentName: "plan-drafter" });
+    const drafted = (await handler(
+      { prompt: "draft auth [ViBoard plan t3 auth-refresh]", systemPrompt: ["base"] },
+      drafter.ctx,
+    )) as { systemPrompt?: string[] } | undefined;
+    const draftedText = (drafted?.systemPrompt ?? []).join("\n");
+    expect(draftedText).toContain("Plan task:");
+    expect(draftedText).toContain("Write the plan to local://auth-refresh-plan.md");
   });
 
   test("the plan protocol scopes read-only to the plan worker and stops once approved", async () => {
@@ -14572,8 +14646,8 @@ describe("prompt cache stability", () => {
     }
     // Measured at this content: thirteen tools 1643 strict — board 889, workers 282
     // (viboard_spawn 114, viboard_send 80, viboard_kill 48, viboard_list 40) — viboard_context 472
-    // strict; rules 538, toolset 38, delegation 149, availability 51, static prompt 776, compact
-    // rules 171, worker note 164, compact worker note 102, compact static prompt 222. The host wait
+    // strict; rules 537, toolset 38, delegation 149, availability 51, static prompt 775, compact
+    // rules 177, worker note 164, compact worker note 102, compact static prompt 228. The host wait
     // tool (~358, host-side) brings the active surface to ~2001.
     // (The plan's 520/530 prototypes counted parameters alone, without name+description.)
     expect(tokens(viboard.join("\n"))).toBeLessThanOrEqual(1171);

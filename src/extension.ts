@@ -409,7 +409,7 @@ ${VIBOARD_RULES_MARKER} threaded conversations with the operator. Each thread is
 
 Forms: one <form> per message: named radio/checkbox groups, <select>, text inputs, <textarea>; checked/selected preselect; no button/script/style; choice groups get a free-text "Other" row. The latest form renders in the Input pane; keep it short. If the operator replies while a form is open, update it with viboard_post plus html when the answer changes a question.
 
-Plans: a drafting worker is read-only and answers only about the plan; nothing is implemented before the operator approves. The drafting worker writes local://<slug>-plan.md; verify with read, then call viboard_propose with the thread (query for open questions, at most 6 of 500 characters). A plan whose markdown asks a question is refused without query. The thread cannot close before the decision; Save closes it unexecuted.
+Plans: a \`plan-drafter\` worker is read-only and answers only about the plan; nothing is implemented before the operator approves. It writes local://<slug>-plan.md; verify with read, then call viboard_propose with the thread (query for open questions, at most 6 of 500 characters). A plan whose markdown asks a question is refused without query. The thread cannot close before the decision; Save closes it unexecuted.
 
 Workers: \`viboard_spawn\` (optional \`agent\`), \`viboard_send\`, \`viboard_kill\`, \`viboard_list\`, host \`wait\` (results also self-deliver). Start every worker brief with \`[ViBoard thread <id>]\` (plan research may use \`[ViBoard plan <id> <slug>]\`) so spend lands on the card.
 
@@ -427,7 +427,7 @@ export const VIBOARD_COMPACT_RULES_MARKER = "ViBoard compact rules:";
 
 /** Small-context replacement for the four director blocks: one compact block plus the availability note. */
 export const VIBOARD_COMPACT_RULES = `<system-reminder>
-${VIBOARD_COMPACT_RULES_MARKER} keep each topic in its own thread; never wait or poll — replies arrive as messages. Put questions in the owning thread with a <form>; free prose only in the final message (General). Plans are read-only until approved: brief a worker to write the plan file, verify it, then viboard_propose (query for open questions). Start briefs with [ViBoard thread <id>], and plan-worker briefs with [ViBoard plan <id> <slug>]. Answer worker questions with viboard_send; otherwise ask the operator in the owning thread and relay the answer. Pack briefs with files, constraints, stop lines, facts, and evidence. Reading is your only work tool; delegate work to viboard_spawn and read only to verify claims or audit diffs.
+${VIBOARD_COMPACT_RULES_MARKER} keep each topic in its own thread; never wait or poll — replies arrive as messages. Put questions in the owning thread with a <form>; free prose only in the final message (General). Plans are read-only until approved: brief a \`plan-drafter\` worker to write the plan file, verify it, then viboard_propose (query for open questions). Start briefs with [ViBoard thread <id>], and plan-worker briefs with [ViBoard plan <id> <slug>]. Answer worker questions with viboard_send; otherwise ask the operator in the owning thread and relay the answer. Pack briefs with files, constraints, stop lines, facts, and evidence. Reading is your only work tool; delegate work to viboard_spawn and read only to verify claims or audit diffs.
 </system-reminder>`;
 
 /**
@@ -7147,6 +7147,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     if (action === "spawn") {
       const args = normalized.args as { task: string; agent?: string; name?: string };
+      const agent = WorkerRuntime.resolveAgent(args.agent);
+      if (agent === "plan-drafter" && matchPlanMarker(args.task) === undefined) {
+        const error =
+          "plan-drafter requires a [ViBoard plan <id> <slug>] marker in the brief so the plan gate binds it.";
+        return textResult(`ViBoard: ${error}`, { action, error });
+      }
       const result = await runtime.spawn({
         task: args.task,
         ...(args.agent === undefined ? {} : { agent: args.agent }),
@@ -9568,7 +9574,11 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
         const noteMarker = subagentCompact ? VIBE_WORKER_COMPACT_NOTE_MARKER : VIBE_WORKER_NOTE_MARKER;
         if (!event.systemPrompt.some(block => block.includes(noteMarker))) additions.push(note);
       }
-      if (marker !== undefined && !event.systemPrompt.some(block => block.includes("Plan task:"))) {
+      if (
+        marker !== undefined &&
+        ctx.agent.name !== "plan-scouter" &&
+        !event.systemPrompt.some(block => block.includes("Plan task:"))
+      ) {
         const { planGateShellTools: shellTools } = await knobsFor(ctx);
         additions.push(planSubagentPrompt(planFileUrlForSlug(marker.slug), { shellTools }));
       }
