@@ -389,6 +389,12 @@ const VIBOARD_WORKER_TOOLS: readonly string[] = Object.values(VIBOARD_WORKER_TOO
 const MASKED_VIBE_TOOLS: readonly string[] = ["vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"];
 /** The host wait tool, offered alongside the worker tools whenever they are. */
 const WAIT_TOOL_NAME = "wait";
+/** Refusal when a `viboard_spawn` plan-drafter brief carries no plan marker. */
+const PLAN_DRAFTER_MARKER_REQUIRED =
+  "plan-drafter requires a [ViBoard plan <id> <slug>] marker in the brief so the plan gate binds it.";
+/** Refusal for an unbound plan-drafter worker writing outside the session `local://` root. */
+const PLAN_DRAFTER_LOCAL_ONLY =
+  "ViBoard: a plan-drafter worker may write only inside the session local:// root; working-tree edits are refused until an approved plan binds it. Report back to the director to propose the plan and wait for operator approval.";
 const CONTEXT_TOOL_NAME = "viboard_context";
 const WIDGET_KEY = "omp-viboard";
 
@@ -7149,9 +7155,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       const args = normalized.args as { task: string; agent?: string; name?: string };
       const agent = WorkerRuntime.resolveAgent(args.agent);
       if (agent === "plan-drafter" && matchPlanMarker(args.task) === undefined) {
-        const error =
-          "plan-drafter requires a [ViBoard plan <id> <slug>] marker in the brief so the plan gate binds it.";
-        return textResult(`ViBoard: ${error}`, { action, error });
+        return textResult(`ViBoard: ${PLAN_DRAFTER_MARKER_REQUIRED}`, { action, error: PLAN_DRAFTER_MARKER_REQUIRED });
       }
       const result = await runtime.spawn({
         task: args.task,
@@ -8978,6 +8982,12 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
         return revisedHookInput(view, event.input);
       }
       const binding = boundPlan(ctx);
+      if (binding === undefined && kind === "write" && ctx.agent.name === "plan-drafter") {
+        const writes = planGateWrites(event.toolName, view.gate ?? event.input);
+        const allowed =
+          writes !== undefined && (writesInsideLocal(ctx, writes) || planGateMessageWrite(event.toolName, writes));
+        if (!allowed) return { block: true, reason: PLAN_DRAFTER_LOCAL_ONLY };
+      }
       if (binding !== undefined) {
         const { planGateShellTools: shellTools } = await knobsFor(ctx);
         const allowed =
