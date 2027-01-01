@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
@@ -13643,6 +13643,40 @@ describe("plan workspace isolation", () => {
     });
     expect(await callTool(worker, "write", { path: "src/auth.ts", content: "" })).toMatchObject({ block: true });
     expect(await callTool(worker, "write", { path: "local://notes.md", content: "" })).toBeUndefined();
+  });
+
+  test("a bound worker cannot write through an escaping symlink with ..", async () => {
+    const root = await mkdtemp(join(tmpdir(), "viboard-gate-"));
+    try {
+      const local = join(root, "local");
+      const outside = join(root, "outside");
+      await mkdir(local);
+      await mkdir(outside);
+      await symlink(outside, join(local, "escape"));
+      const worker = setup({ kind: "sub", agentId: "0-Esc", parentId: "Main", artifactsDir: root });
+      worker.pi.emit("omp-viboard:plan-gate", {
+        plans: [
+          {
+            id: "t1",
+            slug: "Auth-refresh",
+            title: "Auth refresh",
+            planPath: PLAN_PATH,
+            resolvedPlanPath: join(local, "Auth-refresh-plan.md"),
+          },
+        ],
+        localRoot: local,
+        runs: [{ runId: "0-Esc", threadId: "t1" }],
+      });
+      const refused = await callTool(worker, "write", {
+        path: `${local}${sep}escape${sep}..${sep}victim.md`,
+        content: "",
+      });
+      expect(refused).toMatchObject({ block: true, reason: expect.stringContaining("plan t1") });
+      expect(await callTool(worker, "write", { path: "local://notes.md", content: "" })).toBeUndefined();
+      expect(await callTool(worker, "write", { path: join(local, "notes.md"), content: "" })).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   test("a throwing path getter fails open", async () => {

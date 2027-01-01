@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1848 pass / 0
-fail / 21,876 expect() calls across 28 files, Bun 1.4.5; measured 2026-12-31).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1855 pass / 0
+fail / 21,895 expect() calls across 28 files, Bun 1.4.5; measured 2027-01-01).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,7 +15,7 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.69.0`.
+  repository), AGPL-3.0-only, version `0.69.1`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 36 source files (23 in `src/`, 13 in `src/tui/`), about 36.2k lines; 28 `bun:test` files plus one
@@ -681,10 +681,12 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   `tool_call` refusal for `edit`/`write`/`ast_edit` whose targets leave the session `local://` root.
   `planGateWrites` extracts every target (edit paths, `paths`, `move`/`rename` destinations, deletes,
   hashline/apply_patch headers, `ast_edit.paths`); a call with no explicit target is refused, and
-  `pathInsideLocalRoot` rejects `..` and symlink escapes via the nearest existing ancestor's real
-  path. Binding comes from the spawn/task brief paired by result index (`viboard_spawn` included),
-  `viboard_send` text or target transcript (legacy `vibe_send` included), a worker's opening prompt
-  or plan-file `read`, and ancestor runs; `exhaustedPlanRefusal` refuses both
+  `pathInsideLocalRoot` takes the target un-collapsed, expands symlink components one at a time
+  before applying a following `..`, keeps a missing tail lexical, and fails closed on loops,
+  unreadable components, or more than 16 hops. Binding comes from the spawn/task brief paired by
+  result index (`viboard_spawn` included), `viboard_send` text or target transcript (legacy
+  `vibe_send` included), a worker's opening prompt or plan-file `read`, and ancestor runs;
+  `exhaustedPlanRefusal` refuses both
   `viboard_spawn`/`viboard_send` calls on exhausted plan threads; main publishes
   `{plans, localRoot, runs}` on `globalThis[Symbol.for("omp-viboard.plan-gate")]` and the
   `omp-viboard:plan-gate` event bus (`-query`, `bind`, `gate-block`). Approval or close drops the
@@ -1055,7 +1057,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.69.0  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.69.1  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1227,8 +1229,10 @@ is a regression even when the suite is green.
 - No build/bundle/emit; `omp.extensions` points at `./src/extension.ts`. Never add a `dist/` pipeline
   without changing the manifest.
 - `.github/workflows/check.yml` runs `bun run check` on every push, PR and merge-queue entry; a
-  `v*` tag run also publishes the Release, and a red `check` on a `bump-host-pins/*` or `release/*`
-  PR runs the `reap` job that records it on `host-pins/status` and closes the PR. No lint/format
+  `v*` tag run also publishes the Release, and a red `check` on a same-repository `bump-host-pins/*`
+  or `release/*` pull-request head runs the `reap` job (records it on `host-pins/status`, closes the
+  PR). Every workflow job runs on GitHub-hosted `ubuntu-latest` (public repo, free minutes; a fork PR
+  runs its own workflow definition, so no self-hosted runner may be reachable). No lint/format
   config, no coverage config, no `bunfig.toml`, no preload, no snapshots.
 - `.gitignore` is a stock template with no project edits; it swallows `lib/`, `build/`, `dist/`,
   `out/`, `var/`, and `target/`. Do not add code under those names. `.omp/`, `.idea/`, and `.swival/`
@@ -1244,16 +1248,20 @@ is a regression even when the suite is green.
 - The four `@oh-my-pi/*` dev pins always track the newest upstream omp release. The target is npm's
   `latest` for `@oh-my-pi/pi-coding-agent`, cross-checked against GitHub `can1357/oh-my-pi`'s
   `releases/latest`; a disagreement skips the tick rather than failing it.
-- `.github/workflows/host-pins.yml` is the only pin path: every 15 minutes (`7,22,37,52`, plus
+- `.github/workflows/host-pins.yml` is the only pin path and runs on GitHub-hosted `ubuntu-latest`
+  (heartbeat/status/reap semantics unchanged): every 15 minutes (`7,22,37,52`, plus
   `workflow_dispatch`) it resolves the target, no-ops when the pins already match or the version is
   recorded broken, and otherwise opens one `bump-host-pins/<v>` PR (four exact pins plus `bun.lock`)
   with squash auto-merge armed. A no-op tick still commits `heartbeat.json` to `host-pins/status`,
-  so the repository never idles long enough for GitHub to disable the schedule.
+  so the repository never idles long enough for GitHub to disable the schedule. The `host-pins.yml`
+  Reap step enumerates only same-repository `bump-host-pins/*` branches and records failures only
+  for PRs whose head is in this repository; fork PRs named `bump-host-pins/*` are ignored.
 - The watcher pushes with a write deploy key (`HOST_PINS_SSH_KEY`), never `GITHUB_TOKEN`: a token
   push suppresses the `pull_request` run and the required `check` would never report.
-- A red `check` on a bump PR closes it and deletes the branch in the same run (`check.yml` `reap`),
-  records `status.json` on the `host-pins/status` branch, and the watcher refuses that version until
-  a newer release appears — no issues, no red PR left open, no masked test.
+- A red `check` on a same-repository `bump-host-pins/*` or `release/*` PR runs the `check.yml` `reap`
+  job, which closes the PR, deletes the branch, and records `status.json` on the `host-pins/status`
+  branch; the watcher refuses that version until a newer release appears — no issues, no red PR left
+  open, no masked test.
 - `tools/release.sh` is the release half (see Versioning & Releases); `tools/host-status.sh` owns
   `status.json` and the heartbeat record.
 
@@ -1262,10 +1270,10 @@ is a regression even when the suite is green.
 - Framework: `bun:test` only (`describe`/`test`/`expect`; `vi` for fake timers). No snapshots, no
   preload, no `bunfig.toml`.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
-  test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
-  entry.
-- Measured on 2026-12-31 with Bun 1.4.5: **1848 pass / 0 fail / 21,876 expect() calls across 28
-  files** (6.47 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+  test-only type error fails. The same gate runs in CI (`check`) on GitHub-hosted `ubuntu-latest` on
+  every push, PR and merge-queue entry.
+- Measured on 2027-01-01 with Bun 1.4.5: **1855 pass / 0 fail / 21,895 expect() calls across 28
+  files** (6.07 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
   `src/<module>.ts` for 21 of them, including `worker-runtime`, `host-worker`, `host-contract`,
@@ -1343,14 +1351,15 @@ is a regression even when the suite is green.
   (`source.ref`) and repeats that version as `plugins[0].version`; omp compares the installed
   version with the catalog version, so both fields are the update signal. The catalog intentionally
   lags `package.json` between releases.
-- `.github/workflows/release.yml` runs `tools/release.sh --release` on every push to `main`. With the
-  pins already anchored it repairs a missing tag; with merged pins ahead of the anchors it advances
-  `package.json`, the catalog (`version` and `source.ref`) and the AGENTS release anchors in one
-  commit, gates the edited tree in a throwaway worktree, publishes it through a `release/vX.Y.Z` PR
-  squashed by the queue, and tags the squashed `origin/main` commit. The marketplace parity test
-  must pass, or the gate fails before anything is pushed.
+- `.github/workflows/release.yml` runs on GitHub-hosted `ubuntu-latest` on every push to `main` and
+  invokes `tools/release.sh --release`. With the pins already anchored it repairs a missing tag;
+  with merged pins ahead of the anchors it advances `package.json`, the catalog (`version` and
+  `source.ref`) and the AGENTS release anchors in one commit, gates the edited tree in a throwaway
+  worktree, publishes it through a `release/vX.Y.Z` PR squashed by the queue, and tags the squashed
+  `origin/main` commit. The marketplace parity test must pass, or the gate fails before anything is
+  pushed.
 
-- Current state: `main` at `0.69.0`; newest tag `v0.69.0` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.69.1`; newest tag `v0.69.1` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
