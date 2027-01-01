@@ -73,11 +73,13 @@ instead of being sent without a row.
 suppresses nudges, turn-mode blocks, and the hard backstop for that thread only; on re-arms the normal
 rules from its last reply. If the thread is a settled Director reply (including a restarted Oversight
 thread whose last row is mirrored Director prose), unmuting starts a fresh initial wait from that
-keypress until a newer Director reply supersedes it. Session notices (compaction, gate, error, Budget)
-and advisor notes never count as the last reply, so they neither settle the thread nor stop its
-countdown. Unmuting a thread that still has no eligible wait (no operator reply, an open form, an
-exhausted budget) says no countdown is due instead of claiming one started. The choice is stored as a
-thread event, so a reload keeps it. Worker cards ignore the key; plan and Oversight threads accept it.
+keypress when it came after the last Director post, and stays on until muted again (or the thread
+closes): every later Director post re-anchors the wait at that post with the successive cadence, in
+`nudge` mode so the countdown stays visible. Session notices (compaction, gate, error, Budget) and
+advisor notes never count as the last reply, so they neither settle the thread nor stop its countdown.
+Unmuting a thread that still has no eligible wait (no operator reply, an open form, an exhausted
+budget) says no countdown is due instead of claiming one started. The choice is stored as a thread
+event, so a reload keeps it. Worker cards ignore the key; plan and Oversight threads accept it.
 
 ### Retention
 

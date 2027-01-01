@@ -123,8 +123,8 @@ export interface Thread {
   closedAt?: number;
   /** `ctrl+t` muted this thread's automatic update countdown and deadline reminders. */
   deadlineMuted?: true;
-  /** Timestamp of the operator's last `ctrl+t` unmute; a settled director-last thread counts down
-   *  from this gesture until a newer director reply supersedes it. */
+  /** Timestamp of the operator's last `ctrl+t` unmute; it keeps a settled director-last thread's
+   *  countdown on until an explicit mute clears it or the thread closes. */
   deadlineUnmutedAt?: number;
   /** Per-thread budget; absent means none. `anchorAt` is runtime-only accrual start. */
   budget?: ThreadBudget;
@@ -1326,7 +1326,6 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       choice: "plan",
       ...(event.query === undefined ? {} : { query: event.query }),
     });
-    delete thread.deadlineUnmutedAt;
     return true;
   }
   if (event.kind === "post") {
@@ -1343,9 +1342,6 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
       ...(event.proposedAnswer === undefined ? {} : { proposedAnswer: event.proposedAnswer }),
     };
     thread.messages.push(message);
-    // A director's prose reply is the newer side-speaking row its unmute gesture waited for; notices
-    // such as Budget or compaction keep the gesture alive because they speak for neither side.
-    if (!isSessionNotice(message)) delete thread.deadlineUnmutedAt;
     return true;
   }
   if (event.kind === "advisor") {

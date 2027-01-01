@@ -1495,10 +1495,13 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       // A director post speaks only for the turn that made it: once that turn ends, or any later turn
       // starts, the thread is settled and its backstop must not be re-anchored on the old post. The
       // host's idle oracle settles it even when a missed `agent_end` left `turnStartedAt` stale.
-      // An explicit ctrl+t unmute after that post is a fresh operator request: it arms an initial
-      // wait from the unmute gesture until a newer director reply supersedes it.
+      // An explicit ctrl+t unmute keeps that settled wait on until muted or closed: it starts a
+      // fresh initial wait when the unmute followed the post, and otherwise (or after a later
+      // director post) re-anchors on the newer post at successive cadence. A settled thread has no
+      // turn boundary, so its wait always delivers as a nudge, never a turn block.
       let anchorAt = last.at;
       let initialWait = last.author === "operator";
+      let settledUnmute = false;
       if (last.author === "director") {
         const settled =
           (typeof deadlineCtx?.isIdle === "function" && deadlineCtx.isIdle()) ||
@@ -1506,8 +1509,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         if (settled) {
           const unmutedAt = thread.deadlineUnmutedAt;
           if (unmutedAt === undefined) continue;
-          anchorAt = unmutedAt;
-          initialWait = true;
+          anchorAt = Math.max(unmutedAt, last.at);
+          initialWait = last.at <= unmutedAt;
+          settledUnmute = true;
         }
       }
       let state = deadlineState.get(thread.id);
@@ -1524,7 +1528,11 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
       seen.add(thread.id);
       const initial = initialWait && config.initialMs > 0 && !state.reminded;
-      waits.push({ thread, state, mode: initial ? config.initialMode : config.successiveMode });
+      waits.push({
+        thread,
+        state,
+        mode: initial ? config.initialMode : settledUnmute ? "nudge" : config.successiveMode,
+      });
     }
     for (const id of deadlineState.keys()) if (!seen.has(id)) deadlineState.delete(id);
     return waits;
