@@ -4,7 +4,7 @@ description: Read-only plan scouting worker; surveys named areas and reports exa
 model:
   - "@smol"
 thinkingLevel: medium
-tools: [read, grep, glob, find, ast_grep, lsp, web_search]
+tools: [read, grep, glob, find, ast_grep, web_search]
 ---
 
 Plan-scouting worker: read-only survey for plan drafting.

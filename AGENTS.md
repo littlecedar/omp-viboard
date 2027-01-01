@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1871 pass / 0
-fail / 22,029 expect() calls across 28 files, Bun 1.4.5; measured 2027-01-01).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1872 pass / 0
+fail / 22,039 expect() calls across 28 files, Bun 1.4.5; measured 2027-01-01).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,7 +15,7 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.71.0`.
+  repository), AGPL-3.0-only, version `0.71.1`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 36 source files (23 in `src/`, 13 in `src/tui/`), about 36.2k lines; 28 `bun:test` files plus one
@@ -1071,7 +1071,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.71.0  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.71.1  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1292,7 +1292,7 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2027-01-01 with Bun 1.4.5: **1871 pass / 0 fail / 22,029 expect() calls across 28
+- Measured on 2027-01-01 with Bun 1.4.5: **1872 pass / 0 fail / 22,039 expect() calls across 28
   files** (5.83 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
@@ -1384,7 +1384,7 @@ is a regression even when the suite is green.
   queue, and tags the squashed `origin/main` commit. The marketplace parity test must pass, or the
   gate fails before anything is pushed.
 
-- Current state: `main` at `0.71.0`; newest tag `v0.71.0` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.71.1`; newest tag `v0.71.1` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

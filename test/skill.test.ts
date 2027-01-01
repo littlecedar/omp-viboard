@@ -78,7 +78,7 @@ describe("agent skill", () => {
 describe("agent definitions", () => {
   const DRAFTER = join(ROOT, "agents", "plan-drafter.md");
   const SCOUTER = join(ROOT, "agents", "plan-scouter.md");
-  const READ_TOOLS = ["read", "grep", "glob", "find", "ast_grep", "lsp", "web_search"];
+  const READ_TOOLS = ["read", "grep", "glob", "find", "ast_grep", "web_search"];
 
   test("plan-drafter parses with its drafting surface, scouter-only spawns, and contract", async () => {
     const drafter = parseAgent(DRAFTER, await Bun.file(DRAFTER).text(), "project");
@@ -88,7 +88,7 @@ describe("agent definitions", () => {
     expect(drafter.thinkingLevel as string | undefined).toBe("high");
     expect(drafter.spawns).toEqual(["plan-scouter"]);
     expect(drafter.tools).toEqual([...READ_TOOLS, "write", "edit", "task"]);
-    for (const tool of ["bash", "eval", "python"]) expect(drafter.tools).not.toContain(tool);
+    for (const tool of ["bash", "eval", "python", "lsp"]) expect(drafter.tools).not.toContain(tool);
     expect(drafter.systemPrompt).toContain("### Open questions for the operator");
     expect(drafter.systemPrompt).toContain("### Critical Files for Implementation");
     expect(drafter.systemPrompt.indexOf("### Open questions for the operator")).toBeLessThan(
@@ -106,12 +106,24 @@ describe("agent definitions", () => {
     expect(scouter.thinkingLevel as string | undefined).toBe("medium");
     expect(scouter.spawns).toBeUndefined();
     expect(scouter.tools).toEqual(READ_TOOLS);
-    for (const tool of ["write", "edit", "bash", "eval", "python", "task"]) {
+    for (const tool of ["write", "edit", "bash", "eval", "python", "task", "lsp"]) {
       expect(scouter.tools).not.toContain(tool);
     }
     expect(scouter.systemPrompt).toContain("exact `file:line` references");
     expect(scouter.systemPrompt).toContain("NEVER edit or write files");
     expect(scouter.systemPrompt).toContain("Shell tools are unavailable");
+  });
+
+  test("neither plan agent enables lsp or shell tools the plan gate cannot classify", async () => {
+    // The host lsp tool exposes rename, rename_file and code_actions(apply)
+    // writes, and the plan gate only classifies edit/write/ast_edit plus
+    // bash/eval/python, so a plan worker must not reach lsp at all.
+    for (const file of [DRAFTER, SCOUTER]) {
+      const agent = parseAgent(file, await Bun.file(file).text(), "project");
+      for (const tool of ["lsp", "bash", "eval", "python"]) {
+        expect(agent.tools).not.toContain(tool);
+      }
+    }
   });
 
   test("the package ships agents and discoverAgents finds both definitions", async () => {
