@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Release ViBoard after a host-pin bump: advance the package version, the
-# marketplace catalog and the AGENTS release anchors
+# plugin manifests, the marketplace catalog and the AGENTS release anchors
 # together, gate the edited tree, publish through a PR squashed by the merge
 # queue, and tag the squashed origin/main commit. Repairs a merged release
 # that lost its tag; no-ops when the tag exists. A bare run or --dry-run
@@ -120,6 +120,14 @@ rewrite() {
   jq -e --arg v "$next" '.version == $v' "$wt/package.json" >/dev/null \
     || die "package version did not update"
 
+  for manifest in .plugin/plugin.json .codex-plugin/plugin.json; do
+    jq --arg v "$next" '.version = $v' "$wt/$manifest" > "$tmp/manifest.json" \
+      || die "cannot update $manifest"
+    mv "$tmp/manifest.json" "$wt/$manifest"
+    jq -e --arg v "$next" '.version == $v' "$wt/$manifest" >/dev/null \
+      || die "$manifest version did not update"
+  done
+
   jq --arg v "$next" --arg ref "v$next" \
     '.plugins[0].version = $v | .plugins[0].source.ref = $ref' \
     "$wt/.omp-plugin/marketplace.json" > "$tmp/marketplace.json"
@@ -174,7 +182,7 @@ gate() {
 
 rewrite
 changed=$(git -C "$wt" diff --name-only | LC_ALL=C sort | tr '\n' ' ')
-[ "$changed" = ".omp-plugin/marketplace.json AGENTS.md package.json " ] \
+[ "$changed" = ".codex-plugin/plugin.json .omp-plugin/marketplace.json .plugin/plugin.json AGENTS.md package.json " ] \
   || die "unexpected changed files: $changed"
 gate
 
@@ -209,12 +217,13 @@ pr_url=$(gh -R "$slug" pr create --base main --head "$branch" --title "$subject"
   --body "Automated release choreography from tools/release.sh.") || die "PR create failed"
 pr=${pr_url##*/}
 
-git -C "$wt" add package.json AGENTS.md .omp-plugin/marketplace.json
+git -C "$wt" add package.json AGENTS.md .omp-plugin/marketplace.json .plugin/plugin.json .codex-plugin/plugin.json
 git -C "$wt" commit --quiet -F - <<EOF
 Release $next for omp $pin
 
 The host pins on main moved to $pin; this release advances the package
-version, the marketplace catalog and the AGENTS release anchors together.
+version, the plugin manifests, the marketplace catalog and the AGENTS
+release anchors together.
 The gate ran green on the edited tree in a throwaway worktree of
 origin/main. The tag names the squashed merge, not the branch.
 EOF
