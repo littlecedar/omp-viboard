@@ -120,7 +120,7 @@ rewrite() {
   jq -e --arg v "$next" '.version == $v' "$wt/package.json" >/dev/null \
     || die "package version did not update"
 
-  for manifest in .plugin/plugin.json .codex-plugin/plugin.json; do
+  for manifest in .plugin/plugin.json .codex-plugin/plugin.json .claude-plugin/plugin.json; do
     jq --arg v "$next" '.version = $v' "$wt/$manifest" > "$tmp/manifest.json" \
       || die "cannot update $manifest"
     mv "$tmp/manifest.json" "$wt/$manifest"
@@ -182,7 +182,7 @@ gate() {
 
 rewrite
 changed=$(git -C "$wt" diff --name-only | LC_ALL=C sort | tr '\n' ' ')
-[ "$changed" = ".codex-plugin/plugin.json .omp-plugin/marketplace.json .plugin/plugin.json AGENTS.md package.json " ] \
+[ "$changed" = ".claude-plugin/plugin.json .codex-plugin/plugin.json .omp-plugin/marketplace.json .plugin/plugin.json AGENTS.md package.json " ] \
   || die "unexpected changed files: $changed"
 gate
 
@@ -217,7 +217,7 @@ pr_url=$(gh -R "$slug" pr create --base main --head "$branch" --title "$subject"
   --body "Automated release choreography from tools/release.sh.") || die "PR create failed"
 pr=${pr_url##*/}
 
-git -C "$wt" add package.json AGENTS.md .omp-plugin/marketplace.json .plugin/plugin.json .codex-plugin/plugin.json
+git -C "$wt" add package.json AGENTS.md .omp-plugin/marketplace.json .plugin/plugin.json .codex-plugin/plugin.json .claude-plugin/plugin.json
 git -C "$wt" commit --quiet -F - <<EOF
 Release $next for omp $pin
 
