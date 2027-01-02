@@ -24,6 +24,8 @@ import {
   type Thread,
 } from "./state";
 
+export { sanitizeText };
+
 export const PLAN_PROMPT_MARKER = "ViBoard plan thread";
 
 export const PLAN_GATE_MARKER = "ViBoard plan gate:";
@@ -500,6 +502,13 @@ export function matchTaskMarker(text: string): string | undefined {
     .replace(/^-+|-+$/g, "");
   if (slug === "" || slug === "task") return undefined;
   return slug.startsWith("task-") ? slug : `task-${slug}`;
+}
+
+/** Remove ViBoard plan and thread markers from a spawn brief, leaving the prose around them. */
+export function stripBriefMarkers(brief: string): string {
+  return brief
+    .replace(new RegExp(MARKER.source, "g"), " ")
+    .replace(new RegExp(THREAD_MARKER.source, "g"), " ");
 }
 
 /** `token` appears with no identifier character touching either end. */

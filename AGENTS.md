@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1917 pass / 0
-fail / 22,596 expect() calls across 29 files, Bun 1.4.5; measured 2027-01-01).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1941 pass / 0
+fail / 22,712 expect() calls across 30 files, Bun 1.4.5; measured 2027-01-02).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,11 +15,11 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.75.0`.
+  repository), AGPL-3.0-only, version `0.76.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
-- 37 source files (23 in `src/`, 14 in `src/tui/`), about 37.6k lines; 29 `bun:test` files plus one
-  helper, about 51.1k lines.
+- 38 source files (24 in `src/`, 14 in `src/tui/`), about 37.7k lines; 30 `bun:test` files plus one
+  helper, about 51.3k lines.
 - User-visible branding is always `ViBoard`; identifiers stay lowercase (`viboard_*` tools, `/viboard`
   command, `omp-viboard` package).
 - `README.md` is the operator manual (quickstart, board, tasks, keys, other install routes,
@@ -53,6 +53,9 @@ flowchart LR
   (spawn validation, agent alias resolution, steer/settle-queue/follow-up send routing, kill,
   definitions, persisted hydration, job-event usage folding, pending delivery, shutdown) returning
   result unions and never throwing across the boundary.
+- `src/card-name.ts` imports only `./plan`: deterministic WORKER card naming (`WORKER_NAME_MAX = 26`,
+  `runIdSuffix`, `workerNameFromBrief`, `workerNameFallback`, `workerNameFromModelReply`,
+  `WORKER_LABEL_SYSTEM_PROMPT`, `workerLabelPrompt`).
 - `src/tool-args.ts` imports nothing: pure argument specs, operator-approved alias tables, coercion,
   type/enum checks, mode-aware edit rules, and derived-key stripping for ViBoard and built-ins.
   `src/builtin-proxy.ts` imports only `./tool-args`: same-name read/bash/write/edit proxies and their
@@ -63,7 +66,9 @@ flowchart LR
   callers so a missing host degrades to ViBoard-only normalization, and the guarded
   `MainFollowUpBridge` (`mainFollowUpBridge`/`localMainFollowUpBridge`) over the same session's
   follow-up queue: copied-queue snapshots, identity claims, and gated `moveFollowUpsToSteering`
-  promotion, and the JUDGE-role probes including `askTelegraphicJudge`. It also holds the guarded
+  promotion, the JUDGE-role probes including `askTelegraphicJudge`, and the guarded
+  `session/side-request` `completeSideRequest` loader behind `askWorkerLabel` (`widget` role). It
+  also holds the guarded
   worker seams: `createWorkerToolSession` (minimal `ToolSession` adapter over the live main
   session, undefined on drift), `workerHostAvailable` (sessionManager `getCwd`/`getSessionFile`,
   settings, boolean `hasUI`, and a registered `wait` tool), and `createWorkerHost` (real
@@ -87,8 +92,8 @@ flowchart LR
   `@oh-my-pi/pi-coding-agent/config/settings`, ...). `@oh-my-pi/pi-agent-core` is host-provided only
   and is never imported.
 - One-way direction: extension -> board-view -> {tui/*, state, composer, settings, style, brand,
-  status, stream, compaction}; status -> brand -> tui/*; host -> {state, compaction};
-  irc -> {state, stream}; plan -> state; compaction -> tui/format.
+  status, stream, compaction}; status -> brand -> tui/*; host -> {state, compaction, card-name};
+  irc -> {state, stream, card-name}; card-name -> plan; plan -> state; compaction -> tui/format.
 
 ### Tools
 
@@ -654,13 +659,23 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   `agent_end` with `yielded: true` parks the mirror; `prune(now, idleMs, keep?)` drops only parked
   mirrors, skipping ids the registry still reports running; `ircMirrorIdleSeconds = 0` disables
   expiry.
-- `payload.id` is the run id (the subagent session name, `agentName`); `payload.agent` is the agent
-  definition label (`task`/`sonic`, `agentType`). The card displays `name`/run id only when a
-  director-supplied name was positively observed: `namedRuns` records the paired spawn name at
-  `tool_execution_end`, and `spawnNames` supplies the paired name at `started`. Unnamed runs and
-  unknown provenance (e.g. a nested `task` spawned inside a worker) are in `generatedRuns` and fall
-  back to the agent label via `setSessionName`. Never read the registry's `displayName`, a progress
-  snapshot's `description`, or a lifecycle frame's `description` for the title.
+- `payload.id` is the run id (the subagent session name); `payload.agent` is the agent label
+  (`task`/`sonic`, `agentType`). A director-supplied `name` is positively paired at `started`
+  (`spawnNames`) and `tool_execution_end` (`namedRuns`) and always wins: director names are never
+  collision-suffixed or replaced. Unnamed/generated runs get an automatic card name from
+  `src/card-name.ts`: `workerNameFromBrief` reads the brief's plan slug (`Plan <slug>`) or task tag
+  (`task-<slug>`), else its first meaningful line, capped at 26 cells; only markers or a blank brief
+  fall back to `workerNameFallback(agent, runId)` (`agent-<4 hex FNV-1a>`). `IrcThreads` tracks each
+  mirror's origin (`CardNameOrigin`: `director > model > derived > label`); `IrcRun.auto` carries a
+  derived/model name computed before `started`, later turns' starts keep derived/model names, and
+  automatic collisions append `-<run-id hash>` (then `-2`, `-3`, …). A nested worker's first
+  Director message derives its name and fires `onBrief` once (skipped for director/model origins).
+  `workerCardModelName` (default false) opts into `labelWorkerCard`: it awaits `askWorkerLabel`
+  (`widget` role through the guarded `shortcut:` `session/side-request` `completeSideRequest` seam,
+  6 s timeout, 96 tokens), normalizes the reply with `workerNameFromModelReply`, and upgrades only
+  over derived/label origins; nothing awaits on spawn, and a failure warns once per streak and keeps
+  the derived name. Never read the registry's `displayName`, a progress snapshot's `description`, or
+  a lifecycle frame's `description` for the title.
 - One contained clock: 1 s while a countdown is visible, otherwise idle-window/5 (1-60 s); an
   unchanged cadence keeps its timer.
 - Selecting a mirror switches the Stream pane to that run's own feed (`#streamSnapshot()`; an empty
@@ -1060,6 +1075,7 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 |`compactPrompt`|`auto`|`closedThreadRetentionSeconds`|900|
 |`closedThreadRetentionMax`|100|`threadMessageRetention`|100|
 |`telegraphicNudge`|true|`planGateShellTools`|true|
+|`workerCardModelName`|false|`todoCompletedRetentionSeconds`|600|
 
 - Defaults live in three places: `package.json` `omp.settings`, `DEFAULT_KNOBS`/
   `DEFAULT_PANE_LAYOUT` in `src/settings.ts`, and the `docs/MORE.md` table.
@@ -1100,9 +1116,9 @@ the handler guard and `syncTool` follow this split.
 
 |Path|Purpose|
 |---|---|
-|`src/`|Extension source loaded directly by omp; 23 modules, no build step|
+|`src/`|Extension source loaded directly by omp; 24 modules, no build step|
 |`src/tui/`|Board rendering primitives over the host's reactive TUI: `text`, `theme`, `keys`, `entities`, `format` (vendored), `accent` (vendored), `markdown`, `layout`, `viewport`, `selection`, `editor`, `form`, `board-node`|
-|`test/`|`bun:test` suite (28 files): one file per top-level module (including `worker-runtime`, `host-worker`, `host-contract`, `todo`, `todo-editor`, and `telegraphic`), plus `context` (control and snapshot), `selection`/`markdown` (tui), `skill`, `marketplace`, and `helpers/tui.ts`|
+|`test/`|`bun:test` suite (30 files): one file per top-level module (including `worker-runtime`, `host-worker`, `host-contract`, `todo`, `todo-editor`, `card-name`, and `telegraphic`), plus `context` (control and snapshot), `selection`/`markdown` (tui), `skill`, `marketplace`, and `helpers/tui.ts`|
 |`test/helpers/`|`fakeTheme`, `plainMarkdown`, `hostMarkdown` shared board-test fakes|
 |`skills/viboard/`, `skills/context-control/`|Agent-facing skills shipped with the plugin; discovered from the package's `skills/` children|
 |`assets/`|README captures: `board.png`, `form.png`, `compact.png`; also tracked but unreferenced `frame-focus.png`|
@@ -1131,7 +1147,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.75.0  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.76.0  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1243,14 +1259,15 @@ is a regression even when the suite is green.
 
 |File|Role|
 |---|---|
-|`src/extension.ts`|Entry point (`export default viboardExtension(pi, options)`), the eight board `viboard_*` tools (`viboard_open`/`viboard_post`/`viboard_threads`/`viboard_read`/`viboard_close`/`viboard_plan`/`viboard_propose`/`viboard_budget`), the four worker tools (`viboard_spawn`/`viboard_send`/`viboard_kill`/`viboard_list`), `viboard_context` tool (`status`/`elide`/`pin`/`restore`/`compact`), `/viboard`, `/todo`, `/prune` and `/budget` commands, lifecycle hooks, queue, deadlines, retention runner and `/viboard prune`, rename, spend, budgets and budget bar, TODO thread/markers/advisory nags/task budgets/ledger, Oversight seeding (`ensureOversightThread`), Worker-mirror orchestration, worker runtime lifecycle (`workerRuntimeFor`/`resetWorkerRuntime`/`workerCapability`/`syncTool` masking and `wait`), plan protocol, prompt injections, context marks/discipline, and `considerTelegraphic`. Board pane copy passes `copyText` through the `copyClipboard` seam. Test seams: `ViboardExtensionOptions` (settings, composer, statusSettings, style, subagents, advisor, activity, agents, awaitJudge, planJudge, telegraphicJudge, ircSession, boardDeps, boardView, shimmer, compact, compactMap, contextView, copyClipboard, workerHost)|
+|`src/extension.ts`|Entry point (`export default viboardExtension(pi, options)`), the eight board `viboard_*` tools (`viboard_open`/`viboard_post`/`viboard_threads`/`viboard_read`/`viboard_close`/`viboard_plan`/`viboard_propose`/`viboard_budget`), the four worker tools (`viboard_spawn`/`viboard_send`/`viboard_kill`/`viboard_list`), `viboard_context` tool (`status`/`elide`/`pin`/`restore`/`compact`), `/viboard`, `/todo`, `/prune` and `/budget` commands, lifecycle hooks, queue, deadlines, retention runner and `/viboard prune`, rename, spend, budgets and budget bar, TODO thread/markers/advisory nags/task budgets/ledger, Oversight seeding (`ensureOversightThread`), Worker-mirror orchestration, worker runtime lifecycle (`workerRuntimeFor`/`resetWorkerRuntime`/`workerCapability`/`syncTool` masking and `wait`), plan protocol, prompt injections, context marks/discipline, and `considerTelegraphic`. Board pane copy passes `copyText` through the `copyClipboard` seam. Test seams: `ViboardExtensionOptions` (settings, composer, statusSettings, style, subagents, advisor, activity, agents, awaitJudge, planJudge, telegraphicJudge, workerLabel, ircSession, boardDeps, boardView, shimmer, compact, compactMap, contextView, copyClipboard, workerHost)|
 |`src/telegraphic.ts`|Host-free telegraphic detector and guard: `detectTelegraphic`, `TelegraphicGuard`, `bodyHash`, `telegraphicExcerpt`, `telegraphicNote`, `VIBOARD_TELEGRAPHIC_NOTE_MARKER`|
 |`src/state.ts`|Pure domain: event types/builders/validation (`todo*` events, `buildOversightThreadEvent`, task budgets, `prune`/`trim` retention planning), `applyEvent`, `rebuildBoard`, drafts, `KIND_RANK` ordering, `awaitingOperator`, form detection, queue/composer helpers, await heuristics, limits. Imports nothing|
 |`src/todo.ts`|Host-free TODO model: normalization, task tags, prose markers/strip, markdown round-trip, ledger diffs/rebuild, tag-keyed task budgets, `/todo` verbs, read/context notes. Imports only `state`|
 |`src/todo-editor.ts`|Host-free TODO editor machine: selection identity, editor/conversation + list/ledger modes, prompts/confirm, add/rename/delete/start/done/drop, reorder/drag, task-budget fields, undo/commit. Imports `{state, todo}`|
 |`src/board-view.ts`|Fullscreen board: frame, panes, strips, layout, focus/key/mouse model, cards, TODO checklist/ledger/editor pane, conversation, composer (`EditorModel`), `BoardForm`, scrollbars, compaction overlay, render caches, pane selection frames/highlight, mouse drag, `Alt+C` copy, `copyText` seam. `BoardViewDeps` starts at `:208`; `BoardView` at `:1096`|
-|`src/irc.ts`|`IrcThreads`: runtime-only mirror of subagent sessions; lifecycle, labels, caps, streams, unsubscribe, prune|
-|`src/plan.ts`|Plan copy: review form HTML, decision replies, plan prompt/gate/markers (prompts brief through `viboard_spawn`), split prompt/parser/result|
+|`src/card-name.ts`|Pure WORKER card naming: `WORKER_NAME_MAX` (26), FNV-1a `runIdSuffix`, brief derivation (plan slug/task tag/first meaningful line), run-id fallback, model-reply normalization, label system prompt/prompt cap. Imports only `./plan`|
+|`src/irc.ts`|`IrcThreads`: runtime-only mirror of subagent sessions; lifecycle, card-name origins (`director > model > derived > label`), collision claims, nested first-brief derivation/`onBrief`, labels, caps, streams, unsubscribe, prune|
+|`src/plan.ts`|Plan copy: review form HTML, decision replies, plan prompt/gate/markers (prompts brief through `viboard_spawn`), `stripBriefMarkers`, split prompt/parser/result|
 |`src/stream.ts`|`StreamFeed` (text/thinking/tool blocks, budgets) + `TokenRateMeter` delegation + shared tool-row helpers (`toolDetail`, `resultText`, `toolSummary`)|
 |`src/compaction.ts`|Host-free compaction-overlay model: categories, map geometry/allocation, scan/delete timing, result text, `formatContextMove`|
 |`src/context-detail.ts`|Host-free Context detail overlay model: overview rows/meter allocation, snapcompact/facts/room lines, entry previews/bodies, `ContextDetailModel` navigation and worker/gone modes|
@@ -1262,7 +1279,7 @@ is a regression even when the suite is green.
 |`src/settings.ts`|`PLUGIN_NAME`, pane layout, `DEFAULT_KNOBS`, `readKnobs` (seconds -> ms, legacy keys, clamps)|
 |`src/composer.ts`|Composer settings + the host-provider wrapper: magic-keyword Tab completion over the captured autocomplete provider|
 |`src/worker-runtime.ts`|Host-free `WorkerRuntime`: worker records/states, agent alias resolution, spawn validation, send routing (steer/queue/follow-up), kill, list (roster + definitions), persisted hydration, job-event usage folding, `pendingDelivery`, shutdown. Imports nothing|
-|`src/host.ts`|Guarded host reads and seams: `createWorkerToolSession`/`workerHostAvailable`/`createWorkerHost` worker-tool seams over `AsyncJobManager`, structured subagent runs, steering/follow-up turns, lifecycle keep-alive/release and `discoverAgents`, `readAgentNames`, agent roster, JUDGE-role probes including `askTelegraphicJudge`, `tui.mouse` borrow, `/context` compaction map and `readContextView` snapshot, `readTodoPhases`/`commitTodoPhases` live tracker seams with branch fallbacks, guarded clipboard copy (host OSC 52 plus tmux passthrough options)|
+|`src/host.ts`|Guarded host reads and seams: `createWorkerToolSession`/`workerHostAvailable`/`createWorkerHost` worker-tool seams over `AsyncJobManager`, structured subagent runs, steering/follow-up turns, lifecycle keep-alive/release and `discoverAgents`, `readAgentNames`, agent roster, JUDGE-role probes including `askTelegraphicJudge`, guarded `completeSideRequest` loader and `askWorkerLabel` (`widget` role), `tui.mouse` borrow, `/context` compaction map and `readContextView` snapshot, `readTodoPhases`/`commitTodoPhases` live tracker seams with branch fallbacks, guarded clipboard copy (host OSC 52 plus tmux passthrough options)|
 |`src/tool-results.ts`|Pure `tool_result` rewrites: append a successful edit's unified diff (3,000-character cap with cut marker), name the file on image reads (`Read image file`/`Read SVG file` -> `Image <path>`), collapse adjacent bash progress frames to a marker plus the last frame, and annotate byte-matched write results with `(<N> line[s])` |
 |`src/tui/text.ts`|Cell-model helpers over the host width engine (`truncateToWidth`, `replaceCells`, `Ellipsis`)|
 |`src/tui/theme.ts`|`BoardTheme`/`StyleFn` aliases, `themeHex`, `blendHex`/`parseHex`/`toHex` hex helpers, `shimmerTiers`|
@@ -1280,9 +1297,10 @@ is a regression even when the suite is green.
 |`src/tui/board-node.ts`|`viboard`-role canvas node: painter, one whole-board hit, pointer sink|
 |`test/worker-runtime.test.ts`|Host-free `WorkerRuntime` contract: alias resolution, spawn validation, send routing/drain, job events, kill, list, hydration, spend, `pendingDelivery`, shutdown|
 |`test/host-worker.test.ts`|`createWorkerHost` guarded branches: unavailable session/seams return undefined; spawn/steer/follow-up/kill/list/persisted/delivery/subscribe pure branches|
-|`test/host-contract.test.ts`|`createWorkerToolSession` and `workerHostAvailable` host-shape contract probes|
+|`test/card-name.test.ts`|Deterministic WORKER card naming: plan/task markers, marker stripping, line skipping, 26-cell trim, fallbacks, reply normalization, label prompt cap|
+|`test/host-contract.test.ts`|`createWorkerToolSession` and `workerHostAvailable` host-shape contract probes; `askWorkerLabel` bare-context guard|
 |`test/telegraphic.test.ts`|Telegraphic detector fixtures, units, `TelegraphicGuard`, `bodyHash`/note helpers|
-|`package.json`|Manifest: `omp.extensions`, 23 settings knobs, scripts, exact dev pins, `files`|
+|`package.json`|Manifest: `omp.extensions`, 24 settings knobs, scripts, exact dev pins, `files`|
 |`tsconfig.json`|Typecheck only: ES2022, `module: "Preserve"`, `moduleResolution: "bundler"`, `noEmit`, `strict`, `isolatedModules`, `types: ["bun"]`, `include: ["src","test"]`|
 |`skills/viboard/SKILL.md`|Shipped director skill: one thread per topic, operator-only decisions, forms, plan protocol, worker tools and host `wait`, Worker relay, resume, close discipline|
 |`skills/context-control/SKILL.md`|Shipped context skill: workflow, thrash failure modes, decision table, three stopping rules|
@@ -1353,14 +1371,15 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2027-01-01 with Bun 1.4.5: **1917 pass / 0 fail / 22,596 expect() calls across 29
-  files** (6.03 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2027-01-02 with Bun 1.4.5: **1941 pass / 0 fail / 22,712 expect() calls across 30
+  files** (5.99 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
-- Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
-  `src/<module>.ts` for 21 of them, including `worker-runtime`, `host-worker`, `host-contract`,
-  `tool-args`, `builtin-proxy`, `host`, `tool-results`, `telegraphic`, `todo`, `todo-editor`, and
-  `context-detail`; `host-worker.test.ts` and `host-contract.test.ts` cover `src/host.ts` worker
-  seams; `context.test.ts` covers `src/context-control.ts` and `src/context-snapshot.ts`;
+- Layout: 30 test files cover the 24 top-level `src` modules. `test/<module>.test.ts` mirrors
+  `src/<module>.ts` for 22 of them, including `card-name`, `worker-runtime`, `host-worker`,
+  `host-contract`, `tool-args`, `builtin-proxy`, `host`, `tool-results`, `telegraphic`, `todo`,
+  `todo-editor`, and `context-detail`; `host-worker.test.ts` and `host-contract.test.ts` cover
+  `src/host.ts` worker seams; `context.test.ts` covers `src/context-control.ts` and
+  `src/context-snapshot.ts`;
   `selection.test.ts` and `markdown.test.ts` cover `src/tui/selection.ts` and `src/tui/markdown.ts`;
   `skill.test.ts` covers the shipped skill; `marketplace.test.ts` covers the marketplace catalog and
   package pins; `helpers/tui.ts` holds shared fakes. Most `src/tui/*` modules have no direct test
@@ -1446,7 +1465,7 @@ is a regression even when the suite is green.
   queue, and tags the squashed `origin/main` commit. The marketplace parity test must pass, or the
   gate fails before anything is pushed.
 
-- Current state: `main` at `0.75.0`; newest tag `v0.75.0` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.76.0`; newest tag `v0.76.0` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

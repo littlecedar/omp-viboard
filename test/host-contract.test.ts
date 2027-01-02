@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/registry";
-import { createWorkerToolSession, workerHostAvailable } from "../src/host";
+import { askWorkerLabel, createWorkerToolSession, workerHostAvailable } from "../src/host";
 
 interface FakeSession {
   sessionManager: { getCwd: () => string; getSessionFile: () => string | null | undefined };
@@ -111,6 +112,12 @@ describe("createWorkerToolSession", () => {
       },
     });
     expect(createWorkerToolSession(throwingCwd, { hasUI: true })).toBeUndefined();
+  });
+});
+
+describe("askWorkerLabel", () => {
+  test("resolves undefined without throwing on a bare context", async () => {
+    await expect(askWorkerLabel({} as ExtensionContext, "Audit auth flow")).resolves.toBeUndefined();
   });
 });
 

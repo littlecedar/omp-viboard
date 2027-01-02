@@ -1,4 +1,5 @@
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import { WORKER_NAME_MAX, runIdSuffix, workerNameFallback, workerNameFromBrief } from "./card-name";
 import { ADVISOR_LABEL, advisorNotesOf, formatAdvisorNotes, orderedThreads, type Message, type Thread } from "./state";
 import { StreamFeed, toolDetail, toolSummary, type StreamSnapshot } from "./stream";
 
@@ -12,14 +13,19 @@ export interface IrcSession {
   subscribe(listener: (event: AgentSessionEvent) => void): () => void;
 }
 
+/** Where a mirror card's current `agentName` came from; director names outrank every automatic one. */
+export type CardNameOrigin = "director" | "derived" | "model" | "label";
+
 export interface IrcRun {
   id: string;
   /** The run's session name, which is the run id itself (e.g. `card-activity-rows`); defaults to `id`. */
   name?: string;
-  /** True when `name` is a host-generated default (no director-supplied name); the card falls back to `agent`. */
+  /** True when `name` is a host-generated default (no director-supplied name); the card uses an automatic name. */
   generated?: boolean;
   /** The agent definition label the run spawned as, e.g. `task` or `sonic`. */
   agent: string;
+  /** Automatic card name computed before or after `started`; ignored for director-supplied names. */
+  auto?: { name?: string; origin: "derived" | "model" };
 }
 
 /**
@@ -71,6 +77,8 @@ export interface IrcThreadsOptions {
   nextId?: () => string;
   /** One model-generated name attempt per run; undefined keeps the briefing's first line. */
   name?: (thread: Thread, briefing: string) => Promise<string | undefined>;
+  /** Called once when a nested run's first Director message supplies its briefing. */
+  onBrief?: (runId: string, brief: string) => void;
   /** Repaint after an async name lands. */
   changed?: () => void;
 }
@@ -86,6 +94,8 @@ export class IrcThreads {
   readonly #retitled = new Set<string>();
   /** Run id → ms its session yielded; only a parked mirror's card can expire. */
   readonly #parked = new Map<string, number>();
+  /** Run id → where the mirror's current `agentName` came from. */
+  readonly #origins = new Map<string, CardNameOrigin>();
   /** Run id → that worker's own live stream, fed from its session; dropped with the mirror. */
   readonly #feeds = new Map<string, StreamFeed>();
   /** Run id → (tool call id → stream block id) so a call's result attaches to its own row. */
@@ -98,22 +108,46 @@ export class IrcThreads {
   /** Open one thread per run; a later turn's start keeps the history and follows its new session. */
   start(run: IrcRun, session: IrcSession | null): boolean {
     this.#parked.delete(run.id);
-    // Session name is the run id; a host-generated default never names the card, and the agent label
-    // is the last resort for a corrupt empty id.
-    const sessionName =
-      run.generated === true
-        ? oneLine(run.agent) || oneLine(run.id) || undefined
-        : oneLine(run.name ?? run.id) || oneLine(run.agent) || undefined;
     const agentType = oneLine(run.agent) || undefined;
+    // A non-generated run names itself from its session name (the run id); generated ids never name
+    // the card, so an automatic or agent-label name takes over.
+    const directorName = run.generated === true ? "" : oneLine(run.name ?? run.id);
+    const autoName = oneLine(run.auto?.name ?? "");
+    const autoOrigin = run.auto?.origin;
+    const labelName = (agentType ?? oneLine(run.id)) || undefined;
     const existing = this.#threads.get(run.id);
     if (existing) {
-      // Both are final at `started`; setting them again heals a card opened under the old label.
-      existing.agentName = sessionName;
       existing.agentType = agentType;
+      const current = this.#origins.get(run.id) ?? "label";
+      if (directorName !== "") {
+        existing.agentName = directorName;
+        this.#origins.set(run.id, "director");
+      } else if (autoName !== "" && autoOrigin === "model" && current !== "director" && current !== "model") {
+        existing.agentName = this.#claimName(run.id, autoName);
+        this.#origins.set(run.id, "model");
+      } else if (autoName !== "" && autoOrigin === "derived" && current === "label") {
+        existing.agentName = this.#claimName(run.id, autoName);
+        this.#origins.set(run.id, "derived");
+      } else if (current === "label" && autoName === "") {
+        if (labelName === undefined) delete existing.agentName;
+        else existing.agentName = this.#claimName(run.id, labelName);
+      }
       if (session === null || this.#sessions.get(run.id) === session) return false;
       this.#subscriptions.get(run.id)?.();
       this.#subscribe(run.id, session);
       return true;
+    }
+    let sessionName: string | undefined;
+    let origin: CardNameOrigin;
+    if (directorName !== "") {
+      sessionName = directorName;
+      origin = "director";
+    } else if (autoName !== "" && autoOrigin !== undefined) {
+      sessionName = this.#claimName(run.id, autoName);
+      origin = autoOrigin;
+    } else {
+      sessionName = labelName === undefined ? undefined : this.#claimName(run.id, labelName);
+      origin = "label";
     }
     const thread: Thread = {
       id: this.#options.nextId?.() ?? run.id,
@@ -129,6 +163,7 @@ export class IrcThreads {
     this.#threads.set(run.id, thread);
     this.#runByThread.set(thread.id, run.id);
     this.#feeds.set(run.id, new StreamFeed());
+    this.#origins.set(run.id, origin);
     if (session) this.#subscribe(run.id, session);
     return true;
   }
@@ -137,11 +172,71 @@ export class IrcThreads {
   setSessionName(runId: string, name: string | undefined): boolean {
     const thread = this.#threads.get(runId);
     if (thread === undefined) return false;
-    const next = oneLine(name ?? "") || oneLine(thread.agentType ?? "") || undefined;
+    const explicit = oneLine(name ?? "");
+    const next = explicit || oneLine(thread.agentType ?? "") || undefined;
+    this.#origins.set(runId, explicit ? "director" : "label");
     if (thread.agentName === next) return false;
     if (next === undefined) delete thread.agentName;
     else thread.agentName = next;
     return true;
+  }
+
+  /**
+   * Apply an automatic card name: `derived` applies over label/derived and substitutes the run-id
+   * fallback when blank; `model` applies only over label/derived and ignores a blank name. A
+   * director-supplied name is never overwritten. True only when `agentName` changed.
+   */
+  setAutoName(runId: string, name: string | undefined, origin: "derived" | "model"): boolean {
+    const thread = this.#threads.get(runId);
+    if (thread === undefined) return false;
+    const current = this.#origins.get(runId) ?? "label";
+    if (current === "director") return false;
+    if (origin === "model") {
+      if (current !== "label" && current !== "derived") return false;
+      const base = oneLine(name ?? "");
+      if (base === "") return false;
+      const next = this.#claimName(runId, base);
+      this.#origins.set(runId, "model");
+      if (thread.agentName === next) return false;
+      thread.agentName = next;
+      return true;
+    }
+    if (current !== "label" && current !== "derived") return false;
+    const base = oneLine(name ?? "") || workerNameFallback(thread.agentType ?? "", runId);
+    const next = this.#claimName(runId, base);
+    this.#origins.set(runId, "derived");
+    if (thread.agentName === next) return false;
+    thread.agentName = next;
+    return true;
+  }
+
+  /** Whether another live mirror already shows `candidate` (case-insensitive). */
+  #nameTaken(runId: string, candidate: string): boolean {
+    const key = candidate.toLowerCase();
+    for (const [id, mirror] of this.#threads) {
+      if (id !== runId && mirror.agentName !== undefined && mirror.agentName.toLowerCase() === key) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Disambiguate an automatic name against live mirrors: keep it bare when free, else append the
+   * run-id hash, then `-2`, `-3`, … until free. Director names never pass through here.
+   */
+  #claimName(runId: string, base: string): string {
+    const clean = oneLine(base);
+    if (clean === "" || !this.#nameTaken(runId, clean)) return clean;
+    const make = (tail: string): string => {
+      const room = Math.max(0, WORKER_NAME_MAX - tail.length);
+      const stem = clean.slice(0, room).replace(/[-.\s]+$/, "").trimEnd() || "worker";
+      return `${stem}${tail}`;
+    };
+    const hashed = make(`-${runIdSuffix(runId)}`);
+    if (!this.#nameTaken(runId, hashed)) return hashed;
+    for (let count = 2; ; count += 1) {
+      const candidate = make(`-${count}`);
+      if (!this.#nameTaken(runId, candidate)) return candidate;
+    }
   }
 
   /** Mirror this run's session events; a later start replaces the previous subscription. */
@@ -218,6 +313,7 @@ export class IrcThreads {
     this.#sessions.delete(id);
     this.#retitled.delete(id);
     this.#parked.delete(id);
+    this.#origins.delete(id);
     this.#feeds.delete(id);
     this.#toolBlocks.delete(id);
     const thread = this.#threads.get(id);
@@ -315,6 +411,9 @@ export class IrcThreads {
         const line = oneLine(text);
         if (line !== "") {
           thread.title = line.slice(0, MAX_IRC_TITLE);
+          const origin = this.#origins.get(id) ?? "label";
+          const derived = workerNameFromBrief(text);
+          if (derived !== undefined) this.setAutoName(id, derived, "derived");
           const name = this.#options.name;
           if (name !== undefined) {
             void Promise.resolve()
@@ -327,6 +426,13 @@ export class IrcThreads {
               .catch(() => {
                 // The namer owns logging; a failed side turn leaves the interim title.
               });
+          }
+          if (origin === "label" || origin === "derived") {
+            try {
+              this.#options.onBrief?.(id, text);
+            } catch {
+              // The callback owns its failures; a broken hook never blocks the mirrored row.
+            }
           }
         }
       }
@@ -381,6 +487,7 @@ export class IrcThreads {
     this.#runByThread.clear();
     this.#retitled.clear();
     this.#parked.clear();
+    this.#origins.clear();
     this.#feeds.clear();
     this.#toolBlocks.clear();
   }

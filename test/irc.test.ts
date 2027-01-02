@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import { runIdSuffix } from "../src/card-name";
 import { IrcThreads, MAX_IRC_CHARS, MAX_IRC_MESSAGES, type IrcSession } from "../src/irc";
 import { allocateThreadId, buildOpenEvent, createBoard } from "../src/state";
 
@@ -860,5 +861,122 @@ describe("irc threads", () => {
     ).toBe(false);
     expect(irc.stream("0-Explore")!.blocks).toEqual([]);
     expect(irc.threads()[0]!.messages).toEqual([]);
+  });
+
+  test("a generated run opens with its automatic name and later turns keep it", () => {
+    const irc = new IrcThreads();
+    expect(
+      irc.start(
+        { id: "EasyPuma", agent: "task", generated: true, auto: { name: "Audit auth flow", origin: "derived" } },
+        null,
+      ),
+    ).toBe(true);
+    expect(irc.threads()[0]!.agentName).toBe("Audit auth flow");
+    // A later turn's started without an automatic name keeps the derived name.
+    expect(irc.start({ id: "EasyPuma", agent: "task", generated: true }, null)).toBe(false);
+    expect(irc.threads()[0]!.agentName).toBe("Audit auth flow");
+    // A model name upgrades a derived one and survives the next start too.
+    expect(irc.setAutoName("EasyPuma", "Auth audit", "model")).toBe(true);
+    expect(irc.threads()[0]!.agentName).toBe("Auth audit");
+    expect(irc.start({ id: "EasyPuma", agent: "task", generated: true }, null)).toBe(false);
+    expect(irc.threads()[0]!.agentName).toBe("Auth audit");
+  });
+
+  test("automatic names claim a collision suffix while director names stay as given", () => {
+    const irc = new IrcThreads();
+    irc.start(
+      { id: "run-1", agent: "task", generated: true, auto: { name: "Audit auth flow", origin: "derived" } },
+      null,
+    );
+    irc.start(
+      { id: "run-2", agent: "task", generated: true, auto: { name: "Audit auth flow", origin: "derived" } },
+      null,
+    );
+    const byId = (id: string) => irc.threads().find(thread => thread.agentId === id)!;
+    expect(byId("run-1").agentName).toBe("Audit auth flow");
+    expect(byId("run-2").agentName).toBe(`Audit auth flow-${runIdSuffix("run-2")}`);
+    // A third run whose hash name is already taken falls through to -2.
+    irc.start({ id: "blocker", agent: "task", name: `Audit auth flow-${runIdSuffix("run-3")}` }, null);
+    irc.start(
+      { id: "run-3", agent: "task", generated: true, auto: { name: "Audit auth flow", origin: "derived" } },
+      null,
+    );
+    expect(byId("run-3").agentName).toBe("Audit auth flow-2");
+    // Director-supplied names are never suffixed, even when they collide.
+    irc.start({ id: "named-1", agent: "task", name: "Same name" }, null);
+    irc.start({ id: "named-2", agent: "task", name: "Same name" }, null);
+    expect(byId("named-1").agentName).toBe("Same name");
+    expect(byId("named-2").agentName).toBe("Same name");
+  });
+
+  test("a director name outranks and is never replaced by automatic names", () => {
+    const irc = new IrcThreads();
+    irc.start(
+      {
+        id: "pane-spacer",
+        name: "pane-spacer",
+        agent: "task",
+        auto: { name: "Audit auth flow", origin: "model" },
+      },
+      null,
+    );
+    expect(irc.threads()[0]!.agentName).toBe("pane-spacer");
+    expect(irc.setAutoName("pane-spacer", "Auth audit", "model")).toBe(false);
+    expect(irc.setAutoName("pane-spacer", "Audit auth flow", "derived")).toBe(false);
+    expect(irc.threads()[0]!.agentName).toBe("pane-spacer");
+    // A later start with a generated name keeps the director name.
+    irc.start({ id: "pane-spacer", agent: "task", generated: true, auto: { name: "Other", origin: "model" } }, null);
+    expect(irc.threads()[0]!.agentName).toBe("pane-spacer");
+  });
+
+  test("derived applies over label and derived only; model applies over label and derived only", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore", generated: true }, null);
+    expect(irc.threads()[0]!.agentName).toBe("Explore");
+    expect(irc.setAutoName("0-Explore", undefined, "model")).toBe(false);
+    expect(irc.threads()[0]!.agentName).toBe("Explore");
+    expect(irc.setAutoName("0-Explore", undefined, "derived")).toBe(true);
+    expect(irc.threads()[0]!.agentName).toBe(`Explore-${runIdSuffix("0-Explore")}`);
+    expect(irc.setAutoName("0-Explore", "Auth audit", "model")).toBe(true);
+    expect(irc.threads()[0]!.agentName).toBe("Auth audit");
+    // A model name is not downgraded by a derived one, and a second model name is refused.
+    expect(irc.setAutoName("0-Explore", "Audit auth flow", "derived")).toBe(false);
+    expect(irc.setAutoName("0-Explore", "Other name", "model")).toBe(false);
+    expect(irc.threads()[0]!.agentName).toBe("Auth audit");
+    // A same-name model upgrade reports false but still records model provenance.
+    const same = new IrcThreads();
+    same.start({ id: "run-a", agent: "task", generated: true, auto: { name: "Audit", origin: "derived" } }, null);
+    expect(same.setAutoName("run-a", "Audit", "model")).toBe(false);
+    expect(same.setAutoName("run-a", "Another", "derived")).toBe(false);
+    expect(same.threads()[0]!.agentName).toBe("Audit");
+  });
+
+  test("a nested run derives its name from the first Director brief once and calls onBrief once", () => {
+    const briefs: Array<[string, string]> = [];
+    const irc = new IrcThreads({ onBrief: (runId, brief) => briefs.push([runId, brief]) });
+    const bus = fakeSession();
+    irc.start({ id: "0-Nested", agent: "task", generated: true }, bus.session);
+    expect(irc.threads()[0]!.agentName).toBe("task");
+    const first = "[ViBoard thread t3] Audit the auth token refresh flow; report bugs.";
+    bus.send(main(first));
+    expect(irc.threads()[0]!.agentName).toBe("Audit the auth token");
+    expect(briefs).toEqual([["0-Nested", first]]);
+    bus.send(main("A second briefing"));
+    expect(irc.threads()[0]!.agentName).toBe("Audit the auth token");
+    expect(briefs).toHaveLength(1);
+    // A nested run with a director name keeps it.
+    const named = new IrcThreads({ onBrief: () => briefs.push(["named", "ignored"]) });
+    const namedBus = fakeSession();
+    named.start({ id: "named", name: "named", agent: "task" }, namedBus.session);
+    namedBus.send(main("Audit auth flow"));
+    expect(named.threads()[0]!.agentName).toBe("named");
+  });
+
+  test("setAutoName after finish is refused", () => {
+    const irc = new IrcThreads();
+    irc.start({ id: "0-Explore", agent: "Explore", generated: true }, null);
+    expect(irc.finish("0-Explore")).toBe(true);
+    expect(irc.setAutoName("0-Explore", "Auth audit", "model")).toBe(false);
+    expect(irc.setAutoName("0-Explore", "Auth audit", "derived")).toBe(false);
   });
 });

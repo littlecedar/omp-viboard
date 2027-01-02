@@ -42,6 +42,7 @@ import {
   askPlanCandidate,
   askPlanSplit,
   askTelegraphicJudge,
+  askWorkerLabel,
   borrowMouseCaptureFor,
   cancelPendingColdCompaction,
   commitTodoPhases as commitTodoSeam,
@@ -314,6 +315,7 @@ import {
 } from "./todo";
 import { StreamFeed, toolDetail, toolSummary } from "./stream";
 import { IrcThreads, MAX_IRC_TITLE, type IrcSession } from "./irc";
+import { workerNameFromBrief, workerNameFromModelReply } from "./card-name";
 import { brandWord } from "./brand";
 import { formatTokenCount, formatTurnUsage } from "./tui/format";
 import {
@@ -932,6 +934,8 @@ export interface ViboardExtensionOptions {
   planCandidateJudge?: (title: string, transcript: string) => Promise<JudgeVote | undefined>;
   /** JUDGE-role vote on whether a posted message reads as compressed notes; default calls `askTelegraphicJudge`. */
   telegraphicJudge?: (ctx: ExtensionContext, excerpt: string) => Promise<JudgeVote | undefined>;
+  /** Opt-in `widget`-role worker card name; default calls `askWorkerLabel`. */
+  workerLabel?: (ctx: ExtensionContext, brief: string) => Promise<string | undefined>;
   /** Live subagent session for an IRC thread; default resolves the registry handle. */
   ircSession?: (id: string) => IrcSession | null;
   /** Observes the dependency object handed to the board view (a test seam, like `settings`). */
@@ -1257,6 +1261,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   };
   const awaitJudgeFor = options.awaitJudge ?? askAwaitJudge;
   const telegraphicJudgeFor = options.telegraphicJudge ?? askTelegraphicJudge;
+  const workerLabelFor = options.workerLabel ?? askWorkerLabel;
   /**
    * Fire-and-forget hunger vote for the turn that just ended; a judge failure falls back to the
    * heuristic with one warn per streak, and a late answer is dropped with its turn.
@@ -1735,10 +1740,39 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
   };
   const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+  let ircLabelFailureLogged = false;
+  /** Record an automatic name and apply it when the mirror is already open. */
+  const applyAutoName = (runId: string, name: string | undefined, origin: "derived" | "model"): void => {
+    autoNames.set(runId, { name, origin });
+    if (irc.setAutoName(runId, name, origin)) bump();
+  };
+  /** Opt-in widget-model refinement of a WORKER card name; off calls no model at all. */
+  const labelWorkerCard = async (ctx: ExtensionContext, runId: string, brief: string): Promise<void> => {
+    try {
+      const knobs = await knobsFor(ctx);
+      if (!knobs.workerCardModelName) return;
+      if (workerLabelsRequested.has(runId)) return;
+      workerLabelsRequested.add(runId);
+      const reply = await workerLabelFor(ctx, brief);
+      const name = reply === undefined ? undefined : workerNameFromModelReply(reply);
+      if (name === undefined) return;
+      ircLabelFailureLogged = false;
+      applyAutoName(runId, name, "model");
+    } catch (error) {
+      if (!ircLabelFailureLogged) {
+        ircLabelFailureLogged = true;
+        pi.logger.warn(`ViBoard: could not name Worker card ${runId}: ${messageOf(error)}`);
+      }
+    }
+  };
 
   const irc = new IrcThreads({
     nextId: () => allocateThreadId(board),
     name: nameIrcThread,
+    onBrief: (runId, brief) => {
+      const ctx = ircCtx;
+      if (ctx !== undefined) void labelWorkerCard(ctx, runId, brief);
+    },
     changed: () => {
       runUsageReads.clear();
       bumpCardEpoch();
@@ -2091,6 +2125,10 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const generatedRuns = new Set<string>();
   /** Run ids whose director-supplied name was positively observed in a spawn call. */
   const namedRuns = new Set<string>();
+  /** Run id → the automatic card name already computed for it (brief-derived or widget-model). */
+  const autoNames = new Map<string, { name?: string; origin: "derived" | "model" }>();
+  /** Run ids whose opt-in widget-model naming was already requested, so a brief never asks twice. */
+  const workerLabelsRequested = new Set<string>();
   /** Run id → the unapproved plan thread its marked brief named; that run's own session is watched. */
   const gateRuns = new Map<string, string>();
   /** Runs already recorded for writable activity before the plan decision; one row per run. */
@@ -3541,7 +3579,19 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       namedRuns.has(payload.id) ||
       (typeof requestedName === "string" && requestedName.trim() !== "");
     const generated = generatedRuns.has(payload.id) || !knownName;
-    if (irc.start({ id: payload.id, agent: payload.agent, name: payload.id, generated }, ircSessionFor(payload.id))) {
+    const brief =
+      payload.parentToolCallId === undefined
+        ? undefined
+        : spawnBriefs.get(payload.parentToolCallId)?.[payload.index];
+    const auto =
+      autoNames.get(payload.id) ??
+      (brief ? { name: workerNameFromBrief(brief), origin: "derived" as const } : undefined);
+    if (
+      irc.start(
+        { id: payload.id, agent: payload.agent, name: payload.id, generated, auto },
+        ircSessionFor(payload.id),
+      )
+    ) {
       armClock();
       bump();
     }
@@ -8923,6 +8973,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     spawnNames.clear();
     generatedRuns.clear();
     namedRuns.clear();
+    autoNames.clear();
+    workerLabelsRequested.clear();
     for (const unsubscribe of gateSubscriptions.values()) unsubscribe();
     gateSubscriptions.clear();
     gateRuns.clear();
@@ -9265,7 +9317,8 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
             if (irc.setSessionName(runId, runId)) bump();
           } else {
             generatedRuns.add(runId);
-            if (irc.setSessionName(runId, undefined)) bump();
+            applyAutoName(runId, workerNameFromBrief(brief), "derived");
+            void labelWorkerCard(ctx, runId, brief);
           }
           setRunThread(runId, briefThread(brief));
           runSource.set(runId, source);

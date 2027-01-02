@@ -436,6 +436,7 @@ interface FakeCtxOptions {
   planJudge?: (plan: string, title: string) => Promise<JudgeVote | undefined>;
   planCandidateJudge?: (title: string, transcript: string) => Promise<JudgeVote | undefined>;
   telegraphicJudge?: (ctx: ExtensionContext, excerpt: string) => Promise<JudgeVote | undefined>;
+  workerLabel?: (ctx: ExtensionContext, brief: string) => Promise<string | undefined>;
   ircSession?: (id: string) => IrcSession | null;
   boardDeps?: (deps: BoardViewDeps) => void;
   onTurnAllocation?: () => void;
@@ -952,6 +953,7 @@ function setup(options: FakeCtxOptions = {}) {
     awaitJudge: options.awaitJudge ?? (async () => undefined),
     planJudge: options.planJudge,
     telegraphicJudge: options.telegraphicJudge,
+    workerLabel: options.workerLabel,
     planCandidateJudge: options.planCandidateJudge,
     ircSession: options.ircSession,
     boardDeps: options.boardDeps,
@@ -10907,11 +10909,11 @@ expect(view.selectedThreadId).toBe("t3");
       return undefined;
     });
     await command.handler("Fresh", fake.ctx);
-    expect(card).toContain("WORKER Explore Audi");
+    expect(card).toContain("WORKER Audit the auth flow");
     expect(mirrored).toContain("Audit the auth flow");
     expect(mirrored).toContain("Reading src/auth.ts.");
     expect(mirrored).toContain("Director");
-    expect(mirrored).toContain("WORKER Explore Audi");
+    expect(mirrored).toContain("WORKER Audit the auth flow");
     expect(mirrored).toContain("📁 /tmp/viboard");
     expect(mirrored).toContain("Steer this worker (via the director)");
     // Nothing about the run reaches the transcript: only the created board thread, TODO seed, and Oversight seed are stored.
@@ -10939,8 +10941,8 @@ expect(view.selectedThreadId).toBe("t3");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(card).toContain("WORKER task Fix");
-      expect(mirrored).toContain("WORKER task Fix");
+      expect(card).toContain("WORKER Fix the pane gap");
+      expect(mirrored).toContain("WORKER Fix the pane gap");
       expect(card).not.toContain("Registry Display");
     } finally {
       registry.unregister("pane-spacer");
@@ -10977,7 +10979,7 @@ expect(view.selectedThreadId).toBe("t3");
       return undefined;
     });
     await command.handler("Fresh", fake.ctx);
-    expect(card).toContain("WORKER task Audit");
+    expect(card).toContain("WORKER Audit auth flow");
     expect(card).not.toContain("EasyPuma");
   });
 
@@ -11086,7 +11088,7 @@ expect(view.selectedThreadId).toBe("t3");
       return undefined;
     });
     await command.handler("Fresh", fake.ctx);
-    expect(card).toContain("WORKER task Audit");
+    expect(card).toContain("WORKER Audit auth flow");
     expect(card).not.toContain("EasyPuma");
   });
 
@@ -11126,7 +11128,9 @@ expect(view.selectedThreadId).toBe("t3");
       return undefined;
     });
     await command.handler("Fresh", fake.ctx);
-    expect(card.match(/WORKER task/g)).toHaveLength(2);
+    expect(card).toContain("WORKER Audit auth");
+    expect(card).toContain("WORKER Read rows");
+    expect(card.match(/WORKER /g)).toHaveLength(2);
     expect(card).not.toContain("0-First");
     expect(card).not.toContain("0-Second");
   });
@@ -11224,7 +11228,7 @@ expect(view.selectedThreadId).toBe("t3");
     });
     await command.handler("Fresh", fake.ctx);
     expect(asked).toBe(1);
-    expect(card).toContain("[t3] WORKER Explore Auth");
+    expect(card).toContain("[t3] WORKER Audit auth flow");
     expect(card).not.toContain("starting…");
   });
 
@@ -11249,8 +11253,257 @@ expect(view.selectedThreadId).toBe("t3");
     });
     await command.handler("Fresh", fake.ctx);
     expect(asked).toBe(1);
-    expect(card).toContain("WORKER Explore Audi");
+    expect(card).toContain("WORKER Audit auth flow");
     expect(pi.logger.warn.filter(message => message.includes("could not name Worker thread"))).toHaveLength(1);
+  });
+
+  test("an unnamed spawn derives its card name from the brief and calls no seam when the knob is off", async () => {
+    let asked = 0;
+    const { pi, fake, command } = setup({
+      workerLabel: async () => {
+        asked += 1;
+        return "Model audit";
+      },
+    });
+    let opening = "";
+    let final = "";
+    fake.actions.push(async ({ view }) => {
+      pi.handlers.get("tool_execution_start")!(
+        {
+          type: "tool_execution_start",
+          toolCallId: "spawn-1",
+          toolName: "vibe_spawn",
+          args: { cli: "good", prompt: "Audit auth flow" },
+        },
+        fake.ctx,
+      );
+      pi.emit(
+        TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+        lifecycle("started", "EasyPuma", "task", { parentToolCallId: "spawn-1", index: 0 }),
+      );
+      opening = view.render(120).join("\n");
+      pi.handlers.get("tool_execution_end")!(
+        {
+          type: "tool_execution_end",
+          toolCallId: "spawn-1",
+          toolName: "vibe_spawn",
+          result: { details: { spawned: { id: "EasyPuma" } } },
+          isError: false,
+        },
+        fake.ctx,
+      );
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      final = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(opening).toContain("WORKER Audit auth flow");
+    expect(final).toContain("WORKER Audit auth flow");
+    expect(final).not.toContain("EasyPuma");
+    expect(asked).toBe(0);
+  });
+
+  test("workerCardModelName upgrades the derived card name with the normalized widget reply", async () => {
+    const bus = fakeIrcSession();
+    let asked = 0;
+    let briefSeen = "";
+    const { pi, fake, command } = setup({
+      ircSession: () => bus.session,
+      settings: async () => ({ workerCardModelName: true }),
+      workerLabel: async (_ctx, brief) => {
+        asked += 1;
+        briefSeen = brief;
+        return "**Auth audit.**";
+      },
+    });
+    let card = "";
+    fake.actions.push(async ({ view }) => {
+      pi.handlers.get("tool_execution_start")!(
+        {
+          type: "tool_execution_start",
+          toolCallId: "spawn-1",
+          toolName: "vibe_spawn",
+          args: { cli: "good", prompt: "Audit auth flow" },
+        },
+        fake.ctx,
+      );
+      pi.emit(
+        TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+        lifecycle("started", "EasyPuma", "task", { parentToolCallId: "spawn-1", index: 0 }),
+      );
+      bus.send(mainMessage("Audit auth flow"));
+      pi.handlers.get("tool_execution_end")!(
+        {
+          type: "tool_execution_end",
+          toolCallId: "spawn-1",
+          toolName: "vibe_spawn",
+          result: { details: { spawned: { id: "EasyPuma" } } },
+          isError: false,
+        },
+        fake.ctx,
+      );
+      for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(asked).toBe(1);
+    expect(briefSeen).toBe("Audit auth flow");
+    expect(card).toContain("WORKER Auth audit");
+    expect(card).not.toContain("WORKER Audit auth flow");
+  });
+
+  test("a director-named spawn never calls the widget card namer", async () => {
+    const bus = fakeIrcSession();
+    let asked = 0;
+    const { pi, fake, command } = setup({
+      ircSession: () => bus.session,
+      settings: async () => ({ workerCardModelName: true }),
+      workerLabel: async () => {
+        asked += 1;
+        return "Model name";
+      },
+    });
+    let card = "";
+    fake.actions.push(async ({ view }) => {
+      pi.handlers.get("tool_execution_start")!(
+        {
+          type: "tool_execution_start",
+          toolCallId: "spawn-1",
+          toolName: "vibe_spawn",
+          args: { cli: "good", name: "pane-spacer", prompt: "Fix pane" },
+        },
+        fake.ctx,
+      );
+      pi.emit(
+        TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+        lifecycle("started", "pane-spacer", "task", { parentToolCallId: "spawn-1", index: 0 }),
+      );
+      bus.send(mainMessage("Fix pane"));
+      pi.handlers.get("tool_execution_end")!(
+        {
+          type: "tool_execution_end",
+          toolCallId: "spawn-1",
+          toolName: "vibe_spawn",
+          result: { details: { spawned: { id: "pane-spacer" } } },
+          isError: false,
+        },
+        fake.ctx,
+      );
+      for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
+      card = view.render(160).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(asked).toBe(0);
+    expect(card).toContain("WORKER pane-spacer task Fix");
+  });
+
+  test("a rejecting widget namer keeps derived names and warns once per failure streak", async () => {
+    let asked = 0;
+    const { pi, fake, command } = setup({
+      settings: async () => ({ workerCardModelName: true }),
+      workerLabel: async () => {
+        asked += 1;
+        throw new Error("model down");
+      },
+    });
+    let card = "";
+    fake.actions.push(async ({ view }) => {
+      for (const [callId, id, prompt] of [
+        ["spawn-1", "EasyPuma", "Audit auth flow"],
+        ["spawn-2", "Second", "Read rows"],
+      ] as const) {
+        pi.handlers.get("tool_execution_start")!(
+          {
+            type: "tool_execution_start",
+            toolCallId: callId,
+            toolName: "vibe_spawn",
+            args: { cli: "good", prompt },
+          },
+          fake.ctx,
+        );
+        pi.emit(
+          TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+          lifecycle("started", id, "task", { parentToolCallId: callId, index: 0 }),
+        );
+        pi.handlers.get("tool_execution_end")!(
+          {
+            type: "tool_execution_end",
+            toolCallId: callId,
+            toolName: "vibe_spawn",
+            result: { details: { spawned: { id } } },
+            isError: false,
+          },
+          fake.ctx,
+        );
+      }
+      for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(asked).toBe(2);
+    expect(card).toContain("WORKER Audit auth flow");
+    expect(card).toContain("WORKER Read rows");
+    expect(pi.logger.warn.filter(message => message.includes("could not name Worker card"))).toHaveLength(1);
+  });
+
+  test("a nested first brief derives the card name without the widget seam", async () => {
+    const bus = fakeIrcSession();
+    let asked = 0;
+    const { pi, fake, command } = setup({
+      ircSession: () => bus.session,
+      workerLabel: async () => {
+        asked += 1;
+        return "Model name";
+      },
+    });
+    let card = "";
+    fake.actions.push(async ({ view }) => {
+      pi.emit(
+        TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+        lifecycle("started", "0-Nested", "task", { parentToolCallId: "worker-call-9", index: 0 }),
+      );
+      bus.send(mainMessage("Audit the auth flow"));
+      for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(asked).toBe(0);
+    expect(card).toContain("WORKER Audit the auth flow");
+    expect(card).not.toContain("0-Nested");
+  });
+
+  test("a nested first brief honours workerCardModelName through onBrief", async () => {
+    const bus = fakeIrcSession();
+    let asked = 0;
+    let briefSeen = "";
+    const { pi, fake, command } = setup({
+      ircSession: () => bus.session,
+      settings: async () => ({ workerCardModelName: true }),
+      workerLabel: async (_ctx, brief) => {
+        asked += 1;
+        briefSeen = brief;
+        return "Nested audit";
+      },
+    });
+    let card = "";
+    fake.actions.push(async ({ view }) => {
+      pi.emit(
+        TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+        lifecycle("started", "0-Nested", "task", { parentToolCallId: "worker-call-9", index: 0 }),
+      );
+      bus.send(mainMessage("[ViBoard thread t3] Audit the auth flow"));
+      for (let turn = 0; turn < 12; turn += 1) await Promise.resolve();
+      card = view.render(120).join("\n");
+      return undefined;
+    });
+    await command.handler("Fresh", fake.ctx);
+    expect(asked).toBe(1);
+    expect(briefSeen).toBe("[ViBoard thread t3] Audit the auth flow");
+    expect(card).toContain("WORKER Nested audit");
   });
 
   test("settle frames keep the card, its history, and its selection", async () => {
@@ -11273,7 +11526,7 @@ expect(view.selectedThreadId).toBe("t3");
       });
       await command.handler("Fresh", fake.ctx);
 expect(selected).toBe("t3");
-    expect(after).toContain("[t3] WORKER Explore");
+    expect(after).toContain("[t3] WORKER Audit the auth flow");
       expect(after).toContain("Read src/auth.ts first.");
       expect(pi.entries).toHaveLength(3);
     }
@@ -11665,8 +11918,9 @@ expect(selected).toBe("t3");
         return undefined;
       });
       await command.handler("Fresh", fake.ctx);
-      expect(after).toContain("WORKER Explore");
-      expect(after).toContain("Reading src/auth.ts.");
+      expect(after).toContain("WORKER Audit the auth flow");
+      expect(after).toContain("Audit the auth flow: Reading");
+      expect(after).toContain("src/auth.ts.");
     });
 
     test("a worker the registry still reports running keeps its parked card", async () => {

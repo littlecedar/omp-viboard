@@ -10,6 +10,11 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
 import type { ContextBreakdown } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { buildSessionContextView as buildContextViewType } from "@oh-my-pi/pi-coding-agent/session/context-view";
+import type {
+  completeSideRequest as completeSideRequestType,
+  SideRequest,
+  SideRequestOptions,
+} from "@oh-my-pi/pi-coding-agent/session/side-request";
 import type { ContextViewData } from "@oh-my-pi/pi-coding-agent/session/context-view-model";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isAgentViewSession, isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
@@ -31,6 +36,7 @@ import { copyToClipboard, isClipboardTerminalLocal } from "@oh-my-pi/pi-coding-a
 import { activeTerminalDriver } from "@oh-my-pi/pi-tui/driver/session";
 import { logger } from "@oh-my-pi/pi-utils";
 import { terminalOutputFd } from "@oh-my-pi/pi-utils/terminal-output-guard";
+import { WORKER_LABEL_SYSTEM_PROMPT, workerLabelPrompt } from "./card-name";
 import { billableTokens, hungerScore } from "./state";
 import { compactMapFromView, type CompactMap } from "./compaction";
 import { cloneTodoPhases, normalizeTodoPhases, scanTodoPhases, type TodoPhase } from "./todo";
@@ -188,6 +194,94 @@ export async function askTelegraphicJudge(ctx: ExtensionContext, excerpt: string
   } catch {
     return undefined;
   }
+}
+
+const WORKER_LABEL_TIMEOUT_MS = 6_000;
+const WORKER_LABEL_MAX_TOKENS = 96;
+
+type SideRequestCompletion = typeof completeSideRequestType;
+type PrepareStreamOptions = NonNullable<SideRequestOptions["prepareStreamOptions"]>;
+
+/**
+ * The host's role-targeted completion (`widget`/`tiny`), loaded once through a guarded dynamic
+ * import so a host that moved the internal module degrades to deterministic card names instead of
+ * taking the plugin down at startup.
+ *
+ * shortcut: host-internal side-request module pinned at 19.9.2; replace when a public role-targeted completion exists
+ */
+let sideRequestLoad: Promise<SideRequestCompletion | undefined> | undefined;
+function loadSideRequestCompletion(): Promise<SideRequestCompletion | undefined> {
+  sideRequestLoad ??= import("@oh-my-pi/pi-coding-agent/session/side-request")
+    .then(module => {
+      if (typeof module.completeSideRequest !== "function") {
+        logger.warn(
+          "ViBoard: worker card model naming unavailable (side-request module exports no completeSideRequest); WORKER cards keep their derived names.",
+        );
+        return undefined;
+      }
+      return module.completeSideRequest;
+    })
+    .catch(error => {
+      logger.warn(
+        `ViBoard: worker card model naming unavailable (${error instanceof Error ? error.message : String(error)}); WORKER cards keep their derived names.`,
+      );
+      return undefined;
+    });
+  return sideRequestLoad;
+}
+
+/**
+ * Ask the `widget` role to refine a WORKER card name from its spawn brief (2-4 plain words).
+ * Bounded to 96 tokens and 6 seconds; undefined without a usable host or reply. Request failures
+ * propagate so the caller owns the warn-once streak and keeps the derived name.
+ */
+export async function askWorkerLabel(ctx: ExtensionContext, brief: string): Promise<string | undefined> {
+  const complete = await loadSideRequestCompletion();
+  if (complete === undefined) return undefined;
+  const cwd = ctx?.cwd;
+  if (
+    typeof cwd !== "string" ||
+    ctx.modelRegistry === undefined ||
+    typeof ctx.sessionManager?.getSessionId !== "function"
+  ) {
+    return undefined;
+  }
+  const settings = findScopedSettings(cwd) ?? (await Settings.loadReadOnly({ cwd }));
+  const session = typeof ctx.agent?.id === "string" ? localMainSession(ctx.agent.id) : undefined;
+  const prepareStreamOptions: PrepareStreamOptions | undefined =
+    session !== undefined && typeof session.prepareSimpleStreamOptions === "function"
+      ? (options: Parameters<PrepareStreamOptions>[0], provider: string) =>
+          session.prepareSimpleStreamOptions(options, provider)
+      : undefined;
+  const options: SideRequestOptions = {
+    settings,
+    modelRegistry: ctx.modelRegistry,
+    sessionId: () => ctx.sessionManager.getSessionId(),
+    getSessionProvider: () => ctx.model?.provider,
+    ...(prepareStreamOptions === undefined ? {} : { prepareStreamOptions }),
+  };
+  const request: SideRequest = {
+    role: "widget",
+    systemPrompt: WORKER_LABEL_SYSTEM_PROMPT,
+    prompt: workerLabelPrompt(brief),
+    maxTokens: WORKER_LABEL_MAX_TOKENS,
+    temperature: 0,
+    oneshotKind: "viboard_worker_card_name",
+    localBoundary: true,
+    avoidCappedProviders: true,
+  };
+  const response = await complete(options, request, AbortSignal.timeout(WORKER_LABEL_TIMEOUT_MS));
+  if (response === undefined) return undefined;
+  let text = "";
+  if (Array.isArray(response.content)) {
+    for (const part of response.content) {
+      if (typeof part === "object" && part !== null && Reflect.get(part, "type") === "text") {
+        const value = Reflect.get(part, "text");
+        if (typeof value === "string") text += value;
+      }
+    }
+  }
+  return text.trim() === "" ? undefined : text;
 }
 
 const PLAN_CANDIDATE_TIMEOUT_MS = 6_000;
