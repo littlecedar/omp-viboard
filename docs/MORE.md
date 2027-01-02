@@ -45,13 +45,16 @@ override, so a later settings change applies to that thread again.
 The await reminder tells the director to ask in the owning thread. Without `judge`, a heuristic
 checks the last prose line for `?` or an ask phrase. With `judge`, its score measures whether the
 turn stopped and waited. The four hunger levels score 0, 33, 67, and 100, so the default 70 admits
-only a stop. Every numeric score on a non-board turn records a visibility-only `Decision` row in
-`General`, below `awaitJudgeThreshold` included; only scores at or above the threshold fire the
-reminder. A timeout falls back to the heuristic. `awaitNudge: false` disables it.
+only a stop. Every numeric score on a non-board turn records a visibility-only `Decision` row
+(`Does this reply stop for Operator input (70%)? Yes|No (<score>%)`) in `General`, below
+`awaitJudgeThreshold` included; only scores at or above the threshold fire the reminder. A timeout
+falls back to the heuristic. `awaitNudge: false` disables it.
 
 `telegraphicNudge` covers long messages: with the `judge` role configured, when a long message or
 plan near the length cap reads as compressed notes, the next prompt once asks the director to
-explain it in plain prose on a topic. `telegraphicNudge: false` disables it.
+explain it in plain prose on a topic. Its `Decision` row reads
+`Does this message read as compressed notes (60%)? Yes|No (<score>%)`. `telegraphicNudge: false`
+disables it.
 
 When the director asks to close a thread, the board posts a close form with two choices: **Close
 the thread** and **Keep it open**. The thread stays open until you pick Close; Keep it open records
@@ -611,9 +614,13 @@ numbers for a worker.
 The director's prose appears in `Oversight` as each assistant message finishes; advisor notes appear
 there or in the relevant `WORKER` card. Advisor and system notices do not count as a speaker or change
 the waiting side. Decision model calls land as `Decision` rows in the owning thread or `General`
-when no open thread owns them: the await score, telegraphic, plan-offer and plan-split judges, and
-split decomposition. Every numeric await-judge score on a non-board turn records this row, below
-`awaitJudgeThreshold` included, while only scores at or above the threshold drive the await nudge.
+when no open thread owns them: the await, telegraphic, plan-offer and plan-split judges, and
+split decomposition. Judge rows read `<Question> (<threshold>%)? <Yes|No> (<score>%)`, with the
+score measuring the Yes answer in whole percents: `Does this reply stop for Operator input`
+(await threshold), `Does this message read as compressed notes` (60), `Should this conversation
+become a plan` (60), and `Should this plan be split into child plans` (60). Every numeric
+await-judge score on a non-board turn records this row, below `awaitJudgeThreshold` included,
+while only scores at or above the threshold drive the await nudge.
 They speak for neither side, change neither the card summary nor the waiting
 side, never arrive as prompts, and carry no spend; a plan-offer veto holds until the thread grows
 six non-decision rows. Compaction, status, review, and form notices appear as labelled rules in

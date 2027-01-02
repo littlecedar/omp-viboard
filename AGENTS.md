@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1915 pass / 0
-fail / 22,583 expect() calls across 29 files, Bun 1.4.5; measured 2027-01-01).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1917 pass / 0
+fail / 22,596 expect() calls across 29 files, Bun 1.4.5; measured 2027-01-01).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,7 +15,7 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.74.3`.
+  repository), AGPL-3.0-only, version `0.75.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 37 source files (23 in `src/`, 14 in `src/tui/`), about 37.6k lines; 29 `bun:test` files plus one
@@ -270,7 +270,12 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   by `lastReplyMessage`, `operatorRequestedClose`, card `summaryText`, `planOfferTranscript`, and
   plan-offer counts/regrowth. They land in the linked open thread or open Oversight (`General`) when
   it is closed or absent, record only (no cost event, deadline, ledger, or prompt), and `#unread`
-  treats them as news like Advisor rows. Every numeric await-judge score on a non-board turn records
+  treats them as news like Advisor rows. Judge rows read
+  `<Question> (<threshold>%)? <Yes|No> (<score>%)` with whole-integer percents and the score
+  measuring the Yes answer: `Does this reply stop for Operator input` (await threshold, score =
+  hunger), `Does this message read as compressed notes` (60), `Should this conversation become a
+  plan` (60), and `Should this plan be split into child plans` (60); choice judges score a No
+  choice as the confidence complement. Every numeric await-judge score on a non-board turn records
   an `await` row, below `awaitJudgeThreshold` included: the row is visibility-only, and only scores
   at or above the threshold drive `VIBOARD_AWAIT_NOTE`. A `plan-offer` Decision row is a durable
   marker: a quiet veto holds re-offer and re-judge until six non-decision rows arrive. Old builds
@@ -683,8 +688,9 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   its last `plan_offer` form or `plan-offer` Decision marker gets one `post` carrying
   `PLAN_OFFER_TEXT` and a `move`/`keep` form, with no director turn. JUDGE `askPlanCandidate` (6 s,
   probability >= 0.6, undefined without a `judge` role) may veto; a judge failure leaves the
-  heuristic standing. A fresh defined vote records a `Decision` row (`Plan offer judge: no offer`
-  or `offer`) after the staleness checks; a stale or undefined vote records nothing, and a failed
+  heuristic standing. A fresh defined vote records a `Decision` row
+  (`Should this conversation become a plan (60%)? Yes|No (<score>%)`) after the staleness checks; a
+  stale or undefined vote records nothing, and a failed
   offer append leaves no marker so the topic is re-judged next pass. `move` appends one `promote`
   event (slug from the title,
   numeric suffix on collision) and stores the operator row as `formatPromoteReply`, so the plan
@@ -714,10 +720,10 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 - Split: JUDGE `askPlanSplit` (8 s, confidence >= 0.6, undefined without a `judge` role) -> one side
   turn (`tools:false`, purpose `viboard-plan-split`, 20 s) -> `parsePlanParts` 2..6 -> unique slugs
   against every `planPath` -> one `split` event. The vote and the decomposition record `Decision`
-  rows in the plan thread (`Plan split judge: split` or `one plan`, `Plan split: N child plans —
-  titles`) before the split event; an undefined vote or throw records none, and the decomposition
-  row stays even if a later step abandons the split. Any failure falls back to the single review
-  and restores `board.seq`.
+  rows in the plan thread (`Should this plan be split into child plans (60%)? Yes|No (<score>%)`,
+  `Plan split: N child plans — titles`) before the split event; an undefined vote or throw records
+  none, and the decomposition row stays even if a later step abandons the split. Any failure falls
+  back to the single review and restores `board.seq`.
 - The per-stage `planGate` tail block lists every open plan thread grouped by stage and states each
   stage's duty once (drafting not proposed, review not implementable, approved implement-then-ask-to-close);
   `PLAN_FORM_SENTENCE` covers an open form. A bound run's first `edit`/`write`/`ast_edit`, or
@@ -1125,7 +1131,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.74.3  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.75.0  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1347,8 +1353,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2027-01-01 with Bun 1.4.5: **1915 pass / 0 fail / 22,583 expect() calls across 29
-  files** (5.96 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2027-01-01 with Bun 1.4.5: **1917 pass / 0 fail / 22,596 expect() calls across 29
+  files** (6.03 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
   `src/<module>.ts` for 21 of them, including `worker-runtime`, `host-worker`, `host-contract`,
@@ -1440,7 +1446,7 @@ is a regression even when the suite is green.
   queue, and tags the squashed `origin/main` commit. The marketplace parity test must pass, or the
   gate fails before anything is pushed.
 
-- Current state: `main` at `0.74.3`; newest tag `v0.74.3` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.75.0`; newest tag `v0.75.0` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
