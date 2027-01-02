@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import { formatNumber } from "@oh-my-pi/pi-utils";
 import { allocateCompactSegments, COMPACT_PRESENTATION, dominantCellRanges } from "./compaction";
+import { formatHint, hintKey, type HintSpec } from "./tui/hints";
 
 export interface ContextDetailSourceMarker {
   readonly start: number;
@@ -767,11 +768,49 @@ export class ContextDetailModel {
     return detail === undefined ? "Context" : `Context · ${detail}`;
   }
 
+  /** The clickable key hints for the current view. */
+  hints(): HintSpec[] {
+    if (this.state === "entry") {
+      return [
+        {
+          id: "scroll",
+          keys: [hintKey("↑", "up"), hintKey("↓", "down")],
+          label: "scroll",
+          keySeparator: "",
+          enabled: true,
+        },
+        { id: "back", keys: [hintKey("esc", "escape")], label: "back", enabled: true },
+      ];
+    }
+    if (this.state === "category") {
+      return [
+        {
+          id: "select",
+          keys: [hintKey("↑", "up"), hintKey("↓", "down")],
+          label: "select",
+          keySeparator: "",
+          enabled: true,
+        },
+        { id: "view", keys: [hintKey("enter", "enter")], label: "view", enabled: true },
+        { id: "back", keys: [hintKey("esc", "escape")], label: "back", enabled: true },
+      ];
+    }
+    return [
+      {
+        id: "browse",
+        keys: [hintKey("↑", "up"), hintKey("↓", "down")],
+        label: "browse",
+        keySeparator: "",
+        enabled: true,
+      },
+      { id: "open", keys: [hintKey("enter", "enter")], label: "open", enabled: true },
+      { id: "close", keys: [hintKey("esc", "escape")], label: "close", enabled: true },
+    ];
+  }
+
   /** The dim key hints for the current view. */
   hint(): string {
-    if (this.state === "entry") return "↑↓ scroll · esc back";
-    if (this.state === "category") return "↑↓ select · enter view · esc back";
-    return "↑↓ browse · enter open · esc close";
+    return this.hints().map(formatHint).join(" · ");
   }
 
   /** Host-wording lines from the viewed agent's facts, plus the room line on a full director view. */

@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1881 pass / 0
-fail / 22,153 expect() calls across 28 files, Bun 1.4.5; measured 2027-01-01).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1897 pass / 0
+fail / 22,415 expect() calls across 29 files, Bun 1.4.5; measured 2027-01-01).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,11 +15,11 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.72.0`.
+  repository), AGPL-3.0-only, version `0.73.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
-- 36 source files (23 in `src/`, 13 in `src/tui/`), about 36.2k lines; 28 `bun:test` files plus one
-  helper, about 47.7k lines.
+- 37 source files (23 in `src/`, 14 in `src/tui/`), about 37.4k lines; 29 `bun:test` files plus one
+  helper, about 50.5k lines.
 - User-visible branding is always `ViBoard`; identifiers stay lowercase (`viboard_*` tools, `/viboard`
   command, `omp-viboard` package).
 - `README.md` is the operator manual (quickstart, board, tasks, keys, other install routes,
@@ -617,7 +617,10 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   host handoff). Board keys on the TODO card: `l` ledger/list toggle, `c` conversation mode, arrows/
   j/k/PageUp/PageDown/Home/End select, space/d done, s start, x drop, a add, n phase, r rename,
   delete/backspace remove (confirm), b budget, u undo, ctrl+↑/↓ and ctrl+shift+↑/↓ reorder, drag task
-  to insert in editor/ledger; composer recall (`ctrl+up`) is not shadowed.
+  to insert in editor/ledger; composer recall (`ctrl+up`) is not shadowed. Every painted hint is a
+  mouse target: single-key hints click the whole item, multi-key alternatives click each key token
+  (the shared description is inert), and `drag task` plus task actions in the ledger view register
+  no rect. TODO-pane hint clicks set focus to Conversation before dispatching through `#handleKey`.
 
 ### Worker mirrors
 
@@ -831,10 +834,11 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   status row shows counts (`1/3 done · 1 active`) plus a dim clickable ` · ledger`
   link when it fits. Selecting it swaps Conversation for the checklist/ledger pane—whose key hints
   (`l ledger/list`, `c messages`, arrows, space, s, x, a, n, r, del, b, u, reorder, drag) sit
-  directly above the Input strip below a muted rule with a blank spacer above it—and Input for
-  labeled prompts and the three-field task-budget editor. Checklist task rows are indented two cells
-  under their phase rows (status glyph column 4, content column 6; gutter/selection/drag stays in
-  columns 0-1). The ledger mode paints newest-first rows
+  directly above the Input strip below a muted rule with a blank spacer above it, wrap by words,
+  and dispatch their key when clicked (per-token targets on multi-key hints; task hints inert in
+  ledger)—and Input for labeled prompts and the three-field task-budget editor. Checklist task rows
+  are indented two cells under their phase rows (status glyph column 4, content column 6;
+  gutter/selection/drag stays in columns 0-1). The ledger mode paints newest-first rows
   (`12:04 ✓ Fix parser · Director (todo start)`, task-budget rows `▤ tag: 1k tok / $0.50 / 60s`,
   `Operator (task budget)`). `c` enters conversation mode; `c`/Esc returns to the checklist. Its
   budget bar mirrors Oversight's session-wide caps/spend and edits write Oversight.
@@ -873,7 +877,17 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   separator (`┴` at the divider), one bottom row (progress marker or one right-justified hint run in
   the form's dimmed question tone, `dim` only without a ramp), then a bottom border that carries the
   same left-to-right accent ramp as the top; below 7 rows the footer lives in the border, whose rule
-  cells still ramp while the hint glyphs keep their tone.
+  cells still ramp while the hint glyphs keep their tone. Every painted keybind indicator is also a
+  mouse target through `src/tui/hints.ts` (`HintSpec`/`HintKey`/`layoutHints`/`hintAt`): the footer
+  run (fit, board-column rects), TODO pane and prompt hints, new-thread menu steps, the form inline
+  line (Submit row keeps its own hit/disabled guard) and the Context detail overlay. The same
+  descriptor paints the label and records its rects, so dropped or shifted hints move with their
+  text. Single-key hints target the whole painted item; multi-key alternatives register one rect per
+  key token and leave the shared description inert; disabled or inapplicable hints paint with no
+  rect and dispatch nothing; `drag task` stays inert. A click resolves `{specId, keyIndex}` and calls
+  `#handleKey(press)` (form inline hits in the Input form branch, not `form.handleMouse`), adding no
+  activity call. Surface pointer locks stay unchanged: the new-thread menu is a global pointer modal,
+  while compaction (no hints; busy footer carries no rects) and Context detail lock only Input.
 - Frame: glyphs resolved per render from the live theme (`boxRound`/`boxSharp`), session-accent ramp
   on `borderMuted` rule cells (the bottom border lit end to end), accent junctions with a fade
   (`glow.cells` horizontally,
@@ -1222,6 +1236,7 @@ is a regression even when the suite is green.
 |`src/tui/text.ts`|Cell-model helpers over the host width engine (`truncateToWidth`, `replaceCells`, `Ellipsis`)|
 |`src/tui/theme.ts`|`BoardTheme`/`StyleFn` aliases, `themeHex`, `blendHex`/`parseHex`/`toHex` hex helpers, `shimmerTiers`|
 |`src/tui/keys.ts`|`decodeInput` re-export + `BoardMouseEvent` mapping|
+|`src/tui/hints.ts`|Keybind hint descriptors and layout: `HintKey`/`HintSpec`/`HintRect`, `hintKey`, `formatHint`, `layoutHints` (`fit`/`wrap`), `hintAt`|
 |`src/tui/entities.ts`|Generated WHATWG HTML named-reference table + `decodeFormEntities`: decodes non-markup entities before the host form parser, which knows only ~100 names|
 |`src/tui/format.ts`|Vendored host formatters: context level/usage, billing, thinking tokens, separators, turn line|
 |`src/tui/accent.ts`|Vendored host session accent (OKLCH arc, contrast clamp), session-accent stops for the frame ramp, caches|
@@ -1399,7 +1414,7 @@ is a regression even when the suite is green.
   queue, and tags the squashed `origin/main` commit. The marketplace parity test must pass, or the
   gate fails before anything is pushed.
 
-- Current state: `main` at `0.72.0`; newest tag `v0.72.0` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.73.0`; newest tag `v0.73.0` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

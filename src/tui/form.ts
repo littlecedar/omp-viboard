@@ -21,6 +21,7 @@ import {
   spansText,
 } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 import { Ellipsis, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./text";
+import { hintKey, layoutHints, type HintRect, type HintSpec } from "./hints";
 import { EditorModel } from "./editor";
 import { hexToOklch, hueDistance, oklchToHex } from "@oh-my-pi/pi-utils";
 import { blendHex, parseHex, type BoardTheme, type Rgb, themeHex } from "./theme";
@@ -215,7 +216,7 @@ export interface BoardFormOptions {
 }
 
 /** One clickable row: the field and option it belongs to, or the submit row. */
-export interface FormHit {
+export interface FormRowHit {
   row: number;
   col: number;
   width: number;
@@ -227,6 +228,16 @@ export interface FormHit {
   /** The linked QUESTION thread a placeholder row belongs to. */
   questionId?: string;
 }
+
+/** A click on the painted hint line: the board dispatches it through its key path. */
+export interface FormHintHit {
+  row: number;
+  col: number;
+  width: number;
+  hint: { specId: string; keyIndex: number };
+}
+
+export type FormHit = FormRowHit | FormHintHit;
 
 interface FieldState {
   checked: Set<number>;
@@ -252,6 +263,8 @@ interface Row {
   questionId?: string;
   /** The top-edge discuss button's body-local span on this row. */
   ask?: { start: number; width: number };
+  /** Hint targets laid out on this row, in body-local cells. */
+  hints?: HintRect[];
 }
 
 /** The box glyphs the form's field blocks draw with. */
@@ -386,6 +399,16 @@ export class BoardForm {
     const marker = below > 0 && this.#height >= 2 && !coversCursor ? below : 0;
     this.#hits = [];
     for (const [index, row] of (marker > 0 ? visible.slice(0, -1) : visible).entries()) {
+      if (row.hints !== undefined) {
+        for (const hint of row.hints) {
+          this.#hits.push({
+            row: index,
+            col: hint.start,
+            width: hint.end - hint.start,
+            hint: { specId: hint.id, keyIndex: hint.keyIndex ?? 0 },
+          });
+        }
+      }
       if (row.ask !== undefined && row.field !== undefined) {
         this.#hits.push({
           row: index,
@@ -428,15 +451,46 @@ export class BoardForm {
     return field === undefined ? undefined : this.#editorOf(field)?.node;
   }
 
-  /** The click target drawn at `row` of the last render; an action span wins over its row field. */
-  hitAt(row: number, col: number): FormHit | undefined {
-    const hits = this.#hits.filter(hit => hit.row === row);
-    const action = hits.find(hit => hit.action !== undefined && col >= hit.col && col < hit.col + hit.width);
-    if (action !== undefined) return action;
-    return hits.find(hit => hit.action === undefined);
+  /** The painted hint line's descriptors. */
+  hintSpecs(): HintSpec[] {
+    const specs: HintSpec[] = [
+      { id: "enter", keys: [hintKey("enter", "enter")], label: "choose/advance", enabled: true },
+      { id: "tab", keys: [hintKey("tab", "tab")], label: "next", enabled: true },
+    ];
+    if (this.#options.showAsk !== false) {
+      specs.push({
+        id: "discuss",
+        keys: [hintKey("C-d", "ctrl+d")],
+        label: "discuss",
+        enabled: this.askInfo() !== undefined,
+      });
+    }
+    specs.push(
+      {
+        id: "submit",
+        keys: [hintKey("C+enter", "ctrl+enter")],
+        label: "submit",
+        enabled: !this.#submitDisabled(),
+      },
+      { id: "escape", keys: [hintKey("esc", "escape")], label: "cancel", enabled: true },
+    );
+    return specs;
   }
 
-  handleMouse(hit: FormHit): void {
+  /** The click target drawn at `row` of the last render; hint spans win, then action spans, then rows. */
+  hitAt(row: number, col: number): FormHit | undefined {
+    const hits = this.#hits.filter(hit => hit.row === row);
+    const hint = hits.find(
+      (hit): hit is FormHintHit => "hint" in hit && col >= hit.col && col < hit.col + hit.width,
+    );
+    if (hint !== undefined) return hint;
+    const rows = hits.filter((hit): hit is FormRowHit => !("hint" in hit));
+    const action = rows.find(hit => hit.action !== undefined && col >= hit.col && col < hit.col + hit.width);
+    if (action !== undefined) return action;
+    return rows.find(hit => hit.action === undefined);
+  }
+
+  handleMouse(hit: FormRowHit): void {
     if (hit.action === "ask") {
       const info = this.#askInfoForField(hit.field);
       if (info !== undefined) this.#options.onAsk?.(info);
@@ -1117,11 +1171,17 @@ export class BoardForm {
       field: Math.max(0, this.#field),
       ...(submitDisabled ? { disabled: true as const } : {}),
     });
-    const hint =
-      this.#options.showAsk === false
-        ? "enter choose/advance · tab next · C+enter submit · esc cancel"
-        : "enter choose/advance · tab next · C-d discuss · C+enter submit · esc cancel";
-    content.push({ text: secondaryText(hint) });
+    const hintLayout = layoutHints(
+      this.hintSpecs(),
+      inner,
+      "wrap",
+      secondaryText(" · "),
+      text => secondaryText(text),
+    );
+    for (let line = 0; line < hintLayout.rows.length; line += 1) {
+      const hints = hintLayout.rects.filter(rect => rect.line === line);
+      content.push({ text: hintLayout.rows[line]!, ...(hints.length === 0 ? {} : { hints }) });
+    }
     return content;
   }
 
