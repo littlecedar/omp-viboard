@@ -56,7 +56,8 @@ the thread** and **Keep it open**. The thread stays open until you pick Close; K
 your answer and leaves the thread as it is. A plan review's Save and stop is your own decision and
 closes directly, with no second form.
 
-`Ctrl-R` asks the director to review the thread and close it if settled. That review request counts
+`Ctrl-R` (or clicking its painted footer hint) asks the director to review the thread and close it
+if settled. That review request counts
 as your agreement to close: if the director agrees, `viboard_close` closes the thread directly, even
 while another form is open or a close request is pending. If the director does not agree, nothing
 closes; they post the remaining question instead. A later ordinary reply or form answer replaces
@@ -69,7 +70,8 @@ Closing a thread clears its reminders: the rest of that turn no longer acknowled
 stops counting, and a reply held for delivery is refused with an error notice naming the thread
 instead of being sent without a row.
 
-`Ctrl-T` toggles the selected board thread's automatic update countdown. Off hides its countdown and
+`Ctrl-T` (or its footer hint) toggles the selected board thread's automatic update countdown. Off
+hides its countdown and
 suppresses nudges, turn-mode blocks, and the hard backstop for that thread only; on re-arms the normal
 rules from its last reply. If the thread is a settled Director reply (including a restarted Oversight
 thread whose last row is mirrored Director prose), unmuting starts a fresh initial wait from that
@@ -176,13 +178,17 @@ Select the TODO card to edit the checklist; tasks are indented under their phase
 `space` or `d` toggles done; `s` starts the task; `x` drops it; `a` adds a task; `n` adds a phase;
 `r` renames the selected task or phase; `del`/`backspace` asks to delete; on a selected phase row it
 deletes the phase and all its tasks, as does `/todo rm <phase>`; `b` edits the task's
-budget; `u` undoes the last checklist commit; `ctrl+↑`/`ctrl+↓` (or `ctrl+shift+↑`/`↓`) reorders;
+task budget; `u` undoes the last checklist commit; `ctrl+↑`/`ctrl+↓` (or `ctrl+shift+↑`/`↓`) reorders;
 dragging a task onto a row or between phases moves it. A commit opens a modal prompt in Input for
 add, new phase, and rename, or a two-choice confirm for delete; Enter commits, Esc cancels, and an
-error keeps your text. `l` or the clickable `l ledger` hint switches to the newest-first change ledger
+error keeps your text. Every painted hint is also a mouse target for the same key: single-key hints
+click anywhere on the item, multi-key alternatives click each key token (the shared description is
+inert), and `drag task` as well as task actions in the ledger view stay unclickable. `l` or the
+clickable `l ledger` hint switches to the newest-first change ledger
 (`l list` returns; `j k`, PageUp/PageDown, Home/End scroll it). The hints sit directly above the
 Input strip, below a muted horizontal rule matching the budget footer rule with a blank spacer
-above the rule. Input remains
+above the rule. Prompt hints (`Enter to confirm`, `Esc to cancel`, budget `tab`/`enter`/`esc`) are
+clickable too. Input remains
 the composer in checklist mode: type and press Enter to send, `Tab`/`Shift+Tab` or clicking Input
 focuses it, and `Ctrl+Up` recalls earlier input. `c` toggles the checklist against the thread's
 conversation and hides the rule and hints in conversation mode; `c` or Esc returns to the checklist.
@@ -588,7 +594,9 @@ compaction count, speculation and pending-compaction lines, stacked meter, categ
 snapcompact savings and notices; pick a category to preview entries and open one for its full
 sanitized body. `Up`/`Down` browse or scroll, `Enter`/`Right` opens, `Esc`/`Left` backs out, `Page`
 /`Home`/`End` and the wheel scroll, and `Esc` from the overview closes the panel without closing the
-board. Worker mirrors show their own meter-only context facts plus `Category breakdown unavailable
+board. The painted hint tokens (`↑`/`↓`, `enter`, `esc`) are clickable and dispatch the same keys;
+the overlay still locks only the Input pointer. Worker mirrors show their own meter-only context
+facts plus `Category breakdown unavailable
 for worker sessions on this host.`; a gone worker shows `Context unavailable for this worker
 session.` Director threads load the full snapshot on open. Everything on the strips, Stream
 `context_total` and the overlay follows the viewed thread, never borrowing the main session's

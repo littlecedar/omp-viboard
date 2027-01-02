@@ -12750,7 +12750,8 @@ describe("budget bar", () => {
         const before = rightText(lines);
         const paneRow = target === "spacer" ? contentHeight : target === "rule" ? ruleRow : ruleRow + 1;
         const clickRow = paneRow + 1;
-        const clickCol = divider + 2 + 20;
+        // The hint separator is inert; a painted key token now dispatches its key.
+        const clickCol = divider + 2 + 9;
         const targetRow = paneRows.findIndex(row => row.includes("Task 10")) + 1;
         const targetCol = plain(lines[targetRow]!).indexOf("Task 10");
         h.view.handleInput(`\x1b[<0;${clickCol + 1};${clickRow + 1}M`);
@@ -13804,6 +13805,56 @@ describe("context meter extras", () => {
     expect(right).not.toContain("Category breakdown unavailable for worker sessions on this host.");
   });
 
+  test("Context detail hints dispatch keys across views and lock only the Input pointer", async () => {
+    const board = createBoard();
+    const id = create(board, "Fresh", 10);
+    const h = harness({
+      board,
+      initialThreadId: id,
+      initialFocus: "input",
+      rows: 70,
+      status: () => mainFacts(),
+      readContextDetail: async () => detailSnapshot(),
+    });
+    const clickHint = (text: string, delta = 0): void => {
+      const lines = h.view.render(120);
+      const row = lines.findIndex(line => plain(line).includes(text));
+      expect(row).toBeGreaterThan(0);
+      mouseClick(h.view, row, plain(lines[row]!).indexOf(text) + delta);
+    };
+    h.view.openContextDetail();
+    await flush();
+    let right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ browse · enter open · esc close");
+    // A blank Input click is swallowed: the overlay stays and the composer is untouched.
+    const blank = h.view.render(120);
+    const titleRow = blank.findIndex(line => plain(line).includes("Context · 42%"));
+    mouseClick(h.view, titleRow, dividerColumn(blank) + 4);
+    expect(h.view.focus).toBe("input");
+    expect(rightText(h.view.render(120))).toContain("Context · 42% used");
+    // The arrow token moves the overview selection; Enter opens the category.
+    clickHint("↑↓ browse", 1);
+    right = rightText(h.view.render(120));
+    expect(right.split("\n").find(row => row.includes("Assistant Messages") && row.includes("▌"))).toBeDefined();
+    clickHint("enter open");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("↑↓ select · enter view · esc back");
+    expect(right).toContain("Context · Assistant Messages · 60K tokens");
+    clickHint("↑↓ select", 1);
+    clickHint("enter view");
+    right = rightText(h.view.render(120));
+    expect(right).toContain("Context · Assistant Messages · Reply two");
+    expect(right).toContain("↑↓ scroll · esc back");
+    clickHint("esc back");
+    expect(rightText(h.view.render(120))).toContain("↑↓ select · enter view · esc back");
+    clickHint("esc back");
+    expect(rightText(h.view.render(120))).toContain("↑↓ browse · enter open · esc close");
+    clickHint("esc close");
+    const closed = h.view.render(120);
+    expect(rightText(closed)).not.toContain("↑↓ browse");
+    expect(composerText(closed)).toContain("Reply to this thread");
+  });
+
   test("plain fallback strip is inert to clicks", () => {
     const board = createBoard();
     const id = create(board, "Fresh", 10);
@@ -14389,6 +14440,475 @@ describe("pane text selection — keys and notices", () => {
     expect(dividerColumn(resized)).toBeGreaterThan(divider);
     expect(copies).toEqual([]);
     expect(resized.map(plain).join("\n")).not.toContain("ViBoard: copy");
+    expect(h.results).toEqual([]);
+  });
+});
+
+describe("keybind hint mouse targets", () => {
+  /** Press the first painted line carrying `text`, at `delta` cells into the match. */
+  const clickHintAt = (view: BoardView, text: string, delta = 0, width = 120): void => {
+    const lines = view.render(width);
+    const row = lines.findIndex(line => plain(line).includes(text));
+    expect(row, `line containing ${text}`).toBeGreaterThan(0);
+    const col = plain(lines[row]!).indexOf(text) + delta;
+    expect(col, `column of ${text}`).toBeGreaterThan(0);
+    mousePress(view, row, col);
+  };
+
+  /** Press a footer hint by its painted label on the bottom hint row. */
+  const clickFooterHint = (view: BoardView, text: string, width = 120, delta = 0): void => {
+    const lines = view.render(width);
+    const row = footerTop(lines);
+    const col = plain(lines[row]!).indexOf(text) + delta;
+    expect(col, `footer ${text}`).toBeGreaterThan(0);
+    mousePress(view, row, col);
+  };
+
+  const makeTodo = (phases?: TodoPhase[]) => {
+    const board = createBoard();
+    applyEvent(board, buildCreateEvent(board, "General", 10, undefined, true));
+    const todoEvent = buildTodoThreadEvent(board, 20, "t0");
+    applyEvent(board, todoEvent);
+    open(board, "Topic", "hello", 30);
+    let current = cloneTodoPhases(
+      phases ?? [
+        { name: "Plan", tasks: [{ content: "Fix build", status: "completed" }, { content: "Add tests", status: "in_progress" }] },
+        { name: "Ship", tasks: [{ content: "Write notes", status: "pending" }] },
+      ],
+    );
+    const commits: TodoPhase[][] = [];
+    const ledger: TodoLedgerEntry[] = [
+      { at: 200, kind: "completed", actor: "director-tool", task: "Fix build", tag: "task-fix-build", op: "done" },
+    ];
+    return {
+      board,
+      todoId: todoEvent.id,
+      phases: () => current,
+      ledger: () => ledger,
+      commits,
+      commitTodo: (next: TodoPhase[]) => {
+        current = cloneTodoPhases(next);
+        commits.push(cloneTodoPhases(next));
+        return { ok: true as const };
+      },
+    };
+  };
+
+  const mountTodo = (phases?: TodoPhase[]) => {
+    const setup = makeTodo(phases);
+    const h = harness({
+      board: setup.board,
+      rows: 40,
+      initialThreadId: setup.todoId,
+      initialFocus: "conversation",
+      todoPhases: setup.phases,
+      todoLedger: setup.ledger,
+      commitTodo: setup.commitTodo,
+    });
+    h.view.render(120);
+    return { setup, h };
+  };
+
+  /** Run a key on one fresh TODO board and the hint click on another; their outcomes must match. */
+  const compareTodo = (keyInput: string, text: string, delta = 0) => {
+    const keyed = mountTodo();
+    keyed.h.view.handleInput(keyInput);
+    const keySnap = {
+      commits: keyed.setup.commits.map(phases => cloneTodoPhases(phases)),
+      text: plain(rightText(keyed.h.view.render(120))),
+      focus: keyed.h.view.focus,
+    };
+    const clicked = mountTodo();
+    clickHintAt(clicked.h.view, text, delta);
+    const clickSnap = {
+      commits: clicked.setup.commits.map(phases => cloneTodoPhases(phases)),
+      text: plain(rightText(clicked.h.view.render(120))),
+      focus: clicked.h.view.focus,
+    };
+    expect(clickSnap).toEqual(keySnap);
+    return clicked;
+  };
+
+  test("footer hint runs dispatch compact, update, timer, create and pane keys", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 1_000);
+    open(board, "Two", "second", 1_100);
+    const compacts: number[] = [];
+    const updates: string[] = [];
+    const toggles: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: t1,
+      initialFocus: "input",
+      compact: () => {
+        compacts.push(1);
+      },
+      requestUpdate: id => updates.push(id),
+      toggleDeadlines: id => {
+        toggles.push(id);
+        return true;
+      },
+      createThread: () => ({ ok: true, id: "t9" }),
+      createPlanThread: () => ({ ok: true, id: "t9" }),
+    });
+    h.view.render(200);
+    clickFooterHint(h.view, "C-k compact", 200);
+    expect(compacts).toHaveLength(1);
+    clickFooterHint(h.view, "C-u request update", 200);
+    expect(updates).toEqual([t1]);
+    clickFooterHint(h.view, "C-t mute timer", 200);
+    expect(toggles).toEqual([t1]);
+    clickFooterHint(h.view, "tab pane", 200);
+    expect(h.view.focus).toBe("stream");
+    clickFooterHint(h.view, "tab pane", 200);
+    expect(h.view.focus).toBe("threads");
+    clickFooterHint(h.view, "C-n new", 200);
+    expect(leftText(h.view.render(200))).toContain("Thread kind:");
+    h.view.handleInput("\x1b");
+    const exited = harness({
+      board,
+      rows: 40,
+      initialThreadId: t1,
+      initialFocus: "threads",
+    });
+    exited.view.render(200);
+    clickFooterHint(exited.view, "esc exit", 200);
+    expect(exited.results).toEqual([{ kind: "close" }]);
+  });
+
+  test("footer arrows, enter, cue-form and selection hints match their keys", async () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 1_000);
+    const t2 = open(board, "Two", "second", 1_100);
+    const h = harness({ board, rows: 40, initialThreadId: t1, initialFocus: "threads" });
+    h.view.render(200);
+    clickFooterHint(h.view, "↑/↓ select", 200, 2);
+    expect(h.view.selectedThreadId).toBe(t2);
+    clickFooterHint(h.view, "enter or type to reply", 200);
+    expect(h.view.focus).toBe("input");
+    h.view.handleInput("\t");
+    h.view.handleInput("\t");
+    expect(h.view.focus).toBe("threads");
+    clickFooterHint(h.view, "C-s sort", 200);
+    expect(plain(h.view.render(200)[0]!)).toContain("sort activity");
+
+    // C-f ask form cues the thread with an active form.
+    const formBoard = createBoard();
+    const plainId = open(formBoard, "Plain", "first", 1_000);
+    const formId = open(formBoard, "Form", "Which?", 2_000, FORM_HTML);
+    const cue = harness({ board: formBoard, rows: 63, initialThreadId: plainId, initialFocus: "threads" });
+    cue.view.render(240);
+    clickFooterHint(cue.view, "C-f ask form", 240);
+    expect(cue.view.selectedThreadId).toBe(formId);
+    expect(cue.view.focus).toBe("form");
+    expect(rightText(cue.view.render(240))).toContain("Which database?");
+
+    // Selection hints: alt+c copies the current selection, esc clear drops it.
+    const selBoard = createBoard();
+    const selId = open(selBoard, "One", "alpha line one\nalpha line two", 1_000);
+    const copies: string[] = [];
+    const sel = harness({
+      board: selBoard,
+      rows: 40,
+      initialThreadId: selId,
+      initialFocus: "conversation",
+      copy: async text => {
+        copies.push(text);
+        return { ok: true };
+      },
+    });
+    const initial = sel.view.render(240);
+    const line = initial.findIndex(row => plain(row).includes("alpha line one"));
+    const col = plain(initial[line]!).indexOf("alpha line one");
+    mousePress(sel.view, line, col);
+    sel.view.handleInput(`\x1b[<32;${col + 6};${line + 1}M`);
+    expect(footerText(sel.view.render(240))).toContain("alt+c copy");
+    clickFooterHint(sel.view, "alt+c copy", 240);
+    for (let step = 0; step < 8; step += 1) await Promise.resolve();
+    expect(copies).toHaveLength(1);
+    expect(copies[0]).toContain("alpha");
+    clickFooterHint(sel.view, "esc clear", 240);
+    expect(footerText(sel.view.render(240))).not.toContain("alt+c copy");
+  });
+
+  test("footer form hints dispatch the form keys and disabled discuss stays inert", () => {
+    const board = createBoard();
+    const id = open(board, "One", "Which?", 10, FORM_HTML);
+    const calls: Array<{ parentId: string; field: string; label: string }> = [];
+    let at = 5_000;
+    const h = harness({
+      board,
+      rows: 63,
+      initialThreadId: id,
+      initialFocus: "form",
+      openQuestion: info => {
+        calls.push(info);
+        const event = buildQuestionEvent(board, info.parentId, info.field, info.label, at++);
+        applyEvent(board, event);
+        return { ok: true, id: event.id };
+      },
+    });
+    h.view.render(240);
+    clickFooterHint(h.view, "C-d discuss", 240);
+    expect(calls[0]).toMatchObject({ parentId: id, field: "db", label: "Which database?" });
+
+    const pickBoard = createBoard();
+    const pickId = open(pickBoard, "One", "Which?", 10, FORM_HTML);
+    const pick = harness({ board: pickBoard, rows: 63, initialThreadId: pickId, initialFocus: "form" });
+    pick.view.render(240);
+    clickFooterHint(pick.view, "space pick", 240);
+    expect(rightText(pick.view.render(240))).toContain("◉ SQLite");
+
+    const backBoard = createBoard();
+    const backId = open(backBoard, "One", "Which?", 10, FORM_HTML);
+    const back = harness({ board: backBoard, rows: 63, initialThreadId: backId, initialFocus: "form" });
+    back.view.render(240);
+    clickFooterHint(back.view, "esc back", 240);
+    expect(back.view.focus).toBe("input");
+    expect(rightText(back.view.render(240))).not.toContain("Which database?");
+
+    // A close form offers no discuss action: the footer copy stays painted but registers no rect.
+    const closeBoard = createBoard();
+    const closeId = open(closeBoard, "Close", "Settled", 10);
+    applyEvent(closeBoard, buildCloseRequestEvent(closeId, 20));
+    let asked = 0;
+    const close = harness({
+      board: closeBoard,
+      rows: 63,
+      initialThreadId: closeId,
+      initialFocus: "form",
+      openQuestion: () => {
+        asked += 1;
+        return { ok: true, id: "q1" };
+      },
+    });
+    expect(footerText(close.view.render(240))).toContain("C-d discuss");
+    clickFooterHint(close.view, "C-d discuss", 240);
+    expect(asked).toBe(0);
+    expect(close.view.focus).toBe("form");
+  });
+
+  test("TODO pane hint tokens dispatch the same keys as the checklist", () => {
+    compareTodo("c", "c messages");
+    const ledger = compareTodo("l", "l ledger");
+    expect(plain(rightText(ledger.h.view.render(120)))).toContain("Director (todo done)");
+    compareTodo("\x1b[B", "↑↓ move", 1);
+    compareTodo(" ", "space done");
+    compareTodo("s", "s start");
+    compareTodo("x", "x drop");
+    compareTodo("a", "a add");
+    compareTodo("n", "a add · n", 8);
+    compareTodo("r", "r rename");
+    compareTodo("\x1b[3~", "del delete");
+    compareTodo("b", "b budget");
+    compareTodo("u", "u undo");
+    compareTodo("\x1b[1;5A", "C+↑/↓ reorder", 0);
+    compareTodo("\x1b[1;5B", "C+↑/↓ reorder", 4);
+    compareTodo("\x1b[1;6A", "C+shift+↑/↓", 0);
+    compareTodo("\x1b[1;6B", "C+shift+↑/↓", 10);
+  });
+
+  test("TODO ledger task hints, drag task and shared descriptions never dispatch", () => {
+    const { setup, h } = mountTodo();
+    clickHintAt(h.view, "l ledger");
+    expect(plain(rightText(h.view.render(120)))).toContain("Director (todo done)");
+    clickHintAt(h.view, "space done");
+    clickHintAt(h.view, "s start");
+    clickHintAt(h.view, "a add");
+    expect(setup.commits).toHaveLength(0);
+    expect(h.view.focus).toBe("conversation");
+    expect(plain(rightText(h.view.render(120)))).toContain("l list");
+
+    clickHintAt(h.view, "l list");
+    clickHintAt(h.view, "drag task");
+    clickHintAt(h.view, "reorder");
+    clickHintAt(h.view, "· c messages");
+    expect(setup.commits).toHaveLength(0);
+    expect(plain(rightText(h.view.render(120)))).toContain("l ledger");
+  });
+
+  test("TODO prompt hints dispatch confirm, cancel and budget field steps", () => {
+    const added = mountTodo();
+    clickHintAt(added.h.view, "a add");
+    added.h.view.handleInput("Ship it");
+    added.h.view.render(120);
+    clickHintAt(added.h.view, "Enter to add");
+    expect(added.setup.commits).toHaveLength(1);
+    expect(added.setup.phases().some(phase => phase.tasks.some(task => task.content === "Ship it"))).toBe(true);
+    expect(added.h.view.focus).toBe("conversation");
+
+    const deleted = mountTodo();
+    clickHintAt(deleted.h.view, "del delete");
+    expect(plain(rightText(deleted.h.view.render(120)))).toContain("Enter to confirm · Esc to cancel");
+    clickHintAt(deleted.h.view, "Enter to confirm");
+    expect(deleted.setup.commits).toHaveLength(1);
+    expect(deleted.h.view.focus).toBe("conversation");
+
+    const cancelled = mountTodo();
+    clickHintAt(cancelled.h.view, "r rename");
+    expect(plain(rightText(cancelled.h.view.render(120)))).toContain("Enter to save · Esc to cancel");
+    clickHintAt(cancelled.h.view, "Esc to cancel");
+    expect(cancelled.setup.commits).toHaveLength(0);
+    expect(cancelled.h.view.focus).toBe("conversation");
+
+    const budget = mountTodo();
+    clickHintAt(budget.h.view, "b budget");
+    let text = plain(rightText(budget.h.view.render(120)));
+    expect(text).toContain("Task budget:");
+    expect(text).toContain("tokens:");
+    expect(text).toContain("tab next · enter save · esc cancel");
+    clickHintAt(budget.h.view, "tab next");
+    text = plain(rightText(budget.h.view.render(120)));
+    expect(text).toContain("cost:");
+    clickHintAt(budget.h.view, "esc cancel");
+    expect(budget.h.view.focus).toBe("conversation");
+    expect(plain(rightText(budget.h.view.render(120)))).not.toContain("Task budget:");
+  });
+
+  test("new-thread menu hints dispatch step keys and keep the pointer modal", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 1_000);
+    const created: string[] = [];
+    const h = harness({
+      board,
+      rows: 40,
+      initialThreadId: t1,
+      initialFocus: "input",
+      createThread: title => {
+        created.push(title);
+        return { ok: true, id: "t2" };
+      },
+      createPlanThread: () => ({ ok: true, id: "t3" }),
+    });
+    h.view.render(120);
+    h.view.handleInput("\x0e");
+    expect(leftText(h.view.render(120))).toContain("Thread kind:");
+    clickHintAt(h.view, "↑/↓ choose", 2);
+    expect(leftText(h.view.render(120))).toContain("▌ Plan");
+    clickHintAt(h.view, "↑/↓ choose", 0);
+    expect(leftText(h.view.render(120))).toContain("▌ Topic");
+    clickHintAt(h.view, "· Enter next");
+    expect(leftText(h.view.render(120))).toContain("Thread kind:");
+    clickHintAt(h.view, "Enter next");
+    expect(leftText(h.view.render(120))).toContain("Thread title:");
+    clickHintAt(h.view, "Esc back");
+    expect(leftText(h.view.render(120))).toContain("Thread kind:");
+    clickHintAt(h.view, "Enter next");
+    h.view.handleInput("Fresh");
+    expect(leftText(h.view.render(120))).toContain("Fresh");
+    clickHintAt(h.view, "Enter to create");
+    expect(created).toEqual(["Fresh"]);
+    expect(leftText(h.view.render(120))).not.toContain("New thread");
+    expect(h.view.focus).toBe("input");
+    h.view.handleInput("\x0e");
+    expect(leftText(h.view.render(120))).toContain("Thread kind:");
+    clickHintAt(h.view, "Esc cancel");
+    expect(leftText(h.view.render(120))).not.toContain("Thread kind:");
+    expect(h.view.focus).toBe("input");
+  });
+
+  test("form inline hints dispatch keys and disabled guards stay inert", async () => {
+    const mount = () => {
+      const board = createBoard();
+      const id = open(board, "One", "Which?", 10, FORM_HTML);
+      return { board, id, h: harness({ board, rows: 63, initialThreadId: id, initialFocus: "form" }) };
+    };
+    const tabKey = mount();
+    tabKey.h.view.render(120);
+    tabKey.h.view.handleInput("\t");
+    const keyedTab = { text: plain(rightText(tabKey.h.view.render(120))), focus: tabKey.h.view.focus };
+    const tabClick = mount();
+    tabClick.h.view.render(120);
+    clickHintAt(tabClick.h.view, "tab next");
+    expect({ text: plain(rightText(tabClick.h.view.render(120))), focus: tabClick.h.view.focus }).toEqual(keyedTab);
+
+    const enterKey = mount();
+    enterKey.h.view.render(120);
+    enterKey.h.view.handleInput("\r");
+    const keyedEnter = { text: plain(rightText(enterKey.h.view.render(120))), focus: enterKey.h.view.focus };
+    const enterClick = mount();
+    enterClick.h.view.render(120);
+    clickHintAt(enterClick.h.view, "enter choose/advance");
+    expect({ text: plain(rightText(enterClick.h.view.render(120))), focus: enterClick.h.view.focus }).toEqual(
+      keyedEnter,
+    );
+
+    const sent = mount();
+    sent.h.view.render(120);
+    clickHintAt(sent.h.view, "C+enter submit");
+    for (let step = 0; step < 8; step += 1) await Promise.resolve();
+    expect(sent.h.sentForms).toHaveLength(1);
+    expect(sent.h.sentForms[0]![0]).toBe(sent.id);
+
+    const cancel = mount();
+    cancel.h.view.render(120);
+    clickHintAt(cancel.h.view, "esc cancel");
+    expect(cancel.h.view.focus).toBe("input");
+    expect(plain(rightText(cancel.h.view.render(120)))).not.toContain("Which database?");
+
+    const board = createBoard();
+    const id = open(board, "One", "Which?", 10, FORM_HTML);
+    const calls: Array<{ parentId: string; field: string; label: string }> = [];
+    let at = 5_000;
+    const discuss = harness({
+      board,
+      rows: 63,
+      initialThreadId: id,
+      initialFocus: "form",
+      openQuestion: info => {
+        calls.push(info);
+        const event = buildQuestionEvent(board, info.parentId, info.field, info.label, at++);
+        applyEvent(board, event);
+        return { ok: true, id: event.id };
+      },
+    });
+    discuss.view.render(120);
+    clickHintAt(discuss.view, "C-d discuss");
+    expect(calls[0]).toMatchObject({ parentId: id, field: "db", label: "Which database?" });
+
+    // Locked field: Submit and discuss are disabled, so their painted hints register no rects.
+    const lockBoard = createBoard();
+    const lockId = open(lockBoard, "One", "Which?", 10, FORM_HTML);
+    applyEvent(lockBoard, buildQuestionEvent(lockBoard, lockId, "db", "Which database?", 20));
+    let asked = 0;
+    const locked = harness({
+      board: lockBoard,
+      rows: 63,
+      initialThreadId: lockId,
+      initialFocus: "form",
+      openQuestion: () => {
+        asked += 1;
+        return { ok: true, id: "q1" };
+      },
+    });
+    locked.view.render(120);
+    clickHintAt(locked.view, "C+enter submit");
+    clickHintAt(locked.view, "C-d discuss");
+    expect(locked.sentForms).toEqual([]);
+    expect(asked).toBe(0);
+  });
+
+  test("compaction keeps the Input pointer lock and paints no hint targets", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "first", 10);
+    const run: CompactRun = {
+      initiator: "board",
+      phase: "running",
+      startedAt: Date.now() - 500,
+      map: compactMapFixture(),
+    };
+    const h = harness({ board, rows: 40, initialThreadId: t1, initialFocus: "threads", compactRun: () => run });
+    const lines = h.view.render(120);
+    expect(footerText(lines)).toContain("Compacting...");
+    expect(footerText(lines)).not.toContain("tab pane");
+    expect(rightText(lines)).toContain("Compacting context");
+    const row = lines.findIndex(line => plain(line).includes("Compacting context"));
+    const col = plain(lines[row]!).indexOf("Compacting context");
+    mousePress(h.view, row, col);
+    expect(h.view.focus).toBe("threads");
+    expect(rightText(h.view.render(120))).toContain("Compacting context");
+    mousePress(h.view, footerTop(lines), 100);
     expect(h.results).toEqual([]);
   });
 });

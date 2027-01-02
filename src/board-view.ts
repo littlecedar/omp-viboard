@@ -23,6 +23,7 @@ import {
   formTextPalette,
 } from "./tui/form";
 import { billingSummary, formatTokenCount } from "./tui/format";
+import { hintAt, hintKey, layoutHints, type HintKey, type HintRect, type HintSpec } from "./tui/hints";
 import { type BoardMouseEvent, decodeInput, type MouseEvent, toBoardMouse } from "./tui/keys";
 import { ColumnSplit, type LayoutChild, RowStack } from "./tui/layout";
 import { markdownRows } from "./tui/markdown";
@@ -179,10 +180,6 @@ const BUDGET_FIELD_LABEL: Record<BudgetField, string> = { tokens: "tokens", cost
 
 type NewThreadKind = "topic" | "plan";
 
-const REVIEW_ACTION = "C-r review & close";
-const COMPACT_ACTION = "C-k compact";
-const NEW_ACTION = "C-n new";
-const UPDATE_ACTION = "C-u request update";
 /** The notice row for a reply typed while an ask form is open; the instruction itself stays out of the body. */
 const FORM_OPEN_ROW = "typed while the form is open";
 /** Shown when a selected mirror has no live feed left; never the director's blocks. */
@@ -1516,8 +1513,10 @@ export class BoardView {
   }> = [];
   /** Header ledger/list hit rect on the TODO pane's header line (content-column range). */
   #todoHeaderHit: { line: number; start: number; end: number } | undefined;
-  /** TODO footer `l ledger`/`l list` hit rect, pane-body local row. */
-  #todoHintHit: { line: number; start: number; end: number } | undefined;
+  /** TODO footer hint rects, pane-body local rows. */
+  #todoHintRects: HintRect[] = [];
+  /** TODO prompt hint rects, Input-pane body local rows. */
+  #todoPromptHintRects: HintRect[] = [];
   /** Visible TODO card ledger links from the last threads render. */
   #todoCardLedgerHits: Array<{ threadId: string; card: number; start: number; end: number }> = [];
   /** Last rendered TODO content viewport height, for page moves, pointer bounds and selection. */
@@ -1593,6 +1592,8 @@ export class BoardView {
     | undefined;
   /** Kind-menu row hits from the last render, in Pane body-local line indices. */
   #newThreadHits: Array<{ line: number; kind: NewThreadKind }> = [];
+  /** New-thread menu hint rects, in Pane body-local line indices. */
+  #newThreadHintRects: HintRect[] = [];
   #titleError: string | undefined;
   #titleFocus: PaneFocus | undefined;
   #dirtyText: string | undefined;
@@ -1647,7 +1648,7 @@ export class BoardView {
           meterEnd?: number;
         }>;
         headerHit: { line: number; start: number; end: number } | undefined;
-        hintHit: { line: number; start: number; end: number } | undefined;
+        hintRects: HintRect[];
         paneHeight: number;
       }
     | undefined;
@@ -1701,6 +1702,8 @@ export class BoardView {
   #contextDetail: ContextDetailOpenState | undefined;
   /** Per-render hit rows of the Context detail body, in pane body rows. */
   #contextDetailHits: ContextDetailHit[] = [];
+  /** Per-render hint rects of the Context detail overlay, in Input-pane body rows. */
+  #contextDetailHintRects: HintRect[] = [];
   /** Last detail render's body row count, for page keys. */
   #contextDetailBodyHeight = 1;
   /** Whether the next detail render should reveal its selected row or entry block. */
@@ -1848,6 +1851,7 @@ export class BoardView {
       body: (width, height) => {
         this.#budgetHits = [];
         this.#budgetBarRow = -1;
+        this.#todoPromptHintRects = [];
         if (this.#compactionRun() !== undefined) {
           this.#closeContextDetail(false);
           if (this.#newThread !== undefined) this.#closeNewThreadMenu();
@@ -1919,10 +1923,27 @@ export class BoardView {
           return true;
         }
         if (!event.leftClick) return false;
+        const promptHit = hintAt(this.#todoPromptHintRects, line, col);
+        if (promptHit !== undefined) {
+          const key = this.#hintPress(this.#todoPromptHintSpecs(), promptHit);
+          if (key !== undefined) {
+            this.#handleKey(key.press);
+            this.#deps.host.requestRender();
+          }
+          return true;
+        }
         if (this.#formVisible && this.#form) {
           this.#focus = "form";
           const hit = this.#form.hitAt(line, col);
-          if (hit) this.#form.handleMouse(hit);
+          if (hit) {
+            if ("hint" in hit) {
+              const spec = this.#form.hintSpecs().find(candidate => candidate.id === hit.hint.specId);
+              const key = spec?.enabled === true ? spec.keys[hit.hint.keyIndex] : undefined;
+              if (key !== undefined) this.#handleKey(key.press);
+            } else {
+              this.#form.handleMouse(hit);
+            }
+          }
           this.#deps.host.requestRender();
           return true;
         }
@@ -3352,10 +3373,7 @@ export class BoardView {
       return;
     }
     if (this.#sortClick(board)) return;
-    if (this.#reviewClick(board)) {
-      this.#requestReview();
-      return;
-    }
+    if (this.#footerHintAt(board)) return;
     if (board.leftClick && this.#budgetEdit !== undefined) this.#blurBudget();
     if (board.leftClick) {
       const cell = this.#selectionCellAt(board.col, board.row);
@@ -3459,15 +3477,13 @@ export class BoardView {
       return true;
     }
     if (!inside || !event.leftClick) return false;
-    const hintHit = this.#todoHintHit;
-    if (
-      hintHit !== undefined &&
-      localLine === hintHit.line &&
-      bodyCol >= hintHit.start &&
-      bodyCol < hintHit.end
-    ) {
-      this.#focus = "conversation";
-      this.#todoEditor.toggleLedger();
+    const hint = hintAt(this.#todoHintRects, localLine, bodyCol);
+    if (hint !== undefined) {
+      const key = this.#hintPress(this.#todoHintSpecs(), hint);
+      if (key !== undefined) {
+        this.#focus = "conversation";
+        this.#handleKey(key.press);
+      }
       return true;
     }
     if (
@@ -4106,10 +4122,31 @@ export class BoardView {
     this.#titleError = undefined;
   }
 
+  /** The new-thread menu's painted key hints for its current step. */
+  #newThreadHintSpecs(step: "kind" | "title"): HintSpec[] {
+    if (step === "kind") {
+      return [
+        {
+          id: "choose",
+          keys: [hintKey("↑", "up"), hintKey("↓", "down")],
+          label: "choose",
+          enabled: true,
+        },
+        { id: "next", keys: [hintKey("Enter", "enter")], label: "next", enabled: true },
+        { id: "cancel", keys: [hintKey("Esc", "escape")], label: "cancel", enabled: true },
+      ];
+    }
+    return [
+      { id: "create", keys: [hintKey("Enter", "enter")], label: "to create", enabled: true },
+      { id: "back", keys: [hintKey("Esc", "escape")], label: "back", enabled: true },
+    ];
+  }
+
   #closeNewThreadMenu(restoreFocus = true): void {
     if (this.#newThread === undefined) return;
     this.#newThread = undefined;
     this.#newThreadHits = [];
+    this.#newThreadHintRects = [];
     this.#titleError = undefined;
     this.#titleEditor.clearDraft();
     if (restoreFocus && this.#titleFocus !== undefined) this.#focus = this.#titleFocus;
@@ -4141,17 +4178,28 @@ export class BoardView {
     this.#titleEditor.handleKey(key);
   }
 
-  #newThreadMouse(event: BoardMouseEvent, line: number, _col: number, _width: number): boolean {
+  #newThreadMouse(event: BoardMouseEvent, line: number, col: number, _width: number): boolean {
     const state = this.#newThread;
     if (state === undefined) return false;
     // The menu is modal over the Stream pane: wheel, scrollbar and focus clicks cannot leak past it.
     if (event.wheel !== null) return true;
-    if (event.leftClick && state.step === "kind") {
-      const hit = this.#newThreadHits.find(candidate => candidate.line === line);
-      if (hit !== undefined) {
-        state.kind = hit.kind;
-        this.#advanceNewThreadStep();
-        this.#deps.host.requestRender();
+    if (event.leftClick) {
+      const hint = hintAt(this.#newThreadHintRects, line, col);
+      if (hint !== undefined) {
+        const key = this.#hintPress(this.#newThreadHintSpecs(state.step), hint);
+        if (key !== undefined) {
+          this.#handleKey(key.press);
+          this.#deps.host.requestRender();
+        }
+        return true;
+      }
+      if (state.step === "kind") {
+        const hit = this.#newThreadHits.find(candidate => candidate.line === line);
+        if (hit !== undefined) {
+          state.kind = hit.kind;
+          this.#advanceNewThreadStep();
+          this.#deps.host.requestRender();
+        }
       }
     }
     return true;
@@ -4177,6 +4225,7 @@ export class BoardView {
 
   #renderNewThreadMenu(width: number): readonly string[] {
     this.#newThreadHits = [];
+    this.#newThreadHintRects = [];
     const state = this.#newThread;
     if (state === undefined) return [];
     // The Stream pane has no title row, so the menu names itself on its first line.
@@ -4188,14 +4237,28 @@ export class BoardView {
         lines.push(`${marker}${kind === "plan" ? "Plan" : "Topic"}`);
         this.#newThreadHits.push({ line: lines.length - 1, kind });
       }
-      lines.push(this.#style("muted", "↑/↓ choose · Enter next · Esc cancel"));
+      this.#appendNewThreadHints(lines, width, state.step);
       return lines;
     }
     const name = this.#style("accent", state.kind === "plan" ? "New plan" : "New thread");
     const lines = [name, this.#style("muted", "Thread title:"), ...this.#titleEditor.render(width, this.#paint)];
     if (this.#titleError !== undefined) lines.push(this.#style("error", this.#titleError));
-    lines.push(this.#style("muted", "Enter to create · Esc back"));
+    this.#appendNewThreadHints(lines, width, state.step);
     return lines;
+  }
+
+  /** Paint the menu step's hint run and record its Stream-pane body rows. */
+  #appendNewThreadHints(lines: string[], width: number, step: "kind" | "title"): void {
+    const layout = layoutHints(
+      this.#newThreadHintSpecs(step),
+      Math.max(1, width),
+      "wrap",
+      this.#style("muted", " · "),
+      text => this.#style("muted", text),
+    );
+    const base = lines.length;
+    lines.push(...layout.rows);
+    for (const rect of layout.rects) this.#newThreadHintRects.push({ ...rect, line: base + rect.line });
   }
 
   /** Drop the form, hide it, and hand focus back to the composer. */
@@ -5730,6 +5793,49 @@ export class BoardView {
     return lines;
   }
 
+  /** The TODO pane's painted key hints; task actions are inert in the ledger view. */
+  #todoHintSpecs(): HintSpec[] {
+    const ledger = this.#todoEditor.view === "ledger";
+    return [
+      {
+        id: "view",
+        keys: [hintKey("l", "l")],
+        label: ledger ? "list" : "ledger",
+        enabled: true,
+      },
+      { id: "messages", keys: [hintKey("c", "c")], label: "messages", enabled: true },
+      {
+        id: "move",
+        keys: [hintKey("↑", "up"), hintKey("↓", "down")],
+        label: "move",
+        keySeparator: "",
+        enabled: true,
+      },
+      { id: "done", keys: [hintKey("space", "space")], label: "done", enabled: !ledger },
+      { id: "start", keys: [hintKey("s", "s")], label: "start", enabled: !ledger },
+      { id: "drop", keys: [hintKey("x", "x")], label: "drop", enabled: !ledger },
+      { id: "add", keys: [hintKey("a", "a")], label: "add", enabled: !ledger },
+      { id: "phase", keys: [hintKey("n", "n")], label: "phase", enabled: !ledger },
+      { id: "rename", keys: [hintKey("r", "r")], label: "rename", enabled: !ledger },
+      { id: "delete", keys: [hintKey("del", "delete")], label: "delete", enabled: !ledger },
+      { id: "budget", keys: [hintKey("b", "b")], label: "budget", enabled: !ledger },
+      { id: "undo", keys: [hintKey("u", "u")], label: "undo", enabled: !ledger },
+      {
+        id: "reorder",
+        keys: [hintKey("C+↑", "ctrl+up"), hintKey("↓", "ctrl+down")],
+        label: "reorder",
+        enabled: true,
+      },
+      {
+        id: "reorder-shift",
+        keys: [hintKey("C+shift+↑", "ctrl+shift+up"), hintKey("↓", "ctrl+shift+down")],
+        label: "",
+        enabled: true,
+      },
+      { id: "drag", keys: [], label: "drag task", enabled: false },
+    ];
+  }
+
   /** TODO checklist/ledger pane: header, rows with status glyphs and meters, viewport scrolling. */
   #renderTodoPane(width: number, height: number): readonly string[] {
     const contentWidth = Math.max(1, width - 1);
@@ -5744,9 +5850,14 @@ export class BoardView {
     const seenCount = thread === undefined ? "" : String(seen?.get(thread.id) ?? "");
     const unreadDirector = thread !== undefined && this.#todoUnreadDirector(thread, seen);
     const viewLabel = view === "ledger" ? "list" : "ledger";
-    const viewAction = view === "ledger" ? "l list" : "l ledger";
-    const hint = `${viewAction} · c messages · ↑↓ move · space done · s start · x drop · a add · n phase · r rename · del delete · b budget · u undo · C+↑/↓ reorder · C+shift+↑/↓ · drag task`;
-    const wrappedHints = wrapTextWithAnsi(hint, Math.max(1, width));
+    const hintLayout = layoutHints(
+      this.#todoHintSpecs(),
+      Math.max(1, width),
+      "wrap",
+      this.#style("muted", " · "),
+      text => this.#style("muted", text),
+    );
+    const wrappedHints = hintLayout.rows;
     const footerRows = 1 + wrappedHints.length;
     const { contentHeight: viewportHeight, spacer } = this.#paneFooterLayout(height, footerRows);
     const footerSignature = `${footerRows}:${spacer ? 1 : 0}:${wrappedHints.join("\n")}`;
@@ -5774,14 +5885,14 @@ export class BoardView {
       this.#todoPaneHeight = cachedPane.paneHeight;
       this.#todoRowHits = cachedPane.rowHits.map(hit => ({ ...hit }));
       this.#todoHeaderHit = cachedPane.headerHit === undefined ? undefined : { ...cachedPane.headerHit };
-      this.#todoHintHit = cachedPane.hintHit === undefined ? undefined : { ...cachedPane.hintHit };
+      this.#todoHintRects = cachedPane.hintRects.map(rect => ({ ...rect }));
       this.#conversationView.setHeight(cachedPane.paneHeight);
       return cachedPane.rows;
     }
     this.#todoPaneHeight = Math.max(1, viewportHeight);
     this.#todoRowHits = [];
     this.#todoHeaderHit = undefined;
-    this.#todoHintHit = undefined;
+    this.#todoHintRects = [];
     const headerText = todoHeaderText(phases);
     const leftPlain = `TODO · ${headerText}`;
     const leftPainted = `${this.#style("accent", "TODO")}${this.#style("muted", ` · ${headerText}`)}`;
@@ -5894,32 +6005,21 @@ export class BoardView {
     } else if (typeof pending === "number") {
       this.#conversationView.setScrollOffset(pending);
     }
-    const footerLines: string[] = [this.#chromeRule(width)];
-    let footerHit: { index: number; start: number; end: number } | undefined;
-    for (const [index, line] of wrappedHints.entries()) {
-      if (footerHit === undefined) {
-        const plain = plainText(line);
-        const at = plain.indexOf(viewAction);
-        if (at >= 0) {
-          const start = visibleWidth(plain.slice(0, at));
-          footerHit = { index, start, end: start + visibleWidth(viewAction) };
-        }
-      }
-      footerLines.push(this.#style("muted", line));
-    }
+    const footerLines: string[] = [this.#chromeRule(width), ...wrappedHints];
     const rows = this.#fitPaneRows(this.#conversationView.render(width), height, footerLines).slice(0, height);
-    if (footerHit !== undefined) {
-      const line = viewportHeight + (spacer ? 1 : 0) + 1 + footerHit.index;
-      if (line < rows.length) {
-        this.#todoHintHit = { line, start: footerHit.start, end: footerHit.end };
-      }
+    const footerOffset = viewportHeight + (spacer ? 1 : 0) + 1;
+    const hintRects: HintRect[] = [];
+    for (const rect of hintLayout.rects) {
+      const line = footerOffset + rect.line;
+      if (line < rows.length) hintRects.push({ ...rect, line });
     }
+    this.#todoHintRects = hintRects;
     this.#todoPaneCache = {
       key: `${baseKey}|${this.#conversationView.getScrollOffset()}|`,
       rows,
       rowHits: this.#todoRowHits.map(hit => ({ ...hit })),
       headerHit: this.#todoHeaderHit === undefined ? undefined : { ...this.#todoHeaderHit },
-      hintHit: this.#todoHintHit === undefined ? undefined : { ...this.#todoHintHit },
+      hintRects: hintRects.map(rect => ({ ...rect })),
       paneHeight: this.#todoPaneHeight,
     };
     return rows;
@@ -5938,21 +6038,61 @@ export class BoardView {
     return fitted;
   }
 
+  /** The active TODO prompt's painted key hints. */
+  #todoPromptHintSpecs(): HintSpec[] {
+    const prompt = this.#todoEditor.prompt;
+    if (prompt !== undefined) {
+      const action = prompt.kind === "confirm-delete" ? "confirm" : prompt.kind === "add" ? "add" : "save";
+      return [
+        {
+          id: "confirm",
+          keys: [hintKey("Enter", "enter")],
+          label: `to ${action}`,
+          enabled: true,
+        },
+        { id: "cancel", keys: [hintKey("Esc", "escape")], label: "to cancel", enabled: true },
+      ];
+    }
+    if (this.#todoEditor.budgetPrompt !== undefined) {
+      return [
+        { id: "next", keys: [hintKey("tab", "tab")], label: "next", enabled: true },
+        { id: "save", keys: [hintKey("enter", "enter")], label: "save", enabled: true },
+        { id: "cancel", keys: [hintKey("esc", "escape")], label: "cancel", enabled: true },
+      ];
+    }
+    return [];
+  }
+
+  /** Append one wrapped hint run to the prompt rows and record its Input-body rects. */
+  #pushPromptHints(rows: string[], width: number, rects: HintRect[]): void {
+    const layout = layoutHints(
+      this.#todoPromptHintSpecs(),
+      Math.max(1, width),
+      "wrap",
+      this.#style("muted", " · "),
+      text => this.#style("muted", text),
+    );
+    const base = rows.length;
+    rows.push(...layout.rows);
+    for (const rect of layout.rects) rects.push({ ...rect, line: base + rect.line });
+  }
+
   /** TODO prompt Input body: labeled prompts and the budget three-field form. */
   #renderTodoPrompt(width: number, height: number): readonly string[] {
     const footer = this.#budgetFooter(width, height);
     const rows: string[] = [];
+    const rects: HintRect[] = [];
     const prompt = this.#todoEditor.prompt;
     const budget = this.#todoEditor.budgetPrompt;
     if (prompt !== undefined) {
       if (prompt.kind === "confirm-delete") {
         rows.push(truncateToWidth(this.#style("warning", prompt.label), width));
-        rows.push(this.#style("muted", "Enter to confirm · Esc to cancel"));
+        this.#pushPromptHints(rows, width, rects);
       } else {
         rows.push(truncateToWidth(this.#style("muted", prompt.label), width));
         const painted = this.#todoPromptEditor.render(width, this.#paint);
         for (const row of painted) rows.push(row);
-        rows.push(this.#style("muted", prompt.kind === "add" ? "Enter to add · Esc to cancel" : "Enter to save · Esc to cancel"));
+        this.#pushPromptHints(rows, width, rects);
       }
     } else if (budget !== undefined) {
       rows.push(truncateToWidth(this.#style("accent", `Task budget: ${budget.task}`), width));
@@ -5964,8 +6104,10 @@ export class BoardView {
       const editorRow = this.#todoBudgetEditor.render(editorWidth, this.#paint)[0] ?? "";
       rows.push(truncateToWidth(`${this.#style("accent", label)} ${editorRow}`, width));
       if (budget.error !== undefined) rows.push(truncateToWidth(this.#style("error", budget.error), width));
-      rows.push(this.#style("muted", "tab next · enter save · esc cancel"));
+      this.#pushPromptHints(rows, width, rects);
     }
+    const { contentHeight } = this.#paneFooterLayout(height, footer?.length ?? 0);
+    this.#todoPromptHintRects = rects.filter(rect => rect.line < contentHeight);
     return this.#fitPaneRows(rows, height, footer);
   }
 
@@ -5981,7 +6123,7 @@ export class BoardView {
       this.#conversationViewKey = undefined;
       return this.#renderTodoPane(width, height);
     }
-    this.#todoHintHit = undefined;
+    this.#todoHintRects = [];
     this.#conversationView.setHeight(height);
     const epoch = this.#deps.themeEpoch?.() ?? 0;
     const notice = this.#notice;
@@ -6195,6 +6337,7 @@ export class BoardView {
     if (state === undefined) return;
     this.#contextDetail = undefined;
     this.#contextDetailHits = [];
+    this.#contextDetailHintRects = [];
     this.#contextDetailReveal = true;
     this.#focus = state.returnFocus === "form" && this.#formVisible && this.#form !== undefined ? "form" : "input";
     if (requestRender) this.#deps.host.requestRender();
@@ -6303,7 +6446,7 @@ export class BoardView {
     }
   }
 
-  #contextDetailMouse(event: BoardMouseEvent, line: number, _col: number): boolean {
+  #contextDetailMouse(event: BoardMouseEvent, line: number, col: number): boolean {
     const state = this.#contextDetail;
     if (state === undefined) return true;
     const model = state.model;
@@ -6315,6 +6458,15 @@ export class BoardView {
     }
     if (!event.leftClick) return true;
     this.#focus = "input";
+    const hint = hintAt(this.#contextDetailHintRects, line, col);
+    if (hint !== undefined) {
+      const key = this.#hintPress(model.hints(), hint);
+      if (key !== undefined) {
+        this.#handleKey(key.press);
+        this.#deps.host.requestRender();
+      }
+      return true;
+    }
     const hit = this.#contextDetailHits.find(candidate => candidate.line === line);
     if (hit?.kind === "overview") {
       if (!hit.selectable) return true;
@@ -6383,23 +6535,41 @@ export class BoardView {
     const state = this.#contextDetail;
     if (state === undefined) return [];
     this.#contextDetailHits = [];
-    this.#todoHintHit = undefined;
+    this.#contextDetailHintRects = [];
+    this.#todoHintRects = [];
     this.#syncContextDetail(false);
     const model = state.model;
     const widthSafe = Math.max(1, Math.floor(width));
     const rows = Math.max(0, Math.floor(height));
     if (rows === 0) return [];
     const title = truncateToWidth(this.#paintContextDetailTitle(model), widthSafe, Ellipsis.Omit);
-    const hint = truncateToWidth(this.#style("dim", model.hint()), widthSafe, Ellipsis.Omit);
+    const hintLayout = layoutHints(
+      model.hints(),
+      widthSafe,
+      "wrap",
+      this.#style("dim", " · "),
+      text => this.#style("dim", text),
+    );
     if (rows === 1) {
       this.#contextDetailBodyHeight = 1;
       return [title];
     }
     if (rows === 2) {
       this.#contextDetailBodyHeight = 1;
-      return [title, hint];
+      const hintRows = hintLayout.rows.slice(0, 1);
+      for (const rect of hintLayout.rects) {
+        if (rect.line < hintRows.length) this.#contextDetailHintRects.push({ ...rect, line: 1 });
+      }
+      return [title, ...hintRows];
     }
-    const bodyHeight = Math.max(1, rows - 2);
+    const hintRows = hintLayout.rows.slice(0, Math.max(1, rows - 2));
+    const hintLine = 1 + Math.max(1, rows - 1 - hintRows.length);
+    for (const rect of hintLayout.rects) {
+      if (rect.line < hintRows.length) {
+        this.#contextDetailHintRects.push({ ...rect, line: hintLine + rect.line });
+      }
+    }
+    const bodyHeight = Math.max(1, rows - 1 - hintRows.length);
     this.#contextDetailBodyHeight = bodyHeight;
     const items: ContextDetailBodyItem[] = [];
     const dim = (text: string): string => this.#style("dim", text);
@@ -6440,7 +6610,7 @@ export class BoardView {
         }
       }
       while (rendered.length < bodyHeight) rendered.push("");
-      return [title, ...rendered, hint];
+      return [title, ...rendered, ...hintRows];
     };
     if (model.state === "overview") {
       for (const line of model.factLines()) pushWrapped(line);
@@ -7000,15 +7170,13 @@ export class BoardView {
    */
   #footerLayout(width: number): {
     row: string;
-    review: { start: number; end: number } | undefined;
+    rects: HintRect[];
   } {
     const inner = Math.max(1, width);
     const lead = Math.min(2, inner);
     const tail = Math.min(2, Math.max(0, inner - lead));
     const room = Math.max(0, inner - lead - tail);
     const separator = statusSeparator(this.#statusSettings, this.#deps.theme, this.#style);
-    const styled = (part: string): string => this.#hintPaint(part);
-    const join = (parts: readonly string[]): string => parts.map(styled).join(separator);
     const horizontal = this.#frameGlyphs().horizontal;
     const rule = (cells: number): string => this.#style("borderMuted", horizontal.repeat(Math.max(0, cells)));
     // Full chrome pads the bottom row with blanks; compact chrome IS the border row, so it keeps rules.
@@ -7029,29 +7197,23 @@ export class BoardView {
       const text = truncateToWidth(this.#style("muted", progress), room, Ellipsis.Omit);
       const leadCells = lead === 0 ? "" : blank ? " ".repeat(lead) : `${rule(lead - 1)} `;
       const rest = Math.max(0, room - visibleWidth(text));
-      return { row: `${leadCells}${text}${blank ? " ".repeat(rest) : rule(rest)}${tailCells}`, review: undefined };
+      return { row: `${leadCells}${text}${blank ? " ".repeat(rest) : rule(rest)}${tailCells}`, rects: [] };
     }
-    const kept = this.#fitFooterHints(this.#footerHints(), room, separator);
-    const run = join(kept);
+    const { rows, rects } = layoutHints(
+      this.#footerHintSpecs(),
+      room,
+      "fit",
+      separator,
+      part => this.#hintPaint(part),
+    );
+    const run = rows[0] ?? "";
     const fill = Math.max(0, lead + room - visibleWidth(run));
-    const at = kept.indexOf(REVIEW_ACTION);
-    const offset = at < 0 ? 0 : visibleWidth(join(kept.slice(0, at))) + (at === 0 ? 0 : visibleWidth(separator));
-    const review =
-      at < 0 ? undefined : { start: 1 + fill + offset, end: 1 + fill + offset + visibleWidth(REVIEW_ACTION) };
-    return { row: `${blank ? " ".repeat(fill) : rule(fill)}${run}${tailCells}`, review };
-  }
-
-  /** Whole-indicator prefix that fits: the head of the priority list survives, the whole tail drops. */
-  #fitFooterHints(parts: readonly string[], room: number, separator: string): string[] {
-    const kept: string[] = [];
-    let used = 0;
-    for (const part of parts) {
-      const join = kept.length === 0 ? 0 : visibleWidth(separator);
-      if (used + join + visibleWidth(part) > room) break;
-      kept.push(part);
-      used += join + visibleWidth(part);
-    }
-    return kept;
+    const shifted = rects.map(rect => ({
+      ...rect,
+      start: 1 + fill + rect.start,
+      end: 1 + fill + rect.end,
+    }));
+    return { row: `${blank ? " ".repeat(fill) : rule(fill)}${run}${tailCells}`, rects: shifted };
   }
 
   /** Shimmer the live status row in its state's hue; a disabled style keeps the hue as a solid paint. */
@@ -7061,47 +7223,134 @@ export class BoardView {
     if (mode === undefined) return this.#style(tone, text);
     return shimmerText(text, Date.now(), mode, tintedShimmerTiers(this.#deps.theme, tone));
   }
-  /** Key hints, highest priority first: the fitter keeps the head and drops the whole tail. */
-  #footerHints(): string[] {
-    const actions: string[] = [];
-    if (this.#reviewable()) actions.push(REVIEW_ACTION);
-    if (this.#deps.compact !== undefined) actions.push(COMPACT_ACTION);
-    if (this.#deps.createThread !== undefined || this.#deps.createPlanThread !== undefined) actions.push(NEW_ACTION);
-    const timer = this.#deadlineAction();
-    if (timer !== "") actions.push(timer);
+  /** Key hints, highest priority first; the fitter keeps the head and drops the whole tail. */
+  #footerHintSpecs(): HintSpec[] {
+    const actions: HintSpec[] = [];
+    if (this.#reviewable()) {
+      actions.push({
+        id: "review",
+        keys: [hintKey("C-r", "ctrl+r")],
+        label: "review & close",
+        enabled: !this.#busy,
+      });
+    }
+    if (this.#deps.compact !== undefined) {
+      actions.push({
+        id: "compact",
+        keys: [hintKey("C-k", "ctrl+k")],
+        label: "compact",
+        enabled: !this.#busy && this.#deps.compactRun?.() === undefined,
+      });
+    }
+    if (this.#deps.createThread !== undefined || this.#deps.createPlanThread !== undefined) {
+      actions.push({ id: "new", keys: [hintKey("C-n", "ctrl+n")], label: "new", enabled: true });
+    }
+    const timer = this.#deadlineHint();
+    if (timer !== undefined) actions.push(timer);
     // Navigation first (the pane's arrows and Tab), then the pane's primary action, then the
     // state-changing actions, then `esc`, then view-only toggles that drop first.
-    const update = this.#updateAction();
-    const parts =
+    const update = this.#updateHint();
+    const updateSpecs = update === undefined ? [] : [update];
+    const pane: HintSpec = { id: "pane", keys: [hintKey("tab", "tab")], label: "pane", enabled: true };
+    const exit: HintSpec = { id: "exit", keys: [hintKey("esc", "escape")], label: "exit", enabled: true };
+    const specs: HintSpec[] =
       this.#focus === "threads"
-        ? this.#readOnly()
-          ? ["↑/↓ select", "tab pane", update, "enter or type to steer", ...actions, "esc exit", "C-s sort"]
-          : ["↑/↓ select", "tab pane", update, "enter or type to reply", ...actions, "esc exit", "C-s sort"]
+        ? [
+            {
+              id: "select",
+              keys: [hintKey("↑", "up"), hintKey("↓", "down")],
+              label: "select",
+              enabled: true,
+            },
+            pane,
+            ...updateSpecs,
+            {
+              id: "reply",
+              keys: [hintKey("enter", "enter")],
+              label: this.#readOnly() ? "or type to steer" : "or type to reply",
+              enabled: this.#selected !== undefined,
+            },
+            ...actions,
+            exit,
+            { id: "sort", keys: [hintKey("C-s", "ctrl+s")], label: "sort", enabled: true },
+          ]
         : this.#focus === "conversation" || this.#focus === "stream"
-          ? ["↑/↓/pg/home/end scroll", "tab pane", update, ...actions, "esc exit"]
+          ? [
+              {
+                id: "scroll",
+                keys: [
+                  hintKey("↑", "up"),
+                  hintKey("↓", "down"),
+                  hintKey("pg", "pageUp"),
+                  hintKey("home", "home"),
+                  hintKey("end", "end"),
+                ],
+                label: "scroll",
+                enabled: true,
+              },
+              pane,
+              ...updateSpecs,
+              ...actions,
+              exit,
+            ]
           : this.#focus === "form"
-            ? ["↑/↓ move", "tab fields", update, "enter submit", "C-d discuss", ...actions, "esc back", "space pick"]
-            : ["tab pane", update, ...actions, "esc exit"];
-    const kept = parts.filter(part => part !== "");
-    if (this.#selection !== undefined) kept.unshift("alt+c copy", "esc clear");
+            ? [
+                {
+                  id: "move",
+                  keys: [hintKey("↑", "up"), hintKey("↓", "down")],
+                  label: "move",
+                  enabled: true,
+                },
+                { id: "fields", keys: [hintKey("tab", "tab")], label: "fields", enabled: true },
+                ...updateSpecs,
+                { id: "submit", keys: [hintKey("enter", "enter")], label: "submit", enabled: true },
+                {
+                  id: "discuss",
+                  keys: [hintKey("C-d", "ctrl+d")],
+                  label: "discuss",
+                  enabled: this.#form?.askInfo() !== undefined,
+                },
+                ...actions,
+                { id: "back", keys: [hintKey("esc", "escape")], label: "back", enabled: true },
+                { id: "pick", keys: [hintKey("space", "space")], label: "pick", enabled: true },
+              ]
+            : [pane, ...updateSpecs, ...actions, exit];
+    if (this.#selection !== undefined) {
+      const copyFocus = this.#focus === "threads" || this.#focus === "conversation" || this.#focus === "stream";
+      specs.unshift(
+        { id: "copy", keys: [hintKey("alt+c", "alt+c")], label: "copy", enabled: copyFocus },
+        { id: "clear", keys: [hintKey("esc", "escape")], label: "clear", enabled: true },
+      );
+    }
     if (this.#focus !== "form" && this.#threads().some(thread => activeFormMessage(thread) !== undefined)) {
       const planChoice = this.#threads().some(thread => activeFormMessage(thread)?.choice === "plan");
-      kept.push(planChoice ? "C-f plan review" : "C-f ask form");
+      specs.push({
+        id: "cue-form",
+        keys: [hintKey("C-f", "ctrl+f")],
+        label: planChoice ? "plan review" : "ask form",
+        enabled: true,
+      });
     }
-    return kept;
+    return specs;
   }
 
   /** The `ctrl-u` hint only when the key does something: a board thread and the wiring seam. */
-  #updateAction(): string {
+  #updateHint(): HintSpec | undefined {
     const thread = this.#thread();
-    return thread && thread.kind !== "irc" && this.#deps.requestUpdate !== undefined ? UPDATE_ACTION : "";
+    if (!thread || thread.kind === "irc" || this.#deps.requestUpdate === undefined) return undefined;
+    return { id: "update", keys: [hintKey("C-u", "ctrl+u")], label: "request update", enabled: true };
   }
 
   /** The `ctrl-t` hint only when the key does something: a board thread and the wiring seam. */
-  #deadlineAction(): string {
+  #deadlineHint(): HintSpec | undefined {
     const thread = this.#thread();
-    if (thread === undefined || thread.kind === "irc" || this.#deps.toggleDeadlines === undefined) return "";
-    return thread.deadlineMuted === true ? "C-t unmute timer" : "C-t mute timer";
+    if (thread === undefined || thread.kind === "irc" || this.#deps.toggleDeadlines === undefined) return undefined;
+    return {
+      id: "timer",
+      keys: [hintKey("C-t", "ctrl+t")],
+      label: thread.deadlineMuted === true ? "unmute timer" : "mute timer",
+      enabled: true,
+    };
   }
 
   /** Clicking the `sort <mode>` run flips the mode exactly like ctrl-s. */
@@ -7123,11 +7372,27 @@ export class BoardView {
     this.#deps.host.requestRender();
   }
 
-  /** The review hint lives on the bottom row; its rect is measured from the drawn run. */
-  #reviewClick(event: BoardMouseEvent): boolean {
-    if (!event.leftClick || this.#selected === undefined || this.#busy) return false;
-    const { review } = this.#footerLayout(Math.max(1, this.#lastWidth - 2));
-    if (review === undefined) return false;
-    return event.row === this.#footerRow() && event.col >= review.start && event.col < review.end;
+  /** Dispatch a footer hint press through the board's key path; false when no hint is under the pointer. */
+  #footerHintAt(event: BoardMouseEvent): boolean {
+    if (!event.leftClick || event.row !== this.#footerRow()) return false;
+    const { rects } = this.#footerLayout(Math.max(1, this.#lastWidth - 2));
+    const hit = hintAt(rects, 0, event.col);
+    if (hit === undefined) return false;
+    const key = this.#hintPress(this.#footerHintSpecs(), hit);
+    if (key !== undefined) {
+      this.#handleKey(key.press);
+      this.#deps.host.requestRender();
+    }
+    return true;
+  }
+
+  /** Resolve a laid-out hint hit to its key press; disabled specs and missing keys stay inert. */
+  #hintPress(
+    specs: readonly HintSpec[],
+    hit: { specId: string; keyIndex: number },
+  ): HintKey | undefined {
+    const spec = specs.find(candidate => candidate.id === hit.specId);
+    if (spec === undefined || !spec.enabled) return undefined;
+    return spec.keys[hit.keyIndex];
   }
 }
