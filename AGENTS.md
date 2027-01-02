@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1897 pass / 0
-fail / 22,415 expect() calls across 29 files, Bun 1.4.5; measured 2027-01-01).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1898 pass / 0
+fail / 22,425 expect() calls across 29 files, Bun 1.4.5; measured 2027-01-01).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,7 +15,7 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.73.0`.
+  repository), AGPL-3.0-only, version `0.73.1`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 37 source files (23 in `src/`, 14 in `src/tui/`), about 37.4k lines; 29 `bun:test` files plus one
@@ -376,9 +376,11 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   that recall and ship eligibility read.
 - `thread.messages` holds delivered rows only, in delivery order: one `commitQueuedRow` builds,
   appends and applies the reply event immediately before `sendUserMessage`. A batch commits every
-  row in queue order before its first send; a row whose thread closed during the batch is refused
-  with an error notice instead of shipping rowless. A plan decision's stage, one-shot ack and `save`
-  close, and an agreed close request's close (`close_request: "close"`), happen in that commit
+  row in queue order before its first send, and an immediate send commits its row inside its
+  serialized task; a row whose thread closed before it can commit (mid-batch, or while the
+  immediate task waited its turn) is refused with an error notice instead of shipping rowless.
+  A plan decision's stage, one-shot ack and `save` close, and an agreed close request's close
+  (`close_request: "close"`), happen in that commit
   (reply apply -> close); until then the stage stays `review` and the card and gate truthfully keep
   saying so. The agreeing reply row reaches the director as a normal user message even though the
   thread it names is now closed.
@@ -1414,7 +1416,7 @@ is a regression even when the suite is green.
   queue, and tags the squashed `origin/main` commit. The marketplace parity test must pass, or the
   gate fails before anything is pushed.
 
-- Current state: `main` at `0.73.0`; newest tag `v0.73.0` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.73.1`; newest tag `v0.73.1` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
