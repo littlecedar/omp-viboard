@@ -59,7 +59,9 @@ not a request for acknowledgement. A short acknowledgement is fine when it helps
 you saw it, but keep it to that and continue the work.
 
 `Decision` rows are the board's records of its own judge votes and scores, not operator or
-director words. Do not answer them or treat them as replies.
+director words. Do not answer them or treat them as replies. Every numeric await-judge score on a
+non-board turn lands there, below `awaitJudgeThreshold` too; only scores at or above the threshold
+bring the await reminder.
 
 ## Close what is settled
 

@@ -7912,36 +7912,54 @@ describe("decision rows", () => {
     return thread;
   }
 
-  test("an accepted non-board await score records one Decision row in General", async () => {
+  test("an at-or-above-threshold non-board await score records a row and the await note", async () => {
+    for (const score of [55, 70]) {
+      const { pi, fake, deps, close } = await openBoard({
+        awaitJudge: async () => score,
+        settings: async () => ({ awaitJudgeThreshold: 55 }),
+      });
+      try {
+        await turn(pi, fake, "Fixed the parser.");
+        const general = oversight(deps);
+        const text = `Await judge score ${score}/100 (threshold 55)`;
+        expect(general.messages.at(-1)).toMatchObject({ author: "decision", call: "await", text });
+        expect(decisionEvents(pi)).toEqual([
+          expect.objectContaining({ kind: "decision", id: general.id, call: "await", text }),
+        ]);
+        // The await nudge fires, the row is never delivered, and it leaves the waiting side alone.
+        await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, fake.ctx);
+        const result = (await pi.handlers.get("context")!({ type: "context", messages: [] }, fake.ctx)) as
+          | { messages: Array<{ content?: unknown }> }
+          | undefined;
+        expect((result?.messages.at(-1)?.content as string | undefined) ?? "").toContain(VIBOARD_AWAIT_NOTE_MARKER);
+        expect(pi.sent).toHaveLength(0);
+        expect(lastReplyMessage(general).author).not.toBe("decision");
+        expect(awaitingOperator(general)).toBe(false);
+      } finally {
+        await close();
+      }
+    }
+  });
+
+  test("a below-threshold non-board await score records a row without the await note", async () => {
     const { pi, fake, deps, close } = await openBoard({
-      awaitJudge: async () => 70,
+      awaitJudge: async () => 54,
       settings: async () => ({ awaitJudgeThreshold: 55 }),
     });
     try {
-      await turn(pi, fake, "Fixed the parser.");
+      // A prose question would trip the heuristic fallback, so silence pins the score comparison.
+      await turn(pi, fake, "Should I take option A?");
       const general = oversight(deps);
-      expect(general.messages.at(-1)).toMatchObject({
-        author: "decision",
-        call: "await",
-        text: "Await judge score 70/100 (threshold 55)",
-      });
+      const text = "Await judge score 54/100 (threshold 55)";
+      expect(general.messages.at(-1)).toMatchObject({ author: "decision", call: "await", text });
       expect(decisionEvents(pi)).toEqual([
-        expect.objectContaining({
-          kind: "decision",
-          id: general.id,
-          call: "await",
-          text: "Await judge score 70/100 (threshold 55)",
-        }),
+        expect.objectContaining({ kind: "decision", id: general.id, call: "await", text }),
       ]);
-      // The await nudge still fires, the row is never delivered, and it leaves the waiting side alone.
       await pi.handlers.get("before_agent_start")!({ ...startEvent, systemPrompt: [] }, fake.ctx);
       const result = (await pi.handlers.get("context")!({ type: "context", messages: [] }, fake.ctx)) as
         | { messages: Array<{ content?: unknown }> }
         | undefined;
-      expect((result?.messages.at(-1)?.content as string | undefined) ?? "").toContain(VIBOARD_AWAIT_NOTE_MARKER);
-      expect(pi.sent).toHaveLength(0);
-      expect(lastReplyMessage(general).author).not.toBe("decision");
-      expect(awaitingOperator(general)).toBe(false);
+      expect((result?.messages.at(-1)?.content as string | undefined) ?? "").not.toContain(VIBOARD_AWAIT_NOTE_MARKER);
     } finally {
       await close();
     }

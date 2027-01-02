@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1912 pass / 0
-fail / 22,560 expect() calls across 29 files, Bun 1.4.5; measured 2027-01-01).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1913 pass / 0
+fail / 22,569 expect() calls across 29 files, Bun 1.4.5; measured 2027-01-01).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,11 +15,11 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.74.1`.
+  repository), AGPL-3.0-only, version `0.74.2`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
-- 37 source files (23 in `src/`, 14 in `src/tui/`), about 37.4k lines; 29 `bun:test` files plus one
-  helper, about 50.5k lines.
+- 37 source files (23 in `src/`, 14 in `src/tui/`), about 37.6k lines; 29 `bun:test` files plus one
+  helper, about 51.1k lines.
 - User-visible branding is always `ViBoard`; identifiers stay lowercase (`viboard_*` tools, `/viboard`
   command, `omp-viboard` package).
 - `README.md` is the operator manual (quickstart, board, tasks, keys, other install routes,
@@ -270,8 +270,11 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   by `lastReplyMessage`, `operatorRequestedClose`, card `summaryText`, `planOfferTranscript`, and
   plan-offer counts/regrowth. They land in the linked open thread or open Oversight (`General`) when
   it is closed or absent, record only (no cost event, deadline, ledger, or prompt), and `#unread`
-  treats them as news like Advisor rows. A `plan-offer` Decision row is a durable marker: a quiet
-  veto holds re-offer and re-judge until six non-decision rows arrive. Old builds skip the event.
+  treats them as news like Advisor rows. Every numeric await-judge score on a non-board turn records
+  an `await` row, below `awaitJudgeThreshold` included: the row is visibility-only, and only scores
+  at or above the threshold drive `VIBOARD_AWAIT_NOTE`. A `plan-offer` Decision row is a durable
+  marker: a quiet veto holds re-offer and re-judge until six non-decision rows arrive. Old builds
+  skip the event.
 - `applyEvent` is the only mutator, used both live and on replay. `rebuildBoard(entries)` replays
   matching entries, then promotes the newest open thread titled `Oversight` and retitles a legacy
   `Oversight` thread to `General`.
@@ -1119,7 +1122,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.74.1  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.74.2  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1434,7 +1437,7 @@ is a regression even when the suite is green.
   queue, and tags the squashed `origin/main` commit. The marketplace parity test must pass, or the
   gate fails before anything is pushed.
 
-- Current state: `main` at `0.74.1`; newest tag `v0.74.1` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.74.2`; newest tag `v0.74.2` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
