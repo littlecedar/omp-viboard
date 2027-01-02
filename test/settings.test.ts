@@ -31,6 +31,9 @@ describe("settings", () => {
     expect(defaults.promptNudgeGap).toBe(DEFAULT_KNOBS.promptNudgeGap);
     expect(defaults.sessionRenameSeconds).toBe(DEFAULT_KNOBS.sessionRenameSeconds);
     expect(defaults.ircMirrorIdleSeconds).toBe(DEFAULT_KNOBS.ircMirrorIdleSeconds);
+    expect(defaults.workerCardModelName).toBe(DEFAULT_KNOBS.workerCardModelName);
+    expect(DEFAULT_KNOBS.workerCardModelName).toBe(false);
+    expect(manifest.omp.settings.workerCardModelName).toMatchObject({ type: "boolean", default: false });
     expect(defaults.closedThreadRetentionSeconds).toBe(DEFAULT_KNOBS.closedThreadRetentionSeconds);
     expect(defaults.closedThreadRetentionMax).toBe(DEFAULT_KNOBS.closedThreadRetentionMax);
     expect(defaults.threadMessageRetention).toBe(DEFAULT_KNOBS.threadMessageRetention);
@@ -175,7 +178,7 @@ describe("settings", () => {
 test("the manifest no longer exposes single-deadline key", () => {
     expect(manifest.omp.settings.responseDeadlineMinutes).toBeUndefined();
     expect(manifest.omp.settings.successiveReplyDeadlineMinutes).toBeUndefined();
-    expect(Object.keys(manifest.omp.settings)).toHaveLength(23);
+    expect(Object.keys(manifest.omp.settings)).toHaveLength(24);
   });
 
   test("initialReplyDeadlineSeconds floors, accepts numeric strings, and clamps", () => {
@@ -248,6 +251,16 @@ test("the manifest no longer exposes single-deadline key", () => {
       expect(readKnobs({ initialReplyDeadlineMode: junk }).initialReplyDeadlineMode).toBe("nudge");
       expect(readKnobs({ successiveReplyDeadlineMode: junk }).successiveReplyDeadlineMode).toBe("nudge");
     }
+  });
+
+  test("workerCardModelName defaults off and accepts booleans and boolean strings only", () => {
+    expect(DEFAULT_KNOBS.workerCardModelName).toBe(false);
+    expect(readKnobs({ workerCardModelName: true }).workerCardModelName).toBe(true);
+    expect(readKnobs({ workerCardModelName: "true" }).workerCardModelName).toBe(true);
+    expect(readKnobs({ workerCardModelName: "false" }).workerCardModelName).toBe(false);
+    expect(readKnobs({ workerCardModelName: 1 }).workerCardModelName).toBe(false);
+    expect(readKnobs({ workerCardModelName: "yes" }).workerCardModelName).toBe(false);
+    expect(readKnobs({ workerCardModelName: null }).workerCardModelName).toBe(false);
   });
 
   test("awaitNudge accepts booleans and boolean strings only", () => {

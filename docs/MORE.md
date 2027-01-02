@@ -258,6 +258,7 @@ clean.
 | `draftSaveDelaySeconds` | 0.8 | Deprecated and ignored; drafts now save when the composer closes, the thread switches, or a turn boundary arrives. Removal is deferred. |
 | `sessionRenameSeconds` | 300 | Seconds between session-title updates. `0` stops renaming. |
 | `ircMirrorIdleSeconds` | 300 | How long a yielded worker's `WORKER` card stays. `0` keeps all. |
+| `workerCardModelName` | `false` | Let the `widget` model refine an unnamed `WORKER` card name from its spawn brief; off derives the name deterministically and calls no model. |
 
 A reply draft is saved when the composer closes, the thread switches, or a turn boundary arrives;
 typing itself writes nothing. The old delay setting is still accepted so existing configs load.
@@ -266,10 +267,19 @@ output. ViBoard asks the session's model and can overwrite `/rename`. `sessionRe
 stops future writes but does not restore omp's automatic naming in this session; set `0` and start
 `/new` to hand it back.
 
+Unnamed `WORKER` cards derive their name from the spawn brief with no model call: a plan or task
+marker (`Plan <slug>` / `task-<slug>`), else the brief's first meaningful line, capped at 26 cells.
+A brief with only markers or no usable line falls back to the agent label plus a four-hex run-id
+suffix; two live cards with the same automatic name get the suffix (then `-2`, `-3`, …). A
+director-supplied `name` always wins and is never renamed. `workerCardModelName: true` opts into an
+asynchronous refinement through the host's `widget` model role (bounded to 6 seconds and 96 tokens);
+it upgrades only an automatic name, never a director name, and any failure keeps the derived name
+with one warning per failing streak.
+
 Layout sets the baseline next open; divider drags are remembered per thread across switches, close,
 and reload, and double-clicking a pane frame resets that thread or the shared Worker mirror shape to
 the baseline. Most settings wait for the next open. Reminders, await, rename, mirror expiry,
-deadlines, and retention apply from the next turn or open.
+worker card model names, deadlines, and retention apply from the next turn or open.
 
 ### Appearance
 

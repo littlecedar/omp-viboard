@@ -25,6 +25,8 @@ export interface ViboardKnobs extends PaneLayout {
   promptNudgeGap: number;
   sessionRenameSeconds: number;
   ircMirrorIdleSeconds: number;
+  /** Let the `widget` model refine a WORKER card name from its spawn brief; off derives it deterministically and calls no model. */
+  workerCardModelName: boolean;
   /** Seconds after an explicit close before its thread prunes; `0` disables the age trigger. */
   closedThreadRetentionSeconds: number;
   /** Newest closed threads to keep; `0` disables the count cap. */
@@ -59,6 +61,7 @@ export const DEFAULT_KNOBS: ViboardKnobs = {
   promptNudgeGap: 0,
   sessionRenameSeconds: 300,
   ircMirrorIdleSeconds: 300,
+  workerCardModelName: false,
   closedThreadRetentionSeconds: 900,
   closedThreadRetentionMax: 100,
   threadMessageRetention: 100,
@@ -135,6 +138,9 @@ export function readKnobs(raw: Record<string, unknown>): ViboardKnobs {
   knobs.successiveReplyDeadlineMode = mode(raw.successiveReplyDeadlineMode, knobs.successiveReplyDeadlineMode);
   knobs.threadSort =
     raw.threadSort === "created" || raw.threadSort === "activity" ? raw.threadSort : knobs.threadSort;
+  if (typeof raw.workerCardModelName === "boolean") knobs.workerCardModelName = raw.workerCardModelName;
+  else if (raw.workerCardModelName === "true" || raw.workerCardModelName === "false")
+    knobs.workerCardModelName = raw.workerCardModelName === "true";
   if (typeof raw.awaitNudge === "boolean") knobs.awaitNudge = raw.awaitNudge;
   else if (raw.awaitNudge === "true" || raw.awaitNudge === "false") knobs.awaitNudge = raw.awaitNudge === "true";
   if (typeof raw.telegraphicNudge === "boolean") knobs.telegraphicNudge = raw.telegraphicNudge;
