@@ -14944,6 +14944,53 @@ describe("keybind hint mouse targets", () => {
     expect(asked).toBe(0);
   });
 
+  test("multiline form Enter hints insert a newline; single-line hints still advance and submit", async () => {
+    const mount = (html: string) => {
+      const board = createBoard();
+      const id = open(board, "One", "Notes?", 10, html);
+      return { id, h: harness({ board, rows: 63, initialThreadId: id, initialFocus: "form" }) };
+    };
+    const multilineHtml = '<form><p>Notes?</p><label>Notes<textarea name="notes"></textarea></label></form>';
+
+    const inline = mount(multilineHtml);
+    inline.h.view.render(120);
+    inline.h.view.handleInput("a");
+    clickHintAt(inline.h.view, "enter choose/advance");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(inline.h.sentForms).toEqual([]);
+    inline.h.view.handleInput("b");
+    inline.h.view.handleInput("\x1b[13;5u");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(inline.h.sentForms).toEqual([[inline.id, { notes: "a\nb" }]]);
+
+    const footer = mount(multilineHtml);
+    footer.h.view.render(240);
+    footer.h.view.handleInput("a");
+    clickFooterHint(footer.h.view, "enter submit", 240);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(footer.h.sentForms).toEqual([]);
+    footer.h.view.handleInput("b");
+    footer.h.view.handleInput("\x1b[13;5u");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(footer.h.sentForms).toEqual([[footer.id, { notes: "a\nb" }]]);
+
+    const single = mount('<form><p>Notes?</p><label>Notes<input type="text" name="notes"></label></form>');
+    single.h.view.render(120);
+    single.h.view.handleInput("hi");
+    clickHintAt(single.h.view, "enter choose/advance");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(single.h.sentForms).toEqual([]);
+    clickHintAt(single.h.view, "enter choose/advance");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(single.h.sentForms).toEqual([[single.id, { notes: "hi" }]]);
+  });
+
   test("compaction keeps the Input pointer lock and paints no hint targets", () => {
     const board = createBoard();
     const t1 = open(board, "One", "first", 10);

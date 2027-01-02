@@ -21,7 +21,7 @@ import {
   spansText,
 } from "@oh-my-pi/pi-coding-agent/tools/html-form/parse";
 import { Ellipsis, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./text";
-import { hintKey, layoutHints, type HintRect, type HintSpec } from "./hints";
+import { enterHintKey, hintKey, layoutHints, type HintRect, type HintSpec } from "./hints";
 import { EditorModel } from "./editor";
 import { hexToOklch, hueDistance, oklchToHex } from "@oh-my-pi/pi-utils";
 import { blendHex, parseHex, type BoardTheme, type Rgb, themeHex } from "./theme";
@@ -451,10 +451,16 @@ export class BoardForm {
     return field === undefined ? undefined : this.#editorOf(field)?.node;
   }
 
+  /** Whether the cursor sits on a multiline text field, where Enter inserts a newline. */
+  activeMultiline(): boolean {
+    const field = this.#form.fields[this.#field];
+    return field?.kind === "text" && field.multiline === true;
+  }
+
   /** The painted hint line's descriptors. */
   hintSpecs(): HintSpec[] {
     const specs: HintSpec[] = [
-      { id: "enter", keys: [hintKey("enter", "enter")], label: "choose/advance", enabled: true },
+      { id: "enter", keys: [enterHintKey(this.activeMultiline())], label: "choose/advance", enabled: true },
       { id: "tab", keys: [hintKey("tab", "tab")], label: "next", enabled: true },
     ];
     if (this.#options.showAsk !== false) {
