@@ -529,7 +529,11 @@ it back.
   live non-wait run, replies still wait for the next wait/yield or turn end. If the host queue
   cannot be inspected, normal flushing resumes. Newer replies stay queued for a later flush or stop
   so they cannot steer ahead of the older handed-off reply. A tracked worker result still pending
-  host delivery withholds the same automatic flushes and wait sends until it clears.
+  host delivery withholds the same automatic flushes and wait sends until it clears. Because omp
+  withholds `agent_end` while a command prompt such as the open board's `/viboard` is in flight, a
+  director `turn_end` flushes at a yield point or arms that same bounded retry, so queued replies
+  ship once the host reports idle without waiting for the board to close; a continuing `turn_start`
+  cancels the turn-end-only poll.
 - An unsent reply is not in the conversation yet: it waits in a muted band below the messages, in
   queue order, with a live `queued for:` age. Its row lands at the send, and the band entry goes
   with it. The band is view-only: `read`, `list` and the card summary never show unsent text.
