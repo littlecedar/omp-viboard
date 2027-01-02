@@ -75,6 +75,7 @@ import {
 } from "./compaction";
 import {
   activeFormMessage,
+  authorLabel,
   awaitsOperator,
   budgetState,
   COMPACTION_LABEL,
@@ -84,6 +85,7 @@ import {
   formatFormInput,
   hasFormNote,
   hasQueueMarker,
+  isActorNote,
   messageBody,
   normalizeMessage,
   openThreads,
@@ -464,7 +466,7 @@ export function stamp(at: number, now: number): string {
 }
 
 function speakerLabel(message: Message): string {
-  return message.label ?? (message.author === "director" ? "Director" : "Operator");
+  return message.label ?? authorLabel(message.author);
 }
 
 /** A notice marks the session or an operator gesture; the legacy label keeps old rows rendering as notices. */
@@ -546,9 +548,9 @@ export function plainSummary(text: string): string {
 }
 
 export function summaryText(thread: Thread): string {
-  // An advisor note speaks for no side, so the card keeps the newest real message as its summary.
+  // An actor note speaks for no side, so the card keeps the newest real message as its summary.
   let at = thread.messages.length - 1;
-  while (at >= 0 && thread.messages[at]!.author === "advisor") at -= 1;
+  while (at >= 0 && isActorNote(thread.messages[at]!)) at -= 1;
   const message = at < 0 ? undefined : thread.messages[at];
   if (!message) return "starting…";
   if (isNotice(message)) return collapse(sanitizeText(messageBody(message)));
@@ -1041,12 +1043,13 @@ function tokenLabel(color: ThemeColor, label: string, style: StyleFn): string {
   }
 }
 
-/** Fixed speaker palettes: warm light gold to deep gold, sky blue to deep blue, light red to deep red. */
+/** Fixed speaker palettes: warm light gold to deep gold, sky blue to deep blue, light red to deep red, violet. */
 const DIRECTOR_GOLD = { from: "#ffd75e", to: "#c9962b" };
 const OPERATOR_BLUE = { from: "#8fd3ff", to: "#2f6fd0" };
 const ADVISOR_RED = { from: "#ff8f8f", to: "#c02b2b" };
+const DECISION_VIOLET = { from: "#b9a8ff", to: "#6a52c9" };
 
-/** Director, Operator and Advisor names fade fixed palettes; worker names hash quietly. */
+/** Director, Operator, Advisor and Decision names fade fixed palettes; worker names hash quietly. */
 function speakerPaint(label: string, style: StyleFn, theme?: Theme): string {
   if (label === "Director")
     return gradientWord(theme, label, "accent", "border", DIRECTOR_GOLD) ?? tokenLabel("accent", label, style);
@@ -1057,6 +1060,11 @@ function speakerPaint(label: string, style: StyleFn, theme?: Theme): string {
     );
   if (label === "Advisor")
     return gradientWord(theme, label, "warning", "error", ADVISOR_RED) ?? tokenLabel("warning", label, style);
+  if (label === "Decision")
+    return (
+      gradientWord(theme, label, "borderAccent", "accent", DECISION_VIOLET) ??
+      tokenLabel("borderAccent", label, style)
+    );
   if (theme === undefined) return accentLabel(label, style);
   try {
     const ansi = sessionAccentSgr(theme, label);

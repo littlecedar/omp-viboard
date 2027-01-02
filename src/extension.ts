@@ -167,6 +167,7 @@ import {
   MAX_BUDGET_COST,
   MAX_BUDGET_SECONDS,
   MAX_BUDGET_TOKENS,
+  MAX_DECISION_TEXT,
   MAX_MESSAGE,
   MAX_CLARIFY,
   MAX_PROPOSED_ANSWER,
@@ -196,6 +197,7 @@ import {
   buildCostEvent,
   buildCreateEvent,
   buildDeadlineEvent,
+  buildDecisionEvent,
   buildDraftEvent,
   buildOpenEvent,
   buildOversightThreadEvent,
@@ -268,6 +270,7 @@ import {
   type BudgetState,
   type CloseEvent,
   type CostSource,
+  type DecisionCall,
   type PaneShape,
   type PlanDecision,
   type PlanMeta,
@@ -1197,6 +1200,39 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       activeSideTurns -= 1;
     });
   };
+  /** The open linked thread, else the open Oversight thread, else none. */
+  const decisionThreadFor = (preferred: string | undefined): Thread | undefined => {
+    if (preferred !== undefined) {
+      const linked = board.threads.get(preferred);
+      if (linked !== undefined && linked.status === "open") return linked;
+    }
+    return openThreads(board).find(thread => thread.kind === "oversight");
+  };
+  /**
+   * Record one decision model call as a `Decision` row in its thread or Oversight: record only,
+   * so no deadline, spend, ledger, or prompt follows; one warning when the append fails.
+   */
+  const recordDecision = (
+    ctx: ExtensionContext,
+    preferred: string | undefined,
+    call: DecisionCall,
+    text: string,
+  ): void => {
+    const thread = decisionThreadFor(preferred);
+    if (thread === undefined) return;
+    const body = sanitizeText(text).replace(/\s+/g, " ").trim().slice(0, MAX_DECISION_TEXT);
+    if (body === "") return;
+    const event = buildDecisionEvent(thread.id, call, body, Date.now());
+    try {
+      pi.appendEntry(EVENT_TYPE, event);
+    } catch (error) {
+      pi.logger.warn(`ViBoard: could not record a Decision row (${messageOf(error)}); row skipped.`);
+      return;
+    }
+    applyEvent(board, event);
+    refreshWidget(ctx);
+    bump();
+  };
   /** Whether the skill is currently hidden, so a steady state never re-announces it. */
   let contextSkillHidden: boolean | undefined;
   /** One transcript row per thread, turn and action. */
@@ -1221,13 +1257,26 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    * Fire-and-forget hunger vote for the turn that just ended; a judge failure falls back to the
    * heuristic with one warn per streak, and a late answer is dropped with its turn.
    */
-  const scoreAwait = async (ctx: ExtensionContext, turn: { prose: string; score?: number }): Promise<void> => {
+  const scoreAwait = async (
+    ctx: ExtensionContext,
+    turn: { prose: string; usedBoard: boolean; score?: number },
+  ): Promise<void> => {
     try {
-      const { awaitNudge } = await knobsFor(ctx);
+      const { awaitNudge, awaitJudgeThreshold } = await knobsFor(ctx);
       if (!awaitNudge) return;
       const score = await runSideTurn(() => awaitJudgeFor(ctx, turn.prose));
       judgeFailureLogged = false;
-      if (endedTurn === turn) turn.score = score;
+      if (endedTurn === turn) {
+        turn.score = score;
+        if (score !== undefined && !turn.usedBoard) {
+          recordDecision(
+            ctx,
+            undefined,
+            "await",
+            `Await judge score ${score}/100 (threshold ${awaitJudgeThreshold})`,
+          );
+        }
+      }
     } catch (error) {
       if (!judgeFailureLogged) {
         judgeFailureLogged = true;
@@ -1261,6 +1310,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
             pi.logger.warn(`ViBoard: telegraphic judge failed: ${messageOf(error)}`);
           }
           return;
+        }
+        if (verdict !== undefined) {
+          recordDecision(
+            ctx,
+            request.threadId,
+            "telegraphic",
+            verdict ? "Telegraphic judge: compressed notes" : "Telegraphic judge: clear prose",
+          );
         }
         if (verdict !== true) return;
         if (ctx.agent.kind !== "main" || !vibeActive(ctx)) return;
@@ -5086,12 +5143,15 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         pi.logger.warn(`ViBoard: could not judge whether ${snapshot.id} should be offered a plan: ${messageOf(error)}`);
         verdict = undefined;
       }
-      if (verdict === false) return;
       const thread = board.threads.get(snapshot.id);
       if (thread !== target) return;
       if (thread.status !== "open" || thread.kind !== "topic") return;
       if (thread.messages.length !== snapshot.count) return;
       if (!planOfferCandidate(thread)) return;
+      if (verdict === false) {
+        recordDecision(ctx, thread.id, "plan-offer", "Plan offer judge: no offer");
+        return;
+      }
       const event = buildPostEvent(thread.id, PLAN_OFFER_TEXT, planOfferHtml(), Date.now());
       try {
         pi.appendEntry(EVENT_TYPE, event);
@@ -5101,6 +5161,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
       applyEvent(board, event);
       afterBoardChange(ctx);
+      if (verdict === true) recordDecision(ctx, thread.id, "plan-offer", "Plan offer judge: offer");
     } catch (error) {
       pi.logger.warn(`ViBoard: could not finish the plan offer on ${snapshot.id}: ${messageOf(error)}`);
     } finally {
@@ -6787,20 +6848,30 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         }
         // A complex plan may be decomposed into child plan threads; any failure below falls back whole.
         // A query form never splits: a split closes the parent and would drop the operator's answers.
-        let wantsSplit = false;
+        let splitVote: boolean | undefined;
         if (query.query.length === 0) {
           try {
             const judge = options.planJudge;
-            wantsSplit = (await runSideTurn(() =>
+            splitVote = await runSideTurn(() =>
               judge ? judge(body, thread.title) : askPlanSplit(ctx, body, thread.title),
-            )) === true;
+            );
           } catch (error) {
             pi.logger.warn(`ViBoard: could not judge whether thread ${thread.id} should split: ${messageOf(error)}`);
           }
         }
+        if (splitVote !== undefined) {
+          recordDecision(ctx, thread.id, "plan-split", splitVote ? "Plan split judge: split" : "Plan split judge: one plan");
+        }
+        const wantsSplit = splitVote === true;
         if (wantsSplit) {
           const asked = await splitParts(ctx, thread.title, body);
           if (asked !== undefined) {
+            recordDecision(
+              ctx,
+              thread.id,
+              "split",
+              `Plan split: ${asked.length} child plans — ${asked.map(part => part.title).join("; ")}`,
+            );
             const seqBefore = board.seq;
             const used = new Set<string>();
             for (const item of board.threads.values()) if (item.planPath !== undefined) used.add(item.planPath);

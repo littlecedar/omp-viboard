@@ -34,6 +34,7 @@ import {
   buildCloseRequestEvent,
   buildCloseEvent,
   buildCreateEvent,
+  buildDecisionEvent,
   buildProposeEvent,
   buildPromoteEvent,
   buildOpenEvent,
@@ -9573,14 +9574,18 @@ describe("unread cards", () => {
     const one = open(board, "One", "first", 10);
     const two = open(board, "Two", "second", 11);
     const three = open(board, "Three", "third", 12);
+    const four = open(board, "Four", "fourth", 13);
     const h = harness({ board, theme: frameTheme, initialThreadId: one });
     h.view.render(120);
     applyEvent(board, buildAdvisorEvent(two, "Concern", 20));
     applyEvent(board, buildPostEvent(three, "compacted", undefined, 21, COMPACTION_LABEL, "compaction"));
+    applyEvent(board, buildDecisionEvent(four, "plan-offer", "Plan offer judge: no offer", 22));
     const lines = h.view.render(120);
     expect(cardRow(lines, "[t2]")).toContain(`${accent}[t2]\x1b[39m`);
     // A notice rides its author: the director's compaction row still marks the card.
     expect(cardRow(lines, "[t3]")).toContain(`${accent}[t3]\x1b[39m`);
+    // Decision rows are news like Advisor rows.
+    expect(cardRow(lines, "[t4]")).toContain(`${accent}[t4]\x1b[39m`);
   });
 
   test("the initial board and a card first drawn later open read", () => {
@@ -10222,6 +10227,18 @@ describe("selected card gutter", () => {
     const card = cardLines(thread, false, 60, identityTheme.fg, 30).map(row => plain(row)).join("\n");
     expect(card).toContain("Operator: SATA");
     expect(card).not.toContain("Guard the retry path");
+  });
+
+  test("a decision row never becomes the card summary", () => {
+    const board = createBoard();
+    const id = open(board, "One", "Which one?", 10);
+    applyEvent(board, buildReplyEvent(id, "SATA", 20));
+    applyEvent(board, buildDecisionEvent(id, "plan-offer", "Plan offer judge: no offer", 30));
+    const thread = board.threads.get(id)!;
+    expect(summaryText(thread)).toBe("Operator: SATA");
+    const card = cardLines(thread, false, 60, identityTheme.fg, 30).map(row => plain(row)).join("\n");
+    expect(card).toContain("Operator: SATA");
+    expect(card).not.toContain("Plan offer judge");
   });
 
   test("a summary hangs four cells in from the card edge in both states", () => {
@@ -10908,6 +10925,44 @@ describe("irc threads", () => {
       Array(8).fill(userMessage),
     );
     expect(labelSgrs(brokenLines.find(row => plain(row).includes("Advisor · "))!, "Advisor")).toEqual(Array(7).fill(warning));
+  });
+
+  test("Decision rows print as Decision with the violet speaker palette", () => {
+    const board = createBoard();
+    const id = open(board, "One", "first", 1_000);
+    applyEvent(board, buildDecisionEvent(id, "await", "Await judge score 70/100 (threshold 70)", 2_000));
+    const thread = board.threads.get(id)!;
+    const rows = conversationLines(
+      thread,
+      80,
+      speakerTheme.fg,
+      (body, textStyle) => sgrMarkdown(body, 76, speakerTheme, textStyle),
+      3_000,
+      speakerTheme,
+    );
+    const lineIndex = rows.findIndex(row => plain(row).includes("Decision · "));
+    expect(lineIndex).toBeGreaterThanOrEqual(0);
+    const line = rows[lineIndex]!;
+    expect(rows.slice(lineIndex, lineIndex + 2).map(plain).join("\n")).toContain(
+      "Await judge score 70/100 (threshold 70)",
+    );
+    expect(labelSgrs(line, "Decision")).toHaveLength(8);
+    expect(new Set(labelSgrs(line, "Decision")).size).toBe(8);
+    const ansi = (hex: string): string => fgSgr(hex, "truecolor");
+    expect(labelSgrs(line, "Decision")[0]!).toBe(ansi("#b9a8ff"));
+    expect(labelSgrs(line, "Decision").at(-1)).toBe(ansi("#6a52c9"));
+    // Without resolvable hexes the label falls back to the borderAccent token.
+    const unset = fakeTheme({ hex: () => "", fg: speakerTheme.fg });
+    const fallbackRows = conversationLines(
+      thread,
+      80,
+      unset.fg,
+      (body, textStyle) => plainMarkdown(body, 76),
+      3_000,
+      unset,
+    );
+    const fallbackLine = fallbackRows.find(row => plain(row).includes("Decision · "))!;
+    expect(labelSgrs(fallbackLine, "Decision")).toEqual(Array(8).fill("\x1b[38;5;250m"));
   });
 
   test("speaker paint falls back to the accent when a role token or name color throws", () => {

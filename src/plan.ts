@@ -13,6 +13,7 @@ import {
   authorLabel,
   conversationHint,
   formHtml,
+  isActorNote,
   messageText,
   proseOnly,
   sanitizeText,
@@ -381,10 +382,12 @@ export function planOfferChoice(data: Record<string, unknown>): PlanOfferChoice 
   return value === "move" || value === "keep" ? value : undefined;
 }
 
-/** Index of the newest offer form row, or -1 when this thread was never offered. */
-function lastPlanOfferIndex(thread: Thread): number {
+/** Index of the newest offer form row or quiet-veto Decision row, or -1 when never offered. */
+function lastPlanOfferMarker(thread: Thread): number {
   for (let index = thread.messages.length - 1; index >= 0; index -= 1) {
-    if (isPlanOfferForm(formHtml(thread.messages[index]!))) return index;
+    const message = thread.messages[index]!;
+    if (isPlanOfferForm(formHtml(message))) return index;
+    if (message.author === "decision" && message.call === "plan-offer") return index;
   }
   return -1;
 }
@@ -397,19 +400,25 @@ function lastPlanOfferIndex(thread: Thread): number {
 export function planOfferCandidate(thread: Thread): boolean {
   if (thread.status !== "open" || thread.kind !== "topic") return false;
   if (activeFormMessage(thread) !== undefined) return false;
-  const conversational = thread.messages.filter(message => message.notice === undefined);
+  const conversation = thread.messages.filter(message => message.author !== "decision");
+  const conversational = conversation.filter(message => message.notice === undefined);
   if (conversational.length < PLAN_OFFER_MIN_MESSAGES) return false;
   // A `create` topic opens on its title row: a label, not something the operator said.
-  const openingIsTitle = thread.messages[0]?.author === "operator";
+  const openingIsTitle = conversation[0]?.author === "operator";
   let operators = 0;
-  thread.messages.forEach((message, index) => {
+  conversation.forEach((message, index) => {
     if (message.author !== "operator" || message.notice !== undefined) return;
     if (index === 0 && openingIsTitle) return;
     operators += 1;
   });
   if (operators < PLAN_OFFER_MIN_OPERATOR) return false;
-  const offered = lastPlanOfferIndex(thread);
-  return offered < 0 || thread.messages.length - 1 - offered >= PLAN_OFFER_REGROWTH;
+  const offered = lastPlanOfferMarker(thread);
+  if (offered < 0) return true;
+  let regrowth = 0;
+  for (let index = offered + 1; index < thread.messages.length; index += 1) {
+    if (thread.messages[index]!.author !== "decision") regrowth += 1;
+  }
+  return regrowth >= PLAN_OFFER_REGROWTH;
 }
 
 /** A bounded newest-first slice of the conversation for the judge, oldest first in the reply. */
@@ -418,7 +427,7 @@ export function planOfferTranscript(thread: Thread): string {
   let budget = PLAN_OFFER_TRANSCRIPT_MAX;
   for (let index = thread.messages.length - 1; index >= 0 && budget > 0; index -= 1) {
     const message = thread.messages[index]!;
-    if (message.notice !== undefined || message.author === "advisor") continue;
+    if (message.notice !== undefined || isActorNote(message)) continue;
     const body = messageText(message).replace(/\s+/g, " ").trim();
     const form = formHtml(message) === undefined ? "" : " [form]";
     const row = `${authorLabel(message.author)}:${body === "" ? "" : ` ${body}`}${form}`;
