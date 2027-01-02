@@ -3,6 +3,7 @@ import {
   DRAFT_TYPE,
   EVENT_TYPE,
   KIND_RANK,
+  MAX_DECISION_TEXT,
   MAX_HTML,
   MAX_MESSAGE,
   MAX_PROPOSED_ANSWER,
@@ -22,6 +23,7 @@ import {
   PLAN_URL,
   ADVISOR_LABEL,
   COMPACTION_LABEL,
+  DECISION_LABEL,
   activeFormMessage,
   allocateThreadId,
   advisorNotesOf,
@@ -49,6 +51,7 @@ import {
   buildCostEvent,
   buildCreateEvent,
   buildDeadlineEvent,
+  buildDecisionEvent,
   buildDraftEvent,
   buildOpenEvent,
   buildOversightThreadEvent,
@@ -106,6 +109,7 @@ import {
   hasFormNote,
   hasQueueMarker,
   hungerScore,
+  isActorNote,
   isPlanDecision,
   lastAuthor,
   lastMessage,
@@ -384,6 +388,68 @@ describe("events", () => {
     expect(latestFormMessage(thread)).toBeUndefined();
     expect(activeFormMessage(thread)).toBeUndefined();
     expect(hasForm(thread)).toBe(false);
+  });
+
+  test("decision events round-trip, replay, and reject unknown calls or bad text", () => {
+    const state = createBoard();
+    open(state, "One", "first", 10);
+    const event = buildDecisionEvent("t1", "plan-offer", "Plan offer judge: no offer", 20);
+    expect(parseEvent(event)).toEqual(event);
+    expect(applyEvent(state, event)).toBe(true);
+    const thread = state.threads.get("t1")!;
+    expect(thread.messages[1]).toEqual({
+      author: "decision",
+      text: "Plan offer judge: no offer",
+      at: 20,
+      call: "plan-offer",
+    });
+    expect(DECISION_LABEL).toBe("Decision");
+    expect(MAX_DECISION_TEXT).toBe(400);
+    const rebuilt = rebuildBoard([
+      entry({ v: 1, kind: "open", id: "t1", title: "One", text: "first", at: 10 }),
+      entry(event),
+    ]);
+    expect(rebuilt.threads.get("t1")!.messages).toEqual(thread.messages);
+    for (const call of ["bogus", "", undefined, 7]) {
+      expect(parseEvent({ ...event, call })).toBeUndefined();
+    }
+    for (const text of ["", "x".repeat(MAX_DECISION_TEXT + 1), 7, undefined]) {
+      expect(parseEvent({ ...event, text })).toBeUndefined();
+    }
+    expect(parseEvent({ ...event, text: "x".repeat(MAX_DECISION_TEXT) })).toEqual({
+      ...event,
+      text: "x".repeat(MAX_DECISION_TEXT),
+    });
+    expect(parseEvent({ ...event, call: "await" })).toEqual({ ...event, call: "await" });
+    applyEvent(state, buildCloseEvent("t1", 30));
+    expect(applyEvent(state, buildDecisionEvent("t1", "await", "late", 40))).toBe(false);
+    expect(thread.messages).toHaveLength(2);
+  });
+
+  test("a decision row never speaks for a side or becomes the close request", () => {
+    const state = createBoard();
+    open(state, "One", "Which?", 10);
+    applyEvent(state, buildReplyEvent("t1", "SATA", 20));
+    applyEvent(state, buildPostEvent("t1", "On it.", undefined, 25));
+    applyEvent(state, buildDecisionEvent("t1", "telegraphic", "Telegraphic judge: clear prose", 30));
+    const thread = state.threads.get("t1")!;
+    const decision = lastMessage(thread)!;
+    expect(decision.author).toBe("decision");
+    expect(decision.call).toBe("telegraphic");
+    expect(authorLabel(decision.author)).toBe("Decision");
+    expect(speakerWord(decision)).toBe("Decision");
+    expect(isActorNote(decision)).toBe(true);
+    expect(isActorNote({ author: "advisor", text: "x", at: 1 })).toBe(true);
+    expect(isActorNote(thread.messages[0]!)).toBe(false);
+    expect(isActorNote({ author: "operator", text: "x", at: 1 })).toBe(false);
+    expect(formatReadThread(thread)).toContain("[4] Decision: Telegraphic judge: clear prose");
+    expect(formatList(state)).toContain('last: Decision · "Telegraphic judge: clear prose"');
+    // The director's post asks nothing, so the decision row leaves the thread waiting on the agent.
+    expect(lastReplyMessage(thread).text).toBe("On it.");
+    expect(threadStatus(thread, undefined).text).toBe("waiting for agent");
+    applyEvent(state, buildReplyEvent("t1", REVIEW_ROW, 40, undefined, "review"));
+    applyEvent(state, buildDecisionEvent("t1", "await", "Await judge score 70/100 (threshold 70)", 50));
+    expect(operatorRequestedClose(thread)).toBe(true);
   });
 
   test("formatAdvisorNotes pins the rank words, source, age, and empty result", () => {

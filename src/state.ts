@@ -51,9 +51,21 @@ export const COMPACTION_LABEL = "Compaction";
 export const CONTEXT_LABEL = "Context";
 /** Speaker label of the host advisor's note rows; they never speak for a side either. */
 export const ADVISOR_LABEL = "Advisor";
+/** Speaker label of the decision model call rows; records only, never a side's words. */
+export const DECISION_LABEL = "Decision";
+/** The model calls that can record a Decision row. */
+export const DECISION_CALLS = ["await", "telegraphic", "plan-offer", "plan-split", "split"] as const;
+export type DecisionCall = (typeof DECISION_CALLS)[number];
+export const MAX_DECISION_TEXT = 400;
 export const PLAN_URL = new RegExp(`^local://[A-Za-z0-9_-]{1,${MAX_SLUG}}-plan\\.md$`);
 
-export type Author = "director" | "operator" | "advisor";
+const DECISION_CALLS_SET: ReadonlySet<string> = new Set(DECISION_CALLS);
+
+export function isDecisionCall(value: unknown): value is DecisionCall {
+  return typeof value === "string" && DECISION_CALLS_SET.has(value);
+}
+
+export type Author = "director" | "operator" | "advisor" | "decision";
 /** A row that marks the session or records an operator gesture; it never speaks for a side. */
 export type NoticeKind = "compaction" | "update" | "review" | "gate" | "error" | "budget";
 export type ThreadKind = "topic" | "plan" | "question" | "irc" | "oversight" | "todo";
@@ -91,6 +103,8 @@ export interface Message {
   data?: Record<string, unknown>;
   /** Speaker override: IRC rows (`<agent> #1`, `Main`) and the `Compaction`/`Advisor` marker rows; topic/plan rows leave it unset. */
   label?: string;
+  /** Decision rows only: which model call recorded this row; replayed for plan-offer markers. */
+  call?: DecisionCall;
   notice?: NoticeKind;
   /** Runtime-only: the form's answer is queued, not yet delivered; never persisted or replayed. */
   answered?: boolean;
@@ -221,6 +235,16 @@ export interface AdvisorEvent {
   kind: "advisor";
   id: string;
   text: string;
+  at: number;
+}
+
+/** One decision row: a model call's verdict or score, recorded as neither side's speech. */
+export interface DecisionEvent {
+  v: 1;
+  kind: "decision";
+  id: string;
+  text: string;
+  call: DecisionCall;
   at: number;
 }
 
@@ -425,6 +449,7 @@ export type BoardEvent =
   | PostEvent
   | ReplyEvent
   | AdvisorEvent
+  | DecisionEvent
   | CloseEvent
   | ProposeEvent
   | PromoteEvent
@@ -912,6 +937,12 @@ export function parseEvent(value: unknown): BoardEvent | undefined {
       if (typeof value.text !== "string" || value.text.length > MAX_MESSAGE) return undefined;
       return { v: EVENT_VERSION, kind: "advisor", id, text: value.text, at };
     }
+    case "decision": {
+      if (typeof value.text !== "string" || value.text.length < 1 || value.text.length > MAX_DECISION_TEXT)
+        return undefined;
+      if (!isDecisionCall(value.call)) return undefined;
+      return { v: EVENT_VERSION, kind: "decision", id, text: value.text, call: value.call, at };
+    }
     case "close": {
       let closeAnswer: string | undefined;
       if (value.closeAnswer !== undefined) {
@@ -1355,6 +1386,10 @@ export function applyEvent(state: BoardState, event: BoardEvent): boolean {
     thread.messages.push({ author: "advisor", text: event.text, at: event.at, label: ADVISOR_LABEL });
     return true;
   }
+  if (event.kind === "decision") {
+    thread.messages.push({ author: "decision", text: event.text, at: event.at, call: event.call });
+    return true;
+  }
   if (event.kind === "reply") {
     if (
       event.automated === true &&
@@ -1741,6 +1776,10 @@ export function buildRecallEvent(id: string, rowAt: number, text: string, now: n
 
 export function buildAdvisorEvent(id: string, text: string, now: number): AdvisorEvent {
   return { v: EVENT_VERSION, kind: "advisor", id, text, at: now };
+}
+
+export function buildDecisionEvent(id: string, call: DecisionCall, text: string, now: number): DecisionEvent {
+  return { v: EVENT_VERSION, kind: "decision", id, call, text, at: now };
 }
 
 /** The board's own close-request form: only this message marker makes a `close` answer close. */
@@ -2363,15 +2402,20 @@ function isSessionNotice(message: Message): boolean {
   return message.notice !== undefined && message.notice !== "update" && message.notice !== "review";
 }
 
+/** An actor note records a model's words (advisor notes or judge decisions) and speaks for neither side. */
+export function isActorNote(message: Message): boolean {
+  return message.author === "advisor" || message.author === "decision";
+}
+
 /**
- * Newest message that is not a session notice or an advisor note; a compaction, gate, error or
- * Budget row marks the session and an advisor row speaks for no side, so neither decides who moves
- * next. Update and review rows are operator gestures and do count.
+ * Newest message that is not a session notice or an actor note; a compaction, gate, error or
+ * Budget row marks the session and an advisor or decision row speaks for no side, so neither
+ * decides who moves next. Update and review rows are operator gestures and do count.
  */
 export function lastReplyMessage(thread: Thread): Message {
   for (let i = thread.messages.length - 1; i >= 0; i -= 1) {
     const message = thread.messages[i];
-    if (isSessionNotice(message) || message.author === "advisor") continue;
+    if (isSessionNotice(message) || isActorNote(message)) continue;
     return message;
   }
   return thread.messages[0];
@@ -2562,8 +2606,11 @@ export function hungerScore(score: unknown, levels: number): number {
 }
 
 /** Human-facing speaker label, used by tool text and the conversation pane. */
-export function authorLabel(author: Author): "Director" | "Operator" | "Advisor" {
-  return author === "director" ? "Director" : author === "advisor" ? "Advisor" : "Operator";
+export function authorLabel(author: Author): "Director" | "Operator" | "Advisor" | "Decision" {
+  if (author === "director") return "Director";
+  if (author === "advisor") return "Advisor";
+  if (author === "decision") return "Decision";
+  return "Operator";
 }
 
 /** A notice speaks for neither side, so tool text labels it `Notice`; every other row names its author. */
@@ -2712,7 +2759,7 @@ export const REVIEW_ROW = "review requested";
 export function operatorRequestedClose(thread: Thread): boolean {
   for (let index = thread.messages.length - 1; index >= 0; index -= 1) {
     const message = thread.messages[index]!;
-    if (message.author === "advisor" || isSessionNotice(message)) continue;
+    if (isActorNote(message) || isSessionNotice(message)) continue;
     if (message.automated === true) continue;
     if (message.author !== "operator") continue;
     return message.notice === "review";

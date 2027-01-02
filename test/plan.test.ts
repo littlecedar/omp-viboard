@@ -303,6 +303,10 @@ function said(author: "director" | "operator", text: string, at: number): Messag
   return { author, text, at };
 }
 
+function decided(text: string, at: number, call: Message["call"] = "await"): Message {
+  return { author: "decision", text, at, call };
+}
+
 describe("plan offer", () => {
   test("the offer form is one plan_offer radio group with keep preselected and validates", () => {
     const html = planOfferHtml();
@@ -383,20 +387,50 @@ describe("plan offer", () => {
     expect(PLAN_OFFER_MIN_OPERATOR).toBe(4);
   });
 
+  test("Decision rows never count as conversation or operator rows", () => {
+    const conversation = (count: number): Message[] =>
+      Array.from({ length: count }, (_, index) =>
+        said(index < 4 ? "director" : "operator", `row ${index}`, index),
+      );
+    const decisions = Array.from({ length: 12 }, (_, index) =>
+      decided(`decision ${index}`, 100 + index, index % 2 === 0 ? "await" : "plan-offer"),
+    );
+    expect(planOfferCandidate(topicThread([...conversation(9), ...decisions]))).toBe(false);
+    expect(planOfferCandidate(topicThread([decided("await", 1, "await"), ...conversation(10)]))).toBe(true);
+  });
+
+  test("a quiet plan-offer veto holds until six non-decision rows arrive", () => {
+    const base: Message[] = Array.from({ length: 10 }, (_, index) =>
+      said(index < 4 ? "director" : "operator", `row ${index}`, index),
+    );
+    const veto = decided("Plan offer judge: no offer", 100, "plan-offer");
+    expect(planOfferCandidate(topicThread([...base, veto]))).toBe(false);
+    // Other Decision rows never become markers or count as regrowth.
+    expect(planOfferCandidate(topicThread([...base, decided("Await judge score 70/100", 100, "await")]))).toBe(true);
+    const rows: Message[] = [...base, veto];
+    for (let index = 0; index < 5; index += 1) rows.push(said("director", `grow ${index}`, 110 + index));
+    for (let index = 0; index < 10; index += 1) rows.push(decided(`await ${index}`, 200 + index, "await"));
+    expect(planOfferCandidate(topicThread(rows))).toBe(false);
+    rows.push(said("operator", "sixth", 300));
+    expect(planOfferCandidate(topicThread(rows))).toBe(true);
+  });
+
   test("the offer transcript is bounded, newest first, and labels form rows", () => {
     const thread = topicThread([
       said("director", "first", 1),
       said("operator", "x".repeat(2_000), 2),
       { author: "director", text: "compacted", at: 3, notice: "compaction" },
       { author: "advisor", text: "advice", at: 4 },
-      { author: "director", text: PLAN_OFFER_TEXT, at: 5, html: planOfferHtml() },
-      said("operator", "newest", 6),
+      decided("Plan offer judge: no offer", 5, "plan-offer"),
+      { author: "director", text: PLAN_OFFER_TEXT, at: 6, html: planOfferHtml() },
+      said("operator", "newest", 7),
     ]);
     const transcript = planOfferTranscript(thread);
     expect(transcript.endsWith("Operator: newest")).toBe(true);
     expect(transcript).toContain("[form]");
     expect(transcript).not.toContain("compacted");
     expect(transcript).not.toContain("advice");
+    expect(transcript).not.toContain("Plan offer judge");
     for (const row of transcript.split("\n")) expect(row.length).toBeLessThanOrEqual(701);
     // A long history keeps only the newest slice inside the budget.
     const many = Array.from({ length: 400 }, (_, at) => said("director", `row ${at} ${"y".repeat(200)}`, at));

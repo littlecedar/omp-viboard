@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1898 pass / 0
-fail / 22,425 expect() calls across 29 files, Bun 1.4.5; measured 2027-01-01).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1911 pass / 0
+fail / 22,547 expect() calls across 29 files, Bun 1.4.5; measured 2027-01-01).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,7 +15,7 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.73.1`.
+  repository), AGPL-3.0-only, version `0.74.0`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 37 source files (23 in `src/`, 14 in `src/tui/`), about 37.4k lines; 29 `bun:test` files plus one
@@ -237,7 +237,8 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 ### Event-sourced board
 
 - Session entries are `{type:"custom", customType:"omp-viboard", data:<BoardEvent>}` with
-  `EVENT_VERSION = 1`. Events: `create`, `open`, `post`, `reply`, `advisor`, `close`, `question`
+  `EVENT_VERSION = 1`. Events: `create`, `open`, `post`, `reply`, `advisor`, `decision`
+  (`call: await|telegraphic|plan-offer|plan-split|split`, text 1..400), `close`, `question`
   (linked to one parent form field: `title`, `parentId`, `field`, `label`), `propose`,
   `promote`, `split`, `recall` (legacy; a recall now leaves no row and writes nothing — the replay
   branch stays for old sessions), `cost` (optional `tokens` and `source: director|task|spawn`; absent
@@ -263,6 +264,14 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   selected thread or mirror to the board-open baseline. Context control adds two more:
   `omp-viboard-context` (the full marks list, last entry wins) and
   `omp-viboard-context-discipline` (strikes and revocation, written only when they change).
+- `decision` rows record model decision calls as the `Decision` actor: `authorLabel` maps
+  `decision` to `Decision`, `speakerWord`/`formatReadThread` print it, the board paints the violet
+  palette (`#b9a8ff`→`#6a52c9`), and `isActorNote` covers `advisor` + `decision` so both are skipped
+  by `lastReplyMessage`, `operatorRequestedClose`, card `summaryText`, `planOfferTranscript`, and
+  plan-offer counts/regrowth. They land in the linked open thread or open Oversight (`General`) when
+  it is closed or absent, record only (no cost event, deadline, ledger, or prompt), and `#unread`
+  treats them as news like Advisor rows. A `plan-offer` Decision row is a durable marker: a quiet
+  veto holds re-offer and re-judge until six non-decision rows arrive. Old builds skip the event.
 - `applyEvent` is the only mutator, used both live and on replay. `rebuildBoard(entries)` replays
   matching entries, then promotes the newest open thread titled `Oversight` and retitles a legacy
   `Oversight` thread to `General`.
@@ -346,9 +355,10 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   `close_request` field cannot close it. Oversight still refuses `permanent`, an undecided plan
   still refuses `undecided`, and a legacy raw `close` event still close-replays through `applyEvent`.
 - The operator's `ctrl-r` review request is durable consent to close. `operatorRequestedClose`
-  reads the newest operator row, skipping director/advisor rows and session notices (compaction,
-  gate, error): `notice === "review"` means the request is pending. A later operator reply, form
-  answer, or `ctrl-u` update row supersedes it; queued requests are not rows until commit.
+  reads the newest operator row, skipping director and actor rows (advisor/decision) and session
+  notices (compaction, gate, error): `notice === "review"` means the request is pending. A later
+  operator reply, form answer, or `ctrl-u` update row supersedes it; queued requests are not rows
+  until commit.
   Any queued operator input for the thread (a queued close answer, reply, form answer, defer, notice,
   or ctrl-r request) is newer than every committed row: the queued close-answer guard runs before
   the ctrl-r direct-close branch, and that branch refuses `error: "pending"` for any other queued
@@ -662,11 +672,15 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   verifies it, then posts it with `viboard_propose`. Plan prompts in `src/plan.ts` (decomposition
   and the plan-thread contract) name `viboard_spawn` the same way.
 - The board offers a plan card itself when a topic outgrows a topic: at `agent_end`, with the board
-  open, a topic with >= 10 conversational rows, >= 4 operator rows (notices and the opening title
-  excluded), no active form, and never offered or grown 6 messages since its last `plan_offer` form
-  gets one `post` carrying `PLAN_OFFER_TEXT` and a `move`/`keep` form, with no director turn. JUDGE
-  `askPlanCandidate` (6 s, probability >= 0.6, undefined without a `judge` role) may veto; a judge
-  failure leaves the heuristic standing. `move` appends one `promote` event (slug from the title,
+  open, a topic with >= 10 conversational rows, >= 4 operator rows (notices, Decision rows and the
+  opening title excluded), no active form, and never offered or grown 6 non-decision messages since
+  its last `plan_offer` form or `plan-offer` Decision marker gets one `post` carrying
+  `PLAN_OFFER_TEXT` and a `move`/`keep` form, with no director turn. JUDGE `askPlanCandidate` (6 s,
+  probability >= 0.6, undefined without a `judge` role) may veto; a judge failure leaves the
+  heuristic standing. A fresh defined vote records a `Decision` row (`Plan offer judge: no offer`
+  or `offer`) after the staleness checks; a stale or undefined vote records nothing, and a failed
+  offer append leaves no marker so the topic is re-judged next pass. `move` appends one `promote`
+  event (slug from the title,
   numeric suffix on collision) and stores the operator row as `formatPromoteReply`, so the plan
   prompt and gate take over on the next turn; `keep` is an ordinary reply. While the offer form is
   open the thread's queued replies are held and its deadlines stay off, like any other form.
@@ -693,8 +707,11 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
   a new proposal re-anchors — later replies follow the existing tail-distance rule.
 - Split: JUDGE `askPlanSplit` (8 s, confidence >= 0.6, undefined without a `judge` role) -> one side
   turn (`tools:false`, purpose `viboard-plan-split`, 20 s) -> `parsePlanParts` 2..6 -> unique slugs
-  against every `planPath` -> one `split` event. Any failure falls back to the single review and
-  restores `board.seq`.
+  against every `planPath` -> one `split` event. The vote and the decomposition record `Decision`
+  rows in the plan thread (`Plan split judge: split` or `one plan`, `Plan split: N child plans —
+  titles`) before the split event; an undefined vote or throw records none, and the decomposition
+  row stays even if a later step abandons the split. Any failure falls back to the single review
+  and restores `board.seq`.
 - The per-stage `planGate` tail block lists every open plan thread grouped by stage and states each
   stage's duty once (drafting not proposed, review not implementable, approved implement-then-ask-to-close);
   `PLAN_FORM_SENTENCE` covers an open form. A bound run's first `edit`/`write`/`ast_edit`, or
@@ -1102,7 +1119,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.72.0  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.74.0  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1324,8 +1341,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2027-01-01 with Bun 1.4.5: **1874 pass / 0 fail / 22,068 expect() calls across 28
-  files** (5.97 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2027-01-01 with Bun 1.4.5: **1911 pass / 0 fail / 22,547 expect() calls across 29
+  files** (6.11 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
   `src/<module>.ts` for 21 of them, including `worker-runtime`, `host-worker`, `host-contract`,
@@ -1353,8 +1370,9 @@ is a regression even when the suite is green.
   them in hooks; a leaked ref or theme is possible only via a skipped hook.
 - Contracts pinned by tests (do not break): the widget line, `formatList`/`formatFormAnswer`
   strings, `formatReadThread` strings for threads under the ceiling and its bounded head/tail
-  marker shape over the ceiling, `Director`/`Operator`/`Advisor` labels and gradient hexes, the card
-  title template and drop ladder, strip segments and budget drop order, notice rows, form semantics
+  marker shape over the ceiling, `Director`/`Operator`/`Advisor`/`Decision` labels and gradient
+  hexes, the card title template and drop ladder, strip segments and budget drop order, notice rows,
+  form semantics
   (`Other` row, select wrap, paging, field blocks, no background, counters, placeholders, the
   overflow marker, Enter-advances and Tab wrap), deadline gates, Worker titles/steering, plan split,
   frame chrome/junctions/footer hints, prompt markers and token pins (`VIBOARD_RULES` <= 540,
@@ -1416,7 +1434,7 @@ is a regression even when the suite is green.
   queue, and tags the squashed `origin/main` commit. The marketplace parity test must pass, or the
   gate fails before anything is pushed.
 
-- Current state: `main` at `0.73.1`; newest tag `v0.73.1` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.74.0`; newest tag `v0.74.0` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;
@@ -1440,9 +1458,10 @@ Facts an operator or support reader relies on; they have no better home.
   `viboard_close` asks again after `keep`. A pending request replays active after reload/resume;
   `pending` and `form open` refusals post nothing.
 - After the operator's `ctrl-r` review request (their newest durable row is the review row, with
-  director/advisor rows and session notices skipped; later operator replies, forms, or `ctrl-u`
-  updates supersede it; queued requests do not count), `viboard_close` closes directly and names
-  the operator's request as the agreement, even while another form or close request is pending. A
+  director and actor rows (advisor/decision) and session notices skipped; later operator replies,
+  forms, or `ctrl-u` updates supersede it; queued requests do not count), `viboard_close` closes
+  directly and names the operator's request as the agreement, even while another form or close
+  request is pending. A
   `ctrl-r` request alone never closes the thread; if the director does not agree, nothing closes.
 - A `QUESTION` opens from a parent form field (label 1-2,000) with the complete field question as
   its Director-authored opening row while the operator's typed text stays only in the draft; an
@@ -1512,7 +1531,8 @@ Facts an operator or support reader relies on; they have no better home.
 - A plan offer is the board's own form on a grown topic: `move` promotes that same thread into a
   plan (id, history, drafts and queue intact), `keep` leaves it a topic. While the offer form is
   open the thread's replies stay queued and its deadline is suppressed, like any other form; an
-  older build replays a promoted thread as a topic.
+  older build replays a promoted thread as a topic. A quiet `no offer` Decision veto holds the
+  topic until six non-decision rows arrive, and only a fresh verdict writes a Decision marker.
 - Plan-mode read-only behavior and the pre-propose gate are prompt-enforced, not host-enforced, and
   scoped to the worker drafting the plan.
 - While a plan review is open the hints read `C-f plan review` and hide `C-r review & close`.

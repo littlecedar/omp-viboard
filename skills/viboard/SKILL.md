@@ -58,6 +58,9 @@ not ask "did you see my question?". If you have nothing new to say, say nothing:
 not a request for acknowledgement. A short acknowledgement is fine when it helps them know
 you saw it, but keep it to that and continue the work.
 
+`Decision` rows are the board's records of its own judge votes and scores, not operator or
+director words. Do not answer them or treat them as replies.
+
 ## Close what is settled
 
 A thread that answered its question is noise in the operator's list. When a thread is settled, call

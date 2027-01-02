@@ -604,7 +604,11 @@ numbers for a worker.
 
 The director's prose appears in `Oversight` as each assistant message finishes; advisor notes appear
 there or in the relevant `WORKER` card. Advisor and system notices do not count as a speaker or change
-the waiting side. Compaction, status, review, and form notices appear as labelled rules in
+the waiting side. Decision model calls land as `Decision` rows in the owning thread or `General`
+when no open thread owns them: the await score, telegraphic, plan-offer and plan-split judges, and
+split decomposition. They speak for neither side, change neither the card summary nor the waiting
+side, never arrive as prompts, and carry no spend; a plan-offer veto holds until the thread grows
+six non-decision rows. Compaction, status, review, and form notices appear as labelled rules in
 Conversation; a notice longer than its pane wraps inside the rule frame, aligning its continuation
 rows under the text, and a narrow pane too small to frame wraps under the glyph. A failed request is
 one `Error` rule in `General`, never the director's words; a failed send or submit appears as a
