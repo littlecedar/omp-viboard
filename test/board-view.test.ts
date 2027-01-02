@@ -2503,6 +2503,8 @@ describe("board view", () => {
     const lines = h.view.render(120);
     expect(rightText(lines)).toContain("Close the thread");
     expect(rightText(lines)).toContain("Keep it open");
+    expect(rightText(lines)).toContain("○ Close the thread");
+    expect(rightText(lines)).toContain("◉ Keep it open");
     expect(lines.filter(line => plain(line).includes("Other"))).toHaveLength(0);
     tabToForm(h.view);
     const divider = dividerColumn(h.view.render(120));
@@ -14498,7 +14500,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     h.view.render(120);
     clickDiscuss(h.view, "First?");
     expect(calls).toHaveLength(1);
-    expect(calls[0]).toMatchObject({ parentId: t1, field: "first", label: "First?", text: "" });
+    expect(calls[0]).toMatchObject({ parentId: t1, field: "first", label: "First?", text: "", entered: false });
     expect(h.view.selectedThreadId).toBe("t2");
     expect(h.view.focus).toBe("input");
 
@@ -14547,6 +14549,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
       field: "notes",
       label: "Notes",
       text: "why",
+      entered: true,
     });
     expect(h.view.selectedThreadId).toBe("t2");
     expect(h.view.focus).toBe("input");
@@ -14580,7 +14583,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     });
     h.view.render(120);
     h.view.handleInput("\x04");
-    expect(calls[0]).toMatchObject({ field: "pick", label: "Pick", text: "" });
+    expect(calls[0]).toMatchObject({ field: "pick", label: "Pick", text: "", entered: false });
 
     const planBoard = createBoard();
     const planId = open(planBoard, "Plan", "Plan", 10, planChoiceHtml());
@@ -14601,6 +14604,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
       field: "decision",
       label: "Execute the plan now / Refine the plan / Save the plan and stop",
       text: "",
+      entered: false,
     });
     plan.view.reveal(planId, "form");
     plan.view.render(120);
@@ -14609,6 +14613,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
       field: "feedback",
       label: "Feedback for refine",
       text: "",
+      entered: false,
     });
 
     const queryBoard = createBoard();
@@ -14645,7 +14650,7 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     });
     offer.view.render(120);
     offer.view.handleInput("\x04");
-    expect(offerCalls[0]).toMatchObject({ field: "plan_offer", text: "" });
+    expect(offerCalls[0]).toMatchObject({ field: "plan_offer", text: "", entered: false });
     expect(offerCalls[0]!.label).toContain("Move");
 
     const closeBoard = createBoard();
@@ -14722,6 +14727,31 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     expect(text).toContain("  Submit");
   });
 
+  test("clicking a locked QUESTION placeholder reveals it without opening another", () => {
+    const board = createBoard();
+    const t1 = open(board, "One", "Which?", 10, DB_FORM);
+    const drafts = new Map<string, string>();
+    const calls: OpenQuestionInfo[] = [];
+    applyEvent(board, buildQuestionEvent(board, t1, "db", "Which database?", 20));
+    const h = harness({
+      board,
+      rows: 63,
+      drafts,
+      initialThreadId: t1,
+      initialFocus: "form",
+      openQuestion: questionDep(board, drafts, calls),
+    });
+    const lines = h.view.render(120);
+    const row = rightRow(lines, questionLockText("t2"));
+    expect(row).toBeGreaterThan(0);
+    const col = plain(lines[row]!).indexOf(questionLockText("t2"));
+    expect(col).toBeGreaterThan(0);
+    h.view.handleInput(`\x1b[<0;${col + 2};${row + 1}M`);
+    expect(calls).toHaveLength(0);
+    expect(h.view.selectedThreadId).toBe("t2");
+    expect(h.view.focus).toBe("input");
+  });
+
   test("Submit stays disabled until every linked QUESTION closes, then re-enables and submits", async () => {
     const html = [
       "<form><p>First?</p>",
@@ -14775,7 +14805,103 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     expect(h.sentForms).toEqual([[t1, { a: "one", b: "two" }]]);
   });
 
-  test("a QUESTION close form shows the escaped proposed answer and clarification; keep fills nothing", () => {
+  test("discuss entered follows typed or Other text, not prefills or picks", () => {
+    const prefilled = [
+      "<form><p>Your answer</p>",
+      '<label>Notes <input type="text" name="notes" value="prefilled"></label>',
+      "</form>",
+    ].join("");
+    const pBoard = createBoard();
+    const p1 = open(pBoard, "One", "Which?", 10, prefilled);
+    const pDrafts = new Map<string, string>();
+    const pCalls: OpenQuestionInfo[] = [];
+    const pH = harness({
+      board: pBoard,
+      rows: 63,
+      drafts: pDrafts,
+      initialThreadId: p1,
+      initialFocus: "form",
+      openQuestion: questionDep(pBoard, pDrafts, pCalls),
+    });
+    pH.view.render(120);
+    pH.view.handleInput("\x04");
+    expect(pCalls[0]).toMatchObject({ field: "notes", text: "prefilled", entered: false });
+
+    const clearBoard = createBoard();
+    const c1 = open(clearBoard, "One", "Which?", 10, TEXT_FORM);
+    const cDrafts = new Map<string, string>();
+    const cCalls: OpenQuestionInfo[] = [];
+    const cH = harness({
+      board: clearBoard,
+      rows: 63,
+      drafts: cDrafts,
+      initialThreadId: c1,
+      initialFocus: "form",
+      openQuestion: questionDep(clearBoard, cDrafts, cCalls),
+    });
+    cH.view.render(120);
+    cH.view.handleInput("x");
+    cH.view.handleInput("\x7f");
+    cH.view.handleInput("\x04");
+    expect(cCalls[0]).toMatchObject({ field: "notes", text: "", entered: false });
+
+    const blankBoard = createBoard();
+    const b1 = open(blankBoard, "One", "Which?", 10, TEXT_FORM);
+    const bDrafts = new Map<string, string>();
+    const bCalls: OpenQuestionInfo[] = [];
+    const bH = harness({
+      board: blankBoard,
+      rows: 63,
+      drafts: bDrafts,
+      initialThreadId: b1,
+      initialFocus: "form",
+      openQuestion: questionDep(blankBoard, bDrafts, bCalls),
+    });
+    bH.view.render(120);
+    bH.view.handleInput(" ");
+    bH.view.handleInput(" ");
+    bH.view.handleInput("\x04");
+    expect(bCalls[0]).toMatchObject({ field: "notes", text: "  ", entered: false });
+
+    const pickBoard = createBoard();
+    const k1 = open(pickBoard, "One", "Which?", 10, DB_FORM);
+    const kDrafts = new Map<string, string>();
+    const kCalls: OpenQuestionInfo[] = [];
+    const kH = harness({
+      board: pickBoard,
+      rows: 63,
+      drafts: kDrafts,
+      initialThreadId: k1,
+      initialFocus: "form",
+      openQuestion: questionDep(pickBoard, kDrafts, kCalls),
+    });
+    kH.view.render(120);
+    kH.view.handleInput(" ");
+    kH.view.handleInput("\x04");
+    expect(kCalls[0]).toMatchObject({ field: "db", text: "", entered: false });
+
+    const otherBoard = createBoard();
+    const o1 = open(otherBoard, "One", "Which?", 10, DB_FORM);
+    const oDrafts = new Map<string, string>();
+    const oCalls: OpenQuestionInfo[] = [];
+    const oH = harness({
+      board: otherBoard,
+      rows: 63,
+      drafts: oDrafts,
+      initialThreadId: o1,
+      initialFocus: "form",
+      openQuestion: questionDep(otherBoard, oDrafts, oCalls),
+    });
+    oH.view.render(120);
+    oH.view.handleInput("\x1b[B");
+    oH.view.handleInput("\x1b[B");
+    oH.view.handleInput("c");
+    oH.view.handleInput("u");
+    oH.view.handleInput("\x04");
+    expect(oCalls[0]).toMatchObject({ field: "db", text: "cu", entered: true });
+  });
+
+  test("a QUESTION close form shows the escaped proposed answer and clarification; keep fills nothing", async () => {
     const board = createBoard();
     const t1 = open(board, "One", "Which?", 10, DB_FORM);
     applyEvent(board, buildQuestionEvent(board, t1, "db", "Which database?", 20));
@@ -14792,12 +14918,18 @@ describe("QUESTION threads and the top-edge discuss button", () => {
     expect(form).not.toContain("close_request");
     expect(form).toContain("Close with this answer");
     expect(form).toContain("Keep open");
+    expect(form).toContain("◉ Close with this answer");
+    expect(form).toContain("○ Keep open");
+    expect(form).not.toContain("◉ Keep open");
     expect(form).toContain("Clarification (needed when keeping open)");
     expect(form).toContain("Submit");
     expect(form).not.toContain("┤ discuss ├");
     expect(form).not.toContain("C-d discuss");
     h.view.handleInput("\x04");
     expect(rightText(h.view.render(120))).not.toContain("┤ discuss ├");
+    // The accepted radio is preselected, so Enter submits `close` with an empty clarification.
+    await submitForm(h.view);
+    expect(h.sentForms).toEqual([["t2", { close_request: "close", clarification: "" }]]);
     // Keeping the thread open forwards the clarification and never fills the parent field.
     applyEvent(
       board,

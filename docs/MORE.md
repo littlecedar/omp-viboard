@@ -352,7 +352,7 @@ secondary-tone placeholder.
 | Key | Action |
 | --- | --- |
 | `Ctrl+N` | New thread menu: choose Topic (default) or Plan, then type the title. |
-| `Ctrl+D` | Discuss the focused form field in a `QUESTION` thread, carrying any typed text into it. |
+| `Ctrl+D` | Discuss the focused form field in a `QUESTION` thread, carrying any typed text into it; an empty field asks the Director to explain and recommend an answer. |
 | `Ctrl+R` | Ask the director to review the thread and close it if settled. |
 | `Ctrl+U` | Request a status update. |
 | `Ctrl+K` | Compact the session. |
@@ -414,7 +414,11 @@ can read with line selectors. The board's Conversation pane still shows every me
 Press `Ctrl+D` on a form field (or click its discuss affordance) to move the field's typed text into
 a linked `QUESTION` thread and focus its Input pane. The thread opens with the complete field
 question as its Director-authored opening row (its list title stays capped at 120 characters), while
-the typed text lives only in the draft until you send it. The field locks in the parent form with a
+the typed text lives only in the draft until you send it. With no operator-entered text (typed or
+`Other` non-whitespace text; untouched prefills and picks alone count as empty) the board posts an
+automated Operator prompt asking the Director to explain the linked question and recommend an answer
+to propose with `viboard_close`; that automated row is not an answer and does not close the thread.
+The field locks in the parent form with a
 placeholder naming that thread; clicking the placeholder reveals it. Only a topic, plan, or
 `QUESTION` parent with an active form can open one (field label 1-2,000 characters), one open
 `QUESTION` per field, and a `QUESTION` can open child `QUESTION`s from its own forms. The parent
@@ -426,7 +430,8 @@ group.
 
 A `QUESTION` never closes directly, even after `Ctrl+R`. The director's `viboard_close` must supply
 `answer` (the proposed answer for the linked field, up to 2,000 characters) and posts a close-request
-form that shows it, preselects `keep`, keeps a human caption above the radio group, offers no
+form that shows it, preselects `close` to accept the proposed answer (plain close forms still
+preselect `keep`), keeps a human caption above the radio group, offers no
 discuss control, and takes an optional clarification. Choosing `close` stores the reply, closes the
 thread with `closeAnswer`, and backfills the answer into the parent form field; choosing `keep`
 requires a clarification, stays open, and delivers it to the director. An answerless QUESTION close

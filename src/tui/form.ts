@@ -170,6 +170,8 @@ export interface AskInfo {
   label: string;
   /** The typed editor text, or the Other text for a choice group; closed-set choices start empty. */
   text: string;
+  /** Whether the operator entered non-whitespace text in this field (picks alone do not count). */
+  entered: boolean;
 }
 
 /** One direct child QUESTION thread's effect on a parent form field. */
@@ -1259,6 +1261,7 @@ export class BoardForm {
       field: field.name,
       label: this.#labelForField(field),
       text,
+      entered: this.#fieldDirty.has(index) && text.trim() !== "",
     };
   }
 

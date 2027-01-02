@@ -340,6 +340,7 @@ export interface BoardViewDeps {
     field: string;
     label: string;
     text: string;
+    entered: boolean;
   }) => { ok: true; id: string } | { ok: false; error: string };
   cwd: string;
   composer?: ComposerSettings;
@@ -4349,6 +4350,7 @@ export class BoardView {
       field: info.field,
       label: info.label,
       text: info.text,
+      entered: info.entered,
     });
     if (!result.ok) {
       this.#showNotice(result.error, thread.id);

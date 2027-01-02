@@ -79,9 +79,12 @@ thread is still open: wait for it to close (the refusal names every open child),
 split a parent with open children. After a `ctrl-r` review request, `viboard_close` closes directly
 even while a form is open. `QUESTION` threads are the exception: they never close directly, even
 after `ctrl-r`, and an answerless QUESTION close is refused. Pass `answer` with the proposed answer
-for the linked field; the board posts a close request with a human caption (no discuss control) and
-the thread closes only when the operator accepts (the accepted answer backfills the parent form) or
-stays open with their clarification. While a `QUESTION` is open, its parent form's Submit stays
+for the linked field; the board posts a close request with a human caption (no discuss control) that
+preselects accepting the proposed answer (`keep` still needs a clarification), and the thread closes
+only when the operator accepts (the accepted answer backfills the parent form) or stays open with
+their clarification. If the operator opens a `QUESTION` from an empty field, you receive an
+automated Operator prompt: explain the linked question and propose an answer with `viboard_close`;
+that prompt is not an operator answer. While a `QUESTION` is open, its parent form's Submit stays
 disabled and cannot submit.
 
 ## One thread never closes
@@ -115,7 +118,8 @@ the previous form is already answered and will not come back.
 The operator can press `ctrl-d` on a form field to open a child `QUESTION` thread and discuss it
 there; the parent field locks until that thread closes, and an accepted proposed answer backfills
 it. The new thread opens with the complete field question as its opening Director row while the
-operator's typed text stays in their draft; close-request forms offer no discuss button or `ctrl-d`.
+operator's typed text stays in their draft; an empty field sends you an automated Operator prompt to
+explain the question and propose an answer; close-request forms offer no discuss button or `ctrl-d`.
 A `QUESTION` can itself open child `QUESTION`s from its own forms; questions there take forms, not
 prose (a prose question is refused like on any other thread), and its parent form waits for every
 direct child `QUESTION` to close before submitting. A thread's own close and plan split refuse with
