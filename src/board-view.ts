@@ -23,7 +23,7 @@ import {
   formTextPalette,
 } from "./tui/form";
 import { billingSummary, formatTokenCount } from "./tui/format";
-import { hintAt, hintKey, layoutHints, type HintKey, type HintRect, type HintSpec } from "./tui/hints";
+import { enterHintKey, hintAt, hintKey, layoutHints, type HintKey, type HintRect, type HintSpec } from "./tui/hints";
 import { type BoardMouseEvent, decodeInput, type MouseEvent, toBoardMouse } from "./tui/keys";
 import { ColumnSplit, type LayoutChild, RowStack } from "./tui/layout";
 import { markdownRows } from "./tui/markdown";
@@ -7311,7 +7311,12 @@ export class BoardView {
                 },
                 { id: "fields", keys: [hintKey("tab", "tab")], label: "fields", enabled: true },
                 ...updateSpecs,
-                { id: "submit", keys: [hintKey("enter", "enter")], label: "submit", enabled: true },
+                {
+                  id: "submit",
+                  keys: [enterHintKey(this.#form?.activeMultiline() === true)],
+                  label: "submit",
+                  enabled: true,
+                },
                 {
                   id: "discuss",
                   keys: [hintKey("C-d", "ctrl+d")],

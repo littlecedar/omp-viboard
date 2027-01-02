@@ -45,6 +45,14 @@ export function hintKey(id: string, press: string): HintKey {
   };
 }
 
+/** Enter hint key: a bare LF inserts a newline in a multiline field; an empty raw advances or submits. */
+export function enterHintKey(newline: boolean): HintKey {
+  return {
+    id: "enter",
+    press: newline ? { id: "enter", kind: "press", raw: "\n" } : { id: "enter", kind: "press", raw: "" },
+  };
+}
+
 /** The exact painted copy for one hint. */
 export function formatHint(spec: HintSpec): string {
   return `${spec.keys.map(k => k.id).join(spec.keySeparator ?? "/")} ${spec.label}`.trim();
