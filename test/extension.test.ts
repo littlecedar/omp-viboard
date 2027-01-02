@@ -3696,6 +3696,34 @@ describe("command", () => {
       await close();
     });
 
+    test("an immediate send whose thread closed behind an earlier task is refused, not shipped rowless", async () => {
+      const { pi, fake, deps, close } = await openBoard({ seed: seedMixed });
+      // A deferred prompt on the permanent oversight thread gives the wait flush something to
+      // ship, leaving the serialized tail pending for the two immediate sends queued behind it.
+      expect(await deps.sendReply("t1", "parked", true)).toEqual({ ok: true });
+      await viboardTool(pi).execute("c", { action: "close", thread: "t2" }, undefined, undefined, fake.ctx);
+      startWait(pi, fake);
+      // In the same tick, the close answer and a reply both enqueue while the wait flush's task
+      // is still on the tail. Committing the close answer closes t2 before the reply's task runs.
+      const answer = deps.sendForm("t2", { close_request: "close" });
+      const late = deps.sendReply("t2", "late");
+      expect(await answer).toEqual({ ok: true });
+      expect(await late).toEqual({ ok: true });
+      await drain();
+      expect(fake.notes).toContainEqual({
+        message: "ViBoard: thread t2 is closed; the reply was not sent.",
+        type: "error",
+      });
+      expect(pi.sent.map(entry => entry.text)).toContain("[ViBoard thread t1] General\n\nparked");
+      expect(pi.sent.some(entry => entry.text.includes("late"))).toBe(false);
+      const thread = deps.board().threads.get("t2")!;
+      expect(thread.status).toBe("closed");
+      expect(thread.messages.map(message => message.text)).not.toContain("late");
+      expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+      expect(deps.pendingReplies!()).toHaveLength(0);
+      await close();
+    });
+
     test("a Worker steer is held and flushed like a reply", async () => {
       const { pi, fake, deps, close } = await openBoard({
         ircSession: () => ({ subscribe: () => () => {} }) as unknown as IrcSession,

@@ -5636,6 +5636,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     syncPlanGate(ctx);
   };
 
+  /** A row-bearing item whose thread closed before delivery can never be stored, batch or not. */
+  const closedQueuedThread = (item: QueuedInput): item is QueuedInput & { threadId: string } =>
+    item.threadId !== undefined &&
+    item.rowText !== undefined &&
+    board.threads.get(item.threadId)?.status !== "open";
+
   /**
    * Send a plain user message without awaiting its promise: to an idle host that promise settles
    * only when the started run ends, so awaiting it inside `serializeFlush` would hold the queue
@@ -5673,12 +5679,19 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         return;
       }
       if (!takeQueued(queued, item)) return;
-      commitQueuedRow(ctx, item);
+      // The thread may have closed while this task waited its serialized turn, e.g. behind the
+      // close answer that closed it. Refuse it instead of shipping a rowless message.
+      const closed = closedQueuedThread(item);
+      if (closed) {
+        ctx.ui.notify(`ViBoard: thread ${item.threadId} is closed; the reply was not sent.`, "error");
+      } else {
+        commitQueuedRow(ctx, item);
+      }
       bump();
       armClock(ctx);
       void reloadDeadlines(ctx);
       refreshWidget(ctx);
-      sendPlain(ctx, item.message, failure);
+      if (!closed) sendPlain(ctx, item.message, failure);
       dropQueueRetryIfEmpty();
     });
   };
@@ -5797,7 +5810,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     for (const item of items) {
       // A held row whose thread closed before or earlier in this batch can never be stored, so it
       // must not ship silently without a row.
-      if (item.threadId !== undefined && item.rowText !== undefined && board.threads.get(item.threadId)?.status !== "open") {
+      if (closedQueuedThread(item)) {
         ctx.ui.notify(`ViBoard: thread ${item.threadId} is closed; the reply was not sent.`, "error");
         continue;
       }
