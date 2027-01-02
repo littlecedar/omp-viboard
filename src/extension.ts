@@ -5767,11 +5767,14 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
   const QUEUE_RETRY_MS = 100;
   /** The one contained retry timer while tracked host follow-ups withhold a queued flush. */
   let queueRetryTimer: { timer: Timer; ctx: ExtensionContext } | undefined;
+  /** Set by a main `turn_end` until the host goes idle and the held queue flushes. */
+  let turnEndFlushWait = false;
   /** Bumped on reload/shutdown so a retry that outlived its session stays inert. */
   let queueRetryEpoch = 0;
   const clearQueueRetry = (): void => {
     if (queueRetryTimer !== undefined) queueRetryTimer.ctx.clearTimer(queueRetryTimer.timer);
     queueRetryTimer = undefined;
+    turnEndFlushWait = false;
   };
   const queueHasSendable = (): boolean => queued.some(item => !formHolds(item));
   const dropQueueRetryIfEmpty = (): void => {
@@ -5797,7 +5800,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
    */
   const armQueueRetry = (ctx: ExtensionContext): void => {
     if (queueRetryTimer !== undefined) return;
-    if (!queueHasSendable() || (pendingHostFollowUps.length === 0 && !workerDeliveryPending())) return;
+    if (
+      !queueHasSendable() ||
+      (!turnEndFlushWait && pendingHostFollowUps.length === 0 && !workerDeliveryPending())
+    ) {
+      return;
+    }
     const epoch = queueRetryEpoch;
     const armCtx = ctx;
     const tick = (): void => {
@@ -9251,6 +9259,12 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
     if (feed.toolResult(id, toolSummary(event.result, event.isError), event.isError)) bump();
   });
 
+  pi.on("turn_start", (_event, ctx) => {
+    if (ctx.agent.kind !== "main" || !turnEndFlushWait) return;
+    turnEndFlushWait = false;
+    if (pendingHostFollowUps.length === 0 && !workerDeliveryPending()) clearQueueRetry();
+  });
+
   pi.on("agent_start", (_event, ctx) => {
     workingIntent = undefined;
     const now = Date.now();
@@ -9271,6 +9285,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       turnUsedBoard = false;
       turnPostedOversight = false;
       waitInFlight = false;
+      turnEndFlushWait = false;
       advisorFollowUpArmed = false;
       scheduleQueuedFlush(ctx);
       evaluateBudgets(ctx);
@@ -9395,6 +9410,17 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       // Keep the Director's working/idle indicator current even with shimmer/motion disabled.
       bump();
       if (advisorFollowUpArmed && sideTurnScope.getStore() !== true) scheduleAdvisorHandoff(ctx);
+      // The host withholds `agent_end` while a command prompt (the open board's `/viboard`) is in
+      // flight, so a completed run's only signal is `turn_end`. Flush at a yield point now;
+      // otherwise arm the bounded retry to flush once the host reports idle.
+      if (sideTurnScope.getStore() !== true && queueHasSendable()) {
+        if (queueRetryAtYieldPoint(ctx)) {
+          scheduleQueuedFlush(ctx);
+        } else {
+          turnEndFlushWait = true;
+          armQueueRetry(ctx);
+        }
+      }
       returnAfterHandoff(ctx);
     }
   });
@@ -9433,6 +9459,7 @@ Rules: never elide one anchor twice in a turn, batch anchors into one elide call
       refreshTodoState(ctx, { reconcile: true, ledger: "merge" });
       openView?.flushDraft();
       waitInFlight = false;
+      turnEndFlushWait = false;
       advisorFollowUpArmed = false;
       scheduleQueuedFlush(ctx);
       flushAllBudgets();

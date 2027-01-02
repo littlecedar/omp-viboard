@@ -1,7 +1,7 @@
 # Repository Guidelines
 
-Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1913 pass / 0
-fail / 22,569 expect() calls across 29 files, Bun 1.4.5; measured 2027-01-01).
+Agent-facing guide to the `omp-viboard` repository. The gate `bun run check` is green (1915 pass / 0
+fail / 22,583 expect() calls across 29 files, Bun 1.4.5; measured 2027-01-01).
 The README is the operator manual; this file covers architecture, files, and conventions for agents
 changing the code.
 
@@ -15,7 +15,7 @@ threads, HTML forms, reply deadlines, per-thread and per-task spend budgets, pla
 compaction overlay.
 
 - Package `omp-viboard`: `private: true` (never published to npm; installed from the public GitHub
-  repository), AGPL-3.0-only, version `0.74.2`.
+  repository), AGPL-3.0-only, version `0.74.3`.
 - Pure TypeScript source loaded directly by omp (`omp.extensions: ["./src/extension.ts"]`); there is no
   build, bundle, or emit step.
 - 37 source files (23 in `src/`, 14 in `src/tui/`), about 37.6k lines; 29 `bun:test` files plus one
@@ -400,7 +400,10 @@ fall back to the no-link marker. `formatList` still lists every open thread id w
 - One serialized `flushTail` orders all queue sends and promotions. A held queue flushes in order
   through plain `sendUserMessage` at a `vibe_wait`/`wait` `tool_execution_start`, and at
   `agent_start`/`agent_end` as turn-boundary backstops, skipping items whose thread still shows an
-  active form. Automatic plain flushes (turn boundaries and idle advisor handoff) prune tracked host
+  active form. A main `turn_end` also flushes at a yield point or arms the bounded idle retry while
+  the host still reports busy, because omp withholds `agent_end` while a command prompt (the open
+  board's `/viboard`) is in flight; a continuing `turn_start` cancels that turn-end-only retry.
+  Automatic plain flushes (turn boundaries and idle advisor handoff) prune tracked host
   follow-ups by object identity and are withheld while an older one remains in the host follow-up
   queue or delivering list, or while `workerDeliveryPending()` reports a tracked worker job with a
   pending host result delivery. Every submitted item is a visible `queued` member from submit (pending
@@ -1122,7 +1125,7 @@ Run against a live omp:
 ```sh
 omp plugin marketplace add https://github.com/littlecedar/omp-viboard.git
 omp plugin install omp-viboard@viboard      # marketplace install, restart omp
-omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.74.2  # newest tag
+omp plugin install https://github.com/littlecedar/omp-viboard.git#v0.74.3  # newest tag
 omp plugin install https://github.com/littlecedar/omp-viboard.git#main    # dev tip
 omp --extension ./src/extension.ts        # unlinked development run
 bun install && omp plugin link "$(pwd)"   # linked development install, restart omp
@@ -1344,8 +1347,8 @@ is a regression even when the suite is green.
 - Gate: `bun run check` = `tsc --noEmit && bun test`; tsconfig includes both `src` and `test`, so a
   test-only type error fails. The same gate runs in CI (`check`) on every push, PR and merge-queue
   entry.
-- Measured on 2027-01-01 with Bun 1.4.5: **1912 pass / 0 fail / 22,560 expect() calls across 29
-  files** (6.00 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
+- Measured on 2027-01-01 with Bun 1.4.5: **1915 pass / 0 fail / 22,583 expect() calls across 29
+  files** (5.96 s test run). Publish only gate-measured numbers; static `test(` / `expect(` counts
   differ because loops register and assert repeatedly.
 - Layout: 28 test files cover the 23 top-level `src` modules. `test/<module>.test.ts` mirrors
   `src/<module>.ts` for 21 of them, including `worker-runtime`, `host-worker`, `host-contract`,
@@ -1437,7 +1440,7 @@ is a regression even when the suite is green.
   queue, and tags the squashed `origin/main` commit. The marketplace parity test must pass, or the
   gate fails before anything is pushed.
 
-- Current state: `main` at `0.74.2`; newest tag `v0.74.2` (annotated). The marketplace catalog pins
+- Current state: `main` at `0.74.3`; newest tag `v0.74.3` (annotated). The marketplace catalog pins
   the last released tag (it lags `package.json` until the next release). Docs describe `main`, which
   may run ahead between releases.
 - Commit subjects: imperative, sentence case, one line, no conventional-commit prefix, no trailers;

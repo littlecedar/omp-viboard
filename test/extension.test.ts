@@ -5382,6 +5382,74 @@ describe("command", () => {
         }
       });
     });
+
+    describe("turn-end flush while the board holds the host prompt", () => {
+      const endTurn = async (pi: FakePi, fake: FakeCtx): Promise<void> => {
+        await pi.handlers.get("turn_end")!(
+          { turnIndex: 0, message: { role: "assistant", usage: { output: 1 } }, toolResults: [] },
+          fake.ctx,
+        );
+        await drain();
+      };
+
+      test("a queued reply flushes once the host goes idle without an agent_end", async () => {
+        vi.useFakeTimers();
+        try {
+          const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          expect(await deps.sendReply("t1", "held")).toEqual({ ok: true });
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+          expect(deps.pendingReplies!().map(row => row.text)).toEqual(["held"]);
+          // The model loop finishes while the open board's /viboard prompt still holds the host;
+          // core agent_end clears streaming and no extension agent_end arrives until board close.
+          await endTurn(pi, fake);
+          fake.idle = true;
+          vi.advanceTimersByTime(100);
+          await drain();
+          expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nheld"]);
+          expect(pi.sent[0]!.options).toBeUndefined();
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+          expect(deps.pendingReplies!()).toHaveLength(0);
+          expect(deps.board().threads.get("t1")!.messages.map(message => message.text)).toEqual([
+            "Storage choice",
+            "held",
+          ]);
+          await close();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      test("a turn_end the run continues past cancels its idle retry until the final turn end", async () => {
+        vi.useFakeTimers();
+        try {
+          const { pi, fake, deps, close } = await openBoard({ seed: seedTopic });
+          await pi.handlers.get("agent_start")!({}, fake.ctx);
+          await deps.sendReply("t1", "held");
+          await endTurn(pi, fake);
+          vi.advanceTimersByTime(100);
+          await drain();
+          expect(pi.sent).toHaveLength(0);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+          // A continuing tool loop starts its next turn: the poll stops; no mid-run steer ships.
+          await pi.handlers.get("turn_start")!({ turnIndex: 1, timestamp: Date.now() }, fake.ctx);
+          fake.idle = true;
+          vi.advanceTimersByTime(1_000);
+          await drain();
+          expect(pi.sent).toHaveLength(0);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 1 });
+          // The final turn's end arms the idle flush again.
+          await endTurn(pi, fake);
+          vi.advanceTimersByTime(100);
+          await drain();
+          expect(pi.sent.map(entry => entry.text)).toEqual(["[ViBoard thread t1] Storage choice\n\nheld"]);
+          expect(deps.queueCounts!()).toEqual({ oversight: 0, queued: 0 });
+          await close();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+    });
   });
 
   test("ctrl-r sends the review request end to end", async () => {
