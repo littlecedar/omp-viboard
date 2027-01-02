@@ -9579,7 +9579,7 @@ describe("unread cards", () => {
     h.view.render(120);
     applyEvent(board, buildAdvisorEvent(two, "Concern", 20));
     applyEvent(board, buildPostEvent(three, "compacted", undefined, 21, COMPACTION_LABEL, "compaction"));
-    applyEvent(board, buildDecisionEvent(four, "plan-offer", "Plan offer judge: no offer", 22));
+    applyEvent(board, buildDecisionEvent(four, "plan-offer", "Should this conversation become a plan (60%)? No (38%)", 22));
     const lines = h.view.render(120);
     expect(cardRow(lines, "[t2]")).toContain(`${accent}[t2]\x1b[39m`);
     // A notice rides its author: the director's compaction row still marks the card.
@@ -10233,12 +10233,12 @@ describe("selected card gutter", () => {
     const board = createBoard();
     const id = open(board, "One", "Which one?", 10);
     applyEvent(board, buildReplyEvent(id, "SATA", 20));
-    applyEvent(board, buildDecisionEvent(id, "plan-offer", "Plan offer judge: no offer", 30));
+    applyEvent(board, buildDecisionEvent(id, "plan-offer", "Should this conversation become a plan (60%)? No (38%)", 30));
     const thread = board.threads.get(id)!;
     expect(summaryText(thread)).toBe("Operator: SATA");
     const card = cardLines(thread, false, 60, identityTheme.fg, 30).map(row => plain(row)).join("\n");
     expect(card).toContain("Operator: SATA");
-    expect(card).not.toContain("Plan offer judge");
+    expect(card).not.toContain("Should this conversation become a plan");
   });
 
   test("a summary hangs four cells in from the card edge in both states", () => {
@@ -10930,7 +10930,7 @@ describe("irc threads", () => {
   test("Decision rows print as Decision with the violet speaker palette", () => {
     const board = createBoard();
     const id = open(board, "One", "first", 1_000);
-    applyEvent(board, buildDecisionEvent(id, "await", "Await judge score 70/100 (threshold 70)", 2_000));
+    applyEvent(board, buildDecisionEvent(id, "await", "Does this reply stop for Operator input (70%)? Yes (70%)", 2_000));
     const thread = board.threads.get(id)!;
     const rows = conversationLines(
       thread,
@@ -10944,7 +10944,7 @@ describe("irc threads", () => {
     expect(lineIndex).toBeGreaterThanOrEqual(0);
     const line = rows[lineIndex]!;
     expect(rows.slice(lineIndex, lineIndex + 2).map(plain).join("\n")).toContain(
-      "Await judge score 70/100 (threshold 70)",
+      "Does this reply stop for Operator input (70%)? Yes (70%)",
     );
     expect(labelSgrs(line, "Decision")).toHaveLength(8);
     expect(new Set(labelSgrs(line, "Decision")).size).toBe(8);

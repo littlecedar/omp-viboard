@@ -10,9 +10,11 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import {
   borrowMouseCapture,
   cancelPendingColdCompaction,
+  choiceJudgeVote,
   copyTextToClipboard,
   judgeConfigured,
   mainFollowUpBridge,
+  probabilityJudgeVote,
   osc52Sequence,
   parseTmuxClipboardState,
   readAgentMeter,
@@ -66,6 +68,25 @@ describe("judge role", () => {
   test("judgeConfigured reads only the explicit role", () => {
     expect(judgeConfigured({ getModelRole: () => undefined })).toBe(false);
     expect(judgeConfigured({ getModelRole: role => (role === "judge" ? "@tiny" : undefined) })).toBe(true);
+  });
+
+  test("a choice vote floors the Yes score, complements a No choice, and never contradicts the verdict", () => {
+    expect(choiceJudgeVote(true, 0.82)).toEqual({ verdict: true, score: 82, threshold: 60 });
+    expect(choiceJudgeVote(true, 0.595)).toEqual({ verdict: false, score: 59, threshold: 60 });
+    expect(choiceJudgeVote(true, 0.6)).toEqual({ verdict: true, score: 60, threshold: 60 });
+    expect(choiceJudgeVote(true, 0.605)).toEqual({ verdict: true, score: 60, threshold: 60 });
+    expect(choiceJudgeVote(false, 0.62)).toEqual({ verdict: false, score: 38, threshold: 60 });
+    expect(choiceJudgeVote(false, 0.4)).toEqual({ verdict: false, score: 59, threshold: 60 });
+    expect(choiceJudgeVote(false, 0.405)).toEqual({ verdict: false, score: 59, threshold: 60 });
+    expect(choiceJudgeVote(false, 0.395)).toEqual({ verdict: false, score: 59, threshold: 60 });
+  });
+
+  test("a probability vote floors the score at the 0.6 bar and never contradicts the verdict", () => {
+    expect(probabilityJudgeVote(0.71)).toEqual({ verdict: true, score: 71, threshold: 60 });
+    expect(probabilityJudgeVote(0.595)).toEqual({ verdict: false, score: 59, threshold: 60 });
+    expect(probabilityJudgeVote(0.6)).toEqual({ verdict: true, score: 60, threshold: 60 });
+    expect(probabilityJudgeVote(0.605)).toEqual({ verdict: true, score: 60, threshold: 60 });
+    expect(probabilityJudgeVote(0.38)).toEqual({ verdict: false, score: 38, threshold: 60 });
   });
 });
 

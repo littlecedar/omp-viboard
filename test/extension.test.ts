@@ -62,6 +62,7 @@ import {
   readAgentMeter,
   type BuiltinHostSession,
   type ContextViewSnapshot,
+  type JudgeVote,
   type MainFollowUpBridge,
   type MainFollowUpSnapshot,
 } from "../src/host";
@@ -139,6 +140,9 @@ import { VIBOARD_TELEGRAPHIC_NOTE_MARKER } from "../src/telegraphic";
 function plain(text: string): string {
   return text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
 }
+
+/** Deterministic judge vote for a seam test; the default score agrees with the verdict. */
+const judgeVote = (verdict: boolean, score = verdict ? 80 : 20): JudgeVote => ({ verdict, score, threshold: 60 });
 
 function widgetLines(fake: { widget: Array<{ content: unknown }> }): string[] | undefined {
   const content = fake.widget.at(-1)?.content;
@@ -429,9 +433,9 @@ interface FakeCtxOptions {
   artifactsDir?: string;
   agents?: string[];
   awaitJudge?: (ctx: ExtensionContext, prose: string) => Promise<number | undefined>;
-  planJudge?: (plan: string, title: string) => Promise<boolean | undefined>;
-  planCandidateJudge?: (title: string, transcript: string) => Promise<boolean | undefined>;
-  telegraphicJudge?: (ctx: ExtensionContext, excerpt: string) => Promise<boolean | undefined>;
+  planJudge?: (plan: string, title: string) => Promise<JudgeVote | undefined>;
+  planCandidateJudge?: (title: string, transcript: string) => Promise<JudgeVote | undefined>;
+  telegraphicJudge?: (ctx: ExtensionContext, excerpt: string) => Promise<JudgeVote | undefined>;
   ircSession?: (id: string) => IrcSession | null;
   boardDeps?: (deps: BoardViewDeps) => void;
   onTurnAllocation?: () => void;
@@ -4453,7 +4457,7 @@ describe("command", () => {
             planJudge: async () => {
               sideRan += 1;
               await piRef!.handlers.get("message_end")!(advisorEvent(), fakeRef!.ctx);
-              return false;
+              return judgeVote(false);
             },
             seed: async (p, f) => {
               piRef = p;
@@ -7989,7 +7993,7 @@ describe("decision rows", () => {
       try {
         await turn(pi, fake, "Fixed the parser.");
         const general = oversight(deps);
-        const text = `Await judge score ${score}/100 (threshold 55)`;
+        const text = `Does this reply stop for Operator input (55%)? Yes (${score}%)`;
         expect(general.messages.at(-1)).toMatchObject({ author: "decision", call: "await", text });
         expect(decisionEvents(pi)).toEqual([
           expect.objectContaining({ kind: "decision", id: general.id, call: "await", text }),
@@ -8018,7 +8022,7 @@ describe("decision rows", () => {
       // A prose question would trip the heuristic fallback, so silence pins the score comparison.
       await turn(pi, fake, "Should I take option A?");
       const general = oversight(deps);
-      const text = "Await judge score 54/100 (threshold 55)";
+      const text = "Does this reply stop for Operator input (55%)? No (54%)";
       expect(general.messages.at(-1)).toMatchObject({ author: "decision", call: "await", text });
       expect(decisionEvents(pi)).toEqual([
         expect.objectContaining({ kind: "decision", id: general.id, call: "await", text }),
@@ -8103,7 +8107,7 @@ describe("telegraphic nudge", () => {
     let calls = 0;
     const { pi, fake, tool } = setup({ telegraphicJudge: async () => {
       calls += 1;
-      return true;
+      return judgeVote(true, 82);
     } });
     const body = telegraphicBody();
     expect(body.length).toBeGreaterThanOrEqual(17_000);
@@ -8124,7 +8128,7 @@ describe("telegraphic nudge", () => {
         kind: "decision",
         id: "t1",
         call: "telegraphic",
-        text: "Telegraphic judge: compressed notes",
+        text: "Does this message read as compressed notes (60%)? Yes (82%)",
       }),
     ]);
     const first = await tail(pi, fake.ctx);
@@ -8134,15 +8138,19 @@ describe("telegraphic nudge", () => {
   });
 
   test("a false or undefined judge vote produces no note", async () => {
-    for (const verdict of [false, undefined] as const) {
-      const { pi, fake, tool } = setup({ telegraphicJudge: async () => verdict });
+    for (const vote of [judgeVote(false, 38), undefined] as const) {
+      const { pi, fake, tool } = setup({ telegraphicJudge: async () => vote });
       const body = telegraphicBody();
       await tool.execute("1", { action: "open", title: "Compressed notes", text: body }, undefined, undefined, fake.ctx);
       await drain();
       expect(await tail(pi, fake.ctx)).not.toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
-      if (verdict === false) {
+      if (vote !== undefined) {
         expect(decisionEvents(pi)).toEqual([
-          expect.objectContaining({ id: "t1", call: "telegraphic", text: "Telegraphic judge: clear prose" }),
+          expect.objectContaining({
+            id: "t1",
+            call: "telegraphic",
+            text: "Does this message read as compressed notes (60%)? No (38%)",
+          }),
         ]);
       } else {
         expect(decisionEvents(pi)).toHaveLength(0);
@@ -8155,7 +8163,7 @@ describe("telegraphic nudge", () => {
     const { pi, fake, tool } = setup({
       telegraphicJudge: async () => {
         calls += 1;
-        if (calls === 3) return true;
+        if (calls === 3) return judgeVote(true);
         throw new Error("telegraphic judge down");
       },
     });
@@ -8169,7 +8177,11 @@ describe("telegraphic nudge", () => {
     await drain();
     expect(warnings()).toHaveLength(1);
     expect(decisionEvents(pi)).toEqual([
-      expect.objectContaining({ id: "t3", call: "telegraphic", text: "Telegraphic judge: compressed notes" }),
+      expect.objectContaining({
+        id: "t3",
+        call: "telegraphic",
+        text: "Does this message read as compressed notes (60%)? Yes (80%)",
+      }),
     ]);
     expect(await tail(pi, fake.ctx)).toContain(VIBOARD_TELEGRAPHIC_NOTE_MARKER);
     await startTurn(pi, fake.ctx);
@@ -8185,7 +8197,7 @@ describe("telegraphic nudge", () => {
       settings: async () => ({ telegraphicNudge: false }),
       telegraphicJudge: async () => {
         calls += 1;
-        return true;
+        return judgeVote(true);
       },
     });
     await tool.execute("1", { action: "open", title: "Compressed notes", text: telegraphicBody() }, undefined, undefined, fake.ctx);
@@ -8204,10 +8216,10 @@ describe("telegraphic nudge", () => {
       let calls = 0;
       const { pi, fake, tool } = setup({
         artifactsDir: dir,
-        planJudge: async () => false,
+        planJudge: async () => judgeVote(false, 38),
         telegraphicJudge: async () => {
           calls += 1;
-          return true;
+          return judgeVote(true);
         },
       });
       await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
@@ -8221,7 +8233,7 @@ describe("telegraphic nudge", () => {
         kind: "decision",
         id: "t1",
         call: "plan-split",
-        text: "Plan split judge: one plan",
+        text: "Should this plan be split into child plans (60%)? No (38%)",
       });
       expect(stored(pi, 2)).toMatchObject({ kind: "propose", id: "t1", path: PLAN_PATH });
       expect(stored(pi, 2).text?.endsWith(body)).toBe(true);
@@ -8236,7 +8248,7 @@ describe("telegraphic nudge", () => {
     let calls = 0;
     const { pi, fake, tool } = setup({ telegraphicJudge: async () => {
       calls += 1;
-      return true;
+      return judgeVote(true);
     } });
     const body = telegraphicBody();
     await tool.execute("1", { action: "open", title: "Compressed notes", text: "opening" }, undefined, undefined, fake.ctx);
@@ -8252,7 +8264,7 @@ describe("telegraphic nudge", () => {
     let calls = 0;
     const { pi, fake, tool } = setup({ telegraphicJudge: async () => {
       calls += 1;
-      return true;
+      return judgeVote(true);
     } });
     await startTurn(pi, fake.ctx);
     await tool.execute("1", { action: "open", title: "One", text: telegraphicBody(380, "Step") }, undefined, undefined, fake.ctx);
@@ -8265,7 +8277,7 @@ describe("telegraphic nudge", () => {
   });
 
   test("a failed decision append warns once and leaves the board and note untouched", async () => {
-    const gate = Promise.withResolvers<boolean | undefined>();
+    const gate = Promise.withResolvers<JudgeVote | undefined>();
     const entered = Promise.withResolvers<void>();
     const { pi, fake, tool } = setup({
       telegraphicJudge: async () => {
@@ -8284,7 +8296,7 @@ describe("telegraphic nudge", () => {
     await entered.promise;
     await posting;
     pi.appendError = new Error("disk full");
-    gate.resolve(true);
+    gate.resolve(judgeVote(true));
     await drain();
     expect(pi.logger.warn.filter(line => line.includes("could not record a Decision row"))).toHaveLength(1);
     expect(decisionEvents(pi)).toHaveLength(0);
@@ -8294,7 +8306,7 @@ describe("telegraphic nudge", () => {
   });
 
   test("a thread closed before the judge answers records the Decision row in General", async () => {
-    const gate = Promise.withResolvers<boolean | undefined>();
+    const gate = Promise.withResolvers<JudgeVote | undefined>();
     const entered = Promise.withResolvers<void>();
     const { pi, fake, tool, deps, close } = await openBoard({
       telegraphicJudge: async () => {
@@ -8323,20 +8335,20 @@ describe("telegraphic nudge", () => {
       const closeEvent = buildCloseEvent(id, Date.now());
       pi.entries.push({ customType: EVENT_TYPE, data: closeEvent });
       applyEvent(deps.board(), closeEvent);
-      gate.resolve(false);
+      gate.resolve(judgeVote(false, 38));
       await drain();
       const general = [...deps.board().threads.values()].find(thread => thread.kind === "oversight")!;
       expect(general.messages.at(-1)).toMatchObject({
         author: "decision",
         call: "telegraphic",
-        text: "Telegraphic judge: clear prose",
+        text: "Does this message read as compressed notes (60%)? No (38%)",
       });
       expect(deps.board().threads.get(id)!.messages.some(message => message.author === "decision")).toBe(false);
       expect(decisionEvents(pi)).toEqual([
         expect.objectContaining({
           id: general.id,
           call: "telegraphic",
-          text: "Telegraphic judge: clear prose",
+          text: "Does this message read as compressed notes (60%)? No (38%)",
         }),
       ]);
     } finally {
@@ -8348,7 +8360,7 @@ describe("telegraphic nudge", () => {
     let calls = 0;
     const { pi, fake, tool } = setup({ telegraphicJudge: async () => {
       calls += 1;
-      return true;
+      return judgeVote(true);
     } });
     const prefixes = ["Step", "Move", "Jump", "Hop"];
     for (let index = 0; index < prefixes.length; index += 1) {
@@ -8372,7 +8384,7 @@ describe("telegraphic nudge", () => {
     let calls = 0;
     const { pi, fake, tool } = setup({ telegraphicJudge: async () => {
       calls += 1;
-      return true;
+      return judgeVote(true);
     } });
     const body = telegraphicBody();
     const post = async (id: string) => {
@@ -12451,7 +12463,7 @@ describe("planning threads", () => {
   test("a query propose never splits the plan", async () => {
     const dir = await mkdtemp(join(tmpdir(), "viboard-plan-"));
     try {
-      const { pi, tool, fake } = setup({ artifactsDir: dir, planJudge: async () => true });
+      const { pi, tool, fake } = setup({ artifactsDir: dir, planJudge: async () => judgeVote(true) });
       planWriter(pi);
       await tool.execute("1", { action: "plan", title: "Auth refresh", text: "plan it" }, undefined, undefined, fake.ctx);
       await tool.execute(
@@ -12816,7 +12828,7 @@ describe("planning threads", () => {
     try {
       const { pi, tool, fake } = setup({
         artifactsDir: dir,
-        planJudge: async () => true,
+        planJudge: async () => judgeVote(true, 71),
         ephemeral: async request => {
           expect(request.tools).toBe(false);
           expect(request.purpose).toBe("viboard-plan-split");
@@ -12841,7 +12853,7 @@ describe("planning threads", () => {
         kind: "decision",
         id: "t1",
         call: "plan-split",
-        text: "Plan split judge: split",
+        text: "Should this plan be split into child plans (60%)? Yes (71%)",
       });
       expect(stored(pi, 2)).toMatchObject({
         kind: "decision",
@@ -12865,8 +12877,8 @@ describe("planning threads", () => {
   });
 
   test("a disagreeing, failing, absent, throwing, or invalid split falls back to one review", async () => {
-    await expectSinglePropose({ planJudge: async () => false }, [
-      { call: "plan-split", text: "Plan split judge: one plan" },
+    await expectSinglePropose({ planJudge: async () => judgeVote(false, 38) }, [
+      { call: "plan-split", text: "Should this plan be split into child plans (60%)? No (38%)" },
     ]);
     await expectSinglePropose(
       {
@@ -12876,28 +12888,28 @@ describe("planning threads", () => {
       },
       [],
     );
-    await expectSinglePropose({ planJudge: async () => true }, [
-      { call: "plan-split", text: "Plan split judge: split" },
+    await expectSinglePropose({ planJudge: async () => judgeVote(true, 71) }, [
+      { call: "plan-split", text: "Should this plan be split into child plans (60%)? Yes (71%)" },
     ]);
     await expectSinglePropose(
       {
-        planJudge: async () => true,
+        planJudge: async () => judgeVote(true, 71),
         ephemeral: async () => {
           throw new Error("side turn down");
         },
       },
-      [{ call: "plan-split", text: "Plan split judge: split" }],
+      [{ call: "plan-split", text: "Should this plan be split into child plans (60%)? Yes (71%)" }],
     );
     await expectSinglePropose(
-      { planJudge: async () => true, ephemeral: async () => ({ replyText: "not json" }) },
-      [{ call: "plan-split", text: "Plan split judge: split" }],
+      { planJudge: async () => judgeVote(true, 71), ephemeral: async () => ({ replyText: "not json" }) },
+      [{ call: "plan-split", text: "Should this plan be split into child plans (60%)? Yes (71%)" }],
     );
   });
 
   test("a child slug colliding with an existing plan path falls back to one review", async () => {
     await expectSinglePropose(
       {
-        planJudge: async () => true,
+        planJudge: async () => judgeVote(true, 71),
         ephemeral: async () => ({
           replyText: JSON.stringify({
             parts: [
@@ -12908,7 +12920,7 @@ describe("planning threads", () => {
         }),
       },
       [
-        { call: "plan-split", text: "Plan split judge: split" },
+        { call: "plan-split", text: "Should this plan be split into child plans (60%)? Yes (71%)" },
         { call: "split", text: "Plan split: 2 child plans — Auth refresh; Refresh API" },
       ],
     );
@@ -12919,7 +12931,7 @@ describe("planning threads", () => {
     try {
       const { pi, tool, fake } = setup({
         artifactsDir: dir,
-        planJudge: async () => true,
+        planJudge: async () => judgeVote(true),
         ephemeral: async () => ({ replyText: SPLIT_PARTS }),
       });
       planWriter(pi);
@@ -13535,7 +13547,7 @@ async function boardWith(events: unknown[], options: FakeCtxOptions = {}) {
 
 describe("plan offer", () => {
   test("agent_end posts one plan offer on a thread past the band", async () => {
-    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => true });
+    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => judgeVote(true, 71) });
     try {
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drainOffer();
@@ -13550,7 +13562,7 @@ describe("plan offer", () => {
           kind: "decision",
           id: "t1",
           call: "plan-offer",
-          text: "Plan offer judge: offer",
+          text: "Should this conversation become a plan (60%)? Yes (71%)",
         }),
       ]);
       // The offer is the active form, so a second end adds nothing.
@@ -13564,7 +13576,7 @@ describe("plan offer", () => {
   });
 
   test("an offer form holds the thread's replies and its countdown", async () => {
-    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => true });
+    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => judgeVote(true) });
     try {
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drainOffer();
@@ -13594,7 +13606,7 @@ describe("plan offer", () => {
       ...Array.from({ length: 7 }, (_, index) => ({ v: 1, kind: "post", id: "t2", text: `d${index}`, at: 50 + index })),
       ...Array.from({ length: 2 }, (_, index) => ({ v: 1, kind: "reply", id: "t2", text: `o${index}`, at: 60 + index })),
     ];
-    const { pi, fake, close } = await boardWith(events, { planCandidateJudge: async () => true });
+    const { pi, fake, close } = await boardWith(events, { planCandidateJudge: async () => judgeVote(true) });
     try {
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drainOffer();
@@ -13605,7 +13617,7 @@ describe("plan offer", () => {
   });
 
   test("no second offer until the thread has grown six messages", async () => {
-    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => true });
+    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => judgeVote(true) });
     try {
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drainOffer();
@@ -13635,7 +13647,7 @@ describe("plan offer", () => {
       ...longTopic(),
       { v: 1, kind: "post", id: "t1", text: "Pick one", html: '<form><input name="pick"></form>', at: 100 },
     ];
-    const open = await boardWith(withForm, { planCandidateJudge: async () => true });
+    const open = await boardWith(withForm, { planCandidateJudge: async () => judgeVote(true) });
     try {
       await open.pi.handlers.get("agent_end")!({}, open.fake.ctx);
       await drainOffer();
@@ -13644,7 +13656,7 @@ describe("plan offer", () => {
       await open.close();
     }
     // No board overlay: the offer is a board interaction, so nothing is posted.
-    const { pi, fake } = setup({ planCandidateJudge: async () => true });
+    const { pi, fake } = setup({ planCandidateJudge: async () => judgeVote(true) });
     await seed(pi, fake, longTopic());
     await pi.handlers.get("agent_end")!({}, fake.ctx);
     await drainOffer();
@@ -13663,12 +13675,12 @@ describe("plan offer", () => {
     }
   });
 
-  test("a judge vote at or above 0.6 posts the offer and a failure falls back to the heuristic", async () => {
+  test("a judge veto records a no-offer row and a failure falls back to the heuristic", async () => {
     const seen: Array<[string, string]> = [];
     const vetoed = await boardWith(longTopic(), {
       planCandidateJudge: async (title, transcript) => {
         seen.push([title, transcript]);
-        return false;
+        return judgeVote(false, 38);
       },
     });
     try {
@@ -13679,14 +13691,14 @@ describe("plan offer", () => {
       expect(decision).toMatchObject({
         author: "decision",
         call: "plan-offer",
-        text: "Plan offer judge: no offer",
+        text: "Should this conversation become a plan (60%)? No (38%)",
       });
       expect(decisionEvents(vetoed.pi)).toEqual([
         expect.objectContaining({
           kind: "decision",
           id: "t1",
           call: "plan-offer",
-          text: "Plan offer judge: no offer",
+          text: "Should this conversation become a plan (60%)? No (38%)",
         }),
       ]);
       // The veto row is a durable marker: a second end neither re-judges nor duplicates it.
@@ -13720,13 +13732,13 @@ describe("plan offer", () => {
   });
 
   test("a stale judge answer past a new message appends nothing", async () => {
-    const gate = Promise.withResolvers<boolean | undefined>();
+    const gate = Promise.withResolvers<JudgeVote | undefined>();
     const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => gate.promise });
     try {
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       // New conversation arrives before the vote: the snapshot no longer matches.
       expect(await deps.sendReply("t1", "late message")).toEqual({ ok: true });
-      gate.resolve(true);
+      gate.resolve(judgeVote(true));
       await drainOffer();
       expect(offerPosts(pi)).toHaveLength(0);
       expect(decisionEvents(pi)).toHaveLength(0);
@@ -13737,7 +13749,7 @@ describe("plan offer", () => {
 
   test("a stale false verdict records no Decision row and leaves the topic eligible", async () => {
     const entered = Promise.withResolvers<void>();
-    const gate = Promise.withResolvers<boolean | undefined>();
+    const gate = Promise.withResolvers<JudgeVote | undefined>();
     let calls = 0;
     const { pi, fake, deps, close } = await boardWith(longTopic(), {
       planCandidateJudge: async () => {
@@ -13746,14 +13758,14 @@ describe("plan offer", () => {
           entered.resolve();
           return gate.promise;
         }
-        return true;
+        return judgeVote(true, 71);
       },
     });
     try {
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await entered.promise;
       expect(await deps.sendReply("t1", "late message")).toEqual({ ok: true });
-      gate.resolve(false);
+      gate.resolve(judgeVote(false, 38));
       await drainOffer();
       expect(offerPosts(pi)).toHaveLength(0);
       expect(decisionEvents(pi)).toHaveLength(0);
@@ -13770,7 +13782,7 @@ describe("plan offer", () => {
           kind: "decision",
           id: "t1",
           call: "plan-offer",
-          text: "Plan offer judge: offer",
+          text: "Should this conversation become a plan (60%)? Yes (71%)",
         }),
       ]);
     } finally {
@@ -13780,7 +13792,7 @@ describe("plan offer", () => {
 
   test("a false verdict for a thread closed during the await records nothing anywhere", async () => {
     const entered = Promise.withResolvers<void>();
-    const gate = Promise.withResolvers<boolean | undefined>();
+    const gate = Promise.withResolvers<JudgeVote | undefined>();
     const { pi, fake, deps, close } = await boardWith(longTopic(), {
       planCandidateJudge: async () => {
         entered.resolve();
@@ -13793,7 +13805,7 @@ describe("plan offer", () => {
       const closeEvent = buildCloseEvent("t1", Date.now());
       pi.entries.push({ customType: EVENT_TYPE, data: closeEvent });
       applyEvent(deps.board(), closeEvent);
-      gate.resolve(false);
+      gate.resolve(judgeVote(false, 38));
       await drainOffer();
       expect(offerPosts(pi)).toHaveLength(0);
       expect(decisionEvents(pi)).toHaveLength(0);
@@ -13810,7 +13822,7 @@ describe("plan offer", () => {
     const { pi, fake, deps, close } = await boardWith(longTopic(), {
       planCandidateJudge: async () => {
         calls += 1;
-        return true;
+        return judgeVote(true, 71);
       },
     });
     try {
@@ -13832,7 +13844,7 @@ describe("plan offer", () => {
           kind: "decision",
           id: "t1",
           call: "plan-offer",
-          text: "Plan offer judge: offer",
+          text: "Should this conversation become a plan (60%)? Yes (71%)",
         }),
       ]);
     } finally {
@@ -13841,7 +13853,7 @@ describe("plan offer", () => {
   });
 
   test("accepting the offer promotes the thread and delivers the draft directive", async () => {
-    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => true });
+    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => judgeVote(true) });
     try {
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drainOffer();
@@ -13877,7 +13889,7 @@ describe("plan offer", () => {
   });
 
   test("keep leaves the thread a topic and stores an ordinary reply", async () => {
-    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => true });
+    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => judgeVote(true) });
     try {
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drainOffer();
@@ -13897,7 +13909,7 @@ describe("plan offer", () => {
   });
 
   test("an unknown offer answer errors without appending or promoting", async () => {
-    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => true });
+    const { pi, fake, deps, close } = await boardWith(longTopic(), { planCandidateJudge: async () => judgeVote(true) });
     try {
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drainOffer();
@@ -13928,7 +13940,7 @@ describe("plan offer", () => {
         plan: { path: PLAN_PATH },
       },
     ];
-    const { pi, fake, deps, close } = await boardWith(events, { planCandidateJudge: async () => true });
+    const { pi, fake, deps, close } = await boardWith(events, { planCandidateJudge: async () => judgeVote(true) });
     try {
       await pi.handlers.get("agent_end")!({}, fake.ctx);
       await drainOffer();

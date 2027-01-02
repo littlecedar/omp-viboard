@@ -63,6 +63,7 @@ import {
   type ContextViewSnapshot,
   type HostMeterExtras,
   type HostPendingCompaction,
+  type JudgeVote,
   type MainFollowUpBridge,
 } from "./host";
 import { TelegraphicGuard, detectTelegraphic, telegraphicExcerpt, telegraphicNote } from "./telegraphic";
@@ -926,11 +927,11 @@ export interface ViboardExtensionOptions {
   /** JUDGE-role hunger vote for a turn's prose; default resolves the judge role. */
   awaitJudge?: (ctx: ExtensionContext, prose: string) => Promise<number | undefined>;
   /** JUDGE-role vote on whether a proposed plan is decomposed; default calls `askPlanSplit`. */
-  planJudge?: (plan: string, title: string) => Promise<boolean | undefined>;
+  planJudge?: (plan: string, title: string) => Promise<JudgeVote | undefined>;
   /** JUDGE-role vote on whether a topic has outgrown a topic thread; default calls `askPlanCandidate`. */
-  planCandidateJudge?: (title: string, transcript: string) => Promise<boolean | undefined>;
+  planCandidateJudge?: (title: string, transcript: string) => Promise<JudgeVote | undefined>;
   /** JUDGE-role vote on whether a posted message reads as compressed notes; default calls `askTelegraphicJudge`. */
-  telegraphicJudge?: (ctx: ExtensionContext, excerpt: string) => Promise<boolean | undefined>;
+  telegraphicJudge?: (ctx: ExtensionContext, excerpt: string) => Promise<JudgeVote | undefined>;
   /** Live subagent session for an IRC thread; default resolves the registry handle. */
   ircSession?: (id: string) => IrcSession | null;
   /** Observes the dependency object handed to the board view (a test seam, like `settings`). */
@@ -1208,6 +1209,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     }
     return openThreads(board).find(thread => thread.kind === "oversight");
   };
+  /** Operator-facing judge row: `<Question> (<threshold>%)? <Yes|No> (<score>%)`. */
+  const judgeDecisionText = (question: string, verdict: boolean, score: number, threshold: number): string =>
+    `${question} (${threshold}%)? ${verdict ? "Yes" : "No"} (${score}%)`;
   /**
    * Record one decision model call as a `Decision` row in its thread or Oversight: record only,
    * so no deadline, spend, ledger, or prompt follows; one warning when the append fails.
@@ -1273,7 +1277,12 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
             ctx,
             undefined,
             "await",
-            `Await judge score ${score}/100 (threshold ${awaitJudgeThreshold})`,
+            judgeDecisionText(
+              "Does this reply stop for Operator input",
+              score >= awaitJudgeThreshold,
+              score,
+              awaitJudgeThreshold,
+            ),
           );
         }
       }
@@ -1300,9 +1309,9 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         const { telegraphicNudge } = await knobsFor(ctx);
         if (!telegraphicNudge) return;
         if (!telegraphicGuard.allows(request.threadId, assessment.hash, Date.now())) return;
-        let verdict: boolean | undefined;
+        let vote: JudgeVote | undefined;
         try {
-          verdict = await runSideTurn(() => telegraphicJudgeFor(ctx, telegraphicExcerpt(request.text)));
+          vote = await runSideTurn(() => telegraphicJudgeFor(ctx, telegraphicExcerpt(request.text)));
           telegraphicJudgeFailureLogged = false;
         } catch (error) {
           if (!telegraphicJudgeFailureLogged) {
@@ -1311,15 +1320,20 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           }
           return;
         }
-        if (verdict !== undefined) {
+        if (vote !== undefined) {
           recordDecision(
             ctx,
             request.threadId,
             "telegraphic",
-            verdict ? "Telegraphic judge: compressed notes" : "Telegraphic judge: clear prose",
+            judgeDecisionText(
+              "Does this message read as compressed notes",
+              vote.verdict,
+              vote.score,
+              vote.threshold,
+            ),
           );
         }
-        if (verdict !== true) return;
+        if (vote?.verdict !== true) return;
         if (ctx.agent.kind !== "main" || !vibeActive(ctx)) return;
         const now = Date.now();
         if (!telegraphicGuard.allows(request.threadId, assessment.hash, now)) return;
@@ -5133,23 +5147,33 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
     try {
       const transcript = planOfferTranscript(candidate);
       const judge = options.planCandidateJudge;
-      let verdict: boolean | undefined;
+      let vote: JudgeVote | undefined;
       try {
-        verdict = judge
+        vote = judge
           ? await judge(candidate.title, transcript)
           : await runSideTurn(() => askPlanCandidate(ctx, candidate.title, transcript));
       } catch (error) {
         // A judge failure is no vote; the heuristic alone decides, like the await nudge.
         pi.logger.warn(`ViBoard: could not judge whether ${snapshot.id} should be offered a plan: ${messageOf(error)}`);
-        verdict = undefined;
+        vote = undefined;
       }
       const thread = board.threads.get(snapshot.id);
       if (thread !== target) return;
       if (thread.status !== "open" || thread.kind !== "topic") return;
       if (thread.messages.length !== snapshot.count) return;
       if (!planOfferCandidate(thread)) return;
-      if (verdict === false) {
-        recordDecision(ctx, thread.id, "plan-offer", "Plan offer judge: no offer");
+      if (vote !== undefined && !vote.verdict) {
+        recordDecision(
+          ctx,
+          thread.id,
+          "plan-offer",
+          judgeDecisionText(
+            "Should this conversation become a plan",
+            vote.verdict,
+            vote.score,
+            vote.threshold,
+          ),
+        );
         return;
       }
       const event = buildPostEvent(thread.id, PLAN_OFFER_TEXT, planOfferHtml(), Date.now());
@@ -5161,7 +5185,19 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
       }
       applyEvent(board, event);
       afterBoardChange(ctx);
-      if (verdict === true) recordDecision(ctx, thread.id, "plan-offer", "Plan offer judge: offer");
+      if (vote !== undefined) {
+        recordDecision(
+          ctx,
+          thread.id,
+          "plan-offer",
+          judgeDecisionText(
+            "Should this conversation become a plan",
+            vote.verdict,
+            vote.score,
+            vote.threshold,
+          ),
+        );
+      }
     } catch (error) {
       pi.logger.warn(`ViBoard: could not finish the plan offer on ${snapshot.id}: ${messageOf(error)}`);
     } finally {
@@ -6856,7 +6892,7 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
         }
         // A complex plan may be decomposed into child plan threads; any failure below falls back whole.
         // A query form never splits: a split closes the parent and would drop the operator's answers.
-        let splitVote: boolean | undefined;
+        let splitVote: JudgeVote | undefined;
         if (query.query.length === 0) {
           try {
             const judge = options.planJudge;
@@ -6868,9 +6904,19 @@ export default function viboardExtension(pi: ExtensionAPI, options: ViboardExten
           }
         }
         if (splitVote !== undefined) {
-          recordDecision(ctx, thread.id, "plan-split", splitVote ? "Plan split judge: split" : "Plan split judge: one plan");
+          recordDecision(
+            ctx,
+            thread.id,
+            "plan-split",
+            judgeDecisionText(
+              "Should this plan be split into child plans",
+              splitVote.verdict,
+              splitVote.score,
+              splitVote.threshold,
+            ),
+          );
         }
-        const wantsSplit = splitVote === true;
+        const wantsSplit = splitVote?.verdict === true;
         if (wantsSplit) {
           const asked = await splitParts(ctx, thread.title, body);
           if (asked !== undefined) {

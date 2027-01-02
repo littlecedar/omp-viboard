@@ -393,13 +393,13 @@ describe("events", () => {
   test("decision events round-trip, replay, and reject unknown calls or bad text", () => {
     const state = createBoard();
     open(state, "One", "first", 10);
-    const event = buildDecisionEvent("t1", "plan-offer", "Plan offer judge: no offer", 20);
+    const event = buildDecisionEvent("t1", "plan-offer", "Should this conversation become a plan (60%)? No (38%)", 20);
     expect(parseEvent(event)).toEqual(event);
     expect(applyEvent(state, event)).toBe(true);
     const thread = state.threads.get("t1")!;
     expect(thread.messages[1]).toEqual({
       author: "decision",
-      text: "Plan offer judge: no offer",
+      text: "Should this conversation become a plan (60%)? No (38%)",
       at: 20,
       call: "plan-offer",
     });
@@ -431,7 +431,7 @@ describe("events", () => {
     open(state, "One", "Which?", 10);
     applyEvent(state, buildReplyEvent("t1", "SATA", 20));
     applyEvent(state, buildPostEvent("t1", "On it.", undefined, 25));
-    applyEvent(state, buildDecisionEvent("t1", "telegraphic", "Telegraphic judge: clear prose", 30));
+    applyEvent(state, buildDecisionEvent("t1", "telegraphic", "Does this message read as compressed notes (60%)? No (38%)", 30));
     const thread = state.threads.get("t1")!;
     const decision = lastMessage(thread)!;
     expect(decision.author).toBe("decision");
@@ -442,13 +442,13 @@ describe("events", () => {
     expect(isActorNote({ author: "advisor", text: "x", at: 1 })).toBe(true);
     expect(isActorNote(thread.messages[0]!)).toBe(false);
     expect(isActorNote({ author: "operator", text: "x", at: 1 })).toBe(false);
-    expect(formatReadThread(thread)).toContain("[4] Decision: Telegraphic judge: clear prose");
-    expect(formatList(state)).toContain('last: Decision · "Telegraphic judge: clear prose"');
+    expect(formatReadThread(thread)).toContain("[4] Decision: Does this message read as compressed notes (60%)? No (38%)");
+    expect(formatList(state)).toContain('last: Decision · "Does this message read as compressed notes (60%)? No (38%)"');
     // The director's post asks nothing, so the decision row leaves the thread waiting on the agent.
     expect(lastReplyMessage(thread).text).toBe("On it.");
     expect(threadStatus(thread, undefined).text).toBe("waiting for agent");
     applyEvent(state, buildReplyEvent("t1", REVIEW_ROW, 40, undefined, "review"));
-    applyEvent(state, buildDecisionEvent("t1", "await", "Await judge score 70/100 (threshold 70)", 50));
+    applyEvent(state, buildDecisionEvent("t1", "await", "Does this reply stop for Operator input (70%)? Yes (70%)", 50));
     expect(operatorRequestedClose(thread)).toBe(true);
   });
 

@@ -403,10 +403,14 @@ describe("plan offer", () => {
     const base: Message[] = Array.from({ length: 10 }, (_, index) =>
       said(index < 4 ? "director" : "operator", `row ${index}`, index),
     );
-    const veto = decided("Plan offer judge: no offer", 100, "plan-offer");
+    const veto = decided("Should this conversation become a plan (60%)? No (38%)", 100, "plan-offer");
     expect(planOfferCandidate(topicThread([...base, veto]))).toBe(false);
     // Other Decision rows never become markers or count as regrowth.
-    expect(planOfferCandidate(topicThread([...base, decided("Await judge score 70/100", 100, "await")]))).toBe(true);
+    expect(
+      planOfferCandidate(
+        topicThread([...base, decided("Does this reply stop for Operator input (70%)? Yes (70%)", 100, "await")]),
+      ),
+    ).toBe(true);
     const rows: Message[] = [...base, veto];
     for (let index = 0; index < 5; index += 1) rows.push(said("director", `grow ${index}`, 110 + index));
     for (let index = 0; index < 10; index += 1) rows.push(decided(`await ${index}`, 200 + index, "await"));
@@ -421,7 +425,7 @@ describe("plan offer", () => {
       said("operator", "x".repeat(2_000), 2),
       { author: "director", text: "compacted", at: 3, notice: "compaction" },
       { author: "advisor", text: "advice", at: 4 },
-      decided("Plan offer judge: no offer", 5, "plan-offer"),
+      decided("Should this conversation become a plan (60%)? No (38%)", 5, "plan-offer"),
       { author: "director", text: PLAN_OFFER_TEXT, at: 6, html: planOfferHtml() },
       said("operator", "newest", 7),
     ]);
@@ -430,7 +434,7 @@ describe("plan offer", () => {
     expect(transcript).toContain("[form]");
     expect(transcript).not.toContain("compacted");
     expect(transcript).not.toContain("advice");
-    expect(transcript).not.toContain("Plan offer judge");
+    expect(transcript).not.toContain("Should this conversation become a plan");
     for (const row of transcript.split("\n")) expect(row.length).toBeLessThanOrEqual(701);
     // A long history keeps only the newest slice inside the budget.
     const many = Array.from({ length: 400 }, (_, at) => said("director", `row ${at} ${"y".repeat(200)}`, at));

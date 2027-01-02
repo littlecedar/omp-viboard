@@ -48,6 +48,43 @@ export function judgeConfigured(settings: Pick<Settings, "getModelRole">): boole
   return settings.getModelRole("judge") !== undefined;
 }
 
+/** One JUDGE-role yes/no vote: the verdict, its 0..100 score for the Yes answer, and the bar in percent. */
+export interface JudgeVote {
+  verdict: boolean;
+  score: number;
+  threshold: number;
+}
+
+/** The confidence/probability bar for a Yes verdict; the percent threshold derives from it. */
+const JUDGE_YES_BAR = 0.6;
+const JUDGE_YES_THRESHOLD = Math.round(JUDGE_YES_BAR * 100);
+
+/** Whole-percent score floored from a raw 0..1 measure and clamped so it never contradicts the verdict. */
+function judgeScore(raw: number, verdict: boolean): number {
+  const percent = Math.floor(100 * raw);
+  return verdict ? Math.max(JUDGE_YES_THRESHOLD, percent) : Math.min(JUDGE_YES_THRESHOLD - 1, percent);
+}
+
+/** Map a yes/no choice and its 0..1 confidence to a vote; a No choice scores its complement. */
+export function choiceJudgeVote(yesChoice: boolean, confidence: number): JudgeVote {
+  const verdict = yesChoice && confidence >= JUDGE_YES_BAR;
+  return {
+    verdict,
+    score: judgeScore(yesChoice ? confidence : 1 - confidence, verdict),
+    threshold: JUDGE_YES_THRESHOLD,
+  };
+}
+
+/** Map a 0..1 Yes probability to a vote scored as a whole percent. */
+export function probabilityJudgeVote(probability: number): JudgeVote {
+  const verdict = probability >= JUDGE_YES_BAR;
+  return {
+    verdict,
+    score: judgeScore(probability, verdict),
+    threshold: JUDGE_YES_THRESHOLD,
+  };
+}
+
 const AWAIT_JUDGE_TIMEOUT_MS = 4_000;
 
 /** The session's `judge` role chain for one purpose; the caller checks {@link judgeConfigured} first. */
@@ -97,7 +134,7 @@ const PLAN_SPLIT_CRITERIA = {
 } as const;
 
 /** Whether a plan is complex enough to decompose; undefined without a judge or on any failure. */
-export async function askPlanSplit(ctx: ExtensionContext, plan: string, title: string): Promise<boolean | undefined> {
+export async function askPlanSplit(ctx: ExtensionContext, plan: string, title: string): Promise<JudgeVote | undefined> {
   try {
     const settings = findScopedSettings(ctx.cwd) ?? (await Settings.loadReadOnly({ cwd: ctx.cwd }));
     if (!judgeConfigured(settings)) return undefined;
@@ -114,7 +151,7 @@ export async function askPlanSplit(ctx: ExtensionContext, plan: string, title: s
       { state: { title, plan: plan.slice(0, 16_000) }, questions },
       { signal: AbortSignal.timeout(PLAN_SPLIT_TIMEOUT_MS) },
     );
-    return answers.verdict.choice === "split" && answers.verdict.confidence >= 0.6;
+    return choiceJudgeVote(answers.verdict.choice === "split", answers.verdict.confidence);
   } catch {
     return undefined;
   }
@@ -130,7 +167,7 @@ const TELEGRAPHIC_CRITERIA = {
 } as const;
 
 /** Whether a posted message reads as compressed notes; undefined without a judge or on failure. */
-export async function askTelegraphicJudge(ctx: ExtensionContext, excerpt: string): Promise<boolean | undefined> {
+export async function askTelegraphicJudge(ctx: ExtensionContext, excerpt: string): Promise<JudgeVote | undefined> {
   try {
     const settings = findScopedSettings(ctx.cwd) ?? (await Settings.loadReadOnly({ cwd: ctx.cwd }));
     if (!judgeConfigured(settings)) return undefined;
@@ -147,7 +184,7 @@ export async function askTelegraphicJudge(ctx: ExtensionContext, excerpt: string
       { state: { message: excerpt }, questions },
       { signal: AbortSignal.timeout(TELEGRAPHIC_JUDGE_TIMEOUT_MS) },
     );
-    return answers.verdict.choice === "telegraphic" && answers.verdict.confidence >= 0.6;
+    return choiceJudgeVote(answers.verdict.choice === "telegraphic", answers.verdict.confidence);
   } catch {
     return undefined;
   }
@@ -166,7 +203,7 @@ export async function askPlanCandidate(
   ctx: ExtensionContext,
   title: string,
   transcript: string,
-): Promise<boolean | undefined> {
+): Promise<JudgeVote | undefined> {
   try {
     const settings = findScopedSettings(ctx.cwd) ?? (await Settings.loadReadOnly({ cwd: ctx.cwd }));
     if (!judgeConfigured(settings)) return undefined;
@@ -183,7 +220,7 @@ export async function askPlanCandidate(
       { state: { title, transcript: transcript.slice(0, 8_000) }, questions },
       { signal: AbortSignal.timeout(PLAN_CANDIDATE_TIMEOUT_MS) },
     );
-    return answers.verdict.noul >= 0.6;
+    return probabilityJudgeVote(answers.verdict.noul);
   } catch {
     return undefined;
   }
